@@ -54,7 +54,9 @@ typedef struct zig_ocr_read_options {
   const zig_ocr_lexicon *lexicon;
   /* 1 = automatically deskew full-page images before segmentation. */
   uint8_t auto_deskew;
-  uint8_t _reserved[7];
+  /* 1 = multi-view morphological test-time augmentation consensus on uncertain lines. */
+  uint8_t tta;
+  uint8_t _reserved[6];
 } zig_ocr_read_options;
 
 typedef struct zig_ocr_word {

@@ -30,7 +30,8 @@ pub const ReadOptions = extern struct {
     lexicon_weight: f32 = 0.0,
     lexicon: ?*const LexiconHandle = null,
     auto_deskew: u8 = 0,
-    _reserved: [7]u8 = @splat(0),
+    tta: u8 = 0,
+    _reserved: [6]u8 = @splat(0),
 };
 
 pub const Word = extern struct {
@@ -286,6 +287,9 @@ fn parseReadOptions(options: ?*const ReadOptions) !ocr.recognize.Recognizer.Read
         }
         if (o.size >= @offsetOf(ReadOptions, "auto_deskew") + 1) {
             opts.auto_deskew = o.auto_deskew != 0;
+        }
+        if (o.size >= @offsetOf(ReadOptions, "tta") + 1) {
+            opts.tta = o.tta != 0;
         }
     }
     return opts;

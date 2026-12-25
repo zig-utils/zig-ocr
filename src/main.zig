@@ -256,6 +256,8 @@ fn cmdRead(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
             opts.threads = try std.fmt.parseInt(u32, args[i], 10);
         } else if (std.mem.eql(u8, arg, "--deskew")) {
             opts.auto_deskew = true;
+        } else if (std.mem.eql(u8, arg, "--tta")) {
+            opts.tta = true;
         } else if (std.mem.eql(u8, arg, "--int8")) {
             // Quantize loaded models in-memory to per-row INT8 for faster inference
             opts.target_height = opts.target_height; // marker handled below
@@ -554,6 +556,8 @@ fn cmdEval(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
             read_opts.lexicon_weight = try std.fmt.parseFloat(f32, args[i]);
         } else if (std.mem.eql(u8, arg, "--int8")) {
             use_int8 = true;
+        } else if (std.mem.eql(u8, arg, "--tta")) {
+            read_opts.tta = true;
         }
     }
     if (model_paths.items.len == 0 or eval_manifest == null) {

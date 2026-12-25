@@ -169,6 +169,8 @@ export interface ReadOptions {
   lexiconWeight?: number
   /** Automatically deskew full-page images before segmentation. */
   autoDeskew?: boolean
+  /** Multi-view morphological TTA (stroke-thinned + darkened consensus) on uncertain lines. */
+  tta?: boolean
 }
 
 export interface OcrWord {
@@ -221,7 +223,7 @@ function encodeOptions(opts: ReadOptions = {}): ArrayBuffer {
   // 16: u32 threads
   // 20: f32 lexicon_weight
   // 24: u64 lexicon ptr
-  // 32: u8 auto_deskew (+ 7 bytes padding)
+  // 32: u8 auto_deskew, 33: u8 tta (+ 6 bytes padding)
   const buf = new ArrayBuffer(40)
   const view = new DataView(buf)
   view.setUint32(0, 40, true)
@@ -235,6 +237,7 @@ function encodeOptions(opts: ReadOptions = {}): ArrayBuffer {
   view.setFloat32(20, opts.lexiconWeight ?? 0.35, true)
   view.setBigUint64(24, opts.lexicon ? opts.lexicon.handle : 0n, true)
   view.setUint8(32, opts.autoDeskew ? 1 : 0)
+  view.setUint8(33, opts.tta ? 1 : 0)
   return buf
 }
 
