@@ -7,6 +7,7 @@
 //! 3. Full exact BPTT (Backpropagation Through Time) verified against finite differences!
 const std = @import("std");
 const Tensor = @import("Tensor.zig").Tensor;
+const QuantInt8Matrix = @import("Tensor.zig").QuantInt8Matrix;
 const Shape4 = @import("Tensor.zig").Shape4;
 const gemm = @import("gemm.zig");
 const ops = @import("ops.zig");
@@ -33,6 +34,9 @@ pub const LstmWeights = struct {
     b_ih: []f32,
     /// `[4 * H]`
     b_hh: []f32,
+    /// Optional per-row symmetric INT8 quantized weights for fast low-memory inference.
+    w_ih_q8: ?QuantInt8Matrix = null,
+    w_hh_q8: ?QuantInt8Matrix = null,
 
     pub fn init(allocator: std.mem.Allocator, input_size: usize, hidden_size: usize) !LstmWeights {
         const g4 = 4 * hidden_size;
@@ -46,11 +50,21 @@ pub const LstmWeights = struct {
         };
     }
 
+    pub fn quantizeInt8(self: *LstmWeights, allocator: std.mem.Allocator) !void {
+        if (self.w_ih_q8) |q| q.deinit(allocator);
+        if (self.w_hh_q8) |q| q.deinit(allocator);
+        const g4 = 4 * self.hidden_size;
+        self.w_ih_q8 = try QuantInt8Matrix.quantizeFromF32(allocator, self.w_ih, g4, self.input_size);
+        self.w_hh_q8 = try QuantInt8Matrix.quantizeFromF32(allocator, self.w_hh, g4, self.hidden_size);
+    }
+
     pub fn deinit(self: LstmWeights, allocator: std.mem.Allocator) void {
         allocator.free(self.w_ih);
         allocator.free(self.w_hh);
         allocator.free(self.b_ih);
         allocator.free(self.b_hh);
+        if (self.w_ih_q8) |q| q.deinit(allocator);
+        if (self.w_hh_q8) |q| q.deinit(allocator);
     }
 
     pub fn zero(self: *LstmWeights) void {
@@ -102,7 +116,12 @@ pub fn lstm1dForward(
     // 1. Batched input projection for ALL timesteps at once: pre[B_seq*T, 4H] = x[B_seq*T, I] @ W_ih^T[I, 4H]
     const pre = try allocator.alloc(f32, total_steps * g4);
     defer allocator.free(pre);
-    gemm.sgemm(false, true, total_steps, g4, I, 1.0, x_seq, I, w.w_ih, I, 0.0, pre, g4);
+    if (!need_cache and w.w_ih_q8 != null) {
+        const q = w.w_ih_q8.?;
+        gemm.matmulInt8NT(total_steps, g4, I, x_seq, q.weights, q.scales, null, pre);
+    } else {
+        gemm.sgemm(false, true, total_steps, g4, I, 1.0, x_seq, I, w.w_ih, I, 0.0, pre, g4);
+    }
 
     // Add combined biases b_ih + b_hh.
     const bias_sum = try allocator.alloc(f32, g4);
@@ -133,6 +152,10 @@ pub fn lstm1dForward(
     const rec = try allocator.alloc(f32, g4);
     defer allocator.free(rec);
 
+    const use_q8_hh = !need_cache and w.w_hh_q8 != null;
+    const Vec = gemm.Vec;
+    const VL = gemm.VecLen;
+
     for (0..b_seq) |b| {
         @memset(c_prev, 0.0);
         @memset(h_prev, 0.0);
@@ -142,24 +165,72 @@ pub fn lstm1dForward(
             const flat_t = b * seq_len + t;
 
             // rec[4H] = h_prev[1, H] @ W_hh^T[H, 4H]
-            gemm.sgemm(false, true, 1, g4, H, 1.0, h_prev, H, w.w_hh, H, 0.0, rec, g4);
+            if (use_q8_hh) {
+                const q = w.w_hh_q8.?;
+                gemm.matmulInt8NT(1, g4, H, h_prev, q.weights, q.scales, null, rec);
+            } else {
+                gemm.sgemm(false, true, 1, g4, H, 1.0, h_prev, H, w.w_hh, H, 0.0, rec, g4);
+            }
 
             const x_proj = pre[flat_t * g4 .. (flat_t + 1) * g4];
             const h_dst = h_out[flat_t * H .. (flat_t + 1) * H];
 
-            for (0..H) |j| {
-                const i_g = ops.sigmoidScalar(x_proj[0 * H + j] + rec[0 * H + j] + bias_sum[0 * H + j]);
-                const f_g = ops.sigmoidScalar(x_proj[1 * H + j] + rec[1 * H + j] + bias_sum[1 * H + j]);
-                const g_g = std.math.tanh(x_proj[2 * H + j] + rec[2 * H + j] + bias_sum[2 * H + j]);
-                const o_g = ops.sigmoidScalar(x_proj[3 * H + j] + rec[3 * H + j] + bias_sum[3 * H + j]);
+            if (!need_cache) {
+                // Fast SIMD inference gate loop (VecLen hidden units per cycle!).
+                var j: usize = 0;
+                while (j + VL <= H) : (j += VL) {
+                    const xi: Vec = x_proj[0 * H + j ..][0..VL].*;
+                    const ri: Vec = rec[0 * H + j ..][0..VL].*;
+                    const bi: Vec = bias_sum[0 * H + j ..][0..VL].*;
+                    const i_g = gemm.sigmoidVec(xi + ri + bi);
 
-                const c_t = f_g * c_prev[j] + i_g * g_g;
-                const h_t = o_g * std.math.tanh(c_t);
-                c_prev[j] = c_t;
-                h_prev[j] = h_t;
-                h_dst[j] = h_t;
+                    const xf: Vec = x_proj[1 * H + j ..][0..VL].*;
+                    const rf: Vec = rec[1 * H + j ..][0..VL].*;
+                    const bf: Vec = bias_sum[1 * H + j ..][0..VL].*;
+                    const f_g = gemm.sigmoidVec(xf + rf + bf);
 
-                if (cache) |*ca| {
+                    const xg: Vec = x_proj[2 * H + j ..][0..VL].*;
+                    const rg: Vec = rec[2 * H + j ..][0..VL].*;
+                    const bg: Vec = bias_sum[2 * H + j ..][0..VL].*;
+                    const g_g = gemm.tanhVec(xg + rg + bg);
+
+                    const xo: Vec = x_proj[3 * H + j ..][0..VL].*;
+                    const ro: Vec = rec[3 * H + j ..][0..VL].*;
+                    const bo: Vec = bias_sum[3 * H + j ..][0..VL].*;
+                    const o_g = gemm.sigmoidVec(xo + ro + bo);
+
+                    const cp: Vec = c_prev[j..][0..VL].*;
+                    const c_t = @mulAdd(Vec, f_g, cp, i_g * g_g);
+                    const h_t = o_g * gemm.tanhVec(c_t);
+                    c_prev[j..][0..VL].* = c_t;
+                    h_prev[j..][0..VL].* = h_t;
+                    h_dst[j..][0..VL].* = h_t;
+                }
+                while (j < H) : (j += 1) {
+                    const i_g = ops.sigmoidScalar(x_proj[0 * H + j] + rec[0 * H + j] + bias_sum[0 * H + j]);
+                    const f_g = ops.sigmoidScalar(x_proj[1 * H + j] + rec[1 * H + j] + bias_sum[1 * H + j]);
+                    const g_g = std.math.tanh(x_proj[2 * H + j] + rec[2 * H + j] + bias_sum[2 * H + j]);
+                    const o_g = ops.sigmoidScalar(x_proj[3 * H + j] + rec[3 * H + j] + bias_sum[3 * H + j]);
+                    const c_t = f_g * c_prev[j] + i_g * g_g;
+                    const h_t = o_g * std.math.tanh(c_t);
+                    c_prev[j] = c_t;
+                    h_prev[j] = h_t;
+                    h_dst[j] = h_t;
+                }
+            } else {
+                const ca = &cache.?;
+                for (0..H) |j| {
+                    const i_g = ops.sigmoidScalar(x_proj[0 * H + j] + rec[0 * H + j] + bias_sum[0 * H + j]);
+                    const f_g = ops.sigmoidScalar(x_proj[1 * H + j] + rec[1 * H + j] + bias_sum[1 * H + j]);
+                    const g_g = std.math.tanh(x_proj[2 * H + j] + rec[2 * H + j] + bias_sum[2 * H + j]);
+                    const o_g = ops.sigmoidScalar(x_proj[3 * H + j] + rec[3 * H + j] + bias_sum[3 * H + j]);
+
+                    const c_t = f_g * c_prev[j] + i_g * g_g;
+                    const h_t = o_g * std.math.tanh(c_t);
+                    c_prev[j] = c_t;
+                    h_prev[j] = h_t;
+                    h_dst[j] = h_t;
+
                     ca.h_all[flat_t * H + j] = h_t;
                     ca.c_all[flat_t * H + j] = c_t;
                     ca.gates[flat_t * g4 + 0 * H + j] = i_g;

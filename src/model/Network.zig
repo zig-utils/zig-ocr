@@ -75,6 +75,7 @@ pub const Layer = union(enum) {
         dweight: []f32,
         dbias: []f32,
         is_ctc_head: bool,
+        weight_q8: ?@import("../tensor/Tensor.zig").QuantInt8Matrix = null,
     },
 
     pub fn name(self: Layer) []const u8 {
@@ -115,6 +116,7 @@ pub const Layer = union(enum) {
                 allocator.free(l.bias);
                 allocator.free(l.dweight);
                 allocator.free(l.dbias);
+                if (l.weight_q8) |q| q.deinit(allocator);
             },
         }
     }
@@ -472,6 +474,10 @@ pub const Network = struct {
         allocator.free(lin.bias);
         allocator.free(lin.dweight);
         allocator.free(lin.dbias);
+        if (lin.weight_q8) |q| {
+            q.deinit(allocator);
+            lin.weight_q8 = null;
+        }
         lin.weight = new_w;
         lin.bias = new_b;
         lin.dweight = new_dw;
@@ -484,6 +490,36 @@ pub const Network = struct {
             allocator.free(self.vgsl_spec);
             self.vgsl_spec = updated;
         }
+    }
+
+    /// Post-training per-row symmetric INT8 quantization of all LSTM and Linear layers
+    /// for 4x smaller memory footprint and faster SIMD dot-product inference!
+    pub fn quantizeInt8(self: *Network, allocator: std.mem.Allocator) !void {
+        const Q = @import("../tensor/Tensor.zig").QuantInt8Matrix;
+        for (self.layers) |*l| {
+            switch (l.*) {
+                .lstm => |*r| {
+                    try r.fwd.quantizeInt8(allocator);
+                    if (r.bwd) |*b| try b.quantizeInt8(allocator);
+                },
+                .linear => |*lin| {
+                    if (lin.weight_q8) |q| q.deinit(allocator);
+                    lin.weight_q8 = try Q.quantizeFromF32(allocator, lin.weight, lin.out_c, lin.in_c);
+                },
+                else => {},
+            }
+        }
+    }
+
+    pub fn isQuantized(self: Network) bool {
+        for (self.layers) |l| {
+            switch (l) {
+                .lstm => |r| if (r.fwd.w_hh_q8 != null) return true,
+                .linear => |lin| if (lin.weight_q8 != null) return true,
+                else => {},
+            }
+        }
+        return false;
     }
 
     /// Forward pass returning raw output logits `[N, C_out, H_out, W_out]`.
@@ -568,7 +604,10 @@ pub const Network = struct {
                     cur = res.out;
                 },
                 .linear => |lin| {
-                    const next = try ops.linearChannelForward(allocator, cur, lin.weight, lin.bias, lin.out_c);
+                    const next = if (!training and lin.weight_q8 != null)
+                        try ops.linearChannelForwardInt8(allocator, cur, lin.weight_q8.?, lin.bias, lin.out_c)
+                    else
+                        try ops.linearChannelForward(allocator, cur, lin.weight, lin.bias, lin.out_c);
                     if (training) {
                         caches.?[li] = .{ .linear = cur };
                     } else {

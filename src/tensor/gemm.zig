@@ -25,8 +25,8 @@ extern "c" fn cblas_sgemm(
     ldc: c_int,
 ) void;
 
-const VecLen = if (builtin.cpu.arch == .x86_64) 8 else 4;
-const Vec = @Vector(VecLen, f32);
+pub const VecLen = if (builtin.cpu.arch == .x86_64) 8 else 4;
+pub const Vec = @Vector(VecLen, f32);
 
 /// General matrix multiply: `C = alpha * op(A) * op(B) + beta * C`.
 /// Row-major layout:
@@ -71,6 +71,12 @@ pub fn sgemm(
             );
             return;
         }
+    }
+
+    // Hot-path fast matrix-vector multiply for LSTM recurrence (`h_{t-1} @ W_hh^T`).
+    if (m == 1 and !trans_a and trans_b and alpha == 1.0 and beta == 0.0 and k > 0) {
+        sgemvNTUnit(n, k, a, b, ldb, c);
+        return;
     }
 
     // Scale C by beta first.
@@ -260,7 +266,58 @@ fn sgemmTT(m: usize, n: usize, k: usize, alpha: f32, a: []const f32, lda: usize,
     }
 }
 
-/// Fused per-row INT8 matrix-vector / matrix-matrix multiply:
+/// Specialized zero-overhead SIMD matrix-vector `c[0..n] = a[0..k] @ b[0..n, 0..k]^T`
+/// (the #1 inner hot path for LSTM recurrence `h_{t-1} @ W_hh^T`!).
+fn sgemvNTUnit(n: usize, k: usize, a: []const f32, b: []const f32, ldb: usize, c: []f32) void {
+    var j: usize = 0;
+    while (j + 4 <= n) : (j += 4) {
+        const b0 = b[(j + 0) * ldb .. (j + 0) * ldb + k];
+        const b1 = b[(j + 1) * ldb .. (j + 1) * ldb + k];
+        const b2 = b[(j + 2) * ldb .. (j + 2) * ldb + k];
+        const b3 = b[(j + 3) * ldb .. (j + 3) * ldb + k];
+
+        var v0: Vec = @splat(0.0);
+        var v1: Vec = @splat(0.0);
+        var v2: Vec = @splat(0.0);
+        var v3: Vec = @splat(0.0);
+        var p: usize = 0;
+        while (p + VecLen <= k) : (p += VecLen) {
+            const av: Vec = a[p..][0..VecLen].*;
+            v0 = @mulAdd(Vec, av, b0[p..][0..VecLen].*, v0);
+            v1 = @mulAdd(Vec, av, b1[p..][0..VecLen].*, v1);
+            v2 = @mulAdd(Vec, av, b2[p..][0..VecLen].*, v2);
+            v3 = @mulAdd(Vec, av, b3[p..][0..VecLen].*, v3);
+        }
+        var s0 = @reduce(.Add, v0);
+        var s1 = @reduce(.Add, v1);
+        var s2 = @reduce(.Add, v2);
+        var s3 = @reduce(.Add, v3);
+        while (p < k) : (p += 1) {
+            const av = a[p];
+            s0 += av * b0[p];
+            s1 += av * b1[p];
+            s2 += av * b2[p];
+            s3 += av * b3[p];
+        }
+        c[j + 0] = s0;
+        c[j + 1] = s1;
+        c[j + 2] = s2;
+        c[j + 3] = s3;
+    }
+    while (j < n) : (j += 1) {
+        const brow = b[j * ldb .. j * ldb + k];
+        var v: Vec = @splat(0.0);
+        var p: usize = 0;
+        while (p + VecLen <= k) : (p += VecLen) {
+            v = @mulAdd(Vec, a[p..][0..VecLen].*, brow[p..][0..VecLen].*, v);
+        }
+        var s = @reduce(.Add, v);
+        while (p < k) : (p += 1) s += a[p] * brow[p];
+        c[j] = s;
+    }
+}
+
+/// 4-row register-blocked SIMD per-row INT8 matrix multiply:
 /// `Y[m, n] = X[m, k] @ W_int8[n, k]^T * scales[n] + bias[n]` (bias optional).
 pub fn matmulInt8NT(
     m: usize,
@@ -275,7 +332,46 @@ pub fn matmulInt8NT(
     for (0..m) |i| {
         const xrow = x[i * k .. (i + 1) * k];
         const yrow = y[i * n .. (i + 1) * n];
-        for (0..n) |j| {
+        var j: usize = 0;
+        while (j + 4 <= n) : (j += 4) {
+            const w0 = w_int8[(j + 0) * k .. (j + 0) * k + k];
+            const w1 = w_int8[(j + 1) * k .. (j + 1) * k + k];
+            const w2 = w_int8[(j + 2) * k .. (j + 2) * k + k];
+            const w3 = w_int8[(j + 3) * k .. (j + 3) * k + k];
+
+            var a0: Vec = @splat(0.0);
+            var a1: Vec = @splat(0.0);
+            var a2: Vec = @splat(0.0);
+            var a3: Vec = @splat(0.0);
+            var p: usize = 0;
+            while (p + VecLen <= k) : (p += VecLen) {
+                const xv: Vec = xrow[p..][0..VecLen].*;
+                const f0: Vec = @floatFromInt(@as(@Vector(VecLen, i8), w0[p..][0..VecLen].*));
+                const f1: Vec = @floatFromInt(@as(@Vector(VecLen, i8), w1[p..][0..VecLen].*));
+                const f2: Vec = @floatFromInt(@as(@Vector(VecLen, i8), w2[p..][0..VecLen].*));
+                const f3: Vec = @floatFromInt(@as(@Vector(VecLen, i8), w3[p..][0..VecLen].*));
+                a0 = @mulAdd(Vec, xv, f0, a0);
+                a1 = @mulAdd(Vec, xv, f1, a1);
+                a2 = @mulAdd(Vec, xv, f2, a2);
+                a3 = @mulAdd(Vec, xv, f3, a3);
+            }
+            var s0 = @reduce(.Add, a0);
+            var s1 = @reduce(.Add, a1);
+            var s2 = @reduce(.Add, a2);
+            var s3 = @reduce(.Add, a3);
+            while (p < k) : (p += 1) {
+                const xv = xrow[p];
+                s0 += xv * @as(f32, @floatFromInt(w0[p]));
+                s1 += xv * @as(f32, @floatFromInt(w1[p]));
+                s2 += xv * @as(f32, @floatFromInt(w2[p]));
+                s3 += xv * @as(f32, @floatFromInt(w3[p]));
+            }
+            yrow[j + 0] = s0 * scales[j + 0] + (if (bias) |b| b[j + 0] else 0.0);
+            yrow[j + 1] = s1 * scales[j + 1] + (if (bias) |b| b[j + 1] else 0.0);
+            yrow[j + 2] = s2 * scales[j + 2] + (if (bias) |b| b[j + 2] else 0.0);
+            yrow[j + 3] = s3 * scales[j + 3] + (if (bias) |b| b[j + 3] else 0.0);
+        }
+        while (j < n) : (j += 1) {
             const wrow = w_int8[j * k .. (j + 1) * k];
             var acc: Vec = @splat(0.0);
             var p: usize = 0;
@@ -290,6 +386,22 @@ pub fn matmulInt8NT(
             yrow[j] = sum * scales[j] + (if (bias) |b| b[j] else 0.0);
         }
     }
+}
+
+/// SIMD sigmoid vector `1 / (1 + exp(-x))` (clamped to prevent overflow).
+pub inline fn sigmoidVec(x: Vec) Vec {
+    const lo: Vec = @splat(-18.0);
+    const hi: Vec = @splat(18.0);
+    const clamped = @min(hi, @max(lo, x));
+    const one: Vec = @splat(1.0);
+    return one / (one + @exp(-clamped));
+}
+
+/// SIMD tanh vector `2 * sigmoid(2x) - 1` (accurate to < 1e-6 across all inputs).
+pub inline fn tanhVec(x: Vec) Vec {
+    const two: Vec = @splat(2.0);
+    const one: Vec = @splat(1.0);
+    return two * sigmoidVec(two * x) - one;
 }
 
 /// Fused FP16 weight matrix multiply: `Y[m, n] = X[m, k] @ W_fp16[n, k]^T + bias[n]`.

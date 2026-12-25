@@ -190,6 +190,7 @@ pub fn loadFromBytes(allocator: std.mem.Allocator, bytes: []const u8) !Network {
     }
 
     // Populate tensor weights by matching Kraken `<prefix>.nn.<layer>.<param>` (or `nn.<layer>.<param>`).
+    // Automatically loads native per-row INT8 quantized weights (`I8` + `.scale`) when present!
     for (net.layers) |*layer| {
         switch (layer.*) {
             .conv2d => |*c| {
@@ -201,19 +202,19 @@ pub fn loadFromBytes(allocator: std.mem.Allocator, bytes: []const u8) !Network {
                 try loadTensorMatch(bytes, &hdr.entries, prefix, g.name, "layer.bias", g.beta);
             },
             .lstm => |*r| {
-                try loadTensorMatch(bytes, &hdr.entries, prefix, r.name, "layer.weight_ih_l0", r.fwd.w_ih);
-                try loadTensorMatch(bytes, &hdr.entries, prefix, r.name, "layer.weight_hh_l0", r.fwd.w_hh);
+                try loadMatrixOrInt8(allocator, bytes, &hdr.entries, prefix, r.name, "layer.weight_ih_l0", 4 * r.fwd.hidden_size, r.fwd.input_size, r.fwd.w_ih, &r.fwd.w_ih_q8);
+                try loadMatrixOrInt8(allocator, bytes, &hdr.entries, prefix, r.name, "layer.weight_hh_l0", 4 * r.fwd.hidden_size, r.fwd.hidden_size, r.fwd.w_hh, &r.fwd.w_hh_q8);
                 try loadTensorMatch(bytes, &hdr.entries, prefix, r.name, "layer.bias_ih_l0", r.fwd.b_ih);
                 try loadTensorMatch(bytes, &hdr.entries, prefix, r.name, "layer.bias_hh_l0", r.fwd.b_hh);
                 if (r.bwd) |*b| {
-                    try loadTensorMatch(bytes, &hdr.entries, prefix, r.name, "layer.weight_ih_l0_reverse", b.w_ih);
-                    try loadTensorMatch(bytes, &hdr.entries, prefix, r.name, "layer.weight_hh_l0_reverse", b.w_hh);
+                    try loadMatrixOrInt8(allocator, bytes, &hdr.entries, prefix, r.name, "layer.weight_ih_l0_reverse", 4 * b.hidden_size, b.input_size, b.w_ih, &b.w_ih_q8);
+                    try loadMatrixOrInt8(allocator, bytes, &hdr.entries, prefix, r.name, "layer.weight_hh_l0_reverse", 4 * b.hidden_size, b.hidden_size, b.w_hh, &b.w_hh_q8);
                     try loadTensorMatch(bytes, &hdr.entries, prefix, r.name, "layer.bias_ih_l0_reverse", b.b_ih);
                     try loadTensorMatch(bytes, &hdr.entries, prefix, r.name, "layer.bias_hh_l0_reverse", b.b_hh);
                 }
             },
             .linear => |*lin| {
-                try loadTensorMatch(bytes, &hdr.entries, prefix, lin.name, "lin.weight", lin.weight);
+                try loadMatrixOrInt8(allocator, bytes, &hdr.entries, prefix, lin.name, "lin.weight", lin.out_c, lin.in_c, lin.weight, &lin.weight_q8);
                 try loadTensorMatch(bytes, &hdr.entries, prefix, lin.name, "lin.bias", lin.bias);
             },
             else => {},
@@ -221,6 +222,73 @@ pub fn loadFromBytes(allocator: std.mem.Allocator, bytes: []const u8) !Network {
     }
 
     return net;
+}
+
+fn findTensorEntry(
+    entries: *const std.StringHashMap(TensorEntry),
+    prefix: []const u8,
+    layer_name: []const u8,
+    param_suffix: []const u8,
+) ?TensorEntry {
+    var key_buf: [256]u8 = undefined;
+    const direct_key = if (prefix.len > 0)
+        std.fmt.bufPrint(&key_buf, "{s}.nn.{s}.{s}", .{ prefix, layer_name, param_suffix }) catch ""
+    else
+        std.fmt.bufPrint(&key_buf, "nn.{s}.{s}", .{ layer_name, param_suffix }) catch "";
+
+    if (direct_key.len > 0) {
+        if (entries.get(direct_key)) |e| return e;
+    }
+
+    var tail_buf: [256]u8 = undefined;
+    const tail = std.fmt.bufPrint(&tail_buf, ".{s}.{s}", .{ layer_name, param_suffix }) catch return null;
+    var it = entries.iterator();
+    while (it.next()) |kv| {
+        if (std.mem.endsWith(u8, kv.key_ptr.*, tail)) return kv.value_ptr.*;
+    }
+    return null;
+}
+
+fn loadMatrixOrInt8(
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+    entries: *const std.StringHashMap(TensorEntry),
+    prefix: []const u8,
+    layer_name: []const u8,
+    param_suffix: []const u8,
+    rows: usize,
+    cols: usize,
+    dst_f32: []f32,
+    dst_q8: *?@import("../tensor/Tensor.zig").QuantInt8Matrix,
+) !void {
+    const entry = findTensorEntry(entries, prefix, layer_name, param_suffix) orelse return;
+    if (std.mem.eql(u8, entry.dtype, "I8")) {
+        const raw = bytes[entry.data_start..entry.data_end];
+        if (raw.len != rows * cols) return error.InvalidModel;
+        var scale_suffix_buf: [128]u8 = undefined;
+        const scale_suffix = std.fmt.bufPrint(&scale_suffix_buf, "{s}.scale", .{param_suffix}) catch return error.InvalidModel;
+        const scale_entry = findTensorEntry(entries, prefix, layer_name, scale_suffix) orelse return error.InvalidModel;
+
+        const q_data = try allocator.alloc(i8, rows * cols);
+        errdefer allocator.free(q_data);
+        for (0..raw.len) |i| q_data[i] = @bitCast(raw[i]);
+
+        const scales = try allocator.alloc(f32, rows);
+        errdefer allocator.free(scales);
+        try copyTensorData(bytes, scale_entry, scales);
+
+        // Also populate f32 fallback so the model can still be inspected or fine-tuned.
+        for (0..rows) |r| {
+            const s = scales[r];
+            for (0..cols) |c| {
+                dst_f32[r * cols + c] = @as(f32, @floatFromInt(q_data[r * cols + c])) * s;
+            }
+        }
+        if (dst_q8.*) |old| old.deinit(allocator);
+        dst_q8.* = .{ .rows = rows, .cols = cols, .weights = q_data, .scales = scales };
+        return;
+    }
+    try copyTensorData(bytes, entry, dst_f32);
 }
 
 fn loadTensorMatch(
@@ -231,23 +299,8 @@ fn loadTensorMatch(
     param_suffix: []const u8,
     dst: []f32,
 ) !void {
-    // Try exact `<prefix>.nn.<layer>.<suffix>`, then fallback suffix search (handles nested MultiParamSequential).
-    var key_buf: [256]u8 = undefined;
-    const direct_key = if (prefix.len > 0)
-        std.fmt.bufPrint(&key_buf, "{s}.nn.{s}.{s}", .{ prefix, layer_name, param_suffix }) catch ""
-    else
-        std.fmt.bufPrint(&key_buf, "nn.{s}.{s}", .{ layer_name, param_suffix }) catch "";
-
-    const entry: ?TensorEntry = if (direct_key.len > 0) entries.get(direct_key) else null;
-    if (entry) |e| return copyTensorData(bytes, e, dst);
-
-    var tail_buf: [256]u8 = undefined;
-    const tail = std.fmt.bufPrint(&tail_buf, ".{s}.{s}", .{ layer_name, param_suffix }) catch return;
-    var it = entries.iterator();
-    while (it.next()) |kv| {
-        if (std.mem.endsWith(u8, kv.key_ptr.*, tail)) {
-            return copyTensorData(bytes, kv.value_ptr.*, dst);
-        }
+    if (findTensorEntry(entries, prefix, layer_name, param_suffix)) |e| {
+        return copyTensorData(bytes, e, dst);
     }
 }
 
@@ -282,21 +335,55 @@ fn copyTensorData(bytes: []const u8, entry: TensorEntry, dst: []f32) !void {
     } else return error.UnsupportedDtype;
 }
 
+pub const SaveDtype = enum {
+    fp32,
+    fp16,
+    int8,
+};
+
 /// Save a `Network` in Kraken 7-compatible `.safetensors` format (FP32 or FP16).
 pub fn saveToBytes(allocator: std.mem.Allocator, net: Network, fp16: bool) ![]u8 {
+    return saveToBytesWithDtype(allocator, net, if (fp16) .fp16 else .fp32);
+}
+
+/// Save a `Network` in `.safetensors` format with FP32, FP16, or per-row symmetric INT8 quantization!
+pub fn saveToBytesWithDtype(allocator: std.mem.Allocator, net: Network, dtype: SaveDtype) ![]u8 {
+    const Q = @import("../tensor/Tensor.zig").QuantInt8Matrix;
     const SavedTensor = struct {
         key: []u8,
         shape: [4]usize,
         ndims: usize,
-        data: []const f32,
+        dtype: SaveDtype,
+        data_f32: []const f32 = &.{},
+        data_i8: ?[]i8 = null,
+        owned_f32: ?[]f32 = null,
     };
 
     const uuid = "00000000-0000-4000-8000-000000000001";
     var tensors: std.ArrayList(SavedTensor) = .empty;
     defer {
-        for (tensors.items) |t| allocator.free(t.key);
+        for (tensors.items) |t| {
+            allocator.free(t.key);
+            if (t.data_i8) |q| allocator.free(q);
+            if (t.owned_f32) |f| allocator.free(f);
+        }
         tensors.deinit(allocator);
     }
+
+    const appendMat = struct {
+        fn run(a: std.mem.Allocator, list: *std.ArrayList(SavedTensor), key: []u8, rows: usize, cols: usize, data: []const f32, dt: SaveDtype) !void {
+            if (dt == .int8) {
+                const q = try Q.quantizeFromF32(a, data, rows, cols);
+                const scale_key = try std.fmt.allocPrint(a, "{s}.scale", .{key});
+                try list.append(a, .{ .key = key, .shape = .{ rows, cols, 0, 0 }, .ndims = 2, .dtype = .int8, .data_i8 = q.weights });
+                try list.append(a, .{ .key = scale_key, .shape = .{ rows, 0, 0, 0 }, .ndims = 1, .dtype = .fp32, .data_f32 = q.scales, .owned_f32 = q.scales });
+            } else {
+                try list.append(a, .{ .key = key, .shape = .{ rows, cols, 0, 0 }, .ndims = 2, .dtype = dt, .data_f32 = data });
+            }
+        }
+    }.run;
+
+    const scalar_dt: SaveDtype = if (dtype == .fp16) .fp16 else .fp32;
 
     for (net.layers) |layer| {
         switch (layer) {
@@ -305,13 +392,15 @@ pub fn saveToBytes(allocator: std.mem.Allocator, net: Network, fp16: bool) ![]u8
                     .key = try std.fmt.allocPrint(allocator, "{s}.nn.{s}.co.weight", .{ uuid, c.name }),
                     .shape = .{ if (c.transposed) c.spec.in_c else c.spec.out_c, if (c.transposed) c.spec.out_c else c.spec.in_c, c.spec.kh, c.spec.kw },
                     .ndims = 4,
-                    .data = c.weight,
+                    .dtype = scalar_dt,
+                    .data_f32 = c.weight,
                 });
                 try tensors.append(allocator, .{
                     .key = try std.fmt.allocPrint(allocator, "{s}.nn.{s}.co.bias", .{ uuid, c.name }),
                     .shape = .{ c.spec.out_c, 0, 0, 0 },
                     .ndims = 1,
-                    .data = c.bias,
+                    .dtype = scalar_dt,
+                    .data_f32 = c.bias,
                 });
             },
             .groupnorm => |g| {
@@ -319,80 +408,62 @@ pub fn saveToBytes(allocator: std.mem.Allocator, net: Network, fp16: bool) ![]u8
                     .key = try std.fmt.allocPrint(allocator, "{s}.nn.{s}.layer.weight", .{ uuid, g.name }),
                     .shape = .{ g.gamma.len, 0, 0, 0 },
                     .ndims = 1,
-                    .data = g.gamma,
+                    .dtype = scalar_dt,
+                    .data_f32 = g.gamma,
                 });
                 try tensors.append(allocator, .{
                     .key = try std.fmt.allocPrint(allocator, "{s}.nn.{s}.layer.bias", .{ uuid, g.name }),
                     .shape = .{ g.beta.len, 0, 0, 0 },
                     .ndims = 1,
-                    .data = g.beta,
+                    .dtype = scalar_dt,
+                    .data_f32 = g.beta,
                 });
             },
             .lstm => |r| {
                 const g4 = 4 * r.fwd.hidden_size;
-                try tensors.append(allocator, .{
-                    .key = try std.fmt.allocPrint(allocator, "{s}.nn.{s}.layer.weight_ih_l0", .{ uuid, r.name }),
-                    .shape = .{ g4, r.fwd.input_size, 0, 0 },
-                    .ndims = 2,
-                    .data = r.fwd.w_ih,
-                });
-                try tensors.append(allocator, .{
-                    .key = try std.fmt.allocPrint(allocator, "{s}.nn.{s}.layer.weight_hh_l0", .{ uuid, r.name }),
-                    .shape = .{ g4, r.fwd.hidden_size, 0, 0 },
-                    .ndims = 2,
-                    .data = r.fwd.w_hh,
-                });
+                try appendMat(allocator, &tensors, try std.fmt.allocPrint(allocator, "{s}.nn.{s}.layer.weight_ih_l0", .{ uuid, r.name }), g4, r.fwd.input_size, r.fwd.w_ih, dtype);
+                try appendMat(allocator, &tensors, try std.fmt.allocPrint(allocator, "{s}.nn.{s}.layer.weight_hh_l0", .{ uuid, r.name }), g4, r.fwd.hidden_size, r.fwd.w_hh, dtype);
                 try tensors.append(allocator, .{
                     .key = try std.fmt.allocPrint(allocator, "{s}.nn.{s}.layer.bias_ih_l0", .{ uuid, r.name }),
                     .shape = .{ g4, 0, 0, 0 },
                     .ndims = 1,
-                    .data = r.fwd.b_ih,
+                    .dtype = scalar_dt,
+                    .data_f32 = r.fwd.b_ih,
                 });
                 try tensors.append(allocator, .{
                     .key = try std.fmt.allocPrint(allocator, "{s}.nn.{s}.layer.bias_hh_l0", .{ uuid, r.name }),
                     .shape = .{ g4, 0, 0, 0 },
                     .ndims = 1,
-                    .data = r.fwd.b_hh,
+                    .dtype = scalar_dt,
+                    .data_f32 = r.fwd.b_hh,
                 });
                 if (r.bwd) |b| {
-                    try tensors.append(allocator, .{
-                        .key = try std.fmt.allocPrint(allocator, "{s}.nn.{s}.layer.weight_ih_l0_reverse", .{ uuid, r.name }),
-                        .shape = .{ g4, b.input_size, 0, 0 },
-                        .ndims = 2,
-                        .data = b.w_ih,
-                    });
-                    try tensors.append(allocator, .{
-                        .key = try std.fmt.allocPrint(allocator, "{s}.nn.{s}.layer.weight_hh_l0_reverse", .{ uuid, r.name }),
-                        .shape = .{ g4, b.hidden_size, 0, 0 },
-                        .ndims = 2,
-                        .data = b.w_hh,
-                    });
+                    try appendMat(allocator, &tensors, try std.fmt.allocPrint(allocator, "{s}.nn.{s}.layer.weight_ih_l0_reverse", .{ uuid, r.name }), g4, b.input_size, b.w_ih, dtype);
+                    try appendMat(allocator, &tensors, try std.fmt.allocPrint(allocator, "{s}.nn.{s}.layer.weight_hh_l0_reverse", .{ uuid, r.name }), g4, b.hidden_size, b.w_hh, dtype);
                     try tensors.append(allocator, .{
                         .key = try std.fmt.allocPrint(allocator, "{s}.nn.{s}.layer.bias_ih_l0_reverse", .{ uuid, r.name }),
                         .shape = .{ g4, 0, 0, 0 },
                         .ndims = 1,
-                        .data = b.b_ih,
+                        .dtype = scalar_dt,
+                        .data_f32 = b.b_ih,
                     });
                     try tensors.append(allocator, .{
                         .key = try std.fmt.allocPrint(allocator, "{s}.nn.{s}.layer.bias_hh_l0_reverse", .{ uuid, r.name }),
                         .shape = .{ g4, 0, 0, 0 },
                         .ndims = 1,
-                        .data = b.b_hh,
+                        .dtype = scalar_dt,
+                        .data_f32 = b.b_hh,
                     });
                 }
             },
             .linear => |lin| {
-                try tensors.append(allocator, .{
-                    .key = try std.fmt.allocPrint(allocator, "{s}.nn.{s}.lin.weight", .{ uuid, lin.name }),
-                    .shape = .{ lin.out_c, lin.in_c, 0, 0 },
-                    .ndims = 2,
-                    .data = lin.weight,
-                });
+                try appendMat(allocator, &tensors, try std.fmt.allocPrint(allocator, "{s}.nn.{s}.lin.weight", .{ uuid, lin.name }), lin.out_c, lin.in_c, lin.weight, dtype);
                 try tensors.append(allocator, .{
                     .key = try std.fmt.allocPrint(allocator, "{s}.nn.{s}.lin.bias", .{ uuid, lin.name }),
                     .shape = .{ lin.out_c, 0, 0, 0 },
                     .ndims = 1,
-                    .data = lin.bias,
+                    .dtype = scalar_dt,
+                    .data_f32 = lin.bias,
                 });
             },
             else => {},
@@ -417,12 +488,20 @@ pub fn saveToBytes(allocator: std.mem.Allocator, net: Network, fp16: bool) ![]u8
     try appendEscapedJsonString(allocator, &hdr_buf, kraken_meta);
     try hdr_buf.appendSlice(allocator, "}");
 
-    const elem_bytes: usize = if (fp16) 2 else 4;
-    const dtype_str: []const u8 = if (fp16) "F16" else "F32";
     var offset: usize = 0;
-
     for (tensors.items) |t| {
-        const byte_len = t.data.len * elem_bytes;
+        const elem_bytes: usize = switch (t.dtype) {
+            .int8 => 1,
+            .fp16 => 2,
+            .fp32 => 4,
+        };
+        const count = if (t.data_i8) |q| q.len else t.data_f32.len;
+        const byte_len = count * elem_bytes;
+        const dtype_str: []const u8 = switch (t.dtype) {
+            .int8 => "I8",
+            .fp16 => "F16",
+            .fp32 => "F32",
+        };
         try hdr_buf.appendSlice(allocator, ",\"");
         try hdr_buf.appendSlice(allocator, t.key);
         try hdr_buf.print(allocator, "\":{{\"dtype\":\"{s}\",\"shape\":[", .{dtype_str});
@@ -435,7 +514,6 @@ pub fn saveToBytes(allocator: std.mem.Allocator, net: Network, fp16: bool) ![]u8
     }
     try hdr_buf.append(allocator, '}');
 
-    // Pad header JSON with spaces to 8-byte alignment per safetensors spec.
     while ((hdr_buf.items.len % 8) != 0) try hdr_buf.append(allocator, ' ');
 
     const total_len = 8 + hdr_buf.items.len + offset;
@@ -445,17 +523,26 @@ pub fn saveToBytes(allocator: std.mem.Allocator, net: Network, fp16: bool) ![]u8
 
     var write_pos = 8 + hdr_buf.items.len;
     for (tensors.items) |t| {
-        if (fp16) {
-            for (t.data) |v| {
-                const h: f16 = @floatCast(v);
-                std.mem.writeInt(u16, out[write_pos..][0..2], @bitCast(h), .little);
-                write_pos += 2;
-            }
-        } else {
-            for (t.data) |v| {
-                std.mem.writeInt(u32, out[write_pos..][0..4], @bitCast(v), .little);
-                write_pos += 4;
-            }
+        switch (t.dtype) {
+            .int8 => {
+                for (t.data_i8.?) |v| {
+                    out[write_pos] = @bitCast(v);
+                    write_pos += 1;
+                }
+            },
+            .fp16 => {
+                for (t.data_f32) |v| {
+                    const h: f16 = @floatCast(v);
+                    std.mem.writeInt(u16, out[write_pos..][0..2], @bitCast(h), .little);
+                    write_pos += 2;
+                }
+            },
+            .fp32 => {
+                for (t.data_f32) |v| {
+                    std.mem.writeInt(u32, out[write_pos..][0..4], @bitCast(v), .little);
+                    write_pos += 4;
+                }
+            },
         }
     }
     return out;

@@ -46,10 +46,14 @@ pub fn loadFromFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8) 
 }
 
 pub fn saveSafetensorsToFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, net: Network, fp16: bool) !void {
+    return saveSafetensorsWithDtypeToFile(allocator, io, path, net, if (fp16) .fp16 else .fp32);
+}
+
+pub fn saveSafetensorsWithDtypeToFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, net: Network, dtype: safetensors.SaveDtype) !void {
     if (std.fs.path.dirname(path)) |dir| {
         if (dir.len > 0) try std.Io.Dir.cwd().createDirPath(io, dir);
     }
-    const bytes = try safetensors.saveToBytes(allocator, net, fp16);
+    const bytes = try safetensors.saveToBytesWithDtype(allocator, net, dtype);
     defer allocator.free(bytes);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes });
 }

@@ -585,6 +585,39 @@ pub fn linearChannelForward(
     return out;
 }
 
+/// INT8 quantized 1D/channel Linear projection `[N, C_in, H, W] -> [N, C_out, H, W]`.
+pub fn linearChannelForwardInt8(
+    allocator: std.mem.Allocator,
+    x: Tensor,
+    w_q8: @import("Tensor.zig").QuantInt8Matrix,
+    bias: []const f32,
+    out_c: usize,
+) !Tensor {
+    const N = x.shape.n;
+    const in_c = x.shape.c;
+    const HW = x.shape.h * x.shape.w;
+    var out = try Tensor.init(allocator, .{ .n = N, .c = out_c, .h = x.shape.h, .w = x.shape.w });
+    errdefer out.deinit(allocator);
+
+    const x_t = try allocator.alloc(f32, HW * in_c);
+    defer allocator.free(x_t);
+    const y_t = try allocator.alloc(f32, HW * out_c);
+    defer allocator.free(y_t);
+
+    for (0..N) |n| {
+        const x_n = x.data[n * in_c * HW .. (n + 1) * in_c * HW];
+        const y_n = out.data[n * out_c * HW .. (n + 1) * out_c * HW];
+        for (0..HW) |pos| {
+            for (0..in_c) |ic| x_t[pos * in_c + ic] = x_n[ic * HW + pos];
+        }
+        gemm.matmulInt8NT(HW, out_c, in_c, x_t, w_q8.weights, w_q8.scales, bias, y_t);
+        for (0..out_c) |oc| {
+            for (0..HW) |pos| y_n[oc * HW + pos] = y_t[pos * out_c + oc];
+        }
+    }
+    return out;
+}
+
 pub fn linearChannelBackward(
     allocator: std.mem.Allocator,
     x: Tensor,
