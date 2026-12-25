@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.8.7 (2026-12-25)
+
+[Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.6...v0.8.7)
+
+### Performance Improvements
+
+- **png,gemm**: stream PNG inflate per-scanline (780x less decode RAM) and BLIS L1-pack sgemmNT ([`019d8e0`](https://github.com/zig-utils/zig-ocr/commit/019d8e0e127739d1b9299f46ad1bb0cb8ee91141)) by [@chrisbbreuer](https://github.com/chrisbbreuer)
+
+### Contributors
+
+- [@chrisbbreuer](https://github.com/chrisbbreuer)
+
 ## v0.8.6 (2026-12-25)
 
 [Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.5...v0.8.6)
