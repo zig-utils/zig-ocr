@@ -60,7 +60,7 @@ fn printUsage(out: anytype) !void {
         \\  segment     Segment page layout into text lines (classical pageseg or neural blla)
         \\  train       Train or fine-tune a CRNN+CTC handwriting/print model (replaces ketos train)
         \\  eval        Evaluate CER, WER, and exact match on an evaluation manifest
-        \\  models      Inspect, convert, quantize (--fp16/--int8), or download models
+        \\  models      Inspect, list, convert, quantize (--fp16/--int8), or download models
         \\  bench       Benchmark model inference speed (FP32 vs INT8) on a real image
         \\  version     Print version and detected SIMD CPU variant
         \\
@@ -198,6 +198,21 @@ fn runPreprocessOneJson(
     });
 }
 
+fn readAllStdin(allocator: std.mem.Allocator, io: std.Io) ![]u8 {
+    var rbuf: [16 * 1024]u8 = undefined;
+    var reader = std.Io.File.stdin().reader(io, &rbuf);
+    return try reader.interface.allocRemaining(allocator, .limited(128 * 1024 * 1024));
+}
+
+fn loadImagePathOrStdin(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !ocr.image.Image.GrayImage {
+    if (std.mem.eql(u8, path, "-")) {
+        const bytes = try readAllStdin(allocator, io);
+        defer allocator.free(bytes);
+        return ocr.image.detect.loadGrayFromBytes(allocator, bytes);
+    }
+    return ocr.image.detect.loadGrayFromFile(allocator, io, path);
+}
+
 fn parseMode(s: []const u8) ocr.segment.types.PageSegMode {
     if (std.ascii.eqlIgnoreCase(s, "line") or std.mem.eql(u8, s, "7")) return .line;
     if (std.ascii.eqlIgnoreCase(s, "column") or std.mem.eql(u8, s, "4")) return .column;
@@ -264,13 +279,13 @@ fn cmdRead(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
         } else if ((std.mem.eql(u8, arg, "-f") or std.mem.eql(u8, arg, "--format")) and i + 1 < args.len) {
             i += 1;
             format = ocr.formats.Format.parse(args[i]) orelse .json;
-        } else if (!std.mem.startsWith(u8, arg, "-")) {
+        } else if (std.mem.eql(u8, arg, "-") or !std.mem.startsWith(u8, arg, "-")) {
             image_path = arg;
         }
     }
 
     if (model_paths.items.len == 0 or (image_path == null and batch_path == null)) {
-        std.debug.print("Usage: ocr read (<image> | --batch jobs.jsonl) -m <model> [--mode line|column|block|sparse|multi] [--preprocess] [--clean-name] [--beam-width N] [--format text|json|tsv|hocr|alto|pagexml]\n", .{});
+        std.debug.print("Usage: ocr read (<image> | - | --batch jobs.jsonl) -m <model> [--mode line|column|block|sparse|multi] [--preprocess] [--clean-name] [--beam-width N] [--format text|md|csv|json|tsv|hocr|alto|pagexml]\n", .{});
         std.process.exit(2);
     }
 
@@ -301,7 +316,10 @@ fn cmdRead(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
 
     for (model_paths.items, 0..) |mp, idx| {
         loaded_models[idx] = try ocr.model.hub.loadFromFile(allocator, io, mp);
-        if (quantize_runtime) try loaded_models[idx].quantizeInt8(allocator);
+        if (quantize_runtime) {
+            try loaded_models[idx].quantizeInt8(allocator);
+            loaded_models[idx].dropRedundantFp32Weights(allocator);
+        }
         loaded_count += 1;
         model_ptrs[idx] = &loaded_models[idx];
     }
@@ -319,13 +337,11 @@ fn cmdRead(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
         const content = try std.Io.Dir.cwd().readFileAlloc(io, bp, allocator, .limited(64 * 1024 * 1024));
         defer allocator.free(content);
 
-        var results: std.ArrayList(u8) = .empty;
-        defer results.deinit(allocator);
-        try results.appendSlice(allocator, "{\"model\":");
-        try ocr.formats.appendJsonStr(allocator, &results, std.fs.path.basename(model_paths.items[0]));
-        try results.appendSlice(allocator, ",\"results\":[");
-
-        var first = true;
+        var job_paths: std.ArrayList([]u8) = .empty;
+        defer {
+            for (job_paths.items) |p| allocator.free(p);
+            job_paths.deinit(allocator);
+        }
         var lines = std.mem.splitScalar(u8, content, '\n');
         while (lines.next()) |raw| {
             const line = std.mem.trim(u8, raw, " \t\r");
@@ -335,30 +351,100 @@ fn cmdRead(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
             if (parsed.value != .object) continue;
             const p_val = parsed.value.object.get("path") orelse continue;
             if (p_val != .string) continue;
+            try job_paths.append(allocator, try allocator.dupe(u8, p_val.string));
+        }
 
-            if (!first) try results.append(allocator, ',');
-            first = false;
+        const slots = try allocator.alloc(?[]u8, job_paths.items.len);
+        defer {
+            for (slots) |s| if (s) |b| allocator.free(b);
+            allocator.free(slots);
+        }
+        @memset(slots, null);
 
-            const img = ocr.image.detect.loadGrayFromFile(allocator, io, p_val.string) catch {
-                try results.appendSlice(allocator, "{\"ok\":false,\"reason\":\"load_failed\",\"path\":");
-                try ocr.formats.appendJsonStr(allocator, &results, p_val.string);
-                try results.append(allocator, '}');
-                continue;
-            };
-            defer img.deinit(allocator);
+        const cpu_n: usize = std.Thread.getCpuCount() catch 1;
+        const max_t: usize = if (opts.threads == 0) @min(4, cpu_n) else @as(usize, opts.threads);
+        const num_workers = @min(job_paths.items.len, @max(1, max_t));
 
-            const page = try ocr.recognize.Recognizer.recognizeImage(allocator, model_ptrs, img, opts);
-            defer page.deinit(allocator);
+        var inner_opts = opts;
+        inner_opts.threads = 1;
+        var next_idx = std.atomic.Value(usize).init(0);
 
-            try results.appendSlice(allocator, "{\"ok\":");
-            try results.appendSlice(allocator, if (page.rejected_sliver) "false,\"reason\":\"sliver\"" else "true");
-            try results.appendSlice(allocator, ",\"path\":");
-            try ocr.formats.appendJsonStr(allocator, &results, p_val.string);
-            try results.appendSlice(allocator, ",\"text\":");
-            try ocr.formats.appendJsonStr(allocator, &results, page.text);
-            try results.appendSlice(allocator, ",\"raw_text\":");
-            try ocr.formats.appendJsonStr(allocator, &results, page.raw_text);
-            try results.print(allocator, ",\"confidence\":{d},\"entropy\":{d:.4}}}", .{ page.confidence, page.entropy });
+        const BatchWorker = struct {
+            a: std.mem.Allocator,
+            io: std.Io,
+            nets: []const *const ocr.model.Network.Network,
+            paths: []const []u8,
+            opts: ocr.recognize.Recognizer.ReadOptions,
+            slots: []?[]u8,
+            next_idx: *std.atomic.Value(usize),
+
+            fn run(ctx: *@This()) void {
+                while (true) {
+                    const idx = ctx.next_idx.fetchAdd(1, .monotonic);
+                    if (idx >= ctx.paths.len) return;
+                    const p = ctx.paths[idx];
+                    var buf: std.ArrayList(u8) = .empty;
+                    const img = ocr.image.detect.loadGrayFromFile(ctx.a, ctx.io, p) catch {
+                        buf.appendSlice(ctx.a, "{\"ok\":false,\"reason\":\"load_failed\",\"path\":") catch continue;
+                        ocr.formats.appendJsonStr(ctx.a, &buf, p) catch continue;
+                        buf.append(ctx.a, '}') catch continue;
+                        ctx.slots[idx] = buf.toOwnedSlice(ctx.a) catch null;
+                        continue;
+                    };
+                    defer img.deinit(ctx.a);
+                    const page = ocr.recognize.Recognizer.recognizeImage(ctx.a, ctx.nets, img, ctx.opts) catch {
+                        buf.appendSlice(ctx.a, "{\"ok\":false,\"reason\":\"recognize_failed\",\"path\":") catch continue;
+                        ocr.formats.appendJsonStr(ctx.a, &buf, p) catch continue;
+                        buf.append(ctx.a, '}') catch continue;
+                        ctx.slots[idx] = buf.toOwnedSlice(ctx.a) catch null;
+                        continue;
+                    };
+                    defer page.deinit(ctx.a);
+                    buf.appendSlice(ctx.a, "{\"ok\":") catch continue;
+                    buf.appendSlice(ctx.a, if (page.rejected_sliver) "false,\"reason\":\"sliver\"" else "true") catch continue;
+                    buf.appendSlice(ctx.a, ",\"path\":") catch continue;
+                    ocr.formats.appendJsonStr(ctx.a, &buf, p) catch continue;
+                    buf.appendSlice(ctx.a, ",\"text\":") catch continue;
+                    ocr.formats.appendJsonStr(ctx.a, &buf, page.text) catch continue;
+                    buf.appendSlice(ctx.a, ",\"raw_text\":") catch continue;
+                    ocr.formats.appendJsonStr(ctx.a, &buf, page.raw_text) catch continue;
+                    buf.print(ctx.a, ",\"confidence\":{d},\"entropy\":{d:.4}}}", .{ page.confidence, page.entropy }) catch continue;
+                    ctx.slots[idx] = buf.toOwnedSlice(ctx.a) catch null;
+                }
+            }
+        };
+
+        var ctx = BatchWorker{
+            .a = allocator,
+            .io = io,
+            .nets = model_ptrs,
+            .paths = job_paths.items,
+            .opts = inner_opts,
+            .slots = slots,
+            .next_idx = &next_idx,
+        };
+        if (num_workers <= 1) {
+            BatchWorker.run(&ctx);
+        } else {
+            const threads = try allocator.alloc(std.Thread, num_workers - 1);
+            defer allocator.free(threads);
+            var spawned: usize = 0;
+            for (0..num_workers - 1) |ti| {
+                threads[ti] = std.Thread.spawn(.{}, BatchWorker.run, .{&ctx}) catch break;
+                spawned += 1;
+            }
+            BatchWorker.run(&ctx);
+            for (threads[0..spawned]) |th| th.join();
+        }
+
+        var results: std.ArrayList(u8) = .empty;
+        defer results.deinit(allocator);
+        try results.appendSlice(allocator, "{\"model\":");
+        try ocr.formats.appendJsonStr(allocator, &results, std.fs.path.basename(model_paths.items[0]));
+        try results.appendSlice(allocator, ",\"results\":[");
+        for (slots, 0..) |s, idx| {
+            if (idx > 0) try results.append(allocator, ',');
+            try results.appendSlice(allocator, s orelse "{\"ok\":false,\"reason\":\"internal\"}");
         }
         try results.appendSlice(allocator, "]}\n");
         try out.writeAll(results.items);
@@ -366,7 +452,10 @@ fn cmdRead(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
     }
 
     if (all_pages) {
-        const raw_bytes = try std.Io.Dir.cwd().readFileAlloc(io, image_path.?, allocator, .limited(256 * 1024 * 1024));
+        const raw_bytes = if (std.mem.eql(u8, image_path.?, "-"))
+            try readAllStdin(allocator, io)
+        else
+            try std.Io.Dir.cwd().readFileAlloc(io, image_path.?, allocator, .limited(256 * 1024 * 1024));
         defer allocator.free(raw_bytes);
         if (ocr.image.detect.detectFormat(raw_bytes) == .tiff) {
             const npages = try ocr.image.tiff.pageCount(raw_bytes);
@@ -383,6 +472,7 @@ fn cmdRead(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
                 try combined.appendSlice(allocator, rendered);
             }
             if (out_file_path) |ofp| {
+                try ocr.image.detect.ensureParentDir(io, ofp);
                 try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = ofp, .data = combined.items });
             } else {
                 try out.print("{s}\n", .{combined.items});
@@ -391,13 +481,15 @@ fn cmdRead(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
         }
     }
 
-    const img = try ocr.image.detect.loadGrayFromFile(allocator, io, image_path.?);
+    const img = try loadImagePathOrStdin(allocator, io, image_path.?);
     defer img.deinit(allocator);
     const page = try ocr.recognize.Recognizer.recognizeImage(allocator, model_ptrs, img, opts);
     defer page.deinit(allocator);
-    const rendered = try ocr.formats.render(allocator, page, image_path.?, format);
+    const display_name = if (std.mem.eql(u8, image_path.?, "-")) "stdin" else image_path.?;
+    const rendered = try ocr.formats.render(allocator, page, display_name, format);
     defer allocator.free(rendered);
     if (out_file_path) |ofp| {
+        try ocr.image.detect.ensureParentDir(io, ofp);
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = ofp, .data = rendered });
     } else {
         try out.print("{s}\n", .{rendered});
@@ -407,22 +499,25 @@ fn cmdRead(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
 fn cmdSegment(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, out: anytype) !void {
     var img_path: ?[]const u8 = null;
     var mode: ocr.segment.types.PageSegMode = .auto;
+    var auto_deskew = false;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         if (std.mem.eql(u8, args[i], "--mode") and i + 1 < args.len) {
             i += 1;
             mode = parseMode(args[i]);
-        } else if (!std.mem.startsWith(u8, args[i], "-")) {
+        } else if (std.mem.eql(u8, args[i], "--deskew")) {
+            auto_deskew = true;
+        } else if (std.mem.eql(u8, args[i], "-") or !std.mem.startsWith(u8, args[i], "-")) {
             img_path = args[i];
         }
     }
     if (img_path == null) {
-        std.debug.print("Usage: ocr segment <image> [--mode auto|block|column|sparse]\n", .{});
+        std.debug.print("Usage: ocr segment (<image> | -) [--mode auto|block|column|sparse] [--deskew]\n", .{});
         std.process.exit(2);
     }
-    const img = try ocr.image.detect.loadGrayFromFile(allocator, io, img_path.?);
+    const img = try loadImagePathOrStdin(allocator, io, img_path.?);
     defer img.deinit(allocator);
-    const seg = try ocr.segment.pageseg.segment(allocator, img, .{ .mode = mode });
+    const seg = try ocr.segment.pageseg.segment(allocator, img, .{ .mode = mode, .auto_deskew = auto_deskew });
     defer seg.deinit(allocator);
     try out.print("{{\"width\":{d},\"height\":{d},\"lines\":[", .{ seg.width, seg.height });
     for (seg.lines, 0..) |l, idx| {
@@ -573,7 +668,10 @@ fn cmdEval(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
     }
     for (model_paths.items, 0..) |mp, idx| {
         nets[idx] = try ocr.model.hub.loadFromFile(allocator, io, mp);
-        if (use_int8) try nets[idx].quantizeInt8(allocator);
+        if (use_int8) {
+            try nets[idx].quantizeInt8(allocator);
+            nets[idx].dropRedundantFp32Weights(allocator);
+        }
         loaded += 1;
     }
     const ptrs = try allocator.alloc(*const ocr.model.Network.Network, nets.len);
@@ -612,12 +710,83 @@ fn cmdEval(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
 }
 
 fn cmdModels(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, out: anytype) !void {
-    if (args.len < 2) {
-        std.debug.print("Usage:\n  ocr models inspect <model>\n  ocr models convert <in> <out.safetensors> [--fp16]\n  ocr models get <deu|deu_latf|url...> [-o <dir>]\n", .{});
+    if (args.len < 1) {
+        std.debug.print("Usage:\n  ocr models list [dir] [--json]\n  ocr models inspect <model>\n  ocr models convert <in> <out.safetensors> [--fp16|--int8|--fp32]\n  ocr models quantize <in> <out.safetensors>\n  ocr models get <deu|deu_latf|url...> [-o <dir>]\n", .{});
         std.process.exit(2);
     }
     const sub = args[0];
-    if (std.mem.eql(u8, sub, "inspect")) {
+    if (std.mem.eql(u8, sub, "list")) {
+        var dir_path: []const u8 = "storage/ocr/models";
+        var as_json = false;
+        for (args[1..]) |a| {
+            if (std.mem.eql(u8, a, "--json")) as_json = true else if (!std.mem.startsWith(u8, a, "-")) dir_path = a;
+        }
+        var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch |err| {
+            std.debug.print("error: cannot open directory '{s}' ({s})\n", .{ dir_path, @errorName(err) });
+            std.process.exit(1);
+        };
+        defer dir.close(io);
+
+        var names: std.ArrayList([]u8) = .empty;
+        defer {
+            for (names.items) |n| allocator.free(n);
+            names.deinit(allocator);
+        }
+        var it = dir.iterate();
+        while (try it.next(io)) |entry| {
+            if (entry.kind != .file) continue;
+            if (std.mem.endsWith(u8, entry.name, ".safetensors") or
+                std.mem.endsWith(u8, entry.name, ".mlmodel") or
+                std.mem.endsWith(u8, entry.name, ".traineddata"))
+            {
+                try names.append(allocator, try allocator.dupe(u8, entry.name));
+            }
+        }
+        std.mem.sort([]u8, names.items, {}, struct {
+            fn lt(_: void, a: []u8, b: []u8) bool {
+                return std.mem.lessThan(u8, a, b);
+            }
+        }.lt);
+
+        if (as_json) {
+            try out.writeAll("[");
+        } else {
+            try out.print("{s:<28} {s:>9} {s:<12} {s:<9} {s:>10} {s:>7}\n", .{ "MODEL", "SIZE", "FORMAT", "DTYPE", "PARAMS", "CLASSES" });
+        }
+        var first = true;
+        for (names.items) |name| {
+            const full = try std.fs.path.join(allocator, &.{ dir_path, name });
+            defer allocator.free(full);
+            const raw = std.Io.Dir.cwd().readFileAlloc(io, full, allocator, .limited(ocr.model.safetensors.max_model_bytes)) catch continue;
+            defer allocator.free(raw);
+            const fmt = ocr.model.hub.detectFormat(raw, name);
+            var net = ocr.model.hub.loadFromBytes(allocator, raw, name) catch continue;
+            defer net.deinit(allocator);
+            const dtype_s = if (net.isQuantized()) "int8" else "fp32/16";
+            if (as_json) {
+                if (!first) try out.writeAll(",");
+                first = false;
+                var jb: std.ArrayList(u8) = .empty;
+                defer jb.deinit(allocator);
+                try jb.appendSlice(allocator, "{\"name\":");
+                try ocr.formats.appendJsonStr(allocator, &jb, name);
+                try jb.appendSlice(allocator, ",\"path\":");
+                try ocr.formats.appendJsonStr(allocator, &jb, full);
+                try jb.print(allocator, ",\"bytes\":{d},\"format\":\"{s}\",\"quantized\":{s},\"params\":{d},\"classes\":{d}}}", .{
+                    raw.len, @tagName(fmt), if (net.isQuantized()) "true" else "false", net.paramCount(), net.codec.numClasses(),
+                });
+                try out.writeAll(jb.items);
+            } else {
+                const kb = @as(f64, @floatFromInt(raw.len)) / 1024.0;
+                if (kb >= 1024.0) {
+                    try out.print("{s:<28} {d:>6.1} MB {s:<12} {s:<9} {d:>10} {d:>7}\n", .{ name, kb / 1024.0, @tagName(fmt), dtype_s, net.paramCount(), net.codec.numClasses() });
+                } else {
+                    try out.print("{s:<28} {d:>6.0} KB {s:<12} {s:<9} {d:>10} {d:>7}\n", .{ name, kb, @tagName(fmt), dtype_s, net.paramCount(), net.codec.numClasses() });
+                }
+            }
+        }
+        if (as_json) try out.writeAll("]\n");
+    } else if (std.mem.eql(u8, sub, "inspect") and args.len >= 2) {
         var net = try ocr.model.hub.loadFromFile(allocator, io, args[1]);
         defer net.deinit(allocator);
         try out.print("file:       {s}\nvgsl:       {s}\nlayers:     {d}\nparams:     {d}\nclasses:    {d}\nquantized:  {s}\nseg_type:   {s}\nnorm_mode:  {s}\n", .{
@@ -688,7 +857,10 @@ fn cmdBench(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, 
     }
     var net = try ocr.model.hub.loadFromFile(allocator, io, model_path.?);
     defer net.deinit(allocator);
-    if (use_int8) try net.quantizeInt8(allocator);
+    if (use_int8) {
+        try net.quantizeInt8(allocator);
+        net.dropRedundantFp32Weights(allocator);
+    }
     const img = try ocr.image.detect.loadGrayFromFile(allocator, io, image_path.?);
     defer img.deinit(allocator);
 

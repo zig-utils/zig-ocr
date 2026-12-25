@@ -1,10 +1,13 @@
 //! Multi-format OCR/HTR exporters:
-//! Plain text, JSON, Tesseract-compatible 12-column TSV, hOCR, ALTO XML v4, PageXML 2019-07-15.
+//! Plain text, Markdown, CSV (RFC 4180), JSON, Tesseract-compatible 12-column TSV,
+//! hOCR, ALTO XML v4, PageXML 2019-07-15.
 const std = @import("std");
 const PageReading = @import("../recognize/Recognizer.zig").PageReading;
 
 pub const Format = enum {
     text,
+    markdown,
+    csv,
     json,
     tsv,
     hocr,
@@ -13,6 +16,8 @@ pub const Format = enum {
 
     pub fn parse(s: []const u8) ?Format {
         if (std.ascii.eqlIgnoreCase(s, "text") or std.ascii.eqlIgnoreCase(s, "txt")) return .text;
+        if (std.ascii.eqlIgnoreCase(s, "md") or std.ascii.eqlIgnoreCase(s, "markdown")) return .markdown;
+        if (std.ascii.eqlIgnoreCase(s, "csv")) return .csv;
         if (std.ascii.eqlIgnoreCase(s, "json")) return .json;
         if (std.ascii.eqlIgnoreCase(s, "tsv")) return .tsv;
         if (std.ascii.eqlIgnoreCase(s, "hocr")) return .hocr;
@@ -25,12 +30,76 @@ pub const Format = enum {
 pub fn render(allocator: std.mem.Allocator, page: PageReading, image_name: []const u8, format: Format) ![]u8 {
     return switch (format) {
         .text => allocator.dupe(u8, page.text),
+        .markdown => renderMarkdown(allocator, page, image_name),
+        .csv => renderCsv(allocator, page),
         .json => renderJson(allocator, page, image_name),
         .tsv => renderTsv(allocator, page),
         .hocr => renderHocr(allocator, page, image_name),
         .alto => renderAlto(allocator, page, image_name),
         .pagexml => renderPageXml(allocator, page, image_name),
     };
+}
+
+/// Clean Markdown output preserving paragraph breaks based on vertical line spacing.
+pub fn renderMarkdown(allocator: std.mem.Allocator, page: PageReading, image_name: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.print(allocator, "<!-- zig-ocr: {s} ({d}x{d}, confidence={d}%) -->\n\n", .{
+        image_name, page.width, page.height, page.confidence,
+    });
+    var prev_bottom: ?u32 = null;
+    var prev_h: u32 = 0;
+    for (page.lines) |line| {
+        if (line.text.len == 0) continue;
+        if (prev_bottom) |pb| {
+            const gap: u32 = if (line.bbox.y > pb) line.bbox.y - pb else 0;
+            const para_thresh: u32 = @max(12, (@max(prev_h, line.bbox.h) * 3) / 4);
+            try out.appendSlice(allocator, if (gap > para_thresh) "\n\n" else "\n");
+        }
+        try out.appendSlice(allocator, line.text);
+        prev_bottom = line.bbox.y + line.bbox.h;
+        prev_h = line.bbox.h;
+    }
+    if (out.items.len > 0 and out.items[out.items.len - 1] != '\n') {
+        try out.append(allocator, '\n');
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
+/// RFC 4180 CSV word table (`line,word,left,top,width,height,conf,text`).
+pub fn renderCsv(allocator: std.mem.Allocator, page: PageReading) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, "line,word,left,top,width,height,conf,text\n");
+    for (page.lines, 1..) |line, lnum| {
+        for (line.words, 1..) |w, wnum| {
+            try out.print(allocator, "{d},{d},{d},{d},{d},{d},{d},", .{
+                lnum, wnum, w.bbox.x, w.bbox.y, w.bbox.w, w.bbox.h, w.conf,
+            });
+            try appendCsvField(allocator, &out, w.text);
+            try out.append(allocator, '\n');
+        }
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
+fn appendCsvField(allocator: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
+    var needs_quotes = false;
+    for (s) |c| {
+        if (c == ',' or c == '"' or c == '\n' or c == '\r') {
+            needs_quotes = true;
+            break;
+        }
+    }
+    if (!needs_quotes) {
+        try out.appendSlice(allocator, s);
+        return;
+    }
+    try out.append(allocator, '"');
+    for (s) |c| {
+        if (c == '"') try out.appendSlice(allocator, "\"\"") else try out.append(allocator, c);
+    }
+    try out.append(allocator, '"');
 }
 
 /// Exact 12-column Tesseract-compatible TSV (`level page_num block_num par_num line_num word_num left top width height conf text`).
@@ -215,4 +284,12 @@ test "exporters produce valid TSV, JSON, hOCR, ALTO, and PageXML" {
     const xml = try render(a, page, "card.png", .pagexml);
     defer a.free(xml);
     try std.testing.expect(std.mem.indexOf(u8, xml, "<Unicode>Name:</Unicode>") != null);
+
+    const md = try render(a, page, "card.png", .markdown);
+    defer a.free(md);
+    try std.testing.expect(std.mem.indexOf(u8, md, "Name:") != null);
+
+    const csv = try render(a, page, "card.png", .csv);
+    defer a.free(csv);
+    try std.testing.expect(std.mem.indexOf(u8, csv, "1,1,10,20,40,12,94,Name:\n") != null);
 }
