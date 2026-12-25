@@ -291,7 +291,7 @@ fn isVisualConfusionPair(a: u21, b: u21) bool {
         .{ 'r', 't' },
         .{ 'r', 'v' },
         .{ 'u', 0x00FC }, // ü
-        .{ '2', 'z' }, .{ 'z', 0x00AE }, // ®
+        .{ '2', 'z' }, .{ 's', 'z' }, .{ 'z', 0x00AE }, // ®
     };
     for (pairs) |pr| {
         if (pr[0] == x and pr[1] == y) return true;

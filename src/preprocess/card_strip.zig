@@ -482,7 +482,37 @@ fn flattenAndNormalize(allocator: std.mem.Allocator, img: Image.GrayImage) !stru
     const rad: usize = std.math.clamp(h / 2, 16, 48);
     const boost_faint = p_low > 95.0;
 
-    // First pass: illumination-flattened image into `out`.
+    // Column-windowed local ink floor so a faded word sitting beside a dark word on the same card
+    // (common with uneven typewriter ribbon wear!) still recovers full dark contrast.
+    const col_min = try allocator.alloc(u8, w);
+    defer allocator.free(col_min);
+    for (0..w) |x| {
+        var mn: u8 = 255;
+        for (0..h) |y| {
+            const v = img.at(@intCast(x), @intCast(y));
+            if (v < mn) mn = v;
+        }
+        col_min[x] = mn;
+    }
+    const local_low = try allocator.alloc(f64, w);
+    defer allocator.free(local_low);
+    const low_rad: usize = std.math.clamp(h, 40, 140);
+    for (0..w) |x| {
+        const x0 = if (x > low_rad) x - low_rad else 0;
+        const x1 = @min(w, x + low_rad + 1);
+        var mn: u8 = 255;
+        for (x0..x1) |cx| {
+            if (col_min[cx] < mn) mn = col_min[cx];
+        }
+        // Only lift local ink floor when there is genuine ink in the neighborhood (`mn < p_high - 28`),
+        // blending 50/50 with global `p_low` so empty white gaps stay pure white!
+        local_low[x] = if (@as(f64, @floatFromInt(mn)) < p_high - 28.0)
+            0.45 * p_low + 0.55 * @as(f64, @floatFromInt(mn))
+        else
+            p_low;
+    }
+
+    // First pass: illumination-flattened & local-contrast-recovered image into `out`.
     for (0..h) |y| {
         const y0 = if (y > rad) y - rad else 0;
         const y1 = @min(h, y + rad + 1);
@@ -498,22 +528,23 @@ fn flattenAndNormalize(allocator: std.mem.Allocator, img: Image.GrayImage) !stru
             // never pull the local background down!
             const local_bg = @max(@max(local_mean, p_high * 0.88), 80.0);
             const raw_v: f64 = @floatFromInt(srow[x]);
-            // Normalize relative to [p_low, local_bg] with soft white-floor knee above 0.86!
-            const denom = @max(18.0, local_bg - p_low);
-            var t = std.math.clamp((raw_v - p_low) / denom, 0.0, 1.0);
+            const eff_low = @min(local_low[x], local_bg - 20.0);
+            // Normalize relative to [eff_low, local_bg] with soft white-floor knee above 0.86!
+            const denom = @max(18.0, local_bg - eff_low);
+            var t = std.math.clamp((raw_v - eff_low) / denom, 0.0, 1.0);
             if (boost_faint) t = std.math.pow(f64, t, 1.25);
-            // Soft background whitening: pixels within top 9% of local background snap cleanly to 255,
-            // preserving faint typewriter strokes while eliminating gray paper noise!
-            const v = if (t >= 0.91)
+            // Soft background whitening: pixels within top 14% of local background snap cleanly to 255,
+            // eliminating dot halo rings and microfilm grain without binarizing letter edges!
+            const v = if (t >= 0.86)
                 255.0
             else
-                std.math.clamp((t / 0.91) * 245.0, 0.0, 255.0);
+                std.math.clamp((t / 0.86) * 245.0, 0.0, 255.0);
             drow[x] = @intFromFloat(@round(v));
         }
     }
 
-    // Gentle 3x3 unsharp mask to re-open bled counters without distorting overtyped letters.
-    const sharp = try sharpenUnsharp3x3(allocator, out, 0.25);
+    // Balanced 3x3 unsharp mask to re-open bled counters (`e`, `a`, `o`, `mm`).
+    const sharp = try sharpenUnsharp3x3(allocator, out, 0.45);
     out.deinit(allocator);
     return .{ .image = sharp, .contrast = contrast };
 }
