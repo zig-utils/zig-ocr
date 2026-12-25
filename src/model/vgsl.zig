@@ -172,23 +172,31 @@ fn extractOptionalName(allocator: std.mem.Allocator, tok: []const u8, default_pr
 fn parseToken(allocator: std.mem.Allocator, tok: []const u8, idx: usize) !struct { spec: LayerSpec, owned_name: []u8 } {
     if (tok.len == 0) return error.InvalidVgsl;
 
-    // Output layer `O(1|2)(c|l|s)[{name}]<classes>`
+    // Output layer: supports both Kraken 7 `O{name}(1|2)(c|l|s)<classes>` and `O(1|2)(c|l|s)[{name}]<classes>`
     if (tok[0] == 'O' and tok.len >= 4) {
-        const dim: u8 = if (tok[1] == '2') 2 else 1;
-        const kind: u8 = tok[2];
-        var rest = tok[3..];
-        var name: []u8 = undefined;
+        var rest = tok[1..];
+        var name: ?[]u8 = null;
+        errdefer if (name) |n| allocator.free(n);
         if (rest.len > 0 and rest[0] == '{') {
             const close = std.mem.indexOfScalar(u8, rest, '}') orelse return error.InvalidVgsl;
             name = try allocator.dupe(u8, rest[1..close]);
             rest = rest[close + 1 ..];
-        } else {
-            name = try std.fmt.allocPrint(allocator, "O{d}{c}_{d}", .{ dim, kind, idx });
         }
-        errdefer allocator.free(name);
+        if (rest.len < 3) return error.InvalidVgsl;
+        const dim: u8 = if (rest[0] == '2') 2 else 1;
+        const kind: u8 = rest[1];
+        rest = rest[2..];
+        if (rest.len > 0 and rest[0] == '{') {
+            const close = std.mem.indexOfScalar(u8, rest, '}') orelse return error.InvalidVgsl;
+            if (name) |old| allocator.free(old);
+            name = try allocator.dupe(u8, rest[1..close]);
+            rest = rest[close + 1 ..];
+        }
+        const final_name = name orelse try std.fmt.allocPrint(allocator, "O{d}{c}_{d}", .{ dim, kind, idx });
+        name = final_name;
         const classes = std.fmt.parseInt(usize, rest, 10) catch return error.InvalidVgsl;
         if (classes == 0 or classes > 65_536) return error.InvalidVgsl;
-        return .{ .spec = .{ .output = .{ .name = name, .dim = dim, .kind = kind, .classes = classes } }, .owned_name = name };
+        return .{ .spec = .{ .output = .{ .name = final_name, .dim = dim, .kind = kind, .classes = classes } }, .owned_name = final_name };
     }
 
     // Reshape `S[{name}]<src>(<a>x<b>)<hi>,<lo>` (e.g., `S1(1x0)1,3` or `S1(1x12)1,3`)
@@ -338,6 +346,21 @@ fn parseToken(allocator: std.mem.Allocator, tok: []const u8, idx: usize) !struct
     }
 
     return error.InvalidVgsl;
+}
+
+test "VGSL parser parses Kraken 7 McCATMuS specs with O{name} and bare Do{name}" {
+    const a = std.testing.allocator;
+    const spec = "[1,120,0,1 Cr{C_0}3,13,32 Do{Do_1}0.1,2 Mp{Mp_2}2,2 Cr{C_3}3,13,32 Do{Do_4}0.1,2 Mp{Mp_5}2,2 Cr{C_6}3,9,64 Do{Do_7}0.1,2 Mp{Mp_8}2,2 Cr{C_9}3,9,64 Do{Do_10}0.1,2 S{S_11}1(1x0)1,3 Lbx{L_12}200 Do{Do_13}0.1,2 Lbx{L_14}200 Do{Do_15}0.1,2 Lbx{L_16}200 Do{Do_17} O{O_18}1c121]";
+    const parsed = try parse(a, spec);
+    defer parsed.deinit(a);
+
+    try std.testing.expectEqual(@as(usize, 120), parsed.height);
+    try std.testing.expectEqual(@as(usize, 19), parsed.layers.len);
+    const out = parsed.layers[18].output;
+    try std.testing.expectEqualStrings("O_18", out.name);
+    try std.testing.expectEqual(@as(u8, 1), out.dim);
+    try std.testing.expectEqual(@as(u8, 'c'), out.kind);
+    try std.testing.expectEqual(@as(usize, 121), out.classes);
 }
 
 test "VGSL parser parses Kraken recognition specs with named and unnamed blocks" {

@@ -764,8 +764,28 @@ pub const Network = struct {
                 .reshape => {
                     const orig_shape = cur.shape;
                     if (training) caches.?[li] = .{ .reshape = orig_shape };
-                    // Collapse H into C: [N, C, H, W] -> [N, C*H, 1, W] (zero-copy!).
-                    cur.shape = .{ .n = orig_shape.n, .c = orig_shape.c * orig_shape.h, .h = 1, .w = orig_shape.w };
+                    // Kraken VGSL `S1(1x0)1,3` permutes (N, C, H, W) -> (N, H, C, W) before
+                    // collapsing into (N, H*C, 1, W) (`h * C + c` channel order).
+                    if (orig_shape.c <= 1 or orig_shape.h <= 1) {
+                        cur.shape = .{ .n = orig_shape.n, .c = orig_shape.c * orig_shape.h, .h = 1, .w = orig_shape.w };
+                    } else {
+                        const N = orig_shape.n;
+                        const C = orig_shape.c;
+                        const H = orig_shape.h;
+                        const W = orig_shape.w;
+                        var next = try Tensor.init(allocator, .{ .n = N, .c = H * C, .h = 1, .w = W });
+                        for (0..N) |n| {
+                            for (0..H) |h| {
+                                for (0..C) |c| {
+                                    const src_off = ((n * C + c) * H + h) * W;
+                                    const dst_off = ((n * H + h) * C + c) * W;
+                                    @memcpy(next.data[dst_off .. dst_off + W], cur.data[src_off .. src_off + W]);
+                                }
+                            }
+                        }
+                        cur.deinit(allocator);
+                        cur = next;
+                    }
                 },
                 .lstm => |r| {
                     const in_shape = cur.shape;
@@ -832,7 +852,27 @@ pub const Network = struct {
                     grad = dx;
                 },
                 .reshape => {
-                    grad.shape = cache.items[li].reshape;
+                    const orig_shape = cache.items[li].reshape;
+                    if (orig_shape.c <= 1 or orig_shape.h <= 1) {
+                        grad.shape = orig_shape;
+                    } else {
+                        const N = orig_shape.n;
+                        const C = orig_shape.c;
+                        const H = orig_shape.h;
+                        const W = orig_shape.w;
+                        var dx = try Tensor.init(allocator, orig_shape);
+                        for (0..N) |n| {
+                            for (0..C) |c| {
+                                for (0..H) |h| {
+                                    const src_off = ((n * H + h) * C + c) * W;
+                                    const dst_off = ((n * C + c) * H + h) * W;
+                                    @memcpy(dx.data[dst_off .. dst_off + W], grad.data[src_off .. src_off + W]);
+                                }
+                            }
+                        }
+                        grad.deinit(allocator);
+                        grad = dx;
+                    }
                 },
                 .dropout => {
                     if (cache.items[li] == .dropout) {
