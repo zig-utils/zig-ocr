@@ -57,8 +57,9 @@ fn aarch64HasDotprod() bool {
     switch (builtin.os.tag) {
         .macos, .ios, .tvos, .watchos, .visionos => return true,
         .linux => {
+            const AT_HWCAP: usize = 16;
             const HWCAP_ASIMDDP: usize = 1 << 20;
-            return std.os.linux.getauxval(std.elf.AT_HWCAP) & HWCAP_ASIMDDP != 0;
+            return std.os.linux.getauxval(AT_HWCAP) & HWCAP_ASIMDDP != 0;
         },
         else => return std.Target.aarch64.featureSetHas(builtin.cpu.features, .dotprod),
     }
