@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.2.2 - 2026-12-24
+
+- fix(ts): narrow readonly string[] cleanly in OcrLexicon.fromText and cancel superseded CI runs (4e77704)
+- fix(ts): narrow string | readonly string[] in OcrLexicon.fromText for strict tsc (8050016)
+
 ## v0.2.1 - 2026-12-24
 
 - fix(ts): pass 64-bit bigint handles directly to Bun FFI ptr symbols (dd71559)
