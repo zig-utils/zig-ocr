@@ -102,10 +102,10 @@ pub fn decodeGray(allocator: std.mem.Allocator, bytes: []const u8) !Image.GrayIm
 
     if (hdr.interlace == 0) {
         const stride = rowBytes(hdr.width, channels, hdr.bit_depth);
-        const prev = try allocator.alloc(u8, stride);
+        var prev = try allocator.alloc(u8, stride);
         defer allocator.free(prev);
         @memset(prev, 0);
-        const curr = try allocator.alloc(u8, stride);
+        var curr = try allocator.alloc(u8, stride);
         defer allocator.free(curr);
 
         var offset: usize = 0;
@@ -115,7 +115,7 @@ pub fn decodeGray(allocator: std.mem.Allocator, bytes: []const u8) !Image.GrayIm
             try unfilterRow(filter_type, raw[offset .. offset + stride], prev, curr, bpp);
             offset += stride;
             decodeScanlineToGray(curr, hdr.width, hdr.color_type, hdr.bit_depth, palette, out.rowMut(@intCast(y)));
-            @memcpy(prev, curr);
+            std.mem.swap([]u8, &prev, &curr);
         }
     } else {
         // Adam7 interlacing (7 passes).
@@ -243,17 +243,16 @@ fn expectedRawSize(hdr: Header, channels: usize) usize {
     return total;
 }
 
-fn paeth(a: u8, b: u8, c: u8) u8 {
+inline fn paeth(a: u8, b: u8, c: u8) u8 {
     const ia: i32 = a;
     const ib: i32 = b;
     const ic: i32 = c;
-    const p = ia + ib - ic;
-    const pa = @abs(p - ia);
-    const pb = @abs(p - ib);
-    const pc = @abs(p - ic);
-    if (pa <= pb and pa <= pc) return a;
-    if (pb <= pc) return b;
-    return c;
+    const pa = @abs(ib - ic);
+    const pb = @abs(ia - ic);
+    const pc = @abs(ia + ib - (ic << 1));
+    const ab_sel = if (pa <= pb) a else b;
+    const ab_min = @min(pa, pb);
+    return if (ab_min <= pc) ab_sel else c;
 }
 
 fn unfilterRow(filter: u8, src: []const u8, prev: []const u8, dst: []u8, bpp: usize) !void {

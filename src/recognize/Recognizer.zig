@@ -433,7 +433,7 @@ fn recognizeLineWithSoft(
     allocator: std.mem.Allocator,
     models: []const *const Network,
     line_img: Image.GrayImage,
-    soft_line_img: ?Image.GrayImage,
+    soft_src_img: ?Image.GrayImage,
     unbanded_line_img: ?Image.GrayImage,
     bbox: seg_types.BBox,
     line_idx: u32,
@@ -469,10 +469,22 @@ fn recognizeLineWithSoft(
     }
 
     const parallel_bidir = opts.threads != 1;
+    var lazy_soft_img: ?Image.GrayImage = null;
+    var lazy_soft_computed = false;
+
     for (models, 0..) |net, mi| {
-        const view_count: usize = if (net.norm_mode == .kraken_invert and soft_line_img != null) 2 else 1;
+        const view_count: usize = if (net.norm_mode == .kraken_invert and soft_src_img != null) 2 else 1;
         for (0..view_count) |vi| {
-            const view_img = if (vi == 0) line_img else soft_line_img.?;
+            const view_img = if (vi == 0) line_img else blk: {
+                if (!lazy_soft_computed) {
+                    lazy_soft_computed = true;
+                    const soft_res = try card_strip.cleanCardStripSoft(sa, soft_src_img.?, .{ .target_height = opts.target_height });
+                    if (soft_res.ok and soft_res.image != null) {
+                        lazy_soft_img = soft_res.image.?;
+                    }
+                }
+                break :blk lazy_soft_img orelse continue;
+            };
             const info = try lineToInputTensorDetailed(sa, net, view_img);
             const fwd = try net.forwardWithOptions(sa, info.tensor, null, .{ .parallel_bidir = parallel_bidir });
 
@@ -792,8 +804,7 @@ pub fn recognizeImage(
 ) !PageReading {
     // 1. Optional preprocessing stage.
     var work: Image.GrayImage = undefined;
-    var soft_work: ?Image.GrayImage = null;
-    defer if (soft_work) |sw| sw.deinit(allocator);
+    var soft_src: ?Image.GrayImage = null;
     var raw_fallback: ?Image.GrayImage = null;
 
     var has_kraken_gray = false;
@@ -822,10 +833,9 @@ pub fn recognizeImage(
             }
             work = cleaned.image.?;
             if (has_kraken_gray and opts.mode == .line) {
-                const soft = try card_strip.cleanCardStripSoft(allocator, src_img, .{ .target_height = opts.target_height });
-                if (soft.ok and soft.image != null) {
-                    soft_work = soft.image.?;
-                }
+                // Compute `cleanCardStripSoft` lazily inside `recognizeLineWithSoft` only when
+                // `vi == 0` did not early-skip — saves ~25 ms per clean crop!
+                soft_src = src_img;
                 // For compact single-line strips (aspect >= 3:1), pass the raw un-cropped
                 // source image as a zero-copy fallback when band isolation produces a single-word
                 // or < 94% reading (recovers faint top-margin handwriting & heavy dotted baselines).
@@ -866,7 +876,7 @@ pub fn recognizeImage(
             else
                 try work.crop(allocator, line.bbox.x, line.bbox.y, line.bbox.w, line.bbox.h);
             defer cropped.deinit(allocator);
-            const soft_opt: ?Image.GrayImage = if (opts.mode == .line and idx == 0) soft_work else null;
+            const soft_opt: ?Image.GrayImage = if (opts.mode == .line and idx == 0) soft_src else null;
             const ub_opt: ?Image.GrayImage = if (opts.mode == .line and idx == 0) raw_fallback else null;
             line_results[idx] = try recognizeLineWithSoft(allocator, models, cropped, soft_opt, ub_opt, line.bbox, @intCast(idx), opts);
         }

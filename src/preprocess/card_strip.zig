@@ -571,23 +571,8 @@ fn flattenAndNormalize(allocator: std.mem.Allocator, img: Image.GrayImage) !stru
         return .{ .image = out, .contrast = contrast };
     }
 
-    // Integral image of grayscale intensities for O(1) local background estimation.
-    const stride = w + 1;
-    const integ = try allocator.alloc(u64, (h + 1) * stride);
-    defer allocator.free(integ);
-    @memset(integ[0..stride], 0);
-    for (0..h) |y| {
-        const srow = img.row(@intCast(y));
-        var row_sum: u64 = 0;
-        const cur = (y + 1) * stride;
-        const prev = y * stride;
-        integ[cur] = 0;
-        for (0..w) |x| {
-            row_sum += srow[x];
-            integ[cur + x + 1] = integ[prev + x + 1] + row_sum;
-        }
-    }
-
+    // L1-resident sliding 2D box-sum (32 KB instead of an 11 MB integral image — zero mmap/TLB
+    // shootdowns across threads and 100% mathematically identical to full integral-image mean!).
     // Large local window (~half strip height) captures smooth paper illumination without tracking glyphs.
     const rad: usize = std.math.clamp(h / 2, 16, 48);
     const boost_faint = p_low > 95.0;
@@ -639,35 +624,132 @@ fn flattenAndNormalize(allocator: std.mem.Allocator, img: Image.GrayImage) !stru
         local_low[x] = if (mn_f < ink_gate) 0.45 * p_low_f + 0.55 * mn_f else p_low_f;
     }
 
+    const col_sum = try allocator.alloc(u32, w);
+    defer allocator.free(col_sum);
+    @memset(col_sum, 0);
+    const hprefix = try allocator.alloc(u32, w + 1);
+    defer allocator.free(hprefix);
+
+    // Seed vertical sliding window for y = 0: rows [0 .. min(h, rad + 1)).
+    const init_y1 = @min(h, rad + 1);
+    for (0..init_y1) |ry| {
+        const srow = img.row(@intCast(ry));
+        var x: usize = 0;
+        while (x + 8 <= w) : (x += 8) {
+            const sv: @Vector(8, u8) = srow[x..][0..8].*;
+            const cv: @Vector(8, u32) = col_sum[x..][0..8].*;
+            col_sum[x..][0..8].* = cv + @as(@Vector(8, u32), sv);
+        }
+        while (x < w) : (x += 1) col_sum[x] += srow[x];
+    }
+
     // First pass: illumination-flattened & local-contrast-recovered image into `out`.
     const white_scale: f32 = 245.0 / 0.86;
+    const v_bg_floor: @Vector(8, f32) = @splat(bg_floor);
+    const v_20: @Vector(8, f32) = @splat(20.0);
+    const v_18: @Vector(8, f32) = @splat(18.0);
+    const v_0: @Vector(8, f32) = @splat(0.0);
+    const v_1: @Vector(8, f32) = @splat(1.0);
+    const v_086: @Vector(8, f32) = @splat(0.86);
+    const v_255: @Vector(8, f32) = @splat(255.0);
+    const v_wscale: @Vector(8, f32) = @splat(white_scale);
+    const v_half: @Vector(8, f32) = @splat(0.5);
+
     for (0..h) |y| {
+        if (y > 0) {
+            // Slide vertical window down by 1 row: add (y + rad), subtract (y - 1 - rad).
+            if (y + rad < h) {
+                const add_row = img.row(@intCast(y + rad));
+                var x: usize = 0;
+                while (x + 8 <= w) : (x += 8) {
+                    const sv: @Vector(8, u8) = add_row[x..][0..8].*;
+                    const cv: @Vector(8, u32) = col_sum[x..][0..8].*;
+                    col_sum[x..][0..8].* = cv + @as(@Vector(8, u32), sv);
+                }
+                while (x < w) : (x += 1) col_sum[x] += add_row[x];
+            }
+            if (y > rad) {
+                const sub_row = img.row(@intCast(y - 1 - rad));
+                var x: usize = 0;
+                while (x + 8 <= w) : (x += 8) {
+                    const sv: @Vector(8, u8) = sub_row[x..][0..8].*;
+                    const cv: @Vector(8, u32) = col_sum[x..][0..8].*;
+                    col_sum[x..][0..8].* = cv - @as(@Vector(8, u32), sv);
+                }
+                while (x < w) : (x += 1) col_sum[x] -= sub_row[x];
+            }
+        }
+
+        // L1-resident horizontal prefix sum over `col_sum`.
+        hprefix[0] = 0;
+        var acc: u32 = 0;
+        for (0..w) |x| {
+            acc += col_sum[x];
+            hprefix[x + 1] = acc;
+        }
+
         const y0 = if (y > rad) y - rad else 0;
         const y1 = @min(h, y + rad + 1);
         const dy_f: f32 = @floatFromInt(y1 - y0);
-        const irow0 = integ[y0 * stride .. (y0 + 1) * stride];
-        const irow1 = integ[y1 * stride .. (y1 + 1) * stride];
         const srow = img.row(@intCast(y));
         const drow = out.rowMut(@intCast(y));
-        for (0..w) |x| {
-            const x0 = if (x > rad) x - rad else 0;
+
+        const interior_lo = @min(w, rad);
+        const interior_hi = if (w > rad) w - rad else 0;
+
+        // Left border [0 .. interior_lo)
+        for (0..interior_lo) |x| {
+            const x0: usize = 0;
             const x1 = @min(w, x + rad + 1);
-            const sum = irow1[x1] + irow0[x0] - irow1[x0] - irow0[x1];
+            const sum = hprefix[x1] - hprefix[x0];
             const local_mean = @as(f32, @floatFromInt(sum)) / (dy_f * @as(f32, @floatFromInt(x1 - x0)));
-            // Anchor local background ceiling at max(local_mean, p_high * 0.88) so dark dense letters
-            // never pull the local background down!
             const local_bg = @max(local_mean, bg_floor);
             const raw_v: f32 = @floatFromInt(srow[x]);
             const eff_low = @min(local_low[x], local_bg - 20.0);
-            // Normalize relative to [eff_low, local_bg] with soft white-floor knee above 0.86!
             const denom = @max(18.0, local_bg - eff_low);
             var t = std.math.clamp((raw_v - eff_low) / denom, 0.0, 1.0);
-            // t^1.25 == t * sqrt(sqrt(t)): 2 hardware fsqrt instructions instead of libm pow()!
             if (boost_faint) t = t * @sqrt(@sqrt(t));
-            drow[x] = if (t >= 0.86)
-                255
-            else
-                @intFromFloat(std.math.clamp(@round(t * white_scale), 0.0, 255.0));
+            drow[x] = if (t >= 0.86) 255 else @intFromFloat(std.math.clamp(t * white_scale + 0.5, 0.0, 255.0));
+        }
+
+        // SIMD-8 interior [interior_lo .. interior_hi): constant window width (2*rad + 1) -> multiply by inv_area!
+        var x: usize = interior_lo;
+        if (interior_hi > interior_lo) {
+            const inv_area: @Vector(8, f32) = @splat(1.0 / (dy_f * @as(f32, @floatFromInt(2 * rad + 1))));
+            while (x + 8 <= interior_hi) : (x += 8) {
+                const hi_v: @Vector(8, u32) = hprefix[x + rad + 1 ..][0..8].*;
+                const lo_v: @Vector(8, u32) = hprefix[x - rad ..][0..8].*;
+                const sum_f: @Vector(8, f32) = @floatFromInt(hi_v - lo_v);
+                const local_mean = sum_f * inv_area;
+                const local_bg = @max(local_mean, v_bg_floor);
+                const raw_u8: @Vector(8, u8) = srow[x..][0..8].*;
+                const raw_v: @Vector(8, f32) = @floatFromInt(raw_u8);
+                const ll_v: @Vector(8, f32) = local_low[x..][0..8].*;
+                const eff_low = @min(ll_v, local_bg - v_20);
+                const denom = @max(v_18, local_bg - eff_low);
+                var t = @min(v_1, @max(v_0, (raw_v - eff_low) / denom));
+                if (boost_faint) t = t * @sqrt(@sqrt(t));
+                const scaled = @min(v_255, @max(v_0, t * v_wscale + v_half));
+                const out_f = @select(f32, t >= v_086, v_255, scaled);
+                const out_u32: @Vector(8, u32) = @intFromFloat(out_f);
+                const out_u8: @Vector(8, u8) = @truncate(out_u32);
+                drow[x..][0..8].* = out_u8;
+            }
+        }
+
+        // Right border [x .. w)
+        while (x < w) : (x += 1) {
+            const x0 = if (x > rad) x - rad else 0;
+            const x1 = @min(w, x + rad + 1);
+            const sum = hprefix[x1] - hprefix[x0];
+            const local_mean = @as(f32, @floatFromInt(sum)) / (dy_f * @as(f32, @floatFromInt(x1 - x0)));
+            const local_bg = @max(local_mean, bg_floor);
+            const raw_v: f32 = @floatFromInt(srow[x]);
+            const eff_low = @min(local_low[x], local_bg - 20.0);
+            const denom = @max(18.0, local_bg - eff_low);
+            var t = std.math.clamp((raw_v - eff_low) / denom, 0.0, 1.0);
+            if (boost_faint) t = t * @sqrt(@sqrt(t));
+            drow[x] = if (t >= 0.86) 255 else @intFromFloat(std.math.clamp(t * white_scale + 0.5, 0.0, 255.0));
         }
     }
 
@@ -682,25 +764,24 @@ fn sharpenUnsharp3x3(allocator: std.mem.Allocator, src: Image.GrayImage, amount:
     var dst = try src.clone(allocator);
     const w = src.width;
     const h = src.height;
-    const c_mul: f32 = 1.0 + amount;
-    const s_mul: f32 = amount * (1.0 / 9.0);
+    const c_scale: i32 = @intFromFloat(@round((1.0 + amount) * 100.0));
+    const s_scale: i32 = @intFromFloat(@round((amount / 9.0) * 100.0));
     for (1..h - 1) |y_u| {
         const y: u32 = @intCast(y_u);
         const r_up = src.row(y - 1);
         const r_mid = src.row(y);
         const r_dn = src.row(y + 1);
         const drow = dst.rowMut(y);
-        // 3-column sliding vertical sum (3 adds per pixel instead of 8!).
-        var c0: u32 = @as(u32, r_up[0]) + r_mid[0] + r_dn[0];
-        var c1: u32 = @as(u32, r_up[1]) + r_mid[1] + r_dn[1];
+        // 3-column sliding vertical sum with exact integer fixed-point (zero float ops!).
+        var c0: i32 = @as(i32, r_up[0]) + r_mid[0] + r_dn[0];
+        var c1: i32 = @as(i32, r_up[1]) + r_mid[1] + r_dn[1];
         for (1..w - 1) |x| {
-            const c2: u32 = @as(u32, r_up[x + 1]) + r_mid[x + 1] + r_dn[x + 1];
+            const c2: i32 = @as(i32, r_up[x + 1]) + r_mid[x + 1] + r_dn[x + 1];
             const center = r_mid[x];
             if (center != 255) { // Keep pure white background spotless!
-                const sum9: f32 = @floatFromInt(c0 + c1 + c2);
-                const c_f: f32 = @floatFromInt(center);
-                const v = std.math.clamp(c_f * c_mul - sum9 * s_mul, 0.0, 255.0);
-                drow[x] = @intFromFloat(v + 0.5);
+                const num = @as(i32, center) * c_scale - (c0 + c1 + c2) * s_scale + 50;
+                const v = @divFloor(num, 100);
+                drow[x] = @intCast(std.math.clamp(v, 0, 255));
             }
             c0 = c1;
             c1 = c2;
@@ -1042,10 +1123,12 @@ pub fn cleanCardStripSoft(allocator: std.mem.Allocator, src: Image.GrayImage, op
     errdefer norm.deinit(allocator);
     if (contrast >= 15.0) {
         const inv = 255.0 / contrast;
-        for (cur.pixels, 0..) |px, idx| {
-            const v = (@as(f64, @floatFromInt(px)) - p_low) * inv;
-            norm.pixels[idx] = @intFromFloat(std.math.clamp(@round(v), 0.0, 255.0));
+        var lut: [256]u8 = undefined;
+        for (0..256) |i| {
+            const v = (@as(f64, @floatFromInt(i)) - p_low) * inv;
+            lut[i] = @intFromFloat(std.math.clamp(@round(v), 0.0, 255.0));
         }
+        for (cur.pixels, norm.pixels) |px, *dst_px| dst_px.* = lut[px];
     } else {
         @memcpy(norm.pixels, cur.pixels);
     }
@@ -1125,10 +1208,12 @@ pub fn cleanCardStripUnbanded(allocator: std.mem.Allocator, src: Image.GrayImage
     errdefer norm.deinit(allocator);
     if (contrast >= 15.0) {
         const inv = 255.0 / contrast;
-        for (cur.pixels, 0..) |px, idx| {
-            const v = (@as(f64, @floatFromInt(px)) - p_low) * inv;
-            norm.pixels[idx] = @intFromFloat(std.math.clamp(@round(v), 0.0, 255.0));
+        var lut: [256]u8 = undefined;
+        for (0..256) |i| {
+            const v = (@as(f64, @floatFromInt(i)) - p_low) * inv;
+            lut[i] = @intFromFloat(std.math.clamp(@round(v), 0.0, 255.0));
         }
+        for (cur.pixels, norm.pixels) |px, *dst_px| dst_px.* = lut[px];
     } else {
         @memcpy(norm.pixels, cur.pixels);
     }

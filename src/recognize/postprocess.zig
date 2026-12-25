@@ -154,6 +154,7 @@ fn stripInlineFormTokens(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
             (std.ascii.eqlIgnoreCase(bare, "kfm") or std.ascii.eqlIgnoreCase(bare, "ang") or
                 std.ascii.eqlIgnoreCase(bare, "arb") or std.ascii.eqlIgnoreCase(bare, "ing") or
                 std.ascii.eqlIgnoreCase(bare, "e") or std.ascii.eqlIgnoreCase(bare, "me") or
+                std.ascii.eqlIgnoreCase(bare, "m") or std.ascii.eqlIgnoreCase(bare, "n") or
                 std.ascii.eqlIgnoreCase(bare, "ne") or std.ascii.eqlIgnoreCase(bare, "ae") or
                 std.ascii.eqlIgnoreCase(bare, "ai") or std.ascii.eqlIgnoreCase(bare, "ei") or
                 std.ascii.eqlIgnoreCase(bare, "aei") or std.ascii.eqlIgnoreCase(bare, "aer")))
