@@ -255,6 +255,88 @@ inline fn paeth(a: u8, b: u8, c: u8) u8 {
     return if (ab_min <= pc) ab_sel else c;
 }
 
+fn unfilterPaethBpp3(src: []const u8, prev: []const u8, dst: []u8) void {
+    const n = src.len;
+    if (n < 3) {
+        for (0..n) |i| dst[i] = src[i] +% prev[i];
+        return;
+    }
+    const mask: @Vector(4, i16) = @splat(0xFF);
+    const sh1: @Vector(4, u4) = @splat(1);
+    var a_v: @Vector(4, i16) = .{
+        @as(i16, src[0] +% prev[0]),
+        @as(i16, src[1] +% prev[1]),
+        @as(i16, src[2] +% prev[2]),
+        0,
+    };
+    dst[0] = @intCast(a_v[0]);
+    dst[1] = @intCast(a_v[1]);
+    dst[2] = @intCast(a_v[2]);
+    var c_v: @Vector(4, i16) = .{ prev[0], prev[1], prev[2], 0 };
+
+    var i: usize = 3;
+    while (i + 4 <= n) : (i += 3) {
+        const b_u8: @Vector(4, u8) = prev[i..][0..4].*;
+        const s_u8: @Vector(4, u8) = src[i..][0..4].*;
+        const b_v: @Vector(4, i16) = b_u8;
+        const s_v: @Vector(4, i16) = s_u8;
+
+        const pa: @Vector(4, u16) = @abs(b_v - c_v);
+        const pb: @Vector(4, u16) = @abs(a_v - c_v);
+        const pc: @Vector(4, u16) = @abs(a_v + b_v - (c_v << sh1));
+        const ab_sel = @select(i16, pa <= pb, a_v, b_v);
+        const ab_min = @min(pa, pb);
+        const pred = @select(i16, ab_min <= pc, ab_sel, c_v);
+        const res = (s_v + pred) & mask;
+        const out_u8: @Vector(4, u8) = @truncate(@as(@Vector(4, u16), @bitCast(res)));
+        dst[i..][0..4].* = out_u8;
+        a_v = res;
+        c_v = b_v;
+    }
+    while (i < n) : (i += 1) {
+        dst[i] = src[i] +% paeth(dst[i - 3], prev[i], prev[i - 3]);
+    }
+}
+
+fn unfilterPaethBpp4(src: []const u8, prev: []const u8, dst: []u8) void {
+    const n = src.len;
+    if (n < 4) {
+        for (0..n) |i| dst[i] = src[i] +% prev[i];
+        return;
+    }
+    const mask: @Vector(4, i16) = @splat(0xFF);
+    const sh1: @Vector(4, u4) = @splat(1);
+    const s0: @Vector(4, u8) = src[0..4].*;
+    const p0: @Vector(4, u8) = prev[0..4].*;
+    const d0: @Vector(4, u8) = s0 +% p0;
+    dst[0..4].* = d0;
+    var a_v: @Vector(4, i16) = d0;
+    var c_v: @Vector(4, i16) = p0;
+
+    var i: usize = 4;
+    while (i + 4 <= n) : (i += 4) {
+        const b_u8: @Vector(4, u8) = prev[i..][0..4].*;
+        const s_u8: @Vector(4, u8) = src[i..][0..4].*;
+        const b_v: @Vector(4, i16) = b_u8;
+        const s_v: @Vector(4, i16) = s_u8;
+
+        const pa: @Vector(4, u16) = @abs(b_v - c_v);
+        const pb: @Vector(4, u16) = @abs(a_v - c_v);
+        const pc: @Vector(4, u16) = @abs(a_v + b_v - (c_v << sh1));
+        const ab_sel = @select(i16, pa <= pb, a_v, b_v);
+        const ab_min = @min(pa, pb);
+        const pred = @select(i16, ab_min <= pc, ab_sel, c_v);
+        const res = (s_v + pred) & mask;
+        const out_u8: @Vector(4, u8) = @truncate(@as(@Vector(4, u16), @bitCast(res)));
+        dst[i..][0..4].* = out_u8;
+        a_v = res;
+        c_v = b_v;
+    }
+    while (i < n) : (i += 1) {
+        dst[i] = src[i] +% paeth(dst[i - 4], prev[i], prev[i - 4]);
+    }
+}
+
 fn unfilterRow(filter: u8, src: []const u8, prev: []const u8, dst: []u8, bpp: usize) !void {
     const n = src.len;
     const prefix = @min(bpp, n);
@@ -262,10 +344,40 @@ fn unfilterRow(filter: u8, src: []const u8, prev: []const u8, dst: []u8, bpp: us
         0 => @memcpy(dst, src),
         1 => {
             @memcpy(dst[0..prefix], src[0..prefix]);
-            for (prefix..n) |i| dst[i] = src[i] +% dst[i - bpp];
+            if (bpp == 3 and n >= 6) {
+                var a0: u8 = dst[0];
+                var a1: u8 = dst[1];
+                var a2: u8 = dst[2];
+                var i: usize = 3;
+                while (i + 3 <= n) : (i += 3) {
+                    a0 +%= src[i];
+                    a1 +%= src[i + 1];
+                    a2 +%= src[i + 2];
+                    dst[i] = a0;
+                    dst[i + 1] = a1;
+                    dst[i + 2] = a2;
+                }
+                while (i < n) : (i += 1) dst[i] = src[i] +% dst[i - 3];
+            } else if (bpp == 4 and n >= 8) {
+                var a_v: @Vector(4, u8) = dst[0..4].*;
+                var i: usize = 4;
+                while (i + 4 <= n) : (i += 4) {
+                    const sv: @Vector(4, u8) = src[i..][0..4].*;
+                    a_v +%= sv;
+                    dst[i..][0..4].* = a_v;
+                }
+                while (i < n) : (i += 1) dst[i] = src[i] +% dst[i - 4];
+            } else {
+                for (prefix..n) |i| dst[i] = src[i] +% dst[i - bpp];
+            }
         },
         2 => {
             var i: usize = 0;
+            while (i + 32 <= n) : (i += 32) {
+                const sv: @Vector(32, u8) = src[i..][0..32].*;
+                const pv: @Vector(32, u8) = prev[i..][0..32].*;
+                dst[i..][0..32].* = sv +% pv;
+            }
             while (i + 16 <= n) : (i += 16) {
                 const sv: @Vector(16, u8) = src[i..][0..16].*;
                 const pv: @Vector(16, u8) = prev[i..][0..16].*;
@@ -281,9 +393,25 @@ fn unfilterRow(filter: u8, src: []const u8, prev: []const u8, dst: []u8, bpp: us
             }
         },
         4 => {
-            for (0..prefix) |i| dst[i] = src[i] +% prev[i];
-            for (prefix..n) |i| {
-                dst[i] = src[i] +% paeth(dst[i - bpp], prev[i], prev[i - bpp]);
+            if (bpp == 3) {
+                unfilterPaethBpp3(src, prev, dst);
+            } else if (bpp == 4) {
+                unfilterPaethBpp4(src, prev, dst);
+            } else if (bpp == 1 and n >= 1) {
+                var a: u8 = src[0] +% prev[0];
+                dst[0] = a;
+                var c: u8 = prev[0];
+                for (1..n) |i| {
+                    const b = prev[i];
+                    a = src[i] +% paeth(a, b, c);
+                    dst[i] = a;
+                    c = b;
+                }
+            } else {
+                for (0..prefix) |i| dst[i] = src[i] +% prev[i];
+                for (prefix..n) |i| {
+                    dst[i] = src[i] +% paeth(dst[i - bpp], prev[i], prev[i - bpp]);
+                }
             }
         },
         else => return error.InvalidImage,
@@ -326,11 +454,32 @@ fn decodeScanlineToGray(src: []const u8, width: u32, color_type: u8, bit_depth: 
             }
         },
         2 => { // RGB
-            const step: usize = if (bit_depth == 16) 6 else 3;
-            const c_off: usize = if (bit_depth == 16) 2 else 1;
-            for (0..width) |x| {
-                const i = x * step;
-                dst[x] = rgbToGray(src[i], src[i + c_off], src[i + c_off * 2]);
+            if (bit_depth == 8) {
+                const w: usize = width;
+                var x: usize = 0;
+                const wr: @Vector(8, u32) = @splat(299);
+                const wg: @Vector(8, u32) = @splat(587);
+                const wb: @Vector(8, u32) = @splat(114);
+                const w500: @Vector(8, u32) = @splat(500);
+                const w1000: @Vector(8, u32) = @splat(1000);
+                while (x + 8 <= w) : (x += 8) {
+                    const p = src[x * 3 ..][0..24];
+                    const rv: @Vector(8, u32) = .{ p[0], p[3], p[6], p[9], p[12], p[15], p[18], p[21] };
+                    const gv: @Vector(8, u32) = .{ p[1], p[4], p[7], p[10], p[13], p[16], p[19], p[22] };
+                    const bv: @Vector(8, u32) = .{ p[2], p[5], p[8], p[11], p[14], p[17], p[20], p[23] };
+                    const num = rv * wr + gv * wg + bv * wb + w500;
+                    const out_u8: @Vector(8, u8) = @truncate(num / w1000);
+                    dst[x..][0..8].* = out_u8;
+                }
+                while (x < w) : (x += 1) {
+                    const i = x * 3;
+                    dst[x] = rgbToGray(src[i], src[i + 1], src[i + 2]);
+                }
+            } else {
+                for (0..width) |x| {
+                    const i = x * 6;
+                    dst[x] = rgbToGray(src[i], src[i + 2], src[i + 4]);
+                }
             }
         },
         3 => { // Palette
@@ -370,6 +519,31 @@ fn decodeScanlineToGray(src: []const u8, width: u32, color_type: u8, bit_depth: 
             }
         },
         else => unreachable,
+    }
+}
+
+test "PNG SIMD Paeth unfilter matches scalar reference for bpp=3 and bpp=4" {
+    const a = std.testing.allocator;
+    inline for ([_]usize{ 3, 4 }) |bpp| {
+        const n = 37 * bpp;
+        const src = try a.alloc(u8, n);
+        defer a.free(src);
+        const prev = try a.alloc(u8, n);
+        defer a.free(prev);
+        const dst_simd = try a.alloc(u8, n);
+        defer a.free(dst_simd);
+        const dst_ref = try a.alloc(u8, n);
+        defer a.free(dst_ref);
+
+        for (0..n) |i| {
+            src[i] = @truncate(i * 37 +% 11);
+            prev[i] = @truncate(i * 53 +% 7);
+        }
+        for (0..bpp) |i| dst_ref[i] = src[i] +% prev[i];
+        for (bpp..n) |i| dst_ref[i] = src[i] +% paeth(dst_ref[i - bpp], prev[i], prev[i - bpp]);
+
+        try unfilterRow(4, src, prev, dst_simd, bpp);
+        try std.testing.expectEqualSlices(u8, dst_ref, dst_simd);
     }
 }
 

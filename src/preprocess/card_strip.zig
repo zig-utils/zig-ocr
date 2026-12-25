@@ -761,9 +761,11 @@ fn flattenAndNormalize(allocator: std.mem.Allocator, img: Image.GrayImage) !stru
 
 fn sharpenUnsharp3x3(allocator: std.mem.Allocator, src: Image.GrayImage, amount: f32) !Image.GrayImage {
     if (src.width < 3 or src.height < 3) return src.clone(allocator);
-    var dst = try src.clone(allocator);
     const w = src.width;
     const h = src.height;
+    var dst = try Image.GrayImage.init(allocator, w, h);
+    @memcpy(dst.rowMut(0), src.row(0));
+    @memcpy(dst.rowMut(h - 1), src.row(h - 1));
     const c_scale: i32 = @intFromFloat(@round((1.0 + amount) * 100.0));
     const s_scale: i32 = @intFromFloat(@round((amount / 9.0) * 100.0));
     for (1..h - 1) |y_u| {
@@ -772,13 +774,17 @@ fn sharpenUnsharp3x3(allocator: std.mem.Allocator, src: Image.GrayImage, amount:
         const r_mid = src.row(y);
         const r_dn = src.row(y + 1);
         const drow = dst.rowMut(y);
+        drow[0] = r_mid[0];
+        drow[w - 1] = r_mid[w - 1];
         // 3-column sliding vertical sum with exact integer fixed-point (zero float ops!).
         var c0: i32 = @as(i32, r_up[0]) + r_mid[0] + r_dn[0];
         var c1: i32 = @as(i32, r_up[1]) + r_mid[1] + r_dn[1];
         for (1..w - 1) |x| {
             const c2: i32 = @as(i32, r_up[x + 1]) + r_mid[x + 1] + r_dn[x + 1];
             const center = r_mid[x];
-            if (center != 255) { // Keep pure white background spotless!
+            if (center == 255) { // Keep pure white background spotless!
+                drow[x] = 255;
+            } else {
                 const num = @as(i32, center) * c_scale - (c0 + c1 + c2) * s_scale + 50;
                 const v = @divFloor(num, 100);
                 drow[x] = @intCast(std.math.clamp(v, 0, 255));
