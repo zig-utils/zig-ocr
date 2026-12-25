@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.4.0 - 2026-12-24
+
+- feat(api): expose tta flag in C ABI, Bun FFI, and ocr read/eval CLI (0de948c)
+- feat(accuracy): add OCR visual-confusion lexicon reranker and multi-view morphological TTA consensus (80a2239)
+- feat(preprocess): add 3x3 unsharp stroke de-blurring, optimal 20% Tesseract scale padding, and Woh/comma debris cleanup (914bd1f)
+
 ## v0.3.0 - 2026-12-24
 
 - feat(cli): upgrade ocr eval with multi-model, preprocessing, lexicon fusion, INT8, and throughput metrics (8ab038c)
