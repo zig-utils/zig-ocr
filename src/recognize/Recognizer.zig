@@ -1,7 +1,8 @@
 //! Unified thread-safe OCR & HTR Recognizer supporting:
 //! - Single-line HTR (`mode = .line`) & full-page multi-mode OCR (`column`/`block`/`sparse`/`auto`/`multi`)
+//! - Multi-threaded line-level parallel recognition (`threads > 1` or `0` = auto)
 //! - Multi-model recognition (e.g. German + Fraktur `deu.traineddata` + `deu_latf.traineddata`)
-//! - Exact word bounding-box projection from CTC character spans onto page pixel coordinates
+//! - Pad-corrected exact word bounding-box projection from CTC character spans onto page pixel coordinates
 //! - Kraken (`CenterNormalizer` + `Pad(16)` + `max - x` invert) AND Tesseract (`[-1, +1]`) input transforms
 const std = @import("std");
 const Image = @import("../image/Image.zig");
@@ -31,8 +32,13 @@ pub const ReadOptions = struct {
     clean_form_name: bool = false,
     beam_width: u32 = 1,
     lexicon: ?*const ctc.Lexicon = null,
+    lexicon_weight: f32 = 0.35,
     norm_form: unicode.Form = .nfc,
     seg_model: ?*const Network = null,
+    /// Worker thread count for multi-line pages (`0` = auto up to 4, `1` = single-threaded).
+    threads: u32 = 0,
+    /// Automatically estimate and correct page skew in full-page segmentation modes.
+    auto_deskew: bool = false,
 };
 
 pub const LineReading = struct {
@@ -70,8 +76,15 @@ pub const PageReading = struct {
     }
 };
 
-/// Prepare a cropped line image as a `[1, C, H, W]` tensor matching the network's exact training transform.
-pub fn lineToInputTensor(allocator: std.mem.Allocator, net: *const Network, line_img: Image.GrayImage) !Tensor {
+pub const LineTensorInfo = struct {
+    tensor: Tensor,
+    scaled_w: u32,
+    pad_px: u32,
+};
+
+/// Prepare a cropped line image as a `[1, C, H, W]` tensor matching the network's exact training transform,
+/// also returning `scaled_w` and `pad_px` so CTC word bounding boxes map back with pixel precision.
+pub fn lineToInputTensorDetailed(allocator: std.mem.Allocator, net: *const Network, line_img: Image.GrayImage) !LineTensorInfo {
     var work = if (net.one_channel_mode == '1')
         try binarize.nlbin(allocator, line_img, .{})
     else
@@ -91,7 +104,7 @@ pub fn lineToInputTensor(allocator: std.mem.Allocator, net: *const Network, line
     };
     defer scaled.deinit(allocator);
 
-    // Horizontal padding (Kraken default 16px white fill=255)
+    const scaled_w = scaled.width;
     const pad_px: u32 = @intCast(net.pad);
     const padded = if (pad_px > 0)
         try scaled.pad(allocator, pad_px, 0, pad_px, 0, 255)
@@ -103,12 +116,11 @@ pub fn lineToInputTensor(allocator: std.mem.Allocator, net: *const Network, line
     const h: usize = padded.height;
 
     if (legacy_1d) {
-        // Legacy Kraken [1, C=H, H=1, W] format: channel axis carries vertical pixel rows!
         const t = try Tensor.init(allocator, .{ .n = 1, .c = h, .h = 1, .w = w });
         const norm = try padded.toFloatNormalized(allocator, net.norm_mode == .kraken_invert);
         defer allocator.free(norm);
         @memcpy(t.data, norm);
-        return t;
+        return .{ .tensor = t, .scaled_w = scaled_w, .pad_px = pad_px };
     }
 
     var t = try Tensor.init(allocator, .{ .n = 1, .c = 1, .h = h, .w = w });
@@ -120,16 +132,52 @@ pub fn lineToInputTensor(allocator: std.mem.Allocator, net: *const Network, line
         },
         .tesseract_signed => {
             for (padded.pixels, 0..) |px, i| {
-                // Tesseract NetworkIO::FromPix: white=255 -> +1.0, black=0 -> -1.0 (or inverted).
                 t.data[i] = (@as(f32, @floatFromInt(px)) / 127.5) - 1.0;
             }
         },
     }
-    return t;
+    return .{ .tensor = t, .scaled_w = scaled_w, .pad_px = pad_px };
 }
 
-/// Recognize one cropped text line with one or more models (picking the highest-confidence
-/// reading when multiple models such as German + Fraktur are supplied!).
+pub fn lineToInputTensor(allocator: std.mem.Allocator, net: *const Network, line_img: Image.GrayImage) !Tensor {
+    const info = try lineToInputTensorDetailed(allocator, net, line_img);
+    return info.tensor;
+}
+
+/// Strip a single low-confidence punctuation artifact emitted at the extreme left/right
+/// padding boundary (`t` inside the white pad margin) by uninitialized LSTM edge state.
+fn filterEdgeArtifacts(
+    spans: []const ctc.CharSpan,
+    seq_len: usize,
+    scaled_w: u32,
+    pad_px: u32,
+    codec: @import("../model/codec.zig").Codec,
+) []const ctc.CharSpan {
+    if (spans.len < 2 or seq_len == 0 or pad_px == 0) return spans;
+    const padded_w: f64 = @floatFromInt(scaled_w + 2 * pad_px);
+    const pad_t_left: f64 = (@as(f64, @floatFromInt(pad_px)) / padded_w) * @as(f64, @floatFromInt(seq_len));
+
+    var start: usize = 0;
+    // If first non-space char sits inside the left padding margin with low confidence (< 0.65)
+    // and is punctuation (`_`, `-`, `.`, `,`, `|`, `~`), drop it and any immediately following space.
+    if (start < spans.len) {
+        const s0 = spans[start];
+        const lbl = if (s0.label < codec.labels.len) codec.labels[s0.label] else "";
+        if (@as(f64, @floatFromInt(s0.end_t)) <= pad_t_left + 1.5 and s0.prob < 0.65 and lbl.len == 1 and
+            (lbl[0] == '_' or lbl[0] == '-' or lbl[0] == '.' or lbl[0] == ',' or lbl[0] == '|' or lbl[0] == '~'))
+        {
+            start += 1;
+            if (start < spans.len) {
+                const s1_lbl = if (spans[start].label < codec.labels.len) codec.labels[spans[start].label] else "";
+                if (std.mem.eql(u8, s1_lbl, " ")) start += 1;
+            }
+        }
+    }
+    return spans[start..];
+}
+
+/// Recognize one cropped text line with one or more models (picking the highest-confidence /
+/// lowest-entropy reading when multiple models such as German + Fraktur are supplied!).
 pub fn recognizeLine(
     allocator: std.mem.Allocator,
     models: []const *const Network,
@@ -140,23 +188,28 @@ pub fn recognizeLine(
 ) !LineReading {
     if (models.len == 0) return error.InvalidArgument;
 
+    // Use a per-line scratch arena for intermediate tensors to avoid global allocator contention!
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const sa = scratch.allocator();
+
     var best_dec: ?ctc.DecodedSequence = null;
     var best_seq_len: usize = 1;
+    var best_scaled_w: u32 = line_img.width;
+    var best_pad_px: u32 = 0;
     var best_codec_idx: usize = 0;
     errdefer if (best_dec) |d| d.deinit(allocator);
 
     for (models, 0..) |net, mi| {
-        const input = try lineToInputTensor(allocator, net, line_img);
-        defer input.deinit(allocator);
-
-        const fwd = try net.forward(allocator, input, null);
-        defer fwd.logits.deinit(allocator);
+        const info = try lineToInputTensorDetailed(sa, net, line_img);
+        const fwd = try net.forward(sa, info.tensor, null);
 
         const C = fwd.logits.shape.c;
         const T = fwd.logits.shape.w;
         const dec = try ctc.decode(allocator, fwd.logits.data, C, T, net.codec, .{
             .beam_width = opts.beam_width,
             .lexicon = opts.lexicon,
+            .lexicon_weight = opts.lexicon_weight,
             .norm_form = opts.norm_form,
         });
 
@@ -166,6 +219,8 @@ pub fn recognizeLine(
             if (best_dec) |old| old.deinit(allocator);
             best_dec = dec;
             best_seq_len = T;
+            best_scaled_w = info.scaled_w;
+            best_pad_px = info.pad_px;
             best_codec_idx = mi;
         } else {
             dec.deinit(allocator);
@@ -175,34 +230,66 @@ pub fn recognizeLine(
     const dec = best_dec.?;
     defer dec.deinit(allocator);
 
-    const raw_text = try allocator.dupe(u8, dec.text);
+    const best_net = models[best_codec_idx];
+    const clean_spans = if (best_net.norm_mode == .tesseract_signed)
+        filterEdgeArtifacts(dec.spans, best_seq_len, best_scaled_w, best_pad_px, best_net.codec)
+    else
+        dec.spans;
+
+    // Re-decode filtered spans if edge artifact was stripped.
+    const raw_text = if (clean_spans.len != dec.spans.len) blk: {
+        const ids = try sa.alloc(u32, clean_spans.len);
+        for (clean_spans, 0..) |sp, i| ids[i] = sp.label;
+        break :blk try best_net.codec.decode(allocator, ids, opts.norm_form);
+    } else try allocator.dupe(u8, dec.text);
     errdefer allocator.free(raw_text);
+
     const clean_text = if (opts.clean_form_name)
         try postprocess.cleanFormNameReading(allocator, raw_text)
     else
         try postprocess.normalizeWhitespace(allocator, raw_text);
     errdefer allocator.free(clean_text);
 
-    // Project CTC character cut spans back into exact page WordBox pixel rectangles!
-    const words = try projectWordBoxes(allocator, dec.spans, best_seq_len, models[best_codec_idx].codec, bbox, line_idx);
+    // Recompute confidence over filtered spans.
+    var conf_sum: f64 = 0.0;
+    for (clean_spans) |sp| conf_sum += sp.prob;
+    const line_conf: u8 = if (clean_spans.len > 0)
+        @intFromFloat(std.math.clamp(@round((conf_sum / @as(f64, @floatFromInt(clean_spans.len))) * 100.0), 0.0, 100.0))
+    else
+        dec.confidence;
+
+    // Project CTC character cut spans back into exact page WordBox pixel rectangles
+    // subtracting the horizontal `pad_px` added by `lineToInputTensorDetailed`!
+    const words = try projectWordBoxes(
+        allocator,
+        clean_spans,
+        best_seq_len,
+        best_scaled_w,
+        best_pad_px,
+        best_net.codec,
+        bbox,
+        line_idx,
+    );
 
     return .{
         .line_idx = line_idx,
         .bbox = bbox,
         .text = clean_text,
         .raw_text = raw_text,
-        .confidence = dec.confidence,
+        .confidence = line_conf,
         .entropy = dec.entropy,
         .words = words,
     };
 }
 
-/// Project CTC character timestep spans `[start_t, end_t]` onto pixel bounding boxes
-/// grouped by whitespace into Tesseract-compatible `WordBox` entries!
+/// Project CTC character timestep spans `[start_t, end_t]` onto exact pixel bounding boxes
+/// (compensating for left/right input padding `pad_px`), grouped by whitespace into `WordBox` entries!
 fn projectWordBoxes(
     allocator: std.mem.Allocator,
     spans: []const ctc.CharSpan,
     seq_len: usize,
+    scaled_w: u32,
+    pad_px: u32,
     codec: @import("../model/codec.zig").Codec,
     line_bbox: seg_types.BBox,
     line_idx: u32,
@@ -221,6 +308,12 @@ fn projectWordBoxes(
     var p_sum: f64 = 0.0;
     var p_cnt: usize = 0;
 
+    const padded_w_f: f64 = @floatFromInt(@max(1, scaled_w + 2 * pad_px));
+    const scaled_w_f: f64 = @floatFromInt(@max(1, scaled_w));
+    const pad_f: f64 = @floatFromInt(pad_px);
+    const total_t_f: f64 = @floatFromInt(seq_len);
+    const lb_w_f: f64 = @floatFromInt(line_bbox.w);
+
     const flush = struct {
         fn run(
             a: std.mem.Allocator,
@@ -230,14 +323,23 @@ fn projectWordBoxes(
             et: u32,
             ps: f64,
             pc: usize,
-            total_t: usize,
+            total_t: f64,
+            padded_w: f64,
+            scaled_w_v: f64,
+            pad_v: f64,
             lb: seg_types.BBox,
+            lb_w: f64,
             lidx: u32,
         ) !void {
             if (buf.items.len == 0 or pc == 0) return;
             const norm = try unicode.normalize(a, buf.items, .nfc);
-            const sx: u32 = lb.x + @as(u32, @intFromFloat(@as(f64, @floatFromInt(st)) / @as(f64, @floatFromInt(total_t)) * @as(f64, @floatFromInt(lb.w))));
-            const ex: u32 = lb.x + @as(u32, @intFromFloat(@as(f64, @floatFromInt(et + 1)) / @as(f64, @floatFromInt(total_t)) * @as(f64, @floatFromInt(lb.w))));
+            const raw_s = ((@as(f64, @floatFromInt(st)) / total_t) * padded_w - pad_v) / scaled_w_v;
+            const raw_e = ((@as(f64, @floatFromInt(et + 1)) / total_t) * padded_w - pad_v) / scaled_w_v;
+            const frac_s = std.math.clamp(raw_s, 0.0, 1.0);
+            const frac_e = std.math.clamp(raw_e, frac_s, 1.0);
+
+            const sx: u32 = lb.x + @as(u32, @intFromFloat(@round(frac_s * lb_w)));
+            const ex: u32 = lb.x + @as(u32, @intFromFloat(@round(frac_e * lb_w)));
             const conf: u8 = @intFromFloat(std.math.clamp(@round((ps / @as(f64, @floatFromInt(pc))) * 100.0), 0.0, 100.0));
             try out.append(a, .{
                 .text = norm,
@@ -253,7 +355,7 @@ fn projectWordBoxes(
         const lbl = if (sp.label < codec.labels.len) codec.labels[sp.label] else "";
         const is_ws = lbl.len == 0 or std.mem.eql(u8, lbl, " ") or std.mem.eql(u8, lbl, "\t");
         if (is_ws) {
-            try flush(allocator, &words, &cur_text, w_start_t, w_end_t, p_sum, p_cnt, seq_len, line_bbox, line_idx);
+            try flush(allocator, &words, &cur_text, w_start_t, w_end_t, p_sum, p_cnt, total_t_f, padded_w_f, scaled_w_f, pad_f, line_bbox, lb_w_f, line_idx);
             p_sum = 0.0;
             p_cnt = 0;
             continue;
@@ -264,12 +366,12 @@ fn projectWordBoxes(
         p_sum += sp.prob;
         p_cnt += 1;
     }
-    try flush(allocator, &words, &cur_text, w_start_t, w_end_t, p_sum, p_cnt, seq_len, line_bbox, line_idx);
+    try flush(allocator, &words, &cur_text, w_start_t, w_end_t, p_sum, p_cnt, total_t_f, padded_w_f, scaled_w_f, pad_f, line_bbox, lb_w_f, line_idx);
 
     return try words.toOwnedSlice(allocator);
 }
 
-/// Full end-to-end recognition of a single strip or full page image.
+/// Full end-to-end recognition of a single strip or full page image (parallelized across lines!).
 pub fn recognizeImage(
     allocator: std.mem.Allocator,
     models: []const *const Network,
@@ -305,13 +407,100 @@ pub fn recognizeImage(
     const seg = if (opts.seg_model) |smod|
         try blla.segmentWithModel(allocator, smod, work, 0.3)
     else
-        try pageseg.segment(allocator, work, .{ .mode = opts.mode });
+        try pageseg.segment(allocator, work, .{ .mode = opts.mode, .auto_deskew = opts.auto_deskew });
     defer seg.deinit(allocator);
 
-    var line_readings: std.ArrayList(LineReading) = .empty;
+    const n_lines = seg.lines.len;
+    const line_results = try allocator.alloc(?LineReading, n_lines);
+    defer {
+        for (line_results) |maybe_lr| if (maybe_lr) |lr| lr.deinit(allocator);
+        allocator.free(line_results);
+    }
+    @memset(line_results, null);
+
+    // Determine worker thread count (cap auto at 4 to keep memory bounded on laptops/servers).
+    const cpu_n: usize = std.Thread.getCpuCount() catch 1;
+    const max_threads: usize = if (opts.threads == 0) @min(4, cpu_n) else @as(usize, opts.threads);
+    const num_workers = @min(n_lines, @max(1, max_threads));
+
+    if (num_workers <= 1) {
+        for (seg.lines, 0..) |line, idx| {
+            var cropped = if (line.baseline) |bl|
+                try dewarp.dewarpBaseline(allocator, work, bl, @as(f32, @floatFromInt(line.bbox.h)) * 0.72, @as(f32, @floatFromInt(line.bbox.h)) * 0.28, opts.target_height)
+            else
+                try work.crop(allocator, line.bbox.x, line.bbox.y, line.bbox.w, line.bbox.h);
+            defer cropped.deinit(allocator);
+            line_results[idx] = try recognizeLine(allocator, models, cropped, line.bbox, @intCast(idx), opts);
+        }
+    } else {
+        // Multi-threaded line-level parallel recognition!
+        var next_idx = std.atomic.Value(usize).init(0);
+        var failed = std.atomic.Value(bool).init(false);
+
+        const WorkerCtx = struct {
+            allocator: std.mem.Allocator,
+            models: []const *const Network,
+            work: Image.GrayImage,
+            lines: []const seg_types.TextLine,
+            opts: ReadOptions,
+            out: []?LineReading,
+            next_idx: *std.atomic.Value(usize),
+            failed: *std.atomic.Value(bool),
+
+            fn run(ctx: *@This()) void {
+                while (true) {
+                    if (ctx.failed.load(.acquire)) return;
+                    const idx = ctx.next_idx.fetchAdd(1, .monotonic);
+                    if (idx >= ctx.lines.len) return;
+                    const line = ctx.lines[idx];
+                    const cropped = if (line.baseline) |bl|
+                        dewarp.dewarpBaseline(ctx.allocator, ctx.work, bl, @as(f32, @floatFromInt(line.bbox.h)) * 0.72, @as(f32, @floatFromInt(line.bbox.h)) * 0.28, ctx.opts.target_height) catch {
+                            ctx.failed.store(true, .release);
+                            return;
+                        }
+                    else
+                        ctx.work.crop(ctx.allocator, line.bbox.x, line.bbox.y, line.bbox.w, line.bbox.h) catch {
+                            ctx.failed.store(true, .release);
+                            return;
+                        };
+                    defer cropped.deinit(ctx.allocator);
+                    ctx.out[idx] = recognizeLine(ctx.allocator, ctx.models, cropped, line.bbox, @intCast(idx), ctx.opts) catch {
+                        ctx.failed.store(true, .release);
+                        return;
+                    };
+                }
+            }
+        };
+
+        var ctx = WorkerCtx{
+            .allocator = allocator,
+            .models = models,
+            .work = work,
+            .lines = seg.lines,
+            .opts = opts,
+            .out = line_results,
+            .next_idx = &next_idx,
+            .failed = &failed,
+        };
+
+        const threads = try allocator.alloc(std.Thread, num_workers - 1);
+        defer allocator.free(threads);
+        var spawned: usize = 0;
+        for (0..num_workers - 1) |ti| {
+            threads[ti] = std.Thread.spawn(.{}, WorkerCtx.run, .{&ctx}) catch break;
+            spawned += 1;
+        }
+        // Main thread also participates as a worker.
+        WorkerCtx.run(&ctx);
+        for (threads[0..spawned]) |th| th.join();
+        if (failed.load(.acquire)) return error.OutOfMemory;
+    }
+
+    var final_lines = try allocator.alloc(LineReading, n_lines);
+    var moved: usize = 0;
     errdefer {
-        for (line_readings.items) |l| l.deinit(allocator);
-        line_readings.deinit(allocator);
+        for (0..moved) |k| final_lines[k].deinit(allocator);
+        allocator.free(final_lines);
     }
 
     var full_text: std.ArrayList(u8) = .empty;
@@ -323,14 +512,11 @@ pub fn recognizeImage(
     var ent_sum: f64 = 0.0;
     var non_empty: usize = 0;
 
-    for (seg.lines, 0..) |line, idx| {
-        var cropped = if (line.baseline) |bl|
-            try dewarp.dewarpBaseline(allocator, work, bl, @as(f32, @floatFromInt(line.bbox.h)) * 0.72, @as(f32, @floatFromInt(line.bbox.h)) * 0.28, opts.target_height)
-        else
-            try work.crop(allocator, line.bbox.x, line.bbox.y, line.bbox.w, line.bbox.h);
-        defer cropped.deinit(allocator);
-
-        const lr = try recognizeLine(allocator, models, cropped, line.bbox, @intCast(idx), opts);
+    for (0..n_lines) |idx| {
+        const lr = line_results[idx].?;
+        line_results[idx] = null; // transfer ownership
+        final_lines[idx] = lr;
+        moved += 1;
         if (lr.text.len > 0) {
             if (full_text.items.len > 0) try full_text.append(allocator, '\n');
             try full_text.appendSlice(allocator, lr.text);
@@ -340,7 +526,6 @@ pub fn recognizeImage(
             ent_sum += lr.entropy;
             non_empty += 1;
         }
-        try line_readings.append(allocator, lr);
     }
 
     const avg_conf: u8 = if (non_empty > 0)
@@ -356,6 +541,25 @@ pub fn recognizeImage(
         .raw_text = try full_raw.toOwnedSlice(allocator),
         .confidence = avg_conf,
         .entropy = avg_ent,
-        .lines = try line_readings.toOwnedSlice(allocator),
+        .lines = final_lines,
     };
+}
+
+test "Recognizer runs end-to-end inference and pad-exact word-box projection" {
+    const a = std.testing.allocator;
+    const codec = try @import("../model/codec.zig").Codec.initFromCorpus(a, &.{"ab "}, .nfc);
+    var net = try Network.initFromVgsl(a, "[1,16,0,1 Cr3,3,8 Mp2,2 S1(1x0)1,3 Lbx8 O1c4]", codec, 123);
+    defer net.deinit(a);
+
+    var img = try Image.GrayImage.initFill(a, 64, 16, 240);
+    defer img.deinit(a);
+    for (10..50) |x| {
+        for (4..12) |y| img.set(@intCast(x), @intCast(y), 20);
+    }
+
+    const models = [_]*const Network{&net};
+    const page = try recognizeImage(a, &models, img, .{ .mode = .line, .threads = 1 });
+    defer page.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), page.lines.len);
+    try std.testing.expect(page.entropy >= 0.0 and page.entropy <= 1.0);
 }

@@ -1,8 +1,17 @@
 //! Multi-mode pure-Zig layout & text-line segmentation replacing BOTH Kraken's
 //! classical `pageseg` AND Tesseract's `--psm 4 / 6 / 7 / 11` page segmentation modes!
+//!
+//! Includes:
+//! - Automatic skew correction (`auto_deskew`) before line projection
+//! - Solid horizontal/vertical form-rule suppression on the segmentation mask (prevents
+//!   table borders and microfilm card dividers from fusing columns or text lines)
+//! - Recursive X-Y cut for multi-column & 2-up microfilm pages
+//! - Valley splitting for vertically merged double-lines (overlapping ascenders/descenders)
+//! - Reading-order sorting (top-to-bottom, left-to-right within rows)
 const std = @import("std");
 const Image = @import("../image/Image.zig");
 const binarize = @import("../preprocess/binarize.zig");
+const deskew = @import("../preprocess/deskew.zig");
 const types = @import("types.zig");
 
 pub const SegmentOptions = struct {
@@ -11,6 +20,8 @@ pub const SegmentOptions = struct {
     min_line_height: u32 = 6,
     min_line_width: u32 = 8,
     pad_px: u32 = 4,
+    suppress_rules: bool = true,
+    auto_deskew: bool = false,
 };
 
 /// Segment a page or strip into ordered `TextLine` bounding boxes.
@@ -25,9 +36,27 @@ pub fn segment(allocator: std.mem.Allocator, img: Image.GrayImage, opts: Segment
         return .{ .width = img.width, .height = img.height, .direction = opts.direction, .lines = lines };
     }
 
-    // Fast binarization for foreground projection & connected-component discovery.
-    const bin = try binarize.sauvola(allocator, img, .{ .window_radius = 15, .k = 0.25 });
+    // Optional automatic deskew for tilted microfilm frames (when |angle| > 0.35°).
+    var deskewed_opt: ?Image.GrayImage = null;
+    defer if (deskewed_opt) |im| im.deinit(allocator);
+    const seg_src = if (opts.auto_deskew and img.width >= 120 and img.height >= 120) blk: {
+        const angle = try deskew.estimateSkewDegrees(allocator, img, 5.0);
+        if (@abs(angle) > 0.35) {
+            deskewed_opt = try deskew.rotateDegrees(allocator, img, -angle, 255);
+            break :blk deskewed_opt.?;
+        }
+        break :blk img;
+    } else img;
+
+    // Fast O(1) integral-image Sauvola binarization for foreground projection & components.
+    var bin = try binarize.sauvola(allocator, seg_src, .{ .window_radius = 15, .k = 0.25 });
     defer bin.deinit(allocator);
+
+    // Erase solid horizontal & vertical form rules on the segmentation mask so table
+    // dividers and card borders never glue columns or lines together!
+    if (opts.suppress_rules and bin.width >= 120 and bin.height >= 80) {
+        try suppressFormRules(allocator, &bin);
+    }
 
     var lines: std.ArrayList(types.TextLine) = .empty;
     errdefer {
@@ -43,25 +72,171 @@ pub fn segment(allocator: std.mem.Allocator, img: Image.GrayImage, opts: Segment
             try extractSparseComponentLines(allocator, bin, opts, &lines);
         },
         .auto, .multi => {
-            // Recursive X-Y cut: detect major vertical column gutters first, then extract lines per column.
             try xyCutRecursive(allocator, bin, 0, bin.width, 0, bin.height, 0, opts, &lines);
             if (opts.mode == .multi) {
-                // Also run sparse component discovery to catch isolated numbers/stamps outside main blocks!
                 try extractSparseComponentLines(allocator, bin, opts, &lines);
             }
         },
         .line => unreachable,
     }
 
-    // Assign sequential reading-order IDs.
+    // Split any abnormally tall merged double-lines at their horizontal projection valley.
+    if (lines.items.len >= 3) {
+        try splitMergedDoubleLines(allocator, bin, opts, &lines);
+    }
+
     for (lines.items, 0..) |*l, i| l.id = @intCast(i);
 
     return .{
-        .width = img.width,
-        .height = img.height,
+        .width = seg_src.width,
+        .height = seg_src.height,
         .direction = opts.direction,
         .lines = try lines.toOwnedSlice(allocator),
     };
+}
+
+/// Remove long thin solid horizontal & vertical ruling lines (thickness <= 6px) from the
+/// binary mask using an immutable reference snapshot so erasure never cascades into text!
+fn suppressFormRules(allocator: std.mem.Allocator, bin: *Image.GrayImage) !void {
+    const w = bin.width;
+    const h = bin.height;
+    const min_h_run: u32 = @max(80, w / 4);
+    const min_v_run: u32 = @max(60, h / 3);
+    const max_thickness: u32 = 6;
+
+    const orig = try bin.clone(allocator);
+    defer orig.deinit(allocator);
+
+    // 1. Horizontal rules: contiguous dark runs >= min_h_run whose local vertical thickness <= max_thickness.
+    for (0..h) |y_u| {
+        const y: u32 = @intCast(y_u);
+        const orow = orig.row(y);
+        const drow = bin.rowMut(y);
+        var x: u32 = 0;
+        while (x < w) {
+            if (orow[x] != 0) {
+                x += 1;
+                continue;
+            }
+            const start = x;
+            var gaps: u32 = 0;
+            while (x < w) {
+                if (orow[x] == 0) {
+                    gaps = 0;
+                    x += 1;
+                } else if (gaps < 2) {
+                    gaps += 1;
+                    x += 1;
+                } else break;
+            }
+            const end = x - gaps;
+            if (end > start and (end - start) >= min_h_run) {
+                for (start..end) |cx| {
+                    var up: u32 = 0;
+                    while (up <= max_thickness and y >= up and orig.at(@intCast(cx), y - up) == 0) up += 1;
+                    var down: u32 = 1;
+                    while (down <= max_thickness and y + down < h and orig.at(@intCast(cx), y + down) == 0) down += 1;
+                    if (up + down - 1 <= max_thickness) drow[cx] = 255;
+                }
+            }
+        }
+    }
+
+    // 2. Vertical rules: contiguous dark runs >= min_v_run whose local horizontal thickness <= max_thickness.
+    for (0..w) |x_u| {
+        const x: u32 = @intCast(x_u);
+        var y: u32 = 0;
+        while (y < h) {
+            if (orig.at(x, y) != 0) {
+                y += 1;
+                continue;
+            }
+            const start = y;
+            var gaps: u32 = 0;
+            while (y < h) {
+                if (orig.at(x, y) == 0) {
+                    gaps = 0;
+                    y += 1;
+                } else if (gaps < 2) {
+                    gaps += 1;
+                    y += 1;
+                } else break;
+            }
+            const end = y - gaps;
+            if (end > start and (end - start) >= min_v_run) {
+                for (start..end) |cy| {
+                    const cyu: u32 = @intCast(cy);
+                    var left: u32 = 0;
+                    while (left <= max_thickness and x >= left and orig.at(x - left, cyu) == 0) left += 1;
+                    var right: u32 = 1;
+                    while (right <= max_thickness and x + right < w and orig.at(x + right, cyu) == 0) right += 1;
+                    if (left + right - 1 <= max_thickness) bin.set(x, cyu, 255);
+                }
+            }
+        }
+    }
+}
+
+/// If a detected line box is > 2.15x the median line height, check its middle 50%
+/// horizontal ink projection for a clear valley and split it into two lines.
+fn splitMergedDoubleLines(
+    allocator: std.mem.Allocator,
+    bin: Image.GrayImage,
+    opts: SegmentOptions,
+    lines: *std.ArrayList(types.TextLine),
+) !void {
+    const heights = try allocator.alloc(u32, lines.items.len);
+    defer allocator.free(heights);
+    for (lines.items, 0..) |l, i| heights[i] = l.bbox.h;
+    std.mem.sort(u32, heights, {}, std.sort.asc(u32));
+    const med_h = heights[heights.len / 2];
+    if (med_h < 10) return;
+    const split_thresh = (med_h * 215) / 100;
+
+    var i: usize = 0;
+    while (i < lines.items.len) : (i += 1) {
+        const l = lines.items[i];
+        if (l.bbox.h < split_thresh or l.bbox.h < 24) continue;
+
+        const y0 = l.bbox.y;
+        const y1 = @min(bin.height, l.bbox.y + l.bbox.h);
+        const x0 = l.bbox.x;
+        const x1 = @min(bin.width, l.bbox.x + l.bbox.w);
+        const h = y1 - y0;
+        const mid_lo = h / 4;
+        const mid_hi = (h * 3) / 4;
+        if (mid_hi <= mid_lo) continue;
+
+        var peak: u32 = 0;
+        var min_ink: u32 = std.math.maxInt(u32);
+        var min_dy: u32 = mid_lo;
+        for (0..h) |dy| {
+            const srow = bin.row(y0 + @as(u32, @intCast(dy)));
+            var cnt: u32 = 0;
+            for (x0..x1) |x| {
+                if (srow[x] == 0) cnt += 1;
+            }
+            if (cnt > peak) peak = cnt;
+            if (dy >= mid_lo and dy <= mid_hi and cnt < min_ink) {
+                min_ink = cnt;
+                min_dy = @intCast(dy);
+            }
+        }
+        if (peak > 4 and min_ink * 100 <= peak * 18) {
+            const split_y = y0 + min_dy;
+            const top_h = split_y - y0;
+            const bot_h = y1 - split_y;
+            if (top_h >= opts.min_line_height and bot_h >= opts.min_line_height) {
+                lines.items[i].bbox.h = top_h;
+                try lines.insert(allocator, i + 1, .{
+                    .id = 0,
+                    .bbox = .{ .x = x0, .y = split_y, .w = l.bbox.w, .h = bot_h },
+                    .direction = l.direction,
+                });
+                i += 1;
+            }
+        }
+    }
 }
 
 fn xyCutRecursive(
@@ -77,7 +252,6 @@ fn xyCutRecursive(
 ) anyerror!void {
     if (x1 <= x0 + opts.min_line_width or y1 <= y0 + opts.min_line_height) return;
 
-    // Look for wide vertical column gutter (white gap >= 3.5% of width, min 24px) at top levels.
     if (depth < 2 and (x1 - x0) >= 240) {
         const min_gutter: u32 = @max(24, (x1 - x0) / 28);
         const col_ink = try allocator.alloc(u32, x1 - x0);
@@ -89,7 +263,6 @@ fn xyCutRecursive(
                 if (srow[x] == 0) col_ink[x - x0] += 1;
             }
         }
-        // Find widest near-empty vertical gutter inside middle 70% of region.
         const lo = (x1 - x0) * 15 / 100;
         const hi = (x1 - x0) * 85 / 100;
         var best_mid: ?u32 = null;
@@ -177,7 +350,6 @@ fn appendTightLine(
     out: *std.ArrayList(types.TextLine),
 ) !void {
     if (ly1 <= ly0 or (ly1 - ly0) < opts.min_line_height) return;
-    // Skip solid horizontal divider rules (very wide dark bars > 80% solid across narrow height).
     var min_x: u32 = x1;
     var max_x: u32 = x0;
     var total_ink: u64 = 0;
@@ -196,7 +368,6 @@ fn appendTightLine(
     const lw = max_x - min_x + 1;
     const lh = ly1 - ly0;
     if (lw < opts.min_line_width) return;
-    // Reject solid black ruling lines (> 85% filled and aspect > 20).
     if (lw > lh * 20 and total_ink * 100 > @as(u64, lw) * @as(u64, lh) * 85) return;
 
     const px0 = if (min_x > opts.pad_px) min_x - opts.pad_px else 0;
@@ -212,14 +383,13 @@ fn appendTightLine(
 }
 
 /// Sparse text detector (Tesseract `--psm 11` equivalent): groups dilated ink clusters
-/// into horizontal word/line spans so scattered card numbers & labels are never missed!
+/// into reading-order horizontal word/line spans.
 fn extractSparseComponentLines(
     allocator: std.mem.Allocator,
     bin: Image.GrayImage,
     opts: SegmentOptions,
     out: *std.ArrayList(types.TextLine),
 ) !void {
-    // Coarse 4x4 grid occupancy to group glyphs into word/line blobs rapidly in O(W*H).
     const cell: u32 = 4;
     const gw = (bin.width + cell - 1) / cell;
     const gh = (bin.height + cell - 1) / cell;
@@ -235,7 +405,6 @@ fn extractSparseComponentLines(
         }
     }
 
-    // Horizontal dilation by 3 cells (12px) to join letters within a word/field.
     const dil = try allocator.alloc(u8, grid.len);
     defer allocator.free(dil);
     @memset(dil, 0);
@@ -248,12 +417,13 @@ fn extractSparseComponentLines(
         }
     }
 
-    // BFS connected components on dilated grid.
     const visited = try allocator.alloc(bool, grid.len);
     defer allocator.free(visited);
     @memset(visited, false);
     var queue: std.ArrayList(usize) = .empty;
     defer queue.deinit(allocator);
+    var found: std.ArrayList(types.BBox) = .empty;
+    defer found.deinit(allocator);
 
     for (0..gh) |sy| {
         for (0..gw) |sx| {
@@ -295,51 +465,74 @@ fn extractSparseComponentLines(
             const bw = @min(bin.width - bx, (@as(u32, @intCast(max_gx - min_gx + 1))) * cell);
             const bh = @min(bin.height - by, (@as(u32, @intCast(max_gy - min_gy + 1))) * cell);
             if (bw >= opts.min_line_width and bh >= opts.min_line_height and bh <= bin.height / 2) {
-                const bbox = types.BBox{ .x = bx, .y = by, .w = bw, .h = bh };
-                // Avoid adding duplicates that heavily overlap existing lines.
-                var dup = false;
-                for (out.items) |existing| {
-                    if (iou(existing.bbox, bbox) > 0.6) {
-                        dup = true;
-                        break;
-                    }
-                }
-                if (!dup) {
-                    try out.append(allocator, .{ .id = 0, .bbox = bbox, .direction = opts.direction });
-                }
+                try found.append(allocator, .{ .x = bx, .y = by, .w = bw, .h = bh });
             }
+        }
+    }
+
+    // Sort sparse boxes in natural reading order (row bands top-to-bottom, then left-to-right).
+    std.mem.sort(types.BBox, found.items, {}, struct {
+        fn lt(_: void, a: types.BBox, b: types.BBox) bool {
+            const a_mid = a.y + a.h / 2;
+            const b_mid = b.y + b.h / 2;
+            const tol = @min(a.h, b.h) / 2;
+            if (a_mid + tol < b_mid) return true;
+            if (b_mid + tol < a_mid) return false;
+            return a.x < b.x;
+        }
+    }.lt);
+
+    for (found.items) |bbox| {
+        var dup = false;
+        for (out.items) |existing| {
+            if (bboxOverlapRatio(existing.bbox, bbox) > 0.45) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            try out.append(allocator, .{ .id = 0, .bbox = bbox, .direction = opts.direction });
         }
     }
 }
 
-fn iou(a: types.BBox, b: types.BBox) f32 {
-    const x0 = @max(a.x, b.x);
-    const y0 = @max(a.y, b.y);
-    const x1 = @min(a.x + a.w, b.x + b.w);
-    const y1 = @min(a.y + a.h, b.y + b.h);
-    if (x1 <= x0 or y1 <= y0) return 0.0;
-    const inter: f32 = @floatFromInt(@as(u64, x1 - x0) * @as(u64, y1 - y0));
-    const area_a: f32 = @floatFromInt(@as(u64, a.w) * @as(u64, a.h));
-    const area_b: f32 = @floatFromInt(@as(u64, b.w) * @as(u64, b.h));
-    return inter / @max(1.0, area_a + area_b - inter);
+fn bboxOverlapRatio(a: types.BBox, b: types.BBox) f32 {
+    const ix0 = @max(a.x, b.x);
+    const iy0 = @max(a.y, b.y);
+    const ix1 = @min(a.x + a.w, b.x + b.w);
+    const iy1 = @min(a.y + a.h, b.y + b.h);
+    if (ix1 <= ix0 or iy1 <= iy0) return 0.0;
+    const inter = @as(f32, @floatFromInt(ix1 - ix0)) * @as(f32, @floatFromInt(iy1 - iy0));
+    const min_area = @as(f32, @floatFromInt(@min(@as(u64, a.w) * a.h, @as(u64, b.w) * b.h)));
+    return if (min_area > 0) inter / min_area else 0.0;
 }
 
-test "pageseg segments multi-line synthetic document into ordered line boxes" {
+test "pageseg discovers multi-line layout, suppresses form rules, and splits two-column pages" {
     const a = std.testing.allocator;
-    var page = try Image.GrayImage.initFill(a, 240, 120, 250);
+    var page = try Image.GrayImage.initFill(a, 500, 160, 250);
     defer page.deinit(a);
-    // Draw 3 distinct text lines.
-    for ([_]u32{ 16, 52, 88 }) |ly| {
-        for (ly..ly + 14) |y| {
-            for (20..200) |x| {
-                if ((x % 6) < 4) page.set(@intCast(x), @intCast(y), 25);
-            }
-        }
+
+    // Draw a vertical form rule in the middle gutter (should be suppressed so columns split cleanly!)
+    for (10..150) |y| {
+        page.set(250, @intCast(y), 10);
+        page.set(251, @intCast(y), 10);
     }
 
-    const seg = try segment(a, page, .{ .mode = .column });
+    // Left column: 2 lines
+    for (20..180) |x| {
+        for (25..38) |y| page.set(@intCast(x), @intCast(y), 20);
+        for (75..88) |y| page.set(@intCast(x), @intCast(y), 20);
+    }
+    // Right column: 2 lines
+    for (300..470) |x| {
+        for (25..38) |y| page.set(@intCast(x), @intCast(y), 20);
+        for (75..88) |y| page.set(@intCast(x), @intCast(y), 20);
+    }
+
+    const seg = try segment(a, page, .{ .mode = .auto });
     defer seg.deinit(a);
-    try std.testing.expectEqual(@as(usize, 3), seg.lines.len);
-    try std.testing.expect(seg.lines[0].bbox.y < seg.lines[1].bbox.y);
-    try std.testing.expect(seg.lines[1].bbox.y < seg.lines[2].bbox.y);
+    try std.testing.expectEqual(@as(usize, 4), seg.lines.len);
+    // Left column comes before right column in reading order!
+    try std.testing.expect(seg.lines[0].bbox.x < 100);
+    try std.testing.expect(seg.lines[2].bbox.x > 250);
 }

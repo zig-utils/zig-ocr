@@ -147,16 +147,22 @@ fn maskHorizontalBars(img: *Image.GrayImage, bg: f64) void {
 
 /// Suppress periodic pre-printed dotted baselines (e.g. `........`) without erasing
 /// vertical character strokes, periods, or i-dots/umlauts.
+/// Scale-aware for both 200-DPI and 600-DPI archival microfilm scans!
 fn suppressDottedBaseline(img: *Image.GrayImage, bg: f64) void {
     const w = img.width;
     const h = img.height;
     if (w < 64 or h < 24) return;
-    const thresh: u8 = @intFromFloat(std.math.clamp(@max(40.0, bg - 28.0), 0.0, 255.0));
+    const thresh: u8 = @intFromFloat(std.math.clamp(@max(40.0, bg - 26.0), 0.0, 255.0));
     const bg_u8: u8 = @intFromFloat(std.math.clamp(@round(bg), 0.0, 255.0));
 
-    // Identify thin horizontal strips containing many short (1..6px) isolated dark segments
-    // with no ink 5px above or below (pure baseline dots!).
-    for (5..h - 5) |y_u| {
+    // Scale dot diameter & vertical isolation probe to strip height (600-DPI dots are 7..15px!).
+    const max_dot_w: u32 = std.math.clamp(h / 16, 6, 18);
+    const probe_dy: u32 = std.math.clamp(h / 16, 5, 16);
+    if (h <= 2 * probe_dy + 4) return;
+
+    // Identify horizontal rows belonging to a pre-printed dotted rule (>= 8 isolated dots
+    // whose ink does not connect to a letter stem probe_dy pixels above or below).
+    for (probe_dy..h - probe_dy) |y_u| {
         const y: u32 = @intCast(y_u);
         const srow = img.row(y);
         var isolated_dots: u32 = 0;
@@ -169,11 +175,10 @@ fn suppressDottedBaseline(img: *Image.GrayImage, bg: f64) void {
             const start = x;
             while (x < w and srow[x] < thresh) x += 1;
             const run_len = x - start;
-            if (run_len <= 6) {
-                // Check vertical isolation 5px above and below.
+            if (run_len <= max_dot_w) {
                 var connected = false;
                 for (start..x) |cx| {
-                    if (img.at(@intCast(cx), y - 5) < thresh or img.at(@intCast(cx), y + 5) < thresh) {
+                    if (img.at(@intCast(cx), y - probe_dy) < thresh or img.at(@intCast(cx), y + probe_dy) < thresh) {
                         connected = true;
                         break;
                     }
@@ -181,8 +186,8 @@ fn suppressDottedBaseline(img: *Image.GrayImage, bg: f64) void {
                 if (!connected) isolated_dots += 1;
             }
         }
-        // Only suppress rows clearly belonging to a pre-printed dotted rule (>= 12 isolated dots).
-        if (isolated_dots >= 12) {
+        if (isolated_dots >= 8) {
+            const half_h: u32 = @max(2, probe_dy / 2);
             x = 0;
             while (x < w) {
                 if (srow[x] >= thresh) {
@@ -191,18 +196,22 @@ fn suppressDottedBaseline(img: *Image.GrayImage, bg: f64) void {
                 }
                 const start = x;
                 while (x < w and srow[x] < thresh) x += 1;
-                if (x - start <= 6) {
+                if (x - start <= max_dot_w) {
                     var connected = false;
                     for (start..x) |cx| {
-                        if (img.at(@intCast(cx), y - 5) < thresh or img.at(@intCast(cx), y + 5) < thresh) {
+                        if (img.at(@intCast(cx), y - probe_dy) < thresh or img.at(@intCast(cx), y + probe_dy) < thresh) {
                             connected = true;
                             break;
                         }
                     }
                     if (!connected) {
-                        for (y - 2..y + 3) |ry| {
+                        const x_lo: usize = if (start > 1) start - 1 else 0;
+                        const x_hi: usize = @min(@as(usize, w), x + 1);
+                        const y_lo: usize = if (y > half_h) y - half_h else 0;
+                        const y_hi: usize = @min(@as(usize, h), y + half_h + 1);
+                        for (y_lo..y_hi) |ry| {
                             const mrow = img.rowMut(@intCast(ry));
-                            for (start..x) |cx| {
+                            for (x_lo..x_hi) |cx| {
                                 if (mrow[cx] < thresh) mrow[cx] = bg_u8;
                             }
                         }
