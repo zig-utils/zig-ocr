@@ -101,20 +101,25 @@ pub fn rotateDegrees(allocator: std.mem.Allocator, img: Image.GrayImage, angle_d
     for (0..img.height) |dy| {
         const fy = @as(f32, @floatFromInt(dy)) - cy;
         const drow = out.rowMut(@intCast(dy));
+        var sx = -cx * c - fy * s + cx;
+        var sy = -cx * s + fy * c + cy;
         for (0..img.width) |dx| {
-            const fx = @as(f32, @floatFromInt(dx)) - cx;
-            const sx = fx * c - fy * s + cx;
-            const sy = fx * s + fy * c + cy;
+            defer {
+                sx += c;
+                sy += s;
+            }
             if (sx < 0 or sy < 0 or sx >= max_x or sy >= max_y) continue;
             const x0: u32 = @intFromFloat(@floor(sx));
             const y0: u32 = @intFromFloat(@floor(sy));
             const wx = sx - @as(f32, @floatFromInt(x0));
             const wy = sy - @as(f32, @floatFromInt(y0));
 
-            const p00: f32 = @floatFromInt(img.at(x0, y0));
-            const p01: f32 = @floatFromInt(img.at(x0 + 1, y0));
-            const p10: f32 = @floatFromInt(img.at(x0, y0 + 1));
-            const p11: f32 = @floatFromInt(img.at(x0 + 1, y0 + 1));
+            const r0 = img.row(y0);
+            const r1 = img.row(y0 + 1);
+            const p00: f32 = @floatFromInt(r0[x0]);
+            const p01: f32 = @floatFromInt(r0[x0 + 1]);
+            const p10: f32 = @floatFromInt(r1[x0]);
+            const p11: f32 = @floatFromInt(r1[x0 + 1]);
             const val = (p00 + wx * (p01 - p00)) * (1.0 - wy) + (p10 + wx * (p11 - p10)) * wy;
             drow[dx] = @intFromFloat(std.math.clamp(@round(val), 0.0, 255.0));
         }

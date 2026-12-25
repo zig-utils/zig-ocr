@@ -304,17 +304,79 @@ pub fn evaluateModelsWithOptions(
 ) !eval.EvalSummary {
     const pairs = try allocator.alloc(eval.EvalPair, samples.len);
     defer allocator.free(pairs);
-    const preds = try allocator.alloc([]u8, samples.len);
+    const preds = try allocator.alloc(?[]u8, samples.len);
     defer {
-        for (preds) |p| allocator.free(p);
+        for (preds) |p| if (p) |s| allocator.free(s);
         allocator.free(preds);
+    }
+    @memset(preds, null);
+
+    const cpu_n: usize = std.Thread.getCpuCount() catch 1;
+    const max_t: usize = if (read_opts.threads == 0) @min(4, cpu_n) else @as(usize, read_opts.threads);
+    const num_workers = @min(samples.len, @max(1, max_t));
+
+    if (num_workers <= 1) {
+        for (samples, 0..) |s, i| {
+            const reading = try Recognizer.recognizeImage(allocator, models, s.image, read_opts);
+            defer reading.deinit(allocator);
+            preds[i] = try allocator.dupe(u8, reading.text);
+        }
+    } else {
+        var next_idx = std.atomic.Value(usize).init(0);
+        var failed = std.atomic.Value(bool).init(false);
+        var inner_opts = read_opts;
+        inner_opts.threads = 1; // avoid oversubscription when evaluating samples in parallel
+
+        const Ctx = struct {
+            allocator: std.mem.Allocator,
+            models: []const *const Network,
+            samples: []const Sample,
+            opts: Recognizer.ReadOptions,
+            preds: []?[]u8,
+            next_idx: *std.atomic.Value(usize),
+            failed: *std.atomic.Value(bool),
+
+            fn run(ctx: *@This()) void {
+                while (true) {
+                    if (ctx.failed.load(.acquire)) return;
+                    const idx = ctx.next_idx.fetchAdd(1, .monotonic);
+                    if (idx >= ctx.samples.len) return;
+                    const reading = Recognizer.recognizeImage(ctx.allocator, ctx.models, ctx.samples[idx].image, ctx.opts) catch {
+                        ctx.failed.store(true, .release);
+                        return;
+                    };
+                    defer reading.deinit(ctx.allocator);
+                    ctx.preds[idx] = ctx.allocator.dupe(u8, reading.text) catch {
+                        ctx.failed.store(true, .release);
+                        return;
+                    };
+                }
+            }
+        };
+
+        var ctx = Ctx{
+            .allocator = allocator,
+            .models = models,
+            .samples = samples,
+            .opts = inner_opts,
+            .preds = preds,
+            .next_idx = &next_idx,
+            .failed = &failed,
+        };
+        const threads = try allocator.alloc(std.Thread, num_workers - 1);
+        defer allocator.free(threads);
+        var spawned: usize = 0;
+        for (0..num_workers - 1) |ti| {
+            threads[ti] = std.Thread.spawn(.{}, Ctx.run, .{&ctx}) catch break;
+            spawned += 1;
+        }
+        Ctx.run(&ctx);
+        for (threads[0..spawned]) |th| th.join();
+        if (failed.load(.acquire)) return error.OutOfMemory;
     }
 
     for (samples, 0..) |s, i| {
-        const reading = try Recognizer.recognizeImage(allocator, models, s.image, read_opts);
-        defer reading.deinit(allocator);
-        preds[i] = try allocator.dupe(u8, reading.text);
-        pairs[i] = .{ .expected = s.text, .predicted = preds[i] };
+        pairs[i] = .{ .expected = s.text, .predicted = preds[i] orelse "" };
     }
     return eval.evaluate(allocator, pairs);
 }

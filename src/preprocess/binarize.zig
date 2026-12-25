@@ -58,77 +58,85 @@ pub fn otsu(allocator: std.mem.Allocator, img: Image.GrayImage) !Image.GrayImage
     return out;
 }
 
-/// O(1)/pixel Sauvola adaptive binarization using 64-bit Summed-Area Tables.
+/// O(1)/pixel Sauvola adaptive binarization using 64-bit integer Summed-Area Tables.
 pub fn sauvola(allocator: std.mem.Allocator, img: Image.GrayImage, opts: SauvolaOptions) !Image.GrayImage {
     const w: usize = img.width;
     const h: usize = img.height;
     const stride = w + 1;
 
-    const integral = try allocator.alloc(f64, (h + 1) * stride);
+    const integral = try allocator.alloc(u64, (h + 1) * stride);
     defer allocator.free(integral);
-    const integral_sq = try allocator.alloc(f64, (h + 1) * stride);
+    const integral_sq = try allocator.alloc(u64, (h + 1) * stride);
     defer allocator.free(integral_sq);
-    @memset(integral[0..stride], 0.0);
-    @memset(integral_sq[0..stride], 0.0);
+    @memset(integral[0..stride], 0);
+    @memset(integral_sq[0..stride], 0);
 
     for (0..h) |y| {
-        var row_s: f64 = 0.0;
-        var row_sq: f64 = 0.0;
-        integral[(y + 1) * stride] = 0.0;
-        integral_sq[(y + 1) * stride] = 0.0;
+        var row_s: u64 = 0;
+        var row_sq: u64 = 0;
+        const cur = (y + 1) * stride;
+        const prev = y * stride;
+        integral[cur] = 0;
+        integral_sq[cur] = 0;
         const srow = img.row(@intCast(y));
         for (0..w) |x| {
-            const v: f64 = @floatFromInt(srow[x]);
+            const v: u64 = srow[x];
             row_s += v;
             row_sq += v * v;
-            integral[(y + 1) * stride + (x + 1)] = integral[y * stride + (x + 1)] + row_s;
-            integral_sq[(y + 1) * stride + (x + 1)] = integral_sq[y * stride + (x + 1)] + row_sq;
+            integral[cur + x + 1] = integral[prev + x + 1] + row_s;
+            integral_sq[cur + x + 1] = integral_sq[prev + x + 1] + row_sq;
         }
     }
 
     var out = try Image.GrayImage.init(allocator, img.width, img.height);
     const rad: usize = opts.window_radius;
+    const k_f: f32 = @floatCast(opts.k);
+    const inv_r: f32 = @floatCast(1.0 / opts.r);
     for (0..h) |y| {
         const y0 = if (y > rad) y - rad else 0;
         const y1 = @min(h, y + rad + 1);
+        const y0_off = y0 * stride;
+        const y1_off = y1 * stride;
+        const dy_len = y1 - y0;
         const srow = img.row(@intCast(y));
         const drow = out.rowMut(@intCast(y));
         for (0..w) |x| {
             const x0 = if (x > rad) x - rad else 0;
             const x1 = @min(w, x + rad + 1);
-            const area: f64 = @floatFromInt((x1 - x0) * (y1 - y0));
+            const inv_area: f32 = 1.0 / @as(f32, @floatFromInt((x1 - x0) * dy_len));
 
-            const s = integral[y1 * stride + x1] - integral[y0 * stride + x1] - integral[y1 * stride + x0] + integral[y0 * stride + x0];
-            const sq = integral_sq[y1 * stride + x1] - integral_sq[y0 * stride + x1] - integral_sq[y1 * stride + x0] + integral_sq[y0 * stride + x0];
-            const mean = s / area;
-            const variance = @max(0.0, (sq / area) - mean * mean);
-            const std_dev = @sqrt(variance);
-            const thresh = mean * (1.0 + opts.k * (std_dev / opts.r - 1.0));
-            drow[x] = if (@as(f64, @floatFromInt(srow[x])) <= thresh) 0 else 255;
+            const s: f32 = @floatFromInt(integral[y1_off + x1] + integral[y0_off + x0] - integral[y0_off + x1] - integral[y1_off + x0]);
+            const sq: f32 = @floatFromInt(integral_sq[y1_off + x1] + integral_sq[y0_off + x0] - integral_sq[y0_off + x1] - integral_sq[y1_off + x0]);
+            const mean = s * inv_area;
+            const variance = @max(0.0, sq * inv_area - mean * mean);
+            const thresh = mean * (1.0 + k_f * (@sqrt(variance) * inv_r - 1.0));
+            drow[x] = if (@as(f32, @floatFromInt(srow[x])) <= thresh) 0 else 255;
         }
     }
     return out;
 }
 
 /// Kraken-compatible nonlinear adaptive binarization (`nlbin`).
-/// Normalizes illumination via fast integral-image background estimation,
+/// Normalizes illumination via fast integer integral-image background estimation,
 /// applies percentile contrast scaling (lo..hi), and thresholds cleanly.
 pub fn nlbin(allocator: std.mem.Allocator, img: Image.GrayImage, opts: NlbinOptions) !Image.GrayImage {
     const w: usize = img.width;
     const h: usize = img.height;
     const stride = w + 1;
 
-    // 1. Fast local background estimate via integral-image box filter (replaces SciPy percentile_filter).
-    const integral = try allocator.alloc(f64, (h + 1) * stride);
+    // 1. Fast local background estimate via integer integral-image box filter.
+    const integral = try allocator.alloc(u64, (h + 1) * stride);
     defer allocator.free(integral);
-    @memset(integral[0..stride], 0.0);
+    @memset(integral[0..stride], 0);
     for (0..h) |y| {
-        var acc: f64 = 0;
-        integral[(y + 1) * stride] = 0;
+        var acc: u64 = 0;
+        const cur = (y + 1) * stride;
+        const prev = y * stride;
+        integral[cur] = 0;
         const srow = img.row(@intCast(y));
         for (0..w) |x| {
-            acc += @floatFromInt(srow[x]);
-            integral[(y + 1) * stride + (x + 1)] = integral[y * stride + (x + 1)] + acc;
+            acc += srow[x];
+            integral[cur + x + 1] = integral[prev + x + 1] + acc;
         }
     }
 
@@ -138,14 +146,17 @@ pub fn nlbin(allocator: std.mem.Allocator, img: Image.GrayImage, opts: NlbinOpti
     for (0..h) |y| {
         const y0 = if (y > rad) y - rad else 0;
         const y1 = @min(h, y + rad + 1);
+        const y0_off = y0 * stride;
+        const y1_off = y1 * stride;
+        const dy_len = y1 - y0;
         const srow = img.row(@intCast(y));
         const drow = flat.rowMut(@intCast(y));
         for (0..w) |x| {
             const x0 = if (x > rad) x - rad else 0;
             const x1 = @min(w, x + rad + 1);
-            const area: f64 = @floatFromInt((x1 - x0) * (y1 - y0));
-            const bg = (integral[y1 * stride + x1] - integral[y0 * stride + x1] - integral[y1 * stride + x0] + integral[y0 * stride + x0]) / area;
-            const diff = @as(f64, @floatFromInt(srow[x])) - bg + 220.0;
+            const sum = integral[y1_off + x1] + integral[y0_off + x0] - integral[y0_off + x1] - integral[y1_off + x0];
+            const bg: f32 = @as(f32, @floatFromInt(sum)) / @as(f32, @floatFromInt((x1 - x0) * dy_len));
+            const diff = @as(f32, @floatFromInt(srow[x])) - bg + 220.0;
             drow[x] = @intFromFloat(std.math.clamp(@round(diff), 0.0, 255.0));
         }
     }

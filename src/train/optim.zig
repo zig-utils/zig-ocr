@@ -2,6 +2,7 @@
 //! global L2 gradient clipping, backbone freezing, and EMA (Exponential Moving Average) weights.
 const std = @import("std");
 const ParamSlice = @import("../model/Network.zig").ParamSlice;
+const gemm = @import("../tensor/gemm.zig");
 
 pub const Schedule = enum {
     cosine,
@@ -100,30 +101,67 @@ pub const AdamW = struct {
         const t_f: f64 = @floatFromInt(self.step_count);
         const bc1: f32 = @floatCast(1.0 - std.math.pow(f64, self.cfg.beta1, t_f));
         const bc2: f32 = @floatCast(1.0 - std.math.pow(f64, self.cfg.beta2, t_f));
+        const Vec = gemm.Vec;
+        const VL = gemm.VecLen;
+        const scale_g_v: Vec = @splat(inv_batch * clip_scale);
+        const b1_v: Vec = @splat(self.cfg.beta1);
+        const om_b1_v: Vec = @splat(1.0 - self.cfg.beta1);
+        const b2_v: Vec = @splat(self.cfg.beta2);
+        const om_b2_v: Vec = @splat(1.0 - self.cfg.beta2);
+        const inv_bc1_v: Vec = @splat(1.0 / bc1);
+        const inv_bc2_v: Vec = @splat(1.0 / bc2);
+        const lr_v: Vec = @splat(lr);
+        const eps_v: Vec = @splat(self.cfg.eps);
 
         for (self.params, 0..) |p, pi| {
             if (freeze_backbone and !p.is_head) continue;
             const m_s = self.m[pi];
             const v_s = self.v[pi];
             const wd = if (p.decay) self.cfg.weight_decay else 0.0;
+            const decay_mul_v: Vec = @splat(1.0 - lr * wd);
 
-            for (p.data, p.grad, m_s, v_s) |*w, g_raw, *m_v, *v_v| {
-                const g = g_raw * inv_batch * clip_scale;
+            var idx: usize = 0;
+            while (idx + VL <= p.data.len) : (idx += VL) {
+                const g_vec = @as(Vec, p.grad[idx..][0..VL].*) * scale_g_v;
+                // Guard against non-finite gradients lane-wise via scalar fallback if needed.
+                const finite_check = g_vec - g_vec;
+                const ok_mask = finite_check == @as(Vec, @splat(0.0));
+                if (@reduce(.And, ok_mask)) {
+                    const m_new = @mulAdd(Vec, b1_v, m_s[idx..][0..VL].*, om_b1_v * g_vec);
+                    const v_new = @mulAdd(Vec, b2_v, v_s[idx..][0..VL].*, om_b2_v * g_vec * g_vec);
+                    m_s[idx..][0..VL].* = m_new;
+                    v_s[idx..][0..VL].* = v_new;
+                    const w_old: Vec = p.data[idx..][0..VL].*;
+                    p.data[idx..][0..VL].* = w_old * decay_mul_v - lr_v * (m_new * inv_bc1_v) / (@sqrt(v_new * inv_bc2_v) + eps_v);
+                } else {
+                    for (idx..idx + VL) |k| {
+                        const g = p.grad[k] * inv_batch * clip_scale;
+                        if (!std.math.isFinite(g)) continue;
+                        m_s[k] = self.cfg.beta1 * m_s[k] + (1.0 - self.cfg.beta1) * g;
+                        v_s[k] = self.cfg.beta2 * v_s[k] + (1.0 - self.cfg.beta2) * g * g;
+                        p.data[k] = p.data[k] * (1.0 - lr * wd) - lr * (m_s[k] / bc1) / (@sqrt(v_s[k] / bc2) + self.cfg.eps);
+                    }
+                }
+            }
+            while (idx < p.data.len) : (idx += 1) {
+                const g = p.grad[idx] * inv_batch * clip_scale;
                 if (!std.math.isFinite(g)) continue;
-                m_v.* = self.cfg.beta1 * m_v.* + (1.0 - self.cfg.beta1) * g;
-                v_v.* = self.cfg.beta2 * v_v.* + (1.0 - self.cfg.beta2) * g * g;
-                const m_hat = m_v.* / bc1;
-                const v_hat = v_v.* / bc2;
-                // Decoupled AdamW decay + adaptive step
-                w.* = w.* * (1.0 - lr * wd) - lr * m_hat / (@sqrt(v_hat) + self.cfg.eps);
+                m_s[idx] = self.cfg.beta1 * m_s[idx] + (1.0 - self.cfg.beta1) * g;
+                v_s[idx] = self.cfg.beta2 * v_s[idx] + (1.0 - self.cfg.beta2) * g * g;
+                p.data[idx] = p.data[idx] * (1.0 - lr * wd) - lr * (m_s[idx] / bc1) / (@sqrt(v_s[idx] / bc2) + self.cfg.eps);
             }
 
             if (self.ema) |ema_all| {
                 const decay = self.cfg.ema_decay;
                 const one_minus = 1.0 - decay;
-                for (ema_all[pi], p.data) |*ew, w| {
-                    ew.* = decay * ew.* + one_minus * w;
+                const dec_v: Vec = @splat(decay);
+                const om_v: Vec = @splat(one_minus);
+                const es = ema_all[pi];
+                var ei: usize = 0;
+                while (ei + VL <= p.data.len) : (ei += VL) {
+                    es[ei..][0..VL].* = @mulAdd(Vec, dec_v, es[ei..][0..VL].*, om_v * @as(Vec, p.data[ei..][0..VL].*));
                 }
+                while (ei < p.data.len) : (ei += 1) es[ei] = decay * es[ei] + one_minus * p.data[ei];
             }
         }
         return lr;
