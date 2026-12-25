@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.3.0 - 2026-12-24
+
+- feat(cli): upgrade ocr eval with multi-model, preprocessing, lexicon fusion, INT8, and throughput metrics (8ab038c)
+- perf(tensor): add 16-wide dynamic INT8xINT8 SIMD matmul, 2x4 sgemmNT, and vectorized fused Conv2d activations (69fc2b2)
+- feat(accuracy): add local background flattening, wide-gap compression, deskew, blank-skipping beam search, and multi-model early exit (c3dbdcb)
+
 ## v0.2.3 - 2026-12-24
 
 - fix(ts): guard zero-length CString in takeOwnedString (2f5f367)
