@@ -1,0 +1,373 @@
+//! Core image buffers, bounds enforcement, cropping, padding, and high-quality
+//! separable Lanczos-3 / bilinear resampling for OCR & HTR pipelines.
+const std = @import("std");
+
+pub const max_image_dim: u32 = 32_768;
+pub const max_image_pixels: u64 = 64_000_000;
+
+pub const Error = error{
+    InvalidDimensions,
+    ImageTooLarge,
+    InvalidImage,
+    UnsupportedFormat,
+    OutOfMemory,
+};
+
+pub fn validateDimensions(w: u32, h: u32) Error!usize {
+    if (w == 0 or h == 0 or w > max_image_dim or h > max_image_dim) return error.InvalidDimensions;
+    const pixels = @as(u64, w) * @as(u64, h);
+    if (pixels > max_image_pixels) return error.ImageTooLarge;
+    return @intCast(pixels);
+}
+
+pub const GrayImage = struct {
+    width: u32,
+    height: u32,
+    pixels: []u8,
+
+    pub fn init(allocator: std.mem.Allocator, width: u32, height: u32) !GrayImage {
+        const n = try validateDimensions(width, height);
+        const pixels = try allocator.alloc(u8, n);
+        return .{ .width = width, .height = height, .pixels = pixels };
+    }
+
+    pub fn initFill(allocator: std.mem.Allocator, width: u32, height: u32, fill: u8) !GrayImage {
+        const img = try init(allocator, width, height);
+        @memset(img.pixels, fill);
+        return img;
+    }
+
+    pub fn deinit(self: GrayImage, allocator: std.mem.Allocator) void {
+        allocator.free(self.pixels);
+    }
+
+    pub fn clone(self: GrayImage, allocator: std.mem.Allocator) !GrayImage {
+        return .{
+            .width = self.width,
+            .height = self.height,
+            .pixels = try allocator.dupe(u8, self.pixels),
+        };
+    }
+
+    pub inline fn at(self: GrayImage, x: u32, y: u32) u8 {
+        return self.pixels[@as(usize, y) * @as(usize, self.width) + @as(usize, x)];
+    }
+
+    pub inline fn set(self: *GrayImage, x: u32, y: u32, val: u8) void {
+        self.pixels[@as(usize, y) * @as(usize, self.width) + @as(usize, x)] = val;
+    }
+
+    pub inline fn row(self: GrayImage, y: u32) []const u8 {
+        const start = @as(usize, y) * @as(usize, self.width);
+        return self.pixels[start .. start + self.width];
+    }
+
+    pub inline fn rowMut(self: *GrayImage, y: u32) []u8 {
+        const start = @as(usize, y) * @as(usize, self.width);
+        return self.pixels[start .. start + self.width];
+    }
+
+    pub fn crop(self: GrayImage, allocator: std.mem.Allocator, x0: u32, y0: u32, w: u32, h: u32) !GrayImage {
+        if (x0 >= self.width or y0 >= self.height or w == 0 or h == 0) return error.InvalidDimensions;
+        const cw = @min(w, self.width - x0);
+        const ch = @min(h, self.height - y0);
+        var out = try GrayImage.init(allocator, cw, ch);
+        for (0..ch) |dy| {
+            const src_start = (@as(usize, y0) + dy) * @as(usize, self.width) + x0;
+            const dst_start = dy * @as(usize, cw);
+            @memcpy(out.pixels[dst_start .. dst_start + cw], self.pixels[src_start .. src_start + cw]);
+        }
+        return out;
+    }
+
+    pub fn pad(self: GrayImage, allocator: std.mem.Allocator, left: u32, top: u32, right: u32, bottom: u32, fill: u8) !GrayImage {
+        const nw = self.width + left + right;
+        const nh = self.height + top + bottom;
+        var out = try GrayImage.initFill(allocator, nw, nh, fill);
+        for (0..self.height) |y| {
+            const dst_start = (@as(usize, top) + y) * @as(usize, nw) + left;
+            const src_start = y * @as(usize, self.width);
+            @memcpy(out.pixels[dst_start .. dst_start + self.width], self.pixels[src_start .. src_start + self.width]);
+        }
+        return out;
+    }
+
+    /// Exact percentile (0..100) computed in O(N + 256) via histogram — far faster than sorting.
+    pub fn percentile(self: GrayImage, p: f64) f64 {
+        var hist: [256]u64 = @splat(0);
+        for (self.pixels) |px| hist[px] += 1;
+        const n = self.pixels.len;
+        if (n == 0) return 0.0;
+        const clamped = std.math.clamp(p, 0.0, 100.0);
+        const rank = (clamped / 100.0) * @as(f64, @floatFromInt(n - 1));
+        const lo_idx: u64 = @intFromFloat(@floor(rank));
+        const hi_idx: u64 = @intFromFloat(@ceil(rank));
+        const frac = rank - @as(f64, @floatFromInt(lo_idx));
+
+        var acc: u64 = 0;
+        var lo_val: f64 = 0;
+        var hi_val: f64 = 255;
+        var found_lo = false;
+        for (0..256) |v| {
+            acc += hist[v];
+            if (!found_lo and acc > lo_idx) {
+                lo_val = @floatFromInt(v);
+                found_lo = true;
+            }
+            if (acc > hi_idx) {
+                hi_val = @floatFromInt(v);
+                break;
+            }
+        }
+        return lo_val + frac * (hi_val - lo_val);
+    }
+
+    /// Separable Lanczos-3 resampling (matches Pillow Resampling.LANCZOS closely).
+    pub fn resizeLanczos3(self: GrayImage, allocator: std.mem.Allocator, dst_w: u32, dst_h: u32) !GrayImage {
+        _ = try validateDimensions(dst_w, dst_h);
+        if (dst_w == self.width and dst_h == self.height) return self.clone(allocator);
+
+        // Pass 1: Horizontal resize (self.width -> dst_w), stored as f32 [self.height, dst_w].
+        const tmp = try allocator.alloc(f32, @as(usize, self.height) * @as(usize, dst_w));
+        defer allocator.free(tmp);
+
+        try resampleAxisHorizontal(allocator, self.pixels, self.width, self.height, tmp, dst_w);
+
+        // Pass 2: Vertical resize (self.height -> dst_h), written into u8 GrayImage.
+        var out = try GrayImage.init(allocator, dst_w, dst_h);
+        errdefer out.deinit(allocator);
+        try resampleAxisVertical(allocator, tmp, dst_w, self.height, out.pixels, dst_h);
+        return out;
+    }
+
+    /// Fast bilinear resize (useful for augmentations & rapid previews).
+    pub fn resizeBilinear(self: GrayImage, allocator: std.mem.Allocator, dst_w: u32, dst_h: u32) !GrayImage {
+        _ = try validateDimensions(dst_w, dst_h);
+        if (dst_w == self.width and dst_h == self.height) return self.clone(allocator);
+        var out = try GrayImage.init(allocator, dst_w, dst_h);
+        const sx = @as(f32, @floatFromInt(self.width)) / @as(f32, @floatFromInt(dst_w));
+        const sy = @as(f32, @floatFromInt(self.height)) / @as(f32, @floatFromInt(dst_h));
+
+        for (0..dst_h) |dy| {
+            const fy = (@as(f32, @floatFromInt(dy)) + 0.5) * sy - 0.5;
+            const y0_i: i64 = @intFromFloat(@floor(fy));
+            const y0: u32 = @intCast(std.math.clamp(y0_i, 0, @as(i64, self.height) - 1));
+            const y1: u32 = @min(y0 + 1, self.height - 1);
+            const wy = std.math.clamp(fy - @as(f32, @floatFromInt(y0_i)), 0.0, 1.0);
+            const r0 = self.row(y0);
+            const r1 = self.row(y1);
+            const dst_row = out.rowMut(@intCast(dy));
+
+            for (0..dst_w) |dx| {
+                const fx = (@as(f32, @floatFromInt(dx)) + 0.5) * sx - 0.5;
+                const x0_i: i64 = @intFromFloat(@floor(fx));
+                const x0: u32 = @intCast(std.math.clamp(x0_i, 0, @as(i64, self.width) - 1));
+                const x1: u32 = @min(x0 + 1, self.width - 1);
+                const wx = std.math.clamp(fx - @as(f32, @floatFromInt(x0_i)), 0.0, 1.0);
+
+                const p00: f32 = @floatFromInt(r0[x0]);
+                const p01: f32 = @floatFromInt(r0[x1]);
+                const p10: f32 = @floatFromInt(r1[x0]);
+                const p11: f32 = @floatFromInt(r1[x1]);
+                const top = p00 + wx * (p01 - p00);
+                const bot = p10 + wx * (p11 - p10);
+                const val = top + wy * (bot - top);
+                dst_row[dx] = @intFromFloat(std.math.clamp(@round(val), 0.0, 255.0));
+            }
+        }
+        return out;
+    }
+
+    /// Convert to normalized f32 slice [H * W] in [0, 1] with optional Kraken inversion (`max - x`).
+    pub fn toFloatNormalized(self: GrayImage, allocator: std.mem.Allocator, invert_ink: bool) ![]f32 {
+        const out = try allocator.alloc(f32, self.pixels.len);
+        var max_v: f32 = 0.0;
+        for (self.pixels, 0..) |px, i| {
+            const v = @as(f32, @floatFromInt(px)) * (1.0 / 255.0);
+            out[i] = v;
+            if (v > max_v) max_v = v;
+        }
+        if (invert_ink) {
+            for (out) |*v| v.* = max_v - v.*;
+        }
+        return out;
+    }
+};
+
+pub const RgbImage = struct {
+    width: u32,
+    height: u32,
+    /// Interleaved RGB bytes (3 * width * height).
+    pixels: []u8,
+
+    pub fn init(allocator: std.mem.Allocator, width: u32, height: u32) !RgbImage {
+        const n = try validateDimensions(width, height);
+        const pixels = try allocator.alloc(u8, n * 3);
+        return .{ .width = width, .height = height, .pixels = pixels };
+    }
+
+    pub fn deinit(self: RgbImage, allocator: std.mem.Allocator) void {
+        allocator.free(self.pixels);
+    }
+
+    /// ITU-R BT.601 luma conversion matching Pillow `Image.convert("L")`.
+    pub fn toGray(self: RgbImage, allocator: std.mem.Allocator) !GrayImage {
+        var out = try GrayImage.init(allocator, self.width, self.height);
+        const n = out.pixels.len;
+        for (0..n) |i| {
+            const r: u32 = self.pixels[i * 3];
+            const g: u32 = self.pixels[i * 3 + 1];
+            const b: u32 = self.pixels[i * 3 + 2];
+            // (299*R + 587*G + 114*B + 500) / 1000 matches PIL's integer luminance closely.
+            out.pixels[i] = @intCast((r * 299 + g * 587 + b * 114 + 500) / 1000);
+        }
+        return out;
+    }
+};
+
+fn sinc(x: f64) f64 {
+    if (x == 0.0) return 1.0;
+    const px = std.math.pi * x;
+    return @sin(px) / px;
+}
+
+fn lanczos3(x: f64) f64 {
+    const ax = @abs(x);
+    if (ax >= 3.0) return 0.0;
+    return sinc(ax) * sinc(ax / 3.0);
+}
+
+const TapTable = struct {
+    starts: []u32,
+    counts: []u32,
+    weights: []f32,
+    stride: usize,
+
+    fn build(allocator: std.mem.Allocator, src_len: u32, dst_len: u32) !TapTable {
+        const ratio = @as(f64, @floatFromInt(src_len)) / @as(f64, @floatFromInt(dst_len));
+        const filter_scale = @max(1.0, ratio);
+        const support = 3.0 * filter_scale;
+        const max_taps: usize = @intFromFloat(@ceil(support * 2.0) + 2.0);
+
+        const starts = try allocator.alloc(u32, dst_len);
+        errdefer allocator.free(starts);
+        const counts = try allocator.alloc(u32, dst_len);
+        errdefer allocator.free(counts);
+        const weights = try allocator.alloc(f32, @as(usize, dst_len) * max_taps);
+        errdefer allocator.free(weights);
+
+        for (0..dst_len) |i| {
+            const center = (@as(f64, @floatFromInt(i)) + 0.5) * ratio;
+            const left_i: i64 = @max(0, @as(i64, @intFromFloat(@floor(center - support))));
+            const right_i: i64 = @min(@as(i64, src_len), @as(i64, @intFromFloat(@ceil(center + support))));
+            const start: u32 = @intCast(left_i);
+            const count: u32 = if (right_i > left_i) @intCast(right_i - left_i) else 1;
+            starts[i] = start;
+            counts[i] = @min(count, @as(u32, @intCast(max_taps)));
+
+            var sum: f64 = 0.0;
+            const base = i * max_taps;
+            for (0..counts[i]) |t| {
+                const pos = @as(f64, @floatFromInt(start + @as(u32, @intCast(t)))) + 0.5;
+                const w = lanczos3((pos - center) / filter_scale);
+                weights[base + t] = @floatCast(w);
+                sum += w;
+            }
+            if (sum != 0.0) {
+                const inv: f32 = @floatCast(1.0 / sum);
+                for (0..counts[i]) |t| weights[base + t] *= inv;
+            } else {
+                weights[base] = 1.0;
+            }
+        }
+        return .{ .starts = starts, .counts = counts, .weights = weights, .stride = max_taps };
+    }
+
+    fn deinit(self: TapTable, allocator: std.mem.Allocator) void {
+        allocator.free(self.starts);
+        allocator.free(self.counts);
+        allocator.free(self.weights);
+    }
+};
+
+fn resampleAxisHorizontal(allocator: std.mem.Allocator, src: []const u8, src_w: u32, h: u32, dst: []f32, dst_w: u32) !void {
+    const table = try TapTable.build(allocator, src_w, dst_w);
+    defer table.deinit(allocator);
+
+    for (0..h) |y| {
+        const srow = src[y * @as(usize, src_w) .. (y + 1) * @as(usize, src_w)];
+        const drow = dst[y * @as(usize, dst_w) .. (y + 1) * @as(usize, dst_w)];
+        for (0..dst_w) |x| {
+            const start = table.starts[x];
+            const count = table.counts[x];
+            const wbase = x * table.stride;
+            var acc: f32 = 0.0;
+            for (0..count) |t| {
+                acc += @as(f32, @floatFromInt(srow[start + t])) * table.weights[wbase + t];
+            }
+            drow[x] = acc;
+        }
+    }
+}
+
+fn resampleAxisVertical(allocator: std.mem.Allocator, src: []const f32, w: u32, src_h: u32, dst: []u8, dst_h: u32) !void {
+    const table = try TapTable.build(allocator, src_h, dst_h);
+    defer table.deinit(allocator);
+
+    const acc_row = try allocator.alloc(f32, w);
+    defer allocator.free(acc_row);
+
+    for (0..dst_h) |y| {
+        @memset(acc_row, 0.0);
+        const start = table.starts[y];
+        const count = table.counts[y];
+        const wbase = y * table.stride;
+        for (0..count) |t| {
+            const weight = table.weights[wbase + t];
+            const srow = src[@as(usize, start + @as(u32, @intCast(t))) * @as(usize, w) ..][0..w];
+            var x: usize = 0;
+            const wv: @Vector(8, f32) = @splat(weight);
+            while (x + 8 <= w) : (x += 8) {
+                const sv: @Vector(8, f32) = srow[x..][0..8].*;
+                const av: @Vector(8, f32) = acc_row[x..][0..8].*;
+                acc_row[x..][0..8].* = @mulAdd(@Vector(8, f32), sv, wv, av);
+            }
+            while (x < w) : (x += 1) {
+                acc_row[x] += srow[x] * weight;
+            }
+        }
+        const drow = dst[y * @as(usize, w) ..][0..w];
+        for (0..w) |x| {
+            drow[x] = @intFromFloat(std.math.clamp(@round(acc_row[x]), 0.0, 255.0));
+        }
+    }
+}
+
+test "GrayImage percentile, crop, pad, and Lanczos-3 resize" {
+    const a = std.testing.allocator;
+    var img = try GrayImage.initFill(a, 64, 32, 200);
+    defer img.deinit(a);
+    for (0..16) |y| {
+        for (0..32) |x| img.set(@intCast(x), @intCast(y), 20);
+    }
+    try std.testing.expectApproxEqAbs(@as(f64, 20.0), img.percentile(10.0), 0.1);
+    try std.testing.expectApproxEqAbs(@as(f64, 200.0), img.percentile(90.0), 0.1);
+
+    const cropped = try img.crop(a, 0, 0, 32, 16);
+    defer cropped.deinit(a);
+    try std.testing.expectEqual(@as(u8, 20), cropped.at(5, 5));
+
+    const padded = try cropped.pad(a, 4, 2, 4, 2, 255);
+    defer padded.deinit(a);
+    try std.testing.expectEqual(@as(u32, 40), padded.width);
+    try std.testing.expectEqual(@as(u32, 20), padded.height);
+    try std.testing.expectEqual(@as(u8, 255), padded.at(0, 0));
+    try std.testing.expectEqual(@as(u8, 20), padded.at(4, 2));
+
+    const resized = try img.resizeLanczos3(a, 32, 16);
+    defer resized.deinit(a);
+    try std.testing.expectEqual(@as(u32, 32), resized.width);
+    try std.testing.expectEqual(@as(u32, 16), resized.height);
+    try std.testing.expect(resized.at(4, 2) < 40);
+    try std.testing.expect(resized.at(28, 12) > 180);
+}

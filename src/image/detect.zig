@@ -1,0 +1,61 @@
+//! Magic-byte image format sniffer and unified file/memory load & save API.
+const std = @import("std");
+const Image = @import("Image.zig");
+const png = @import("png.zig");
+const jpeg = @import("jpeg.zig");
+const tiff = @import("tiff.zig");
+const bmp_pnm = @import("bmp_pnm.zig");
+
+pub const Format = enum {
+    png,
+    jpeg,
+    tiff,
+    bmp,
+    pnm,
+    unknown,
+};
+
+pub fn detectFormat(bytes: []const u8) Format {
+    if (bytes.len >= 8 and std.mem.eql(u8, bytes[0..8], &.{ 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A })) return .png;
+    if (bytes.len >= 3 and bytes[0] == 0xFF and bytes[1] == 0xD8 and bytes[2] == 0xFF) return .jpeg;
+    if (bytes.len >= 4 and ((bytes[0] == 'I' and bytes[1] == 'I' and bytes[2] == 42 and bytes[3] == 0) or
+        (bytes[0] == 'M' and bytes[1] == 'M' and bytes[2] == 0 and bytes[3] == 42))) return .tiff;
+    if (bytes.len >= 2 and bytes[0] == 'B' and bytes[1] == 'M') return .bmp;
+    if (bytes.len >= 2 and bytes[0] == 'P' and bytes[1] >= '1' and bytes[1] <= '6') return .pnm;
+    return .unknown;
+}
+
+pub fn loadGrayFromBytes(allocator: std.mem.Allocator, bytes: []const u8) !Image.GrayImage {
+    return switch (detectFormat(bytes)) {
+        .png => png.decodeGray(allocator, bytes),
+        .jpeg => jpeg.decodeGray(allocator, bytes),
+        .tiff => tiff.decodeGrayPage(allocator, bytes, 0),
+        .bmp => bmp_pnm.decodeBmpGray(allocator, bytes),
+        .pnm => bmp_pnm.decodePnmGray(allocator, bytes),
+        .unknown => error.UnsupportedFormat,
+    };
+}
+
+pub fn loadGrayFromFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Image.GrayImage {
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(128 * 1024 * 1024));
+    defer allocator.free(bytes);
+    return loadGrayFromBytes(allocator, bytes);
+}
+
+pub fn savePngToFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, img: Image.GrayImage) !void {
+    if (std.fs.path.dirname(path)) |dir| {
+        if (dir.len > 0) try std.Io.Dir.cwd().createDirPath(io, dir);
+    }
+    const encoded = try png.encodeGray(allocator, img);
+    defer allocator.free(encoded);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = encoded });
+}
+
+test "detectFormat identifies PNG, JPEG, TIFF, BMP, PNM" {
+    try std.testing.expectEqual(Format.png, detectFormat(&.{ 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A }));
+    try std.testing.expectEqual(Format.jpeg, detectFormat(&.{ 0xFF, 0xD8, 0xFF, 0xE0 }));
+    try std.testing.expectEqual(Format.tiff, detectFormat(&.{ 'I', 'I', 42, 0 }));
+    try std.testing.expectEqual(Format.bmp, detectFormat("BM...."));
+    try std.testing.expectEqual(Format.pnm, detectFormat("P5\n1 1\n255\n"));
+    try std.testing.expectEqual(Format.unknown, detectFormat("hello"));
+}

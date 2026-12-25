@@ -1,0 +1,260 @@
+//! Pure-Zig multi-page TIFF decoder (uncompressed, PackBits, Deflate; 1/8/24-bit).
+const std = @import("std");
+const Image = @import("Image.zig");
+
+pub fn pageCount(bytes: []const u8) !usize {
+    if (bytes.len < 8) return error.InvalidImage;
+    const endian: std.builtin.Endian = if (bytes[0] == 'I' and bytes[1] == 'I')
+        .little
+    else if (bytes[0] == 'M' and bytes[1] == 'M')
+        .big
+    else
+        return error.InvalidImage;
+
+    if (readU16(bytes[2..4], endian) != 42) return error.InvalidImage;
+    var ifd_off: usize = readU32(bytes[4..8], endian);
+    var count: usize = 0;
+    while (ifd_off != 0 and count < 100_000) {
+        if (ifd_off + 2 > bytes.len) return error.InvalidImage;
+        const num_entries = readU16(bytes[ifd_off..][0..2], endian);
+        const next_off_pos = ifd_off + 2 + @as(usize, num_entries) * 12;
+        if (next_off_pos + 4 > bytes.len) return error.InvalidImage;
+        ifd_off = readU32(bytes[next_off_pos..][0..4], endian);
+        count += 1;
+    }
+    return count;
+}
+
+pub fn decodeGrayPage(allocator: std.mem.Allocator, bytes: []const u8, page_index: usize) !Image.GrayImage {
+    if (bytes.len < 8) return error.InvalidImage;
+    const endian: std.builtin.Endian = if (bytes[0] == 'I' and bytes[1] == 'I')
+        .little
+    else if (bytes[0] == 'M' and bytes[1] == 'M')
+        .big
+    else
+        return error.InvalidImage;
+
+    if (readU16(bytes[2..4], endian) != 42) return error.InvalidImage;
+    var ifd_off: usize = readU32(bytes[4..8], endian);
+    var cur_page: usize = 0;
+    while (cur_page < page_index) : (cur_page += 1) {
+        if (ifd_off == 0 or ifd_off + 2 > bytes.len) return error.InvalidImage;
+        const n = readU16(bytes[ifd_off..][0..2], endian);
+        const next_pos = ifd_off + 2 + @as(usize, n) * 12;
+        if (next_pos + 4 > bytes.len) return error.InvalidImage;
+        ifd_off = readU32(bytes[next_pos..][0..4], endian);
+    }
+    if (ifd_off == 0 or ifd_off + 2 > bytes.len) return error.InvalidImage;
+    const num_entries = readU16(bytes[ifd_off..][0..2], endian);
+    if (ifd_off + 2 + @as(usize, num_entries) * 12 > bytes.len) return error.InvalidImage;
+
+    var width: u32 = 0;
+    var height: u32 = 0;
+    var bps: u16 = 8;
+    var compression: u16 = 1;
+    var photometric: u16 = 1; // 0=WhiteIsZero, 1=BlackIsZero, 2=RGB
+    var spp: u16 = 1;
+    var rows_per_strip: u32 = 0;
+    var strip_offsets: std.ArrayList(u32) = .empty;
+    defer strip_offsets.deinit(allocator);
+    var strip_counts: std.ArrayList(u32) = .empty;
+    defer strip_counts.deinit(allocator);
+
+    for (0..num_entries) |e| {
+        const entry = bytes[ifd_off + 2 + e * 12 ..][0..12];
+        const tag = readU16(entry[0..2], endian);
+        const ftype = readU16(entry[2..4], endian);
+        const fcount = readU32(entry[4..8], endian);
+        const val = readTagScalar(entry, ftype, endian);
+
+        switch (tag) {
+            256 => width = val,
+            257 => height = val,
+            258 => bps = @intCast(val),
+            259 => compression = @intCast(val),
+            262 => photometric = @intCast(val),
+            273 => try readTagArray(allocator, bytes, entry, ftype, fcount, endian, &strip_offsets),
+            277 => spp = @intCast(val),
+            278 => rows_per_strip = val,
+            279 => try readTagArray(allocator, bytes, entry, ftype, fcount, endian, &strip_counts),
+            else => {},
+        }
+    }
+
+    _ = try Image.validateDimensions(width, height);
+    if (rows_per_strip == 0) rows_per_strip = height;
+    if (strip_offsets.items.len == 0 or strip_offsets.items.len != strip_counts.items.len) return error.InvalidImage;
+    if (bps != 1 and bps != 8) return error.UnsupportedFormat;
+    if (spp != 1 and spp != 3 and spp != 4) return error.UnsupportedFormat;
+
+    var out = try Image.GrayImage.initFill(allocator, width, height, 255);
+    errdefer out.deinit(allocator);
+
+    const row_bytes: usize = if (bps == 1) (@as(usize, width) + 7) / 8 else @as(usize, width) * spp;
+    var y_cursor: u32 = 0;
+
+    for (strip_offsets.items, strip_counts.items) |off, cnt| {
+        if (@as(usize, off) + @as(usize, cnt) > bytes.len) return error.InvalidImage;
+        const compressed = bytes[off .. off + cnt];
+        const rows_in_strip = @min(rows_per_strip, height - y_cursor);
+        const needed = @as(usize, rows_in_strip) * row_bytes;
+
+        var decoded_buf: []u8 = &.{};
+        var owns_buf = false;
+        defer if (owns_buf) allocator.free(decoded_buf);
+
+        switch (compression) {
+            1 => { // Uncompressed
+                if (compressed.len < needed) return error.InvalidImage;
+                decoded_buf = @constCast(compressed[0..needed]);
+            },
+            32773 => { // PackBits
+                decoded_buf = try decodePackBits(allocator, compressed, needed);
+                owns_buf = true;
+            },
+            8, 32946 => { // Deflate
+                decoded_buf = try allocator.alloc(u8, needed);
+                owns_buf = true;
+                var input: std.Io.Reader = .fixed(compressed);
+                var window: [std.compress.flate.max_window_len]u8 = undefined;
+                var decomp: std.compress.flate.Decompress = .init(&input, .zlib, &window);
+                decomp.reader.readSliceAll(decoded_buf) catch return error.InvalidImage;
+            },
+            else => return error.UnsupportedFormat,
+        }
+
+        for (0..rows_in_strip) |ry| {
+            const srow = decoded_buf[ry * row_bytes ..][0..row_bytes];
+            const drow = out.rowMut(y_cursor + @as(u32, @intCast(ry)));
+            if (bps == 1) {
+                for (0..width) |x| {
+                    const bit = (srow[x >> 3] >> @intCast(7 - (x & 7))) & 1;
+                    const white_is_zero = photometric == 0;
+                    drow[x] = if ((bit != 0) == white_is_zero) 0 else 255;
+                }
+            } else if (spp == 1) {
+                for (0..width) |x| {
+                    drow[x] = if (photometric == 0) 255 - srow[x] else srow[x];
+                }
+            } else {
+                for (0..width) |x| {
+                    const r: u32 = srow[x * spp];
+                    const g: u32 = srow[x * spp + 1];
+                    const b: u32 = srow[x * spp + 2];
+                    drow[x] = @intCast((r * 299 + g * 587 + b * 114 + 500) / 1000);
+                }
+            }
+        }
+        y_cursor += rows_in_strip;
+        if (y_cursor >= height) break;
+    }
+
+    return out;
+}
+
+fn decodePackBits(allocator: std.mem.Allocator, src: []const u8, expected: usize) ![]u8 {
+    var out = try allocator.alloc(u8, expected);
+    errdefer allocator.free(out);
+    var si: usize = 0;
+    var di: usize = 0;
+    while (si < src.len and di < expected) {
+        const n: i8 = @bitCast(src[si]);
+        si += 1;
+        if (n >= 0) {
+            const count: usize = @as(usize, @intCast(n)) + 1;
+            if (si + count > src.len) return error.InvalidImage;
+            const take = @min(count, expected - di);
+            @memcpy(out[di .. di + take], src[si .. si + take]);
+            si += count;
+            di += take;
+        } else if (n != -128) {
+            const count: usize = @as(usize, @intCast(-@as(i16, n))) + 1;
+            if (si >= src.len) return error.InvalidImage;
+            const val = src[si];
+            si += 1;
+            const take = @min(count, expected - di);
+            @memset(out[di .. di + take], val);
+            di += take;
+        }
+    }
+    if (di < expected) @memset(out[di..], 255);
+    return out;
+}
+
+fn readU16(b: []const u8, e: std.builtin.Endian) u16 {
+    return std.mem.readInt(u16, b[0..2], e);
+}
+
+fn readU32(b: []const u8, e: std.builtin.Endian) u32 {
+    return std.mem.readInt(u32, b[0..4], e);
+}
+
+fn readTagScalar(entry: []const u8, ftype: u16, e: std.builtin.Endian) u32 {
+    return switch (ftype) {
+        3 => readU16(entry[8..10], e),
+        4 => readU32(entry[8..12], e),
+        else => readU32(entry[8..12], e),
+    };
+}
+
+fn readTagArray(allocator: std.mem.Allocator, bytes: []const u8, entry: []const u8, ftype: u16, count: u32, e: std.builtin.Endian, out: *std.ArrayList(u32)) !void {
+    const elem_size: usize = switch (ftype) {
+        3 => 2,
+        4 => 4,
+        else => return error.UnsupportedFormat,
+    };
+    const total = @as(usize, count) * elem_size;
+    if (total <= 4) {
+        for (0..count) |i| {
+            const v: u32 = if (ftype == 3) readU16(entry[8 + i * 2 ..][0..2], e) else readU32(entry[8..12], e);
+            try out.append(allocator, v);
+        }
+    } else {
+        const off: usize = readU32(entry[8..12], e);
+        if (off + total > bytes.len) return error.InvalidImage;
+        for (0..count) |i| {
+            const v: u32 = if (ftype == 3) readU16(bytes[off + i * 2 ..][0..2], e) else readU32(bytes[off + i * 4 ..][0..4], e);
+            try out.append(allocator, v);
+        }
+    }
+}
+
+test "TIFF decoder handles synthetic uncompressed grayscale TIFF" {
+    const a = std.testing.allocator;
+    // Build a minimal valid little-endian 4x2 uncompressed grayscale TIFF.
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    try buf.appendSlice(a, &.{ 'I', 'I', 42, 0, 8, 0, 0, 0 }); // Header -> IFD at 8
+    const num_tags: u16 = 8;
+    var u16b: [2]u8 = undefined;
+    std.mem.writeInt(u16, &u16b, num_tags, .little);
+    try buf.appendSlice(a, &u16b);
+    const data_offset: u32 = 8 + 2 + num_tags * 12 + 4;
+    const tags = [_][3]u32{
+        .{ 256, 4, 4 }, // width=4
+        .{ 257, 4, 2 }, // height=2
+        .{ 258, 3, 8 }, // bps=8
+        .{ 259, 3, 1 }, // uncompressed
+        .{ 262, 3, 1 }, // BlackIsZero
+        .{ 273, 4, data_offset }, // strip offset
+        .{ 278, 4, 2 }, // rows per strip
+        .{ 279, 4, 8 }, // strip byte count
+    };
+    for (tags) |t| {
+        var e: [12]u8 = @splat(0);
+        std.mem.writeInt(u16, e[0..2], @intCast(t[0]), .little);
+        std.mem.writeInt(u16, e[2..4], @intCast(t[1]), .little);
+        std.mem.writeInt(u32, e[4..8], 1, .little);
+        if (t[1] == 3) std.mem.writeInt(u16, e[8..10], @intCast(t[2]), .little) else std.mem.writeInt(u32, e[8..12], t[2], .little);
+        try buf.appendSlice(a, &e);
+    }
+    try buf.appendSlice(a, &.{ 0, 0, 0, 0 }); // next IFD = 0
+    try buf.appendSlice(a, &.{ 10, 20, 30, 40, 50, 60, 70, 80 });
+
+    try std.testing.expectEqual(@as(usize, 1), try pageCount(buf.items));
+    const img = try decodeGrayPage(a, buf.items, 0);
+    defer img.deinit(a);
+    try std.testing.expectEqual(@as(u32, 4), img.width);
+    try std.testing.expectEqual(@as(u32, 2), img.height);
+    try std.testing.expectEqual(@as(u8, 80), img.at(3, 1));
+}

@@ -1,0 +1,386 @@
+//! Pure-Zig Baseline DCT JPEG decoder (SOF0, grayscale & YCbCr 4:4:4/4:2:2/4:2:0).
+//! Decodes directly to luminance (Y channel) for OCR without wasted chroma work!
+const std = @import("std");
+const Image = @import("Image.zig");
+
+const zigzag = [64]u8{
+    0,  1,  8,  16, 9,  2,  3,  10,
+    17, 24, 32, 25, 18, 11, 4,  5,
+    12, 19, 26, 33, 40, 48, 41, 34,
+    27, 20, 13, 6,  7,  14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36,
+    29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46,
+    53, 60, 61, 54, 47, 55, 62, 63,
+};
+
+const HuffTable = struct {
+    defined: bool = false,
+    counts: [16]u8 = @splat(0),
+    symbols: [256]u8 = @splat(0),
+    max_code: [17]i32 = @splat(-1),
+    val_offset: [17]i32 = @splat(0),
+
+    fn build(self: *HuffTable) void {
+        var code: i32 = 0;
+        var k: i32 = 0;
+        for (1..17) |bits| {
+            const c: i32 = self.counts[bits - 1];
+            if (c == 0) {
+                self.max_code[bits] = -1;
+            } else {
+                self.val_offset[bits] = k - code;
+                code += c;
+                self.max_code[bits] = code - 1;
+                k += c;
+            }
+            code <<= 1;
+        }
+        self.defined = true;
+    }
+};
+
+const Component = struct {
+    id: u8 = 0,
+    h_samp: u8 = 1,
+    v_samp: u8 = 1,
+    qt_id: u8 = 0,
+    dc_id: u8 = 0,
+    ac_id: u8 = 0,
+    dc_pred: i32 = 0,
+};
+
+const BitReader = struct {
+    data: []const u8,
+    pos: usize,
+    buf: u32 = 0,
+    bits: u5 = 0,
+
+    fn ensure(self: *BitReader, n: u5) !void {
+        while (self.bits < n) {
+            if (self.pos >= self.data.len) {
+                self.buf <<= 8;
+                self.bits += 8;
+                continue;
+            }
+            const b = self.data[self.pos];
+            self.pos += 1;
+            if (b == 0xFF) {
+                if (self.pos < self.data.len and self.data[self.pos] == 0x00) {
+                    self.pos += 1; // stuffed zero byte
+                } else if (self.pos < self.data.len and self.data[self.pos] >= 0xD0 and self.data[self.pos] <= 0xD7) {
+                    // Restart marker handled at MCU boundary
+                    self.pos -= 1;
+                    self.buf <<= 8;
+                    self.bits += 8;
+                    continue;
+                } else {
+                    self.pos -= 1;
+                    self.buf <<= 8;
+                    self.bits += 8;
+                    continue;
+                }
+            }
+            self.buf = (self.buf << 8) | b;
+            self.bits += 8;
+        }
+    }
+
+    fn readBits(self: *BitReader, n: u5) !u16 {
+        if (n == 0) return 0;
+        try self.ensure(n);
+        const shift: u5 = self.bits - n;
+        const mask: u32 = (@as(u32, 1) << n) - 1;
+        const val: u16 = @intCast((self.buf >> shift) & mask);
+        self.bits -= n;
+        return val;
+    }
+
+    fn decodeHuff(self: *BitReader, tbl: *const HuffTable) !u8 {
+        if (!tbl.defined) return error.InvalidImage;
+        var code: i32 = 0;
+        for (1..17) |len| {
+            const bit = try self.readBits(1);
+            code = (code << 1) | bit;
+            if (code <= tbl.max_code[len]) {
+                const idx = code + tbl.val_offset[len];
+                if (idx < 0 or idx >= 256) return error.InvalidImage;
+                return tbl.symbols[@intCast(idx)];
+            }
+        }
+        return error.InvalidImage;
+    }
+
+    fn alignByte(self: *BitReader) void {
+        self.bits = 0;
+        self.buf = 0;
+    }
+};
+
+fn extend(v: u16, bits: u5) i32 {
+    if (bits == 0) return 0;
+    const half: i32 = @as(i32, 1) << (bits - 1);
+    const iv: i32 = v;
+    if (iv < half) {
+        return iv - ((@as(i32, 1) << bits) - 1);
+    }
+    return iv;
+}
+
+/// Exact 8x8 2D IDCT (separable float reference; fast & exact to +/-1 LSB).
+fn idct8x8(block: *const [64]i32, out: *[64]u8) void {
+    const cos_tbl = comptime blk: {
+        var t: [8][8]f32 = undefined;
+        for (0..8) |u| {
+            const cu: f32 = if (u == 0) @as(f32, 0.3535533905932738) else 0.5;
+            for (0..8) |x| {
+                const angle = @as(f64, @floatFromInt((2 * x + 1) * u)) * std.math.pi / 16.0;
+                t[u][x] = cu * @as(f32, @floatCast(@cos(angle)));
+            }
+        }
+        break :blk t;
+    };
+
+    var tmp: [64]f32 = undefined;
+    for (0..8) |y| {
+        for (0..8) |x| {
+            var sum: f32 = 0;
+            for (0..8) |u| {
+                sum += @as(f32, @floatFromInt(block[y * 8 + u])) * cos_tbl[u][x];
+            }
+            tmp[y * 8 + x] = sum;
+        }
+    }
+    for (0..8) |y| {
+        for (0..8) |x| {
+            var sum: f32 = 0;
+            for (0..8) |v| {
+                sum += tmp[v * 8 + x] * cos_tbl[v][y];
+            }
+            out[y * 8 + x] = @intFromFloat(std.math.clamp(@round(sum + 128.0), 0.0, 255.0));
+        }
+    }
+}
+
+pub fn decodeGray(allocator: std.mem.Allocator, bytes: []const u8) !Image.GrayImage {
+    if (bytes.len < 4 or bytes[0] != 0xFF or bytes[1] != 0xD8) return error.InvalidImage;
+
+    var qtables: [4][64]u16 = @splat(@splat(1));
+    var qdefined: [4]bool = @splat(false);
+    var dc_tables: [4]HuffTable = @splat(.{});
+    var ac_tables: [4]HuffTable = @splat(.{});
+    var comps: [4]Component = @splat(.{});
+    var num_comps: usize = 0;
+    var width: u32 = 0;
+    var height: u32 = 0;
+    var restart_interval: u16 = 0;
+
+    var pos: usize = 2;
+    while (pos + 2 <= bytes.len) {
+        if (bytes[pos] != 0xFF) {
+            pos += 1;
+            continue;
+        }
+        while (pos < bytes.len and bytes[pos] == 0xFF) pos += 1;
+        if (pos >= bytes.len) break;
+        const marker = bytes[pos];
+        pos += 1;
+
+        if (marker == 0xD9) break; // EOI
+        if (marker == 0x01 or (marker >= 0xD0 and marker <= 0xD7)) continue;
+        if (pos + 2 > bytes.len) return error.InvalidImage;
+        const seg_len = std.mem.readInt(u16, bytes[pos..][0..2], .big);
+        if (seg_len < 2 or pos + seg_len > bytes.len) return error.InvalidImage;
+        const seg = bytes[pos + 2 .. pos + seg_len];
+        pos += seg_len;
+
+        switch (marker) {
+            0xDB => { // DQT
+                var s: usize = 0;
+                while (s < seg.len) {
+                    const pq = seg[s] >> 4;
+                    const tq = seg[s] & 0x0F;
+                    s += 1;
+                    if (tq >= 4) return error.InvalidImage;
+                    if (pq == 0) {
+                        if (s + 64 > seg.len) return error.InvalidImage;
+                        for (0..64) |i| qtables[tq][zigzag[i]] = seg[s + i];
+                        s += 64;
+                    } else if (pq == 1) {
+                        if (s + 128 > seg.len) return error.InvalidImage;
+                        for (0..64) |i| qtables[tq][zigzag[i]] = std.mem.readInt(u16, seg[s + i * 2 ..][0..2], .big);
+                        s += 128;
+                    } else return error.InvalidImage;
+                    qdefined[tq] = true;
+                }
+            },
+            0xC0 => { // SOF0 Baseline DCT
+                if (seg.len < 6) return error.InvalidImage;
+                const prec = seg[0];
+                if (prec != 8) return error.UnsupportedFormat;
+                height = std.mem.readInt(u16, seg[1..3], .big);
+                width = std.mem.readInt(u16, seg[3..5], .big);
+                _ = try Image.validateDimensions(width, height);
+                num_comps = seg[5];
+                if (num_comps == 0 or num_comps > 4 or seg.len < 6 + num_comps * 3) return error.InvalidImage;
+                for (0..num_comps) |c| {
+                    comps[c].id = seg[6 + c * 3];
+                    comps[c].h_samp = seg[6 + c * 3 + 1] >> 4;
+                    comps[c].v_samp = seg[6 + c * 3 + 1] & 0x0F;
+                    comps[c].qt_id = seg[6 + c * 3 + 2];
+                    if (comps[c].h_samp == 0 or comps[c].v_samp == 0 or comps[c].h_samp > 4 or comps[c].v_samp > 4 or comps[c].qt_id >= 4) {
+                        return error.InvalidImage;
+                    }
+                }
+            },
+            0xC2 => return error.UnsupportedFormat, // Progressive JPEG
+            0xC4 => { // DHT
+                var s: usize = 0;
+                while (s < seg.len) {
+                    if (s + 17 > seg.len) return error.InvalidImage;
+                    const tc = seg[s] >> 4;
+                    const th = seg[s] & 0x0F;
+                    s += 1;
+                    if (tc > 1 or th >= 4) return error.InvalidImage;
+                    var tbl: *HuffTable = if (tc == 0) &dc_tables[th] else &ac_tables[th];
+                    tbl.* = .{};
+                    var total: usize = 0;
+                    for (0..16) |i| {
+                        tbl.counts[i] = seg[s + i];
+                        total += seg[s + i];
+                    }
+                    s += 16;
+                    if (total > 256 or s + total > seg.len) return error.InvalidImage;
+                    @memcpy(tbl.symbols[0..total], seg[s .. s + total]);
+                    s += total;
+                    tbl.build();
+                }
+            },
+            0xDD => { // DRI
+                if (seg.len != 2) return error.InvalidImage;
+                restart_interval = std.mem.readInt(u16, seg[0..2], .big);
+            },
+            0xDA => { // SOS — decode scan directly into GrayImage (Y channel)
+                if (width == 0 or height == 0 or num_comps == 0) return error.InvalidImage;
+                if (seg.len < 1) return error.InvalidImage;
+                const ns = seg[0];
+                if (ns == 0 or seg.len < 1 + @as(usize, ns) * 2 + 3) return error.InvalidImage;
+                var scan_map: [4]usize = @splat(0);
+                for (0..ns) |si| {
+                    const cid = seg[1 + si * 2];
+                    const td_ta = seg[1 + si * 2 + 1];
+                    var found = false;
+                    for (0..num_comps) |c| {
+                        if (comps[c].id == cid) {
+                            comps[c].dc_id = td_ta >> 4;
+                            comps[c].ac_id = td_ta & 0x0F;
+                            if (comps[c].dc_id >= 4 or comps[c].ac_id >= 4) return error.InvalidImage;
+                            scan_map[si] = c;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) return error.InvalidImage;
+                }
+
+                var max_h: u32 = 1;
+                var max_v: u32 = 1;
+                for (0..num_comps) |c| {
+                    max_h = @max(max_h, comps[c].h_samp);
+                    max_v = @max(max_v, comps[c].v_samp);
+                }
+                const mcu_w = max_h * 8;
+                const mcu_h = max_v * 8;
+                const mcus_x = (width + mcu_w - 1) / mcu_w;
+                const mcus_y = (height + mcu_h - 1) / mcu_h;
+
+                var out = try Image.GrayImage.initFill(allocator, width, height, 255);
+                errdefer out.deinit(allocator);
+
+                var br = BitReader{ .data = bytes, .pos = pos };
+                var mcu_idx: u32 = 0;
+
+                for (0..mcus_y) |my| {
+                    for (0..mcus_x) |mx| {
+                        if (restart_interval > 0 and mcu_idx > 0 and (mcu_idx % restart_interval) == 0) {
+                            br.alignByte();
+                            while (br.pos + 1 < br.data.len and br.data[br.pos] == 0xFF and (br.data[br.pos + 1] >= 0xD0 and br.data[br.pos + 1] <= 0xD7)) {
+                                br.pos += 2;
+                                break;
+                            }
+                            for (0..num_comps) |c| comps[c].dc_pred = 0;
+                        }
+                        mcu_idx += 1;
+
+                        for (0..ns) |si| {
+                            const cidx = scan_map[si];
+                            const comp = &comps[cidx];
+                            if (!qdefined[comp.qt_id]) return error.InvalidImage;
+                            const qt = &qtables[comp.qt_id];
+                            const dct = &dc_tables[comp.dc_id];
+                            const act = &ac_tables[comp.ac_id];
+
+                            for (0..comp.v_samp) |bv| {
+                                for (0..comp.h_samp) |bh| {
+                                    var coeffs: [64]i32 = @splat(0);
+                                    const s_dc = try br.decodeHuff(dct);
+                                    if (s_dc > 15) return error.InvalidImage;
+                                    const diff = extend(try br.readBits(@intCast(s_dc)), @intCast(s_dc));
+                                    comp.dc_pred += diff;
+                                    coeffs[0] = comp.dc_pred * @as(i32, qt[0]);
+
+                                    var k: usize = 1;
+                                    while (k < 64) {
+                                        const rs = try br.decodeHuff(act);
+                                        if (rs == 0x00) break; // EOB
+                                        const run = rs >> 4;
+                                        const size = rs & 0x0F;
+                                        if (size == 0) {
+                                            if (run == 15) {
+                                                k += 16;
+                                                continue;
+                                            }
+                                            break;
+                                        }
+                                        k += run;
+                                        if (k >= 64) break;
+                                        const val = extend(try br.readBits(@intCast(size)), @intCast(size));
+                                        const zz = zigzag[k];
+                                        coeffs[zz] = val * @as(i32, qt[zz]);
+                                        k += 1;
+                                    }
+
+                                    // Component 0 is luminance (Y) in both grayscale and YCbCr JPEGs!
+                                    if (cidx == 0) {
+                                        var px8: [64]u8 = undefined;
+                                        idct8x8(&coeffs, &px8);
+                                        const bx = @as(u32, @intCast(mx)) * mcu_w + @as(u32, @intCast(bh)) * 8;
+                                        const by = @as(u32, @intCast(my)) * mcu_h + @as(u32, @intCast(bv)) * 8;
+                                        for (0..8) |py| {
+                                            const dy = by + @as(u32, @intCast(py));
+                                            if (dy >= height) break;
+                                            for (0..8) |px| {
+                                                const dx = bx + @as(u32, @intCast(px));
+                                                if (dx >= width) break;
+                                                out.set(dx, dy, px8[py * 8 + px]);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                return out;
+            },
+            else => {},
+        }
+    }
+    return error.InvalidImage;
+}
+
+test "JPEG decoder rejects invalid and truncated buffers safely" {
+    const a = std.testing.allocator;
+    try std.testing.expectError(error.InvalidImage, decodeGray(a, "not a jpeg"));
+    try std.testing.expectError(error.InvalidImage, decodeGray(a, &.{ 0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x02 }));
+}

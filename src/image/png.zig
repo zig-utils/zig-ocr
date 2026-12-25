@@ -1,0 +1,392 @@
+//! Pure-Zig PNG decoder & encoder supporting grayscale, RGB, RGBA, palette,
+//! grayscale+alpha, 1/2/4/8/16-bit depths, all 5 scanline filters, and Adam7.
+const std = @import("std");
+const Image = @import("Image.zig");
+
+const png_sig = [8]u8{ 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A };
+
+pub const Header = struct {
+    width: u32,
+    height: u32,
+    bit_depth: u8,
+    color_type: u8,
+    interlace: u8,
+};
+
+pub fn readHeader(bytes: []const u8) !Header {
+    if (bytes.len < 33 or !std.mem.eql(u8, bytes[0..8], &png_sig)) return error.InvalidImage;
+    const chunk_len = std.mem.readInt(u32, bytes[8..12], .big);
+    if (chunk_len != 13 or !std.mem.eql(u8, bytes[12..16], "IHDR")) return error.InvalidImage;
+    const width = std.mem.readInt(u32, bytes[16..20], .big);
+    const height = std.mem.readInt(u32, bytes[20..24], .big);
+    _ = try Image.validateDimensions(width, height);
+    const bit_depth = bytes[24];
+    const color_type = bytes[25];
+    const compression = bytes[26];
+    const filter = bytes[27];
+    const interlace = bytes[28];
+    if (compression != 0 or filter != 0 or interlace > 1) return error.InvalidImage;
+
+    const valid_depth = switch (color_type) {
+        0 => bit_depth == 1 or bit_depth == 2 or bit_depth == 4 or bit_depth == 8 or bit_depth == 16,
+        2, 4, 6 => bit_depth == 8 or bit_depth == 16,
+        3 => bit_depth == 1 or bit_depth == 2 or bit_depth == 4 or bit_depth == 8,
+        else => false,
+    };
+    if (!valid_depth) return error.InvalidImage;
+
+    return .{
+        .width = width,
+        .height = height,
+        .bit_depth = bit_depth,
+        .color_type = color_type,
+        .interlace = interlace,
+    };
+}
+
+pub fn decodeGray(allocator: std.mem.Allocator, bytes: []const u8) !Image.GrayImage {
+    const hdr = try readHeader(bytes);
+
+    var idat: std.ArrayList(u8) = .empty;
+    defer idat.deinit(allocator);
+    var palette: []const u8 = &.{};
+    var saw_iend = false;
+
+    var pos: usize = 8;
+    while (pos + 12 <= bytes.len) {
+        const len = std.mem.readInt(u32, bytes[pos..][0..4], .big);
+        const ctype = bytes[pos + 4 ..][0..4];
+        const data_start = pos + 8;
+        if (data_start + @as(usize, len) + 4 > bytes.len) return error.InvalidImage;
+        const data = bytes[data_start .. data_start + len];
+        pos = data_start + len + 4;
+
+        if (std.mem.eql(u8, ctype, "PLTE")) {
+            if (len % 3 != 0 or len == 0 or len > 768) return error.InvalidImage;
+            palette = data;
+        } else if (std.mem.eql(u8, ctype, "IDAT")) {
+            if (idat.items.len + data.len > 128 * 1024 * 1024) return error.ImageTooLarge;
+            try idat.appendSlice(allocator, data);
+        } else if (std.mem.eql(u8, ctype, "IEND")) {
+            saw_iend = true;
+            break;
+        }
+    }
+    if (!saw_iend or idat.items.len == 0) return error.InvalidImage;
+    if (hdr.color_type == 3 and palette.len == 0) return error.InvalidImage;
+
+    const channels: usize = switch (hdr.color_type) {
+        0, 3 => 1,
+        4 => 2,
+        2 => 3,
+        6 => 4,
+        else => unreachable,
+    };
+    const bpp: usize = @max(1, (channels * hdr.bit_depth + 7) / 8);
+
+    // Compute exact expected decompressed byte length.
+    const expected_raw = expectedRawSize(hdr, channels);
+    if (expected_raw > 256 * 1024 * 1024) return error.ImageTooLarge;
+
+    const raw = try allocator.alloc(u8, expected_raw);
+    defer allocator.free(raw);
+    {
+        var input: std.Io.Reader = .fixed(idat.items);
+        var window: [std.compress.flate.max_window_len]u8 = undefined;
+        var decomp: std.compress.flate.Decompress = .init(&input, .zlib, &window);
+        decomp.reader.readSliceAll(raw) catch return error.InvalidImage;
+    }
+
+    var out = try Image.GrayImage.init(allocator, hdr.width, hdr.height);
+    errdefer out.deinit(allocator);
+
+    if (hdr.interlace == 0) {
+        const stride = rowBytes(hdr.width, channels, hdr.bit_depth);
+        const prev = try allocator.alloc(u8, stride);
+        defer allocator.free(prev);
+        @memset(prev, 0);
+        const curr = try allocator.alloc(u8, stride);
+        defer allocator.free(curr);
+
+        var offset: usize = 0;
+        for (0..hdr.height) |y| {
+            const filter_type = raw[offset];
+            offset += 1;
+            try unfilterRow(filter_type, raw[offset .. offset + stride], prev, curr, bpp);
+            offset += stride;
+            decodeScanlineToGray(curr, hdr.width, hdr.color_type, hdr.bit_depth, palette, out.rowMut(@intCast(y)));
+            @memcpy(prev, curr);
+        }
+    } else {
+        // Adam7 interlacing (7 passes).
+        const start_x = [7]u32{ 0, 4, 0, 2, 0, 1, 0 };
+        const start_y = [7]u32{ 0, 0, 4, 0, 2, 0, 1 };
+        const step_x = [7]u32{ 8, 8, 4, 4, 2, 2, 1 };
+        const step_y = [7]u32{ 8, 8, 8, 4, 4, 2, 2 };
+
+        var offset: usize = 0;
+        const max_stride = rowBytes(hdr.width, channels, hdr.bit_depth);
+        const prev = try allocator.alloc(u8, max_stride);
+        defer allocator.free(prev);
+        const curr = try allocator.alloc(u8, max_stride);
+        defer allocator.free(curr);
+        const pass_gray = try allocator.alloc(u8, hdr.width);
+        defer allocator.free(pass_gray);
+
+        for (0..7) |p| {
+            if (hdr.width <= start_x[p] or hdr.height <= start_y[p]) continue;
+            const pw = (hdr.width - start_x[p] + step_x[p] - 1) / step_x[p];
+            const ph = (hdr.height - start_y[p] + step_y[p] - 1) / step_y[p];
+            const stride = rowBytes(pw, channels, hdr.bit_depth);
+            @memset(prev[0..stride], 0);
+            for (0..ph) |py| {
+                const filter_type = raw[offset];
+                offset += 1;
+                try unfilterRow(filter_type, raw[offset .. offset + stride], prev[0..stride], curr[0..stride], bpp);
+                offset += stride;
+                decodeScanlineToGray(curr[0..stride], pw, hdr.color_type, hdr.bit_depth, palette, pass_gray[0..pw]);
+                const dst_y = start_y[p] + @as(u32, @intCast(py)) * step_y[p];
+                const drow = out.rowMut(dst_y);
+                for (0..pw) |px| {
+                    drow[start_x[p] + @as(u32, @intCast(px)) * step_x[p]] = pass_gray[px];
+                }
+                @memcpy(prev[0..stride], curr[0..stride]);
+            }
+        }
+    }
+
+    return out;
+}
+
+pub fn encodeGray(allocator: std.mem.Allocator, img: Image.GrayImage) ![]u8 {
+    // Build raw filtered scanlines (using Sub filter on rows > 0? Filter 0/1 adaptive is super fast and compresses well).
+    const stride: usize = img.width;
+    const raw = try allocator.alloc(u8, @as(usize, img.height) * (1 + stride));
+    defer allocator.free(raw);
+
+    for (0..img.height) |y| {
+        const srow = img.row(@intCast(y));
+        const dbase = y * (1 + stride);
+        raw[dbase] = 1; // Sub filter: simple, fast, great compression for grayscale text
+        var prev: u8 = 0;
+        for (0..stride) |x| {
+            raw[dbase + 1 + x] = srow[x] -% prev;
+            prev = srow[x];
+        }
+    }
+
+    // Compress scanlines with zlib via std.compress.flate.
+    var zout = try std.Io.Writer.Allocating.initCapacity(allocator, @max(@as(usize, 4096), raw.len / 4));
+    defer zout.deinit();
+    const window = try allocator.alloc(u8, std.compress.flate.max_window_len);
+    defer allocator.free(window);
+    const comp = try allocator.create(std.compress.flate.Compress);
+    defer allocator.destroy(comp);
+    comp.* = try .init(&zout.writer, window, .zlib, .level_6);
+    try comp.writer.writeAll(raw);
+    try comp.finish();
+    const idat = zout.written();
+
+    // Assemble PNG file: signature + IHDR + IDAT + IEND.
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, &png_sig);
+
+    var ihdr: [13]u8 = undefined;
+    std.mem.writeInt(u32, ihdr[0..4], img.width, .big);
+    std.mem.writeInt(u32, ihdr[4..8], img.height, .big);
+    ihdr[8] = 8; // 8-bit
+    ihdr[9] = 0; // grayscale
+    ihdr[10] = 0;
+    ihdr[11] = 0;
+    ihdr[12] = 0;
+    try appendChunk(allocator, &out, "IHDR", &ihdr);
+    try appendChunk(allocator, &out, "IDAT", idat);
+    try appendChunk(allocator, &out, "IEND", &.{});
+    return try out.toOwnedSlice(allocator);
+}
+
+fn appendChunk(allocator: std.mem.Allocator, out: *std.ArrayList(u8), ctype: *const [4]u8, data: []const u8) !void {
+    var len_buf: [4]u8 = undefined;
+    std.mem.writeInt(u32, &len_buf, @intCast(data.len), .big);
+    try out.appendSlice(allocator, &len_buf);
+    try out.appendSlice(allocator, ctype);
+    try out.appendSlice(allocator, data);
+
+    var hasher = std.hash.Crc32.init();
+    hasher.update(ctype);
+    hasher.update(data);
+    var crc_buf: [4]u8 = undefined;
+    std.mem.writeInt(u32, &crc_buf, hasher.final(), .big);
+    try out.appendSlice(allocator, &crc_buf);
+}
+
+fn rowBytes(width: u32, channels: usize, bit_depth: u8) usize {
+    return (@as(usize, width) * channels * bit_depth + 7) / 8;
+}
+
+fn expectedRawSize(hdr: Header, channels: usize) usize {
+    if (hdr.interlace == 0) {
+        return @as(usize, hdr.height) * (1 + rowBytes(hdr.width, channels, hdr.bit_depth));
+    }
+    const start_x = [7]u32{ 0, 4, 0, 2, 0, 1, 0 };
+    const start_y = [7]u32{ 0, 0, 4, 0, 2, 0, 1 };
+    const step_x = [7]u32{ 8, 8, 4, 4, 2, 2, 1 };
+    const step_y = [7]u32{ 8, 8, 8, 4, 4, 2, 2 };
+    var total: usize = 0;
+    for (0..7) |p| {
+        if (hdr.width <= start_x[p] or hdr.height <= start_y[p]) continue;
+        const pw = (hdr.width - start_x[p] + step_x[p] - 1) / step_x[p];
+        const ph = (hdr.height - start_y[p] + step_y[p] - 1) / step_y[p];
+        total += @as(usize, ph) * (1 + rowBytes(pw, channels, hdr.bit_depth));
+    }
+    return total;
+}
+
+fn paeth(a: u8, b: u8, c: u8) u8 {
+    const ia: i32 = a;
+    const ib: i32 = b;
+    const ic: i32 = c;
+    const p = ia + ib - ic;
+    const pa = @abs(p - ia);
+    const pb = @abs(p - ib);
+    const pc = @abs(p - ic);
+    if (pa <= pb and pa <= pc) return a;
+    if (pb <= pc) return b;
+    return c;
+}
+
+fn unfilterRow(filter: u8, src: []const u8, prev: []const u8, dst: []u8, bpp: usize) !void {
+    switch (filter) {
+        0 => @memcpy(dst, src),
+        1 => {
+            for (0..src.len) |i| {
+                const left: u8 = if (i >= bpp) dst[i - bpp] else 0;
+                dst[i] = src[i] +% left;
+            }
+        },
+        2 => {
+            for (0..src.len) |i| dst[i] = src[i] +% prev[i];
+        },
+        3 => {
+            for (0..src.len) |i| {
+                const left: u16 = if (i >= bpp) dst[i - bpp] else 0;
+                const up: u16 = prev[i];
+                dst[i] = src[i] +% @as(u8, @intCast((left + up) >> 1));
+            }
+        },
+        4 => {
+            for (0..src.len) |i| {
+                const left: u8 = if (i >= bpp) dst[i - bpp] else 0;
+                const up: u8 = prev[i];
+                const up_left: u8 = if (i >= bpp) prev[i - bpp] else 0;
+                dst[i] = src[i] +% paeth(left, up, up_left);
+            }
+        },
+        else => return error.InvalidImage,
+    }
+}
+
+fn rgbToGray(r: u8, g: u8, b: u8) u8 {
+    return @intCast((@as(u32, r) * 299 + @as(u32, g) * 587 + @as(u32, b) * 114 + 500) / 1000);
+}
+
+fn decodeScanlineToGray(src: []const u8, width: u32, color_type: u8, bit_depth: u8, palette: []const u8, dst: []u8) void {
+    switch (color_type) {
+        0 => { // Grayscale
+            switch (bit_depth) {
+                8 => @memcpy(dst[0..width], src[0..width]),
+                16 => {
+                    for (0..width) |x| dst[x] = src[x * 2];
+                },
+                1 => {
+                    for (0..width) |x| {
+                        const bit: u8 = (src[x >> 3] >> @intCast(7 - (x & 7))) & 1;
+                        dst[x] = if (bit != 0) 255 else 0;
+                    }
+                },
+                2 => {
+                    for (0..width) |x| {
+                        const shift: u3 = @intCast(6 - 2 * (x & 3));
+                        const v: u8 = (src[x >> 2] >> shift) & 3;
+                        dst[x] = v * 85;
+                    }
+                },
+                4 => {
+                    for (0..width) |x| {
+                        const shift: u3 = if ((x & 1) == 0) 4 else 0;
+                        const v: u8 = (src[x >> 1] >> shift) & 0x0F;
+                        dst[x] = v * 17;
+                    }
+                },
+                else => unreachable,
+            }
+        },
+        2 => { // RGB
+            const step: usize = if (bit_depth == 16) 6 else 3;
+            const c_off: usize = if (bit_depth == 16) 2 else 1;
+            for (0..width) |x| {
+                const i = x * step;
+                dst[x] = rgbToGray(src[i], src[i + c_off], src[i + c_off * 2]);
+            }
+        },
+        3 => { // Palette
+            const num_colors = palette.len / 3;
+            for (0..width) |x| {
+                const idx: usize = switch (bit_depth) {
+                    8 => src[x],
+                    4 => (src[x >> 1] >> @as(u3, if ((x & 1) == 0) 4 else 0)) & 0x0F,
+                    2 => (src[x >> 2] >> @as(u3, @intCast(6 - 2 * (x & 3)))) & 3,
+                    1 => (src[x >> 3] >> @as(u3, @intCast(7 - (x & 7)))) & 1,
+                    else => 0,
+                };
+                if (idx < num_colors) {
+                    dst[x] = rgbToGray(palette[idx * 3], palette[idx * 3 + 1], palette[idx * 3 + 2]);
+                } else {
+                    dst[x] = 0;
+                }
+            }
+        },
+        4 => { // Gray + Alpha (composite over white paper)
+            const step: usize = if (bit_depth == 16) 4 else 2;
+            const a_off: usize = if (bit_depth == 16) 2 else 1;
+            for (0..width) |x| {
+                const g: u32 = src[x * step];
+                const a: u32 = src[x * step + a_off];
+                dst[x] = @intCast((g * a + 255 * (255 - a) + 127) / 255);
+            }
+        },
+        6 => { // RGBA (composite over white paper)
+            const step: usize = if (bit_depth == 16) 8 else 4;
+            const c_off: usize = if (bit_depth == 16) 2 else 1;
+            for (0..width) |x| {
+                const i = x * step;
+                const g: u32 = rgbToGray(src[i], src[i + c_off], src[i + c_off * 2]);
+                const a: u32 = src[i + c_off * 3];
+                dst[x] = @intCast((g * a + 255 * (255 - a) + 127) / 255);
+            }
+        },
+        else => unreachable,
+    }
+}
+
+test "PNG encode and decode round-trip lossless" {
+    const a = std.testing.allocator;
+    var img = try Image.GrayImage.init(a, 47, 29);
+    defer img.deinit(a);
+    for (0..img.height) |y| {
+        for (0..img.width) |x| {
+            img.set(@intCast(x), @intCast(y), @intCast((x * 7 + y * 13) & 0xFF));
+        }
+    }
+
+    const encoded = try encodeGray(a, img);
+    defer a.free(encoded);
+
+    const decoded = try decodeGray(a, encoded);
+    defer decoded.deinit(a);
+
+    try std.testing.expectEqual(img.width, decoded.width);
+    try std.testing.expectEqual(img.height, decoded.height);
+    try std.testing.expectEqualSlices(u8, img.pixels, decoded.pixels);
+}
