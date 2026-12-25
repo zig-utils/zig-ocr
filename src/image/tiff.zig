@@ -54,6 +54,7 @@ pub fn decodeGrayPage(allocator: std.mem.Allocator, bytes: []const u8, page_inde
     var compression: u16 = 1;
     var photometric: u16 = 1; // 0=WhiteIsZero, 1=BlackIsZero, 2=RGB
     var spp: u16 = 1;
+    var predictor: u16 = 1; // 1=None, 2=Horizontal differencing
     var rows_per_strip: u32 = 0;
     var strip_offsets: std.ArrayList(u32) = .empty;
     defer strip_offsets.deinit(allocator);
@@ -77,6 +78,7 @@ pub fn decodeGrayPage(allocator: std.mem.Allocator, bytes: []const u8, page_inde
             277 => spp = @intCast(val),
             278 => rows_per_strip = val,
             279 => try readTagArray(allocator, bytes, entry, ftype, fcount, endian, &strip_counts),
+            317 => predictor = @intCast(val),
             else => {},
         }
     }
@@ -112,6 +114,10 @@ pub fn decodeGrayPage(allocator: std.mem.Allocator, bytes: []const u8, page_inde
                 decoded_buf = try decodePackBits(allocator, compressed, needed);
                 owns_buf = true;
             },
+            5 => { // LZW (TIFF 6.0 MSB-first variable-width 9..12-bit codes)
+                decoded_buf = try decodeLzw(allocator, compressed, needed);
+                owns_buf = true;
+            },
             8, 32946 => { // Deflate
                 decoded_buf = try allocator.alloc(u8, needed);
                 owns_buf = true;
@@ -121,6 +127,21 @@ pub fn decodeGrayPage(allocator: std.mem.Allocator, bytes: []const u8, page_inde
                 decomp.reader.readSliceAll(decoded_buf) catch return error.InvalidImage;
             },
             else => return error.UnsupportedFormat,
+        }
+
+        // Undo TIFF Horizontal Differencing Predictor (tag 317 == 2) when present.
+        if (predictor == 2 and bps == 8) {
+            if (!owns_buf) {
+                decoded_buf = try allocator.dupe(u8, decoded_buf);
+                owns_buf = true;
+            }
+            for (0..rows_in_strip) |ry| {
+                const srow = decoded_buf[ry * row_bytes ..][0..row_bytes];
+                var x: usize = spp;
+                while (x < row_bytes) : (x += 1) {
+                    srow[x] = srow[x] +% srow[x - spp];
+                }
+            }
         }
 
         for (0..rows_in_strip) |ry| {
@@ -177,6 +198,94 @@ fn decodePackBits(allocator: std.mem.Allocator, src: []const u8, expected: usize
             di += take;
         }
     }
+    if (di < expected) @memset(out[di..], 255);
+    return out;
+}
+
+/// Pure-Zig TIFF 6.0 LZW decoder (MSB-first bit stream, Clear=256, EOI=257, early-change 9..12-bit).
+fn decodeLzw(allocator: std.mem.Allocator, src: []const u8, expected: usize) ![]u8 {
+    var out = try allocator.alloc(u8, expected);
+    errdefer allocator.free(out);
+    var di: usize = 0;
+
+    var prefix: [4096]u16 = undefined;
+    var suffix: [4096]u8 = undefined;
+    var stack: [4096]u8 = undefined;
+    for (0..256) |i| {
+        prefix[i] = 0xFFFF;
+        suffix[i] = @intCast(i);
+    }
+
+    var bit_pos: usize = 0;
+    const total_bits = src.len * 8;
+    var code_size: u5 = 9;
+    var next_code: u16 = 258;
+    var old_code: u16 = 0xFFFF;
+    var first_char: u8 = 0;
+
+    while (bit_pos + code_size <= total_bits and di < expected) {
+        var code: u16 = 0;
+        for (0..code_size) |_| {
+            const byte_i = bit_pos >> 3;
+            const bit_i: u3 = @intCast(7 - (bit_pos & 7));
+            code = (code << 1) | @as(u16, (src[byte_i] >> bit_i) & 1);
+            bit_pos += 1;
+        }
+        if (code == 257) break; // EOI
+        if (code == 256) { // Clear
+            code_size = 9;
+            next_code = 258;
+            old_code = 0xFFFF;
+            continue;
+        }
+        if (old_code == 0xFFFF) {
+            if (code >= 256) return error.InvalidImage;
+            const ch: u8 = @intCast(code);
+            if (di < expected) {
+                out[di] = ch;
+                di += 1;
+            }
+            old_code = code;
+            first_char = ch;
+            continue;
+        }
+
+        var in_code = code;
+        var sp: usize = 0;
+        if (code >= next_code) {
+            if (code > next_code) return error.InvalidImage;
+            stack[sp] = first_char;
+            sp += 1;
+            in_code = old_code;
+        }
+        while (in_code >= 256) {
+            if (sp >= stack.len) return error.InvalidImage;
+            stack[sp] = suffix[in_code];
+            sp += 1;
+            in_code = prefix[in_code];
+            if (in_code == 0xFFFF) return error.InvalidImage;
+        }
+        first_char = @intCast(in_code);
+        if (sp >= stack.len) return error.InvalidImage;
+        stack[sp] = first_char;
+        sp += 1;
+
+        while (sp > 0 and di < expected) {
+            sp -= 1;
+            out[di] = stack[sp];
+            di += 1;
+        }
+
+        if (next_code < 4096) {
+            prefix[next_code] = old_code;
+            suffix[next_code] = first_char;
+            next_code += 1;
+            // TIFF LZW uses "early change" (bump bit width one code earlier than GIF).
+            if (next_code == 511 and code_size == 9) code_size = 10 else if (next_code == 1023 and code_size == 10) code_size = 11 else if (next_code == 2047 and code_size == 11) code_size = 12;
+        }
+        old_code = code;
+    }
+
     if (di < expected) @memset(out[di..], 255);
     return out;
 }
