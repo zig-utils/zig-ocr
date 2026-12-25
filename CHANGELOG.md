@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.8.0 - 2026-12-25
+
+- fix(segment): use transitive reading-order sort, SIMD input norm, and split glued Dr. honorifics (4506d6a)
+- fix(preprocess): preserve two-word given names from right-rule/bleed cuts and vectorize deskew (87d3f5e)
+
 ## v0.7.0 - 2026-12-25
 
 - feat(cli): add ram_bytes to model info, RAM column to models list, and p50/p95/--preprocess to ocr bench (eae9b50)
