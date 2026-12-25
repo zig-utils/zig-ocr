@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.8.4 - 2026-12-25
+
+- perf(preprocess): lazy cardStripSoft, L1 sliding box-sum flatten, fixed-point deskew, and fast histogram (1e11451)
+- perf(tensor): row-tile conv2d im2col into L2/L3-hot 2 MB buffers (630fd12)
+
 ## v0.8.3 - 2026-12-25
 
 - perf(gemm,batch): add BLIS L1-packed 6x16 sgemmNN, 8-thread batching, soft early-skip, and Geborene/Verehelichte cleanup (1c9fccc)
