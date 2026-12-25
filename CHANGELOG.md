@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.2.1 - 2026-12-24
+
+- fix(ts): pass 64-bit bigint handles directly to Bun FFI ptr symbols (dd71559)
+
 ## v0.2.0 - 2026-12-24
 
 - ci(release): parallelize 7-platform cross-compilation matrix (f24cb9a)
