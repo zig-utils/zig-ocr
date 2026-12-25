@@ -509,7 +509,37 @@ fn flattenAndNormalize(allocator: std.mem.Allocator, img: Image.GrayImage) !stru
         }
     }
 
-    return .{ .image = out, .contrast = contrast };
+    // Mild 3x3 unsharp mask to re-open bled typewriter counters (`e`, `a`, `o`, `mm`).
+    const sharp = try sharpenUnsharp3x3(allocator, out, 0.55);
+    out.deinit(allocator);
+    return .{ .image = sharp, .contrast = contrast };
+}
+
+fn sharpenUnsharp3x3(allocator: std.mem.Allocator, src: Image.GrayImage, amount: f32) !Image.GrayImage {
+    if (src.width < 3 or src.height < 3) return src.clone(allocator);
+    var dst = try src.clone(allocator);
+    const w = src.width;
+    const h = src.height;
+    for (1..h - 1) |y_u| {
+        const y: u32 = @intCast(y_u);
+        const r_up = src.row(y - 1);
+        const r_mid = src.row(y);
+        const r_dn = src.row(y + 1);
+        const drow = dst.rowMut(y);
+        for (1..w - 1) |x| {
+            const center = r_mid[x];
+            if (center == 255) continue; // Keep pure white background spotless!
+            const blur: f32 = (@as(f32, @floatFromInt(
+                @as(u32, r_up[x - 1]) + r_up[x] + r_up[x + 1] +
+                    r_mid[x - 1] + r_mid[x] + r_mid[x + 1] +
+                    r_dn[x - 1] + r_dn[x] + r_dn[x + 1],
+            ))) * (1.0 / 9.0);
+            const c_f: f32 = @floatFromInt(center);
+            const v = std.math.clamp(c_f + amount * (c_f - blur), 0.0, 255.0);
+            drow[x] = @intFromFloat(@round(v));
+        }
+    }
+    return dst;
 }
 
 /// Collapse huge blank typewriter tab gaps (e.g. 500px between Surname and Given Name on
@@ -605,9 +635,9 @@ fn normalizeAndTrim(allocator: std.mem.Allocator, img: Image.GrayImage, target_h
         try trimmed.clone(allocator);
     defer compact.deinit(allocator);
 
-    // Add clean white CTC boundary padding (~12% vertical margin matches Tesseract x-height distribution!).
-    const pad_y: u32 = @max(12, @as(u32, @intFromFloat(@as(f64, @floatFromInt(compact.height)) * 0.12)));
-    const pad_x: u32 = @max(16, @as(u32, @intFromFloat(@as(f64, @floatFromInt(compact.height)) * 0.14)));
+    // Add clean white CTC boundary padding (~20% vertical margin matches Tesseract's 48px x-height scale!).
+    const pad_y: u32 = @max(16, @as(u32, @intFromFloat(@as(f64, @floatFromInt(compact.height)) * 0.20)));
+    const pad_x: u32 = @max(18, @as(u32, @intFromFloat(@as(f64, @floatFromInt(compact.height)) * 0.16)));
     const padded = try compact.pad(allocator, pad_x, pad_y, pad_x, pad_y, 255);
 
     const quality: u8 = @intFromFloat(std.math.clamp(contrast * 0.6 + (if (first_x != null) @as(f64, 30.0) else @as(f64, 0.0)), 0.0, 100.0));

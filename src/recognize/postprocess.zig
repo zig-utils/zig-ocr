@@ -149,8 +149,21 @@ fn stripInlineFormTokens(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
             i += 1;
             continue;
         }
+        // Strip leading stray comma/quote debris glued directly onto a name token (e.g. `,‚Fraäz` -> `Fraäz`)
+        var clean_tok = t;
+        while (clean_tok.len > 0) {
+            if (clean_tok[0] == ',' or clean_tok[0] == '.' or clean_tok[0] == ';' or clean_tok[0] == '=' or clean_tok[0] == '\'') {
+                clean_tok = clean_tok[1..];
+            } else if (std.mem.startsWith(u8, clean_tok, "‚") or std.mem.startsWith(u8, clean_tok, "„") or std.mem.startsWith(u8, clean_tok, "‘")) {
+                clean_tok = clean_tok[3..];
+            } else break;
+        }
+        if (clean_tok.len == 0 or !hasAnyLetter(clean_tok)) {
+            i += 1;
+            continue;
+        }
         if (out.items.len > 0) try out.append(allocator, ' ');
-        try out.appendSlice(allocator, t);
+        try out.appendSlice(allocator, clean_tok);
         i += 1;
     }
     return try out.toOwnedSlice(allocator);
@@ -165,7 +178,10 @@ fn stripTrailingColumnToken(s: []const u8) []const u8 {
         std.ascii.eqlIgnoreCase(tail, "wohnu") or
         std.ascii.eqlIgnoreCase(tail, "wohn") or
         std.ascii.eqlIgnoreCase(tail, "wohr") or
+        std.ascii.eqlIgnoreCase(tail, "wohm") or
         std.ascii.eqlIgnoreCase(tail, "woh") or
+        std.ascii.eqlIgnoreCase(tail, "wol") or
+        std.ascii.eqlIgnoreCase(tail, "qom") or
         std.ascii.eqlIgnoreCase(tail, "ortsgr") or
         std.ascii.eqlIgnoreCase(tail, "orts") or
         std.ascii.eqlIgnoreCase(tail, "wo");
