@@ -286,7 +286,7 @@ export class OcrLexicon {
 
   /** Build a resident lexicon directly from a UTF-8 string or word array. */
   static fromText(textOrWords: string | readonly string[]): OcrLexicon {
-    const text = Array.isArray(textOrWords) ? textOrWords.join('\n') : textOrWords
+    const text = typeof textOrWords === 'string' ? textOrWords : textOrWords.join('\n')
     const bytes = encoder.encode(text)
     const outPtr = new BigUint64Array(1)
     const status = lib.symbols.ocr_lexicon_load_bytes_v1(bytes.length > 0 ? ptr(bytes) : null, bytes.length, ptr(outPtr))
