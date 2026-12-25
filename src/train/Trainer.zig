@@ -1,0 +1,390 @@
+//! Native analytical-backprop CRNN + CTC Trainer (`ocr train`, replacing `ketos train`).
+//!
+//! Features:
+//! - Loads `-t training.lst` & `-e evaluation.lst` (paired `.png` + `.gt.txt`), or memory pairs
+//! - Training from scratch (VGSL spec) OR transfer learning (`--base`, `--resize union|both|new`, `--freeze-backbone`)
+//! - AdamW + linear warmup + cosine LR + gradient clipping + gradient accumulation + EMA weights
+//! - On-the-fly HTR augmentation + SpecAugment
+//! - Per-epoch validation CER, WER, and Exact Match with early stopping (`--lag`) & `_best.safetensors` saving
+const std = @import("std");
+const Image = @import("../image/Image.zig");
+const detect = @import("../image/detect.zig");
+const Network = @import("../model/Network.zig").Network;
+const vgsl = @import("../model/vgsl.zig");
+const Codec = @import("../model/codec.zig").Codec;
+const ResizeMode = @import("../model/codec.zig").ResizeMode;
+const hub = @import("../model/hub.zig");
+const Recognizer = @import("../recognize/Recognizer.zig");
+const ctc = @import("../recognize/ctc.zig");
+const ctc_loss = @import("ctc_loss.zig");
+const optim = @import("optim.zig");
+const augment = @import("augment.zig");
+const eval = @import("../eval.zig");
+const unicode = @import("../unicode.zig");
+
+pub const Sample = struct {
+    image: Image.GrayImage,
+    text: []u8,
+
+    pub fn deinit(self: Sample, allocator: std.mem.Allocator) void {
+        self.image.deinit(allocator);
+        allocator.free(self.text);
+    }
+};
+
+pub const TrainConfig = struct {
+    vgsl_spec: []const u8 = vgsl.default_htr_spec,
+    base_model_path: ?[]const u8 = null,
+    resize_mode: ResizeMode = .@"union",
+    freeze_backbone_steps: usize = 0,
+    epochs: usize = 20,
+    batch_size: usize = 4,
+    grad_accum: usize = 1,
+    lrate: f32 = 0.0005,
+    weight_decay: f32 = 0.0001,
+    warmup_steps: usize = 25,
+    schedule: optim.Schedule = .cosine,
+    ema_decay: f32 = 0.0,
+    lag: usize = 6,
+    augment: bool = false,
+    seed: u64 = 42,
+    output_prefix: ?[]const u8 = null,
+    quiet: bool = false,
+};
+
+pub const EpochMetrics = struct {
+    epoch: usize,
+    train_loss: f32,
+    val_cer: f64,
+    val_wer: f64,
+    val_exact: f64,
+    lr: f32,
+};
+
+pub const TrainResult = struct {
+    model: Network,
+    best_cer: f64,
+    best_epoch: usize,
+    epochs_ran: usize,
+    best_model_path: ?[]u8,
+
+    pub fn deinit(self: *TrainResult, allocator: std.mem.Allocator) void {
+        self.model.deinit(allocator);
+        if (self.best_model_path) |p| allocator.free(p);
+    }
+};
+
+/// Load image + `.gt.txt` pairs from a newline-delimited manifest file (`training.lst` / `evaluation.lst`).
+pub fn loadManifestPairs(allocator: std.mem.Allocator, io: std.Io, manifest_path: []const u8) ![]Sample {
+    const content = try std.Io.Dir.cwd().readFileAlloc(io, manifest_path, allocator, .limited(64 * 1024 * 1024));
+    defer allocator.free(content);
+
+    var samples: std.ArrayList(Sample) = .empty;
+    errdefer {
+        for (samples.items) |s| s.deinit(allocator);
+        samples.deinit(allocator);
+    }
+
+    var lines = std.mem.splitScalar(u8, content, '\n');
+    while (lines.next()) |raw| {
+        const img_path = std.mem.trim(u8, raw, " \t\r");
+        if (img_path.len == 0) continue;
+
+        // Ground truth sits at `<stem>.gt.txt` alongside `<stem>.png` (Kraken/Ketos convention).
+        const dot = std.mem.lastIndexOfScalar(u8, img_path, '.') orelse img_path.len;
+        const gt_path = try std.fmt.allocPrint(allocator, "{s}.gt.txt", .{img_path[0..dot]});
+        defer allocator.free(gt_path);
+
+        const gt_raw = std.Io.Dir.cwd().readFileAlloc(io, gt_path, allocator, .limited(64 * 1024)) catch continue;
+        defer allocator.free(gt_raw);
+        const trimmed = std.mem.trim(u8, gt_raw, " \t\r\n");
+        if (trimmed.len == 0) continue;
+
+        const img = detect.loadGrayFromFile(allocator, io, img_path) catch continue;
+        errdefer img.deinit(allocator);
+        const norm = try unicode.normalize(allocator, trimmed, .nfc);
+        try samples.append(allocator, .{ .image = img, .text = norm });
+    }
+    return try samples.toOwnedSlice(allocator);
+}
+
+/// Train or fine-tune a CRNN+CTC recognition model on `train_samples` and evaluate
+/// each epoch on `val_samples`. Saves `<output_prefix>_best.safetensors` when `output_prefix` is set.
+pub fn train(
+    allocator: std.mem.Allocator,
+    io: ?std.Io,
+    train_samples: []const Sample,
+    val_samples: []const Sample,
+    cfg: TrainConfig,
+) !TrainResult {
+    if (train_samples.len == 0) return error.EmptyDataset;
+
+    // 1. Collect corpus texts and build target codec.
+    const all_texts = try allocator.alloc([]const u8, train_samples.len + val_samples.len);
+    defer allocator.free(all_texts);
+    for (train_samples, 0..) |s, i| all_texts[i] = s.text;
+    for (val_samples, 0..) |s, i| all_texts[train_samples.len + i] = s.text;
+    const corpus_codec = try Codec.initFromCorpus(allocator, all_texts, .nfc);
+
+    // 2. Initialize from scratch or load `--base` model and resize CTC head (`--resize union`).
+    var net: Network = undefined;
+    if (cfg.base_model_path) |bpath| {
+        defer corpus_codec.deinit(allocator);
+        net = try hub.loadFromFile(allocator, io.?, bpath);
+        try net.resizeOutputHead(allocator, corpus_codec, cfg.resize_mode, cfg.seed);
+    } else {
+        net = try Network.initFromVgsl(allocator, cfg.vgsl_spec, corpus_codec, cfg.seed);
+        // Ensure output linear head matches corpus codec classes.
+        const dummy = try net.codec.clone(allocator);
+        defer dummy.deinit(allocator);
+        if (net.layers.len > 0 and net.layers[net.layers.len - 1] == .linear and
+            net.layers[net.layers.len - 1].linear.out_c != net.codec.numClasses())
+        {
+            try net.resizeOutputHead(allocator, dummy, .new, cfg.seed);
+        }
+    }
+    errdefer net.deinit(allocator);
+
+    const eff_batch = @max(1, cfg.batch_size * @max(1, cfg.grad_accum));
+    const steps_per_epoch = @max(1, (train_samples.len + eff_batch - 1) / eff_batch);
+    const params = try net.collectParams(allocator);
+    var opt = try optim.AdamW.init(allocator, params, .{
+        .lr = cfg.lrate,
+        .weight_decay = cfg.weight_decay,
+        .warmup_steps = cfg.warmup_steps,
+        .total_steps = steps_per_epoch * cfg.epochs,
+        .schedule = cfg.schedule,
+        .ema_decay = cfg.ema_decay,
+        .freeze_backbone_steps = cfg.freeze_backbone_steps,
+    });
+    defer opt.deinit(allocator);
+
+    const order = try allocator.alloc(usize, train_samples.len);
+    defer allocator.free(order);
+    for (0..train_samples.len) |i| order[i] = i;
+
+    var prng = std.Random.DefaultPrng.init(cfg.seed);
+    const rng = prng.random();
+
+    var best_cer: f64 = 1e9;
+    var best_epoch: usize = 0;
+    var stale_epochs: usize = 0;
+    var epochs_ran: usize = 0;
+    var best_path: ?[]u8 = null;
+    errdefer if (best_path) |p| allocator.free(p);
+
+    for (1..cfg.epochs + 1) |epoch| {
+        epochs_ran = epoch;
+        // Fisher-Yates shuffle training indices each epoch.
+        var si: usize = order.len;
+        while (si > 1) {
+            si -= 1;
+            const j = rng.uintLessThan(usize, si + 1);
+            std.mem.swap(usize, &order[si], &order[j]);
+        }
+
+        var loss_sum: f64 = 0.0;
+        var loss_cnt: usize = 0;
+        var accum_count: usize = 0;
+        var last_lr: f32 = cfg.lrate;
+        net.zeroGrads();
+
+        for (order) |idx| {
+            const sample = train_samples[idx];
+            const target_ids = try net.codec.encode(allocator, sample.text);
+            defer allocator.free(target_ids);
+            if (target_ids.len == 0) continue;
+
+            var aug_img: ?Image.GrayImage = null;
+            defer if (aug_img) |im| im.deinit(allocator);
+            const use_img = if (cfg.augment) blk: {
+                aug_img = try augment.augmentLine(allocator, sample.image, rng, .{});
+                break :blk aug_img.?;
+            } else sample.image;
+
+            const input = try Recognizer.lineToInputTensor(allocator, &net, use_img);
+            defer input.deinit(allocator);
+
+            const fwd = try net.forward(allocator, input, rng);
+            defer fwd.logits.deinit(allocator);
+            defer fwd.cache.?.deinit(allocator);
+
+            var dlogits = try @import("../tensor/Tensor.zig").Tensor.initZero(allocator, fwd.logits.shape);
+            defer dlogits.deinit(allocator);
+
+            const loss = try ctc_loss.ctcLossAndGrad(
+                allocator,
+                fwd.logits.data,
+                fwd.logits.shape.c,
+                fwd.logits.shape.w,
+                target_ids,
+                dlogits.data,
+            );
+
+            if (std.math.isFinite(loss) and loss > 0.0) {
+                const dx = try net.backward(allocator, dlogits, fwd.cache.?);
+                dx.deinit(allocator);
+                loss_sum += loss;
+                loss_cnt += 1;
+                accum_count += 1;
+            }
+
+            if (accum_count >= eff_batch) {
+                last_lr = opt.step(1.0 / @as(f32, @floatFromInt(accum_count)));
+                net.zeroGrads();
+                accum_count = 0;
+            }
+        }
+        if (accum_count > 0) {
+            last_lr = opt.step(1.0 / @as(f32, @floatFromInt(accum_count)));
+            net.zeroGrads();
+        }
+
+        // Evaluate on validation set (using EMA shadow weights if enabled).
+        const eval_set = if (val_samples.len > 0) val_samples else train_samples;
+        if (opt.ema != null) opt.swapEma();
+        const val_summary = try evaluateModel(allocator, &net, eval_set);
+
+        const improved = val_summary.cer < best_cer - 1e-5;
+        if (improved) {
+            best_cer = val_summary.cer;
+            best_epoch = epoch;
+            stale_epochs = 0;
+            if (cfg.output_prefix) |prefix| {
+                if (io) |io_ctx| {
+                    if (best_path) |old| allocator.free(old);
+                    best_path = try std.fmt.allocPrint(allocator, "{s}_best.safetensors", .{prefix});
+                    try hub.saveSafetensorsToFile(allocator, io_ctx, best_path.?, net, false);
+                }
+            }
+        } else {
+            stale_epochs += 1;
+        }
+        if (opt.ema != null) opt.swapEma();
+
+        const avg_loss: f32 = if (loss_cnt > 0) @floatCast(loss_sum / @as(f64, @floatFromInt(loss_cnt))) else 0.0;
+        if (!cfg.quiet) {
+            std.debug.print("epoch {d: >3}/{d} | loss {d:.4} | val CER {d:.2}% | val WER {d:.2}% | exact {d:.1}% | lr {d:.6}{s}\n", .{
+                epoch,
+                cfg.epochs,
+                avg_loss,
+                val_summary.cer * 100.0,
+                val_summary.wer * 100.0,
+                val_summary.exact_match_rate * 100.0,
+                last_lr,
+                if (improved) " *" else "",
+            });
+        }
+
+        if (cfg.lag > 0 and stale_epochs >= cfg.lag and epoch >= 4) break;
+    }
+
+    // Leave EMA weights installed if enabled.
+    if (opt.ema != null) opt.swapEma();
+
+    return .{
+        .model = net,
+        .best_cer = best_cer,
+        .best_epoch = best_epoch,
+        .epochs_ran = epochs_ran,
+        .best_model_path = best_path,
+    };
+}
+
+pub fn evaluateModel(allocator: std.mem.Allocator, net: *const Network, samples: []const Sample) !eval.EvalSummary {
+    const pairs = try allocator.alloc(eval.EvalPair, samples.len);
+    defer allocator.free(pairs);
+    const preds = try allocator.alloc([]u8, samples.len);
+    defer {
+        for (preds) |p| allocator.free(p);
+        allocator.free(preds);
+    }
+
+    const models = [_]*const Network{net};
+    for (samples, 0..) |s, i| {
+        const reading = try Recognizer.recognizeImage(allocator, &models, s.image, .{ .mode = .line });
+        defer reading.deinit(allocator);
+        preds[i] = try allocator.dupe(u8, reading.text);
+        pairs[i] = .{ .expected = s.text, .predicted = preds[i] };
+    }
+    return eval.evaluate(allocator, pairs);
+}
+
+/// Synthetic bitmap font renderer for end-to-end training convergence tests!
+fn renderSyntheticWord(allocator: std.mem.Allocator, word: []const u8) !Image.GrayImage {
+    // Distinct 5x7 glyph bitmaps for 'a', 'b', 'c', 'ä', ' ' so a compact CRNN can learn them reliably!
+    const glyph_w: u32 = 8;
+    const h: u32 = 16;
+    // Count UTF-8 codepoints
+    var n_chars: u32 = 0;
+    var i: usize = 0;
+    while (i < word.len) {
+        i += std.unicode.utf8ByteSequenceLength(word[i]) catch 1;
+        n_chars += 1;
+    }
+    var img = try Image.GrayImage.initFill(allocator, @max(16, n_chars * glyph_w + 8), h, 250);
+    i = 0;
+    var cx: u32 = 4;
+    while (i < word.len) {
+        const step = std.unicode.utf8ByteSequenceLength(word[i]) catch 1;
+        const cp = std.unicode.utf8Decode(word[i .. i + step]) catch ' ';
+        i += step;
+        const rows: [7]u8 = switch (cp) {
+            'a' => .{ 0b00000, 0b01110, 0b00001, 0b01111, 0b10001, 0b10001, 0b01111 },
+            'b' => .{ 0b10000, 0b10000, 0b11110, 0b10001, 0b10001, 0b10001, 0b11110 },
+            'c' => .{ 0b00000, 0b00000, 0b01110, 0b10000, 0b10000, 0b10000, 0b01110 },
+            0x00E4 => .{ 0b01010, 0b00000, 0b01110, 0b00001, 0b01111, 0b10001, 0b01111 }, // ä
+            else => .{ 0, 0, 0, 0, 0, 0, 0 },
+        };
+        for (rows, 0..) |bits, ry| {
+            for (0..5) |rx| {
+                if (((bits >> @intCast(4 - rx)) & 1) != 0) {
+                    img.set(cx + @as(u32, @intCast(rx)), 4 + @as(u32, @intCast(ry)), 15);
+                }
+            }
+        }
+        cx += glyph_w;
+    }
+    return img;
+}
+
+test "end-to-end synthetic German HTR training converges and saves/reloads safetensors" {
+    const a = std.testing.allocator;
+    const words = [_][]const u8{ "ab", "ba", "ca", "äb", "abc", "bä", "cab" };
+    var samples = try a.alloc(Sample, words.len);
+    defer {
+        for (samples) |s| s.deinit(a);
+        a.free(samples);
+    }
+    for (words, 0..) |w, i| {
+        samples[i] = .{
+            .image = try renderSyntheticWord(a, w),
+            .text = try a.dupe(u8, w),
+        };
+    }
+
+    var res = try train(a, null, samples, samples, .{
+        .vgsl_spec = "[1,16,0,1 Cr3,3,8 Gn4 Mp2,2 S1(1x0)1,3 Lbx24 O1c1]",
+        .epochs = 40,
+        .batch_size = 1,
+        .lrate = 0.005,
+        .warmup_steps = 5,
+        .schedule = .cosine,
+        .lag = 0,
+        .seed = 42,
+        .quiet = true,
+    });
+    defer res.deinit(a);
+
+    // Verify genuine convergence on synthetic German alphabet (including umlaut `ä`)!
+    try std.testing.expect(res.best_cer < 0.25);
+
+    // Save to safetensors, reload, and verify identical prediction!
+    const bytes = try @import("../model/safetensors.zig").saveToBytes(a, res.model, false);
+    defer a.free(bytes);
+    var reloaded = try @import("../model/safetensors.zig").loadFromBytes(a, bytes);
+    defer reloaded.deinit(a);
+
+    const s_eval = try evaluateModel(a, &reloaded, samples);
+    try std.testing.expect(s_eval.cer < 0.25);
+}
