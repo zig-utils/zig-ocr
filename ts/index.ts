@@ -122,13 +122,14 @@ function lastError(): string {
 }
 
 function takeOwnedString(outPtr: BigUint64Array, outLen: BigUint64Array): string {
-  const p = Number(outPtr[0]!)
+  const handle = outPtr[0]!
+  const p = Number(handle)
   const len = Number(outLen[0]!)
   try {
     return p ? new CString(p as any, 0, len).toString() : ''
   }
   finally {
-    if (p) lib.symbols.ocr_string_free_v1(p, len)
+    if (handle !== 0n) lib.symbols.ocr_string_free_v1(handle, len)
   }
 }
 
@@ -302,7 +303,7 @@ export class OcrLexicon {
 
   close(): void {
     if (this.#handle !== 0n) {
-      lib.symbols.ocr_lexicon_free_v1(Number(this.#handle))
+      lib.symbols.ocr_lexicon_free_v1(this.#handle)
       this.#handle = 0n
     }
   }
@@ -352,12 +353,12 @@ export class OcrModel {
   }
 
   get numClasses(): number {
-    return lib.symbols.ocr_model_classes_v1(Number(this.handle))
+    return lib.symbols.ocr_model_classes_v1(this.handle)
   }
 
   /** Apply in-place per-row symmetric INT8 quantization for faster SIMD inference. */
   quantizeInt8(): void {
-    const status = lib.symbols.ocr_model_quantize_int8_v1(Number(this.handle))
+    const status = lib.symbols.ocr_model_quantize_int8_v1(this.handle)
     if (status !== Status.ok) throw new OcrError(status, lastError())
   }
 
@@ -365,7 +366,7 @@ export class OcrModel {
   info(): ModelInfo {
     const outPtr = new BigUint64Array(1)
     const outLen = new BigUint64Array(1)
-    const status = lib.symbols.ocr_model_info_v1(Number(this.handle), ptr(outPtr), ptr(outLen))
+    const status = lib.symbols.ocr_model_info_v1(this.handle, ptr(outPtr), ptr(outLen))
     if (status !== Status.ok) throw new OcrError(status, lastError())
     return JSON.parse(takeOwnedString(outPtr, outLen)) as ModelInfo
   }
@@ -380,7 +381,7 @@ export class OcrModel {
 
   close(): void {
     if (this.#handle !== 0n) {
-      lib.symbols.ocr_model_free_v1(Number(this.#handle))
+      lib.symbols.ocr_model_free_v1(this.#handle)
       this.#handle = 0n
     }
   }
@@ -407,7 +408,8 @@ export function recognizeFileWithModels(models: readonly OcrModel[], imagePath: 
     ptr(outPtr),
   )
 
-  const resPtr = Number(outPtr[0]!)
+  const resHandle = outPtr[0]!
+  const resPtr = Number(resHandle)
   try {
     if (status === Status.sliverRejected) {
       const parsed = resPtr ? decodeResultPtr(resPtr) : { text: '', rawText: '', confidence: 0, entropy: 1, width: 0, height: 0, rejectedSliver: true, lines: [], words: [] }
@@ -419,7 +421,7 @@ export function recognizeFileWithModels(models: readonly OcrModel[], imagePath: 
     return decodeResultPtr(resPtr)
   }
   finally {
-    if (resPtr) lib.symbols.ocr_result_free_v1(resPtr)
+    if (resHandle !== 0n) lib.symbols.ocr_result_free_v1(resHandle)
   }
 }
 
@@ -439,7 +441,8 @@ export function recognizeBytesWithModels(models: readonly OcrModel[], imageBytes
     ptr(outPtr),
   )
 
-  const resPtr = Number(outPtr[0]!)
+  const resHandle = outPtr[0]!
+  const resPtr = Number(resHandle)
   try {
     if (status === Status.sliverRejected) {
       const parsed = resPtr ? decodeResultPtr(resPtr) : { text: '', rawText: '', confidence: 0, entropy: 1, width: 0, height: 0, rejectedSliver: true, lines: [], words: [] }
@@ -451,7 +454,7 @@ export function recognizeBytesWithModels(models: readonly OcrModel[], imageBytes
     return decodeResultPtr(resPtr)
   }
   finally {
-    if (resPtr) lib.symbols.ocr_result_free_v1(resPtr)
+    if (resHandle !== 0n) lib.symbols.ocr_result_free_v1(resHandle)
   }
 }
 
