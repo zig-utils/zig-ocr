@@ -73,16 +73,31 @@ fn scoreAngle(xs: []const f32, ys: []const f32, cy: f32, h: i32, angle_deg: f32,
     const rad = angle_deg * (std.math.pi / 180.0);
     const s = @sin(rad);
     const c = @cos(rad);
-    for (xs, ys) |x, y| {
-        const ry: i32 = @intFromFloat(@round(-x * s + y * c + cy));
+    const ns_v: @Vector(8, f32) = @splat(-s);
+    const c_v: @Vector(8, f32) = @splat(c);
+    const cy_v: @Vector(8, f32) = @splat(cy + 0.5);
+
+    var i: usize = 0;
+    while (i + 8 <= xs.len) : (i += 8) {
+        const xv: @Vector(8, f32) = xs[i..][0..8].*;
+        const yv: @Vector(8, f32) = ys[i..][0..8].*;
+        const rv = @mulAdd(@Vector(8, f32), xv, ns_v, @mulAdd(@Vector(8, f32), yv, c_v, cy_v));
+        const rarr: [8]f32 = rv;
+        inline for (0..8) |k| {
+            const ry: i32 = @intFromFloat(@floor(rarr[k]));
+            if (ry >= 0 and ry < h) proj[@intCast(ry)] += 1;
+        }
+    }
+    while (i < xs.len) : (i += 1) {
+        const ry: i32 = @intFromFloat(@round(-xs[i] * s + ys[i] * c + cy));
         if (ry >= 0 and ry < h) proj[@intCast(ry)] += 1;
     }
-    var sum_sq: f64 = 0.0;
+    var sum_sq: u64 = 0;
     for (proj) |cnt| {
-        const f: f64 = @floatFromInt(cnt);
-        sum_sq += f * f;
+        const v: u64 = cnt;
+        sum_sq += v * v;
     }
-    return sum_sq;
+    return @floatFromInt(sum_sq);
 }
 
 /// Rotate grayscale image around its center by `angle_deg` (filling exposed corners with `bg_fill`).
@@ -109,8 +124,8 @@ pub fn rotateDegrees(allocator: std.mem.Allocator, img: Image.GrayImage, angle_d
                 sy += s;
             }
             if (sx < 0 or sy < 0 or sx >= max_x or sy >= max_y) continue;
-            const x0: u32 = @intFromFloat(@floor(sx));
-            const y0: u32 = @intFromFloat(@floor(sy));
+            const x0: u32 = @intFromFloat(sx);
+            const y0: u32 = @intFromFloat(sy);
             const wx = sx - @as(f32, @floatFromInt(x0));
             const wy = sy - @as(f32, @floatFromInt(y0));
 
@@ -120,8 +135,10 @@ pub fn rotateDegrees(allocator: std.mem.Allocator, img: Image.GrayImage, angle_d
             const p01: f32 = @floatFromInt(r0[x0 + 1]);
             const p10: f32 = @floatFromInt(r1[x0]);
             const p11: f32 = @floatFromInt(r1[x0 + 1]);
-            const val = (p00 + wx * (p01 - p00)) * (1.0 - wy) + (p10 + wx * (p11 - p10)) * wy;
-            drow[dx] = @intFromFloat(std.math.clamp(@round(val), 0.0, 255.0));
+            const top = p00 + wx * (p01 - p00);
+            const bot = p10 + wx * (p11 - p10);
+            const val = top + wy * (bot - top);
+            drow[dx] = @intFromFloat(std.math.clamp(val + 0.5, 0.0, 255.0));
         }
     }
     return out;

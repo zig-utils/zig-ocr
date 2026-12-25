@@ -92,11 +92,13 @@ pub fn trimFilmEdge(allocator: std.mem.Allocator, img: Image.GrayImage) !struct 
 fn removeRightColumnRuleOpt(allocator: std.mem.Allocator, img: Image.GrayImage, bg: f64) !?Image.GrayImage {
     const w = img.width;
     const h = img.height;
-    const start_x: u32 = @intFromFloat(@as(f64, @floatFromInt(w)) * 0.48);
+    const start_x: u32 = @intFromFloat(@as(f64, @floatFromInt(w)) * 0.52);
     if (start_x + 10 >= w) return null;
 
     const thresh: u8 = @intFromFloat(std.math.clamp(@min(185.0, bg - 26.0), 0.0, 255.0));
-    const min_dark: u32 = (h + 1) / 2;
+    // A genuine vertical column rule runs across >= 78% of strip height (never triggered by
+    // two stacked words like `Ernst` above `Kontorist` which only cover ~50%!).
+    const min_dark: u32 = (h * 78) / 100;
 
     // Cache-friendly row-major column counts across [start_x .. w).
     const span = w - start_x;
@@ -446,7 +448,8 @@ fn stripFarRightBleedOpt(allocator: std.mem.Allocator, img: Image.GrayImage, bg:
         }
     }
     if (in_span) try spans.append(allocator, .{ .s = s, .e = w });
-    if (spans.items.len < 2) return null;
+    // Require >= 3 spans so a 2-word `Surname     GivenName` strip never loses its given name!
+    if (spans.items.len < 3) return null;
 
     const last = spans.items[spans.items.len - 1];
     const prev = spans.items[spans.items.len - 2];
@@ -591,23 +594,28 @@ fn sharpenUnsharp3x3(allocator: std.mem.Allocator, src: Image.GrayImage, amount:
     var dst = try src.clone(allocator);
     const w = src.width;
     const h = src.height;
+    const c_mul: f32 = 1.0 + amount;
+    const s_mul: f32 = amount * (1.0 / 9.0);
     for (1..h - 1) |y_u| {
         const y: u32 = @intCast(y_u);
         const r_up = src.row(y - 1);
         const r_mid = src.row(y);
         const r_dn = src.row(y + 1);
         const drow = dst.rowMut(y);
+        // 3-column sliding vertical sum (3 adds per pixel instead of 8!).
+        var c0: u32 = @as(u32, r_up[0]) + r_mid[0] + r_dn[0];
+        var c1: u32 = @as(u32, r_up[1]) + r_mid[1] + r_dn[1];
         for (1..w - 1) |x| {
+            const c2: u32 = @as(u32, r_up[x + 1]) + r_mid[x + 1] + r_dn[x + 1];
             const center = r_mid[x];
-            if (center == 255) continue; // Keep pure white background spotless!
-            const blur: f32 = (@as(f32, @floatFromInt(
-                @as(u32, r_up[x - 1]) + r_up[x] + r_up[x + 1] +
-                    r_mid[x - 1] + r_mid[x] + r_mid[x + 1] +
-                    r_dn[x - 1] + r_dn[x] + r_dn[x + 1],
-            ))) * (1.0 / 9.0);
-            const c_f: f32 = @floatFromInt(center);
-            const v = std.math.clamp(c_f + amount * (c_f - blur), 0.0, 255.0);
-            drow[x] = @intFromFloat(@round(v));
+            if (center != 255) { // Keep pure white background spotless!
+                const sum9: f32 = @floatFromInt(c0 + c1 + c2);
+                const c_f: f32 = @floatFromInt(center);
+                const v = std.math.clamp(c_f * c_mul - sum9 * s_mul, 0.0, 255.0);
+                drow[x] = @intFromFloat(v + 0.5);
+            }
+            c0 = c1;
+            c1 = c2;
         }
     }
     return dst;
@@ -751,9 +759,11 @@ pub fn cleanCardStrip(allocator: std.mem.Allocator, src: Image.GrayImage, opts: 
 
     const bg = cur.percentile(85.0);
 
+    var trimmed_right_rule = false;
     if (try removeRightColumnRuleOpt(allocator, cur, bg)) |next| {
         cur.deinit(allocator);
         cur = next;
+        trimmed_right_rule = true;
     }
 
     maskHorizontalBars(&cur, bg);
@@ -767,9 +777,12 @@ pub fn cleanCardStrip(allocator: std.mem.Allocator, src: Image.GrayImage, opts: 
         cur.deinit(allocator);
         cur = next;
     }
-    if (try stripFarRightBleedOpt(allocator, cur, bg)) |next| {
-        cur.deinit(allocator);
-        cur = next;
+    // Only strip far-right adjacent-column bleed if the vertical divider rule wasn't already cropped.
+    if (!trimmed_right_rule) {
+        if (try stripFarRightBleedOpt(allocator, cur, bg)) |next| {
+            cur.deinit(allocator);
+            cur = next;
+        }
     }
 
     if (opts.auto_deskew and cur.width >= 200 and cur.height >= 40) {
