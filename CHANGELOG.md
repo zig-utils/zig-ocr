@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.8.1 - 2026-12-25
+
+- fix(recognize): use proportional resize for Kraken L models and improve name postprocessing (4815505)
+- fix(capi): link libc and use c_allocator for multi-threaded dlopen FFI on Linux (d732f1e)
+- fix(model): support Kraken 7 O{name} VGSL syntax and H*C S1(1x0)1,3 reshape permutation (b01d72a)
+
 ## v0.8.0 - 2026-12-25
 
 - fix(segment): use transitive reading-order sort, SIMD input norm, and split glued Dr. honorifics (4506d6a)
