@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.7.0 - 2026-12-25
+
+- feat(cli): add ram_bytes to model info, RAM column to models list, and p50/p95/--preprocess to ocr bench (eae9b50)
+- perf(model): skip eager gradient allocation on traineddata load and expose exact memoryBytes() (c7fed93)
+- perf(ctc): add specialized 3x3 MaxPool, streaming SIMD greedy CTC, arena beam search, and zero-alloc lexicon lookup (6f9404c)
+- perf(preprocess): use row-major scans, O(W) monotonic-deque ink floor, fsqrt gamma, and zero-clone crops (4b224d4)
+
 ## v0.6.0 - 2026-12-25
 
 - feat(api): add zero-disk batch-bytes recognition and in-memory strip preprocessing to C ABI and Bun FFI (9176a7a)
