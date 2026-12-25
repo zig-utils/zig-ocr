@@ -101,53 +101,44 @@ fn scoreAngle(xs: []const f32, ys: []const f32, cy: f32, h: i32, angle_deg: f32,
 }
 
 /// Rotate grayscale image around its center by `angle_deg` (filling exposed corners with `bg_fill`).
-/// Uses 16.16 fixed-point integer coordinates and 8-bit bilinear weights (zero float ops per pixel).
 pub fn rotateDegrees(allocator: std.mem.Allocator, img: Image.GrayImage, angle_deg: f32, bg_fill: u8) !Image.GrayImage {
     if (@abs(angle_deg) < 0.05) return img.clone(allocator);
 
     var out = try Image.GrayImage.initFill(allocator, img.width, img.height, bg_fill);
-    if (img.width < 2 or img.height < 2) return out;
-
-    const rad: f64 = -@as(f64, angle_deg) * (std.math.pi / 180.0);
-    const s: f64 = @sin(rad);
-    const c: f64 = @cos(rad);
-    const cx: f64 = @as(f64, @floatFromInt(img.width)) * 0.5;
-    const cy: f64 = @as(f64, @floatFromInt(img.height)) * 0.5;
-
-    const scale: f64 = 65536.0;
-    const c_fp: i64 = @intFromFloat(@round(c * scale));
-    const s_fp: i64 = @intFromFloat(@round(s * scale));
-    const max_x_fp: i64 = @as(i64, img.width - 1) << 16;
-    const max_y_fp: i64 = @as(i64, img.height - 1) << 16;
-    const stride: usize = img.width;
-    const src_px = img.pixels;
+    const rad = -angle_deg * (std.math.pi / 180.0);
+    const s = @sin(rad);
+    const c = @cos(rad);
+    const cx: f32 = @as(f32, @floatFromInt(img.width)) * 0.5;
+    const cy: f32 = @as(f32, @floatFromInt(img.height)) * 0.5;
+    const max_x: f32 = @floatFromInt(img.width - 1);
+    const max_y: f32 = @floatFromInt(img.height - 1);
 
     for (0..img.height) |dy| {
-        const fy: f64 = @as(f64, @floatFromInt(dy)) - cy;
+        const fy = @as(f32, @floatFromInt(dy)) - cy;
         const drow = out.rowMut(@intCast(dy));
-        var sx_fp: i64 = @intFromFloat(@round((-cx * c - fy * s + cx) * scale));
-        var sy_fp: i64 = @intFromFloat(@round((-cx * s + fy * c + cy) * scale));
+        var sx = -cx * c - fy * s + cx;
+        var sy = -cx * s + fy * c + cy;
         for (0..img.width) |dx| {
             defer {
-                sx_fp += c_fp;
-                sy_fp += s_fp;
+                sx += c;
+                sy += s;
             }
-            if (sx_fp < 0 or sy_fp < 0 or sx_fp >= max_x_fp or sy_fp >= max_y_fp) continue;
-            const x0: usize = @intCast(sx_fp >> 16);
-            const y0: usize = @intCast(sy_fp >> 16);
-            const wx: u32 = @intCast((sx_fp >> 8) & 0xFF);
-            const wy: u32 = @intCast((sy_fp >> 8) & 0xFF);
-            const iwx: u32 = 256 - wx;
-            const iwy: u32 = 256 - wy;
+            if (sx < 0 or sy < 0 or sx >= max_x or sy >= max_y) continue;
+            const x0: u32 = @intFromFloat(sx);
+            const y0: u32 = @intFromFloat(sy);
+            const wx = sx - @as(f32, @floatFromInt(x0));
+            const wy = sy - @as(f32, @floatFromInt(y0));
 
-            const base = y0 * stride + x0;
-            const p00: u32 = src_px[base];
-            const p01: u32 = src_px[base + 1];
-            const p10: u32 = src_px[base + stride];
-            const p11: u32 = src_px[base + stride + 1];
-            const top = p00 * iwx + p01 * wx;
-            const bot = p10 * iwx + p11 * wx;
-            drow[dx] = @intCast((top * iwy + bot * wy + 32768) >> 16);
+            const r0 = img.row(y0);
+            const r1 = img.row(y0 + 1);
+            const p00: f32 = @floatFromInt(r0[x0]);
+            const p01: f32 = @floatFromInt(r0[x0 + 1]);
+            const p10: f32 = @floatFromInt(r1[x0]);
+            const p11: f32 = @floatFromInt(r1[x0 + 1]);
+            const top = p00 + wx * (p01 - p00);
+            const bot = p10 + wx * (p11 - p10);
+            const val = top + wy * (bot - top);
+            drow[dx] = @intFromFloat(std.math.clamp(val + 0.5, 0.0, 255.0));
         }
     }
     return out;
