@@ -134,6 +134,48 @@ fn maskHorizontalBars(img: *Image.GrayImage, bg: f64) void {
     const bg_u8: u8 = @intFromFloat(std.math.clamp(@round(bg), 0.0, 255.0));
     const min_dark_cols: u32 = @intFromFloat(@as(f64, @floatFromInt(w)) * 0.55);
 
+    // 1. Contiguously erase thick solid black microfilm top/bottom borders (up to 42% height,
+    //    plus a 6px anti-aliased edge halo) so a 20-35% film margin is never mistaken for a text band!
+    const max_border: u32 = @intFromFloat(@as(f64, @floatFromInt(h)) * 0.42);
+    var top_border_end: u32 = 0;
+    while (top_border_end < max_border) : (top_border_end += 1) {
+        const srow = img.row(top_border_end);
+        var dark: u32 = 0;
+        for (srow) |px| {
+            if (px < dark_thresh) dark += 1;
+        }
+        if (dark < min_dark_cols) break;
+    }
+    if (top_border_end >= 4) {
+        const clear_end = @min(h, top_border_end + 8);
+        for (0..clear_end) |ry| {
+            const mrow = img.rowMut(@intCast(ry));
+            for (mrow) |*px| {
+                if (px.* < whiten_thresh) px.* = bg_u8;
+            }
+        }
+    }
+
+    var bot_border_rows: u32 = 0;
+    while (bot_border_rows < max_border and bot_border_rows < h) : (bot_border_rows += 1) {
+        const srow = img.row(h - 1 - bot_border_rows);
+        var dark: u32 = 0;
+        for (srow) |px| {
+            if (px < dark_thresh) dark += 1;
+        }
+        if (dark < min_dark_cols) break;
+    }
+    if (bot_border_rows >= 4) {
+        const clear_start = if (h > bot_border_rows + 8) h - bot_border_rows - 8 else 0;
+        for (clear_start..h) |ry| {
+            const mrow = img.rowMut(@intCast(ry));
+            for (mrow) |*px| {
+                if (px.* < whiten_thresh) px.* = bg_u8;
+            }
+        }
+    }
+
+    // 2. Also mask detached thin horizontal form rules inside the top 18% and bottom 24%.
     const top_end: u32 = @intFromFloat(@as(f64, @floatFromInt(h)) * 0.18);
     const bot_start: u32 = @intFromFloat(@as(f64, @floatFromInt(h)) * 0.76);
 
@@ -169,9 +211,9 @@ fn suppressDottedBaseline(img: *Image.GrayImage, bg: f64) void {
     const halo_thresh: u8 = @intFromFloat(std.math.clamp(@max(40.0, bg - 9.0), 0.0, 255.0));
     const bg_u8: u8 = @intFromFloat(std.math.clamp(@round(bg), 0.0, 255.0));
 
-    // Scale dot diameter & vertical isolation probe to strip height (600-DPI dots are 7..15px!).
-    const max_dot_w: u32 = std.math.clamp(h / 16, 6, 18);
-    const probe_dy: u32 = std.math.clamp(h / 16, 5, 16);
+    // Scale dot diameter & vertical isolation probe to strip height (600-DPI dots are 7..18px!).
+    const max_dot_w: u32 = std.math.clamp(h / 14, 6, 20);
+    const probe_dy: u32 = std.math.clamp(h / 14, 6, 20);
     if (h <= 2 * probe_dy + 4) return;
 
     // Identify horizontal rows belonging to a pre-printed dotted rule (>= 6 isolated dots
@@ -201,7 +243,7 @@ fn suppressDottedBaseline(img: *Image.GrayImage, bg: f64) void {
             }
         }
         if (isolated_dots >= 6) {
-            const half_h: u32 = @min(5, @max(2, probe_dy / 2));
+            const half_h: u32 = @min(7, @max(2, probe_dy / 2));
             x = 0;
             while (x < w) {
                 if (srow[x] >= thresh) {
@@ -285,14 +327,21 @@ fn isolatePrimaryBand(allocator: std.mem.Allocator, img: Image.GrayImage, bg: f6
             if (end - start >= 12) {
                 var mass: f64 = 0;
                 for (start..end) |ry| mass += row_counts[ry];
-                try bands.append(allocator, .{ .start = start, .end = end, .mass = mass });
+                const fill_ratio = mass / @as(f64, @floatFromInt(@as(u64, end - start) * w));
+                // Reject solid dark border bars (mean ink fill >= 52% across the full strip width!).
+                if (fill_ratio < 0.52) {
+                    try bands.append(allocator, .{ .start = start, .end = end, .mass = mass });
+                }
             }
         }
     }
     if (in_band and h - start >= 12) {
         var mass: f64 = 0;
         for (start..h) |ry| mass += row_counts[ry];
-        try bands.append(allocator, .{ .start = start, .end = h, .mass = mass });
+        const fill_ratio = mass / @as(f64, @floatFromInt(@as(u64, h - start) * w));
+        if (fill_ratio < 0.52) {
+            try bands.append(allocator, .{ .start = start, .end = h, .mass = mass });
+        }
     }
 
     if (bands.items.len == 0) {
@@ -314,20 +363,59 @@ fn isolatePrimaryBand(allocator: std.mem.Allocator, img: Image.GrayImage, bg: f6
         }
     }
 
-    if (merged.items.len == 1) {
-        const b = merged.items[0];
+    // Split any tall merged band covering multiple stacked card lines (e.g. `Name` line touching
+    // `Beruf: / Geborene:` below it) at its deepest internal horizontal valley!
+    var split_bands: std.ArrayList(Band) = .empty;
+    defer split_bands.deinit(allocator);
+    for (merged.items) |b| {
+        const bh = b.end - b.start;
+        var did_split = false;
+        if (bh >= 170 and w < bh * 6) {
+            const margin = bh / 5;
+            var vy: u32 = b.start + margin;
+            var v_min: f32 = smooth[vy];
+            for (b.start + margin..b.end - margin) |ry| {
+                if (smooth[ry] < v_min) {
+                    v_min = smooth[ry];
+                    vy = @intCast(ry);
+                }
+            }
+            var top_peak: f32 = 0;
+            for (b.start..vy) |ry| if (smooth[ry] > top_peak) {
+                top_peak = smooth[ry];
+            };
+            var bot_peak: f32 = 0;
+            for (vy..b.end) |ry| if (smooth[ry] > bot_peak) {
+                bot_peak = smooth[ry];
+            };
+            const min_peak = @min(top_peak, bot_peak);
+            if (min_peak > 0 and v_min <= min_peak * 0.40 and vy > b.start + 24 and b.end > vy + 24) {
+                var m_top: f64 = 0;
+                for (b.start..vy) |ry| m_top += row_counts[ry];
+                var m_bot: f64 = 0;
+                for (vy..b.end) |ry| m_bot += row_counts[ry];
+                try split_bands.append(allocator, .{ .start = b.start, .end = vy, .mass = m_top });
+                try split_bands.append(allocator, .{ .start = vy, .end = b.end, .mass = m_bot });
+                did_split = true;
+            }
+        }
+        if (!did_split) try split_bands.append(allocator, b);
+    }
+
+    if (split_bands.items.len == 1) {
+        const b = split_bands.items[0];
         const pad: u32 = @max(14, @as(u32, @intFromFloat(@as(f64, @floatFromInt(b.end - b.start)) * 0.2)));
         const y0: u32 = if (b.start > pad) b.start - pad else 0;
         const y1: u32 = @min(h, b.end + pad);
         return .{ .image = try img.crop(allocator, 0, y0, w, y1 - y0), .y0 = y0, .y1 = y1 };
     }
 
-    // Pick primary line closest to 44% crop height, weighted by ink mass.
+    // Pick primary line closest to 40% crop height (favoring the upper Name row over lower Beruf/Geb.-Datum rows).
     var best_idx: usize = 0;
     var best_score: f64 = -1.0;
-    for (merged.items, 0..) |b, idx| {
+    for (split_bands.items, 0..) |b, idx| {
         const center_frac = (@as(f64, @floatFromInt(b.start + b.end)) * 0.5) / @as(f64, @floatFromInt(h));
-        const dist = (center_frac - 0.44) / 0.24;
+        const dist = (center_frac - 0.40) / 0.24;
         const score = b.mass * @exp(-(dist * dist));
         if (score > best_score) {
             best_score = score;
@@ -335,14 +423,14 @@ fn isolatePrimaryBand(allocator: std.mem.Allocator, img: Image.GrayImage, bg: f6
         }
     }
 
-    const b = merged.items[best_idx];
+    const b = split_bands.items[best_idx];
     const pad: u32 = @max(14, @as(u32, @intFromFloat(@as(f64, @floatFromInt(b.end - b.start)) * 0.18)));
-    const prev_end: u32 = if (best_idx > 0) merged.items[best_idx - 1].end else 0;
-    const next_start: u32 = if (best_idx + 1 < merged.items.len) merged.items[best_idx + 1].start else h;
+    const prev_end: u32 = if (best_idx > 0) split_bands.items[best_idx - 1].end else 0;
+    const next_start: u32 = if (best_idx + 1 < split_bands.items.len) split_bands.items[best_idx + 1].start else h;
 
     const raw_y0: u32 = if (b.start > pad) b.start - pad else 0;
     const y0 = @max(if (best_idx > 0) prev_end + 2 else 0, raw_y0);
-    const y1 = @min(if (best_idx + 1 < merged.items.len and next_start >= 2) next_start - 2 else h, @min(h, b.end + pad));
+    const y1 = @min(if (best_idx + 1 < split_bands.items.len and next_start >= 2) next_start - 2 else h, @min(h, b.end + pad));
     if (y1 <= y0 or y1 - y0 < 24) {
         return .{ .image = try img.clone(allocator), .y0 = 0, .y1 = h };
     }
@@ -372,7 +460,7 @@ fn stripLeftLabelStubOpt(allocator: std.mem.Allocator, img: Image.GrayImage, bg:
     defer allocator.free(ink_cols);
     for (col_counts, ink_cols) |cnt, *b| b.* = cnt >= min_col;
 
-    const search_left: u32 = @min(w, @max(30, @as(u32, @intFromFloat(@as(f64, @floatFromInt(w)) * 0.03))));
+    const search_left: u32 = @min(w, @max(22, @as(u32, @intFromFloat(@as(f64, @floatFromInt(w)) * 0.025))));
     var first_ink: ?u32 = null;
     for (0..search_left) |x| {
         if (ink_cols[x]) {
@@ -382,7 +470,7 @@ fn stripLeftLabelStubOpt(allocator: std.mem.Allocator, img: Image.GrayImage, bg:
     }
     const start_x = first_ink orelse return null;
 
-    const max_stub_x: u32 = @intFromFloat(@as(f64, @floatFromInt(w)) * 0.11);
+    const max_stub_x: u32 = @intFromFloat(@as(f64, @floatFromInt(w)) * 0.075);
     var x = start_x;
     while (x < max_stub_x) {
         if (ink_cols[x]) {
@@ -737,6 +825,66 @@ fn normalizeAndTrim(allocator: std.mem.Allocator, img: Image.GrayImage, target_h
     return .{ .image = padded, .quality = quality };
 }
 
+/// Ultra-conservative left-edge `e:` / `me:` stub trimmer for soft grayscale strips.
+/// Only crops when ink starts within 12px of the left edge, ends within 5.5% of width
+/// (at most 75px), and is followed by a clean vertical whitespace gap >= 14px.
+fn stripLeftEdgeStubSoftOpt(allocator: std.mem.Allocator, img: Image.GrayImage, bg: f64) !?Image.GrayImage {
+    const w = img.width;
+    const h = img.height;
+    if (w < 260 or h < 24) return null;
+
+    const thresh: u8 = @intFromFloat(std.math.clamp(@max(35.0, bg - 42.0), 0.0, 255.0));
+    const min_col: u32 = @max(6, h / 14);
+    const col_counts = try allocator.alloc(u32, w);
+    defer allocator.free(col_counts);
+    @memset(col_counts, 0);
+    for (0..h) |y| {
+        const srow = img.row(@intCast(y));
+        for (srow, col_counts) |px, *cnt| {
+            if (px < thresh) cnt.* += 1;
+        }
+    }
+
+    const search_left = @min(w, @as(u32, 14));
+    var first_ink: ?u32 = null;
+    for (0..search_left) |x| {
+        if (col_counts[x] >= min_col) {
+            first_ink = @intCast(x);
+            break;
+        }
+    }
+    const start_x = first_ink orelse return null;
+    const max_stub_x: u32 = @min(@as(u32, 75), @as(u32, @intFromFloat(@as(f64, @floatFromInt(w)) * 0.055)));
+    var x = start_x;
+    while (x < max_stub_x) {
+        if (col_counts[x] >= min_col) {
+            x += 1;
+        } else {
+            const look = @min(max_stub_x, x + 10);
+            var any = false;
+            for (x..look) |k| {
+                if (col_counts[k] >= min_col) {
+                    any = true;
+                    break;
+                }
+            }
+            if (any) x += 1 else break;
+        }
+    }
+    // If the ink continued past max_stub_x, it's a real word/initial — never clip!
+    if (x >= max_stub_x) return null;
+
+    const min_gap: u32 = 14;
+    var gap_end = x;
+    const max_gap_scan = @min(w, x + 160);
+    while (gap_end < max_gap_scan and col_counts[gap_end] < min_col) gap_end += 1;
+    if (gap_end >= x + min_gap and gap_end < (w * 28) / 100) {
+        const cut = @max(x + 3, if (gap_end >= 8) gap_end - 8 else 0);
+        if (cut < w) return try img.crop(allocator, cut, 0, w - cut, h);
+    }
+    return null;
+}
+
 /// Full archival card-strip preprocessing pipeline.
 pub fn cleanCardStrip(allocator: std.mem.Allocator, src: Image.GrayImage, opts: Options) !CleanResult {
     if (isSliver(src.width, src.height, opts.min_crop_width, opts.min_aspect_ratio)) {
@@ -791,6 +939,17 @@ pub fn cleanCardStrip(allocator: std.mem.Allocator, src: Image.GrayImage, opts: 
             const rot = try deskew.rotateDegrees(allocator, cur, -angle, @intFromFloat(std.math.clamp(@round(bg), 0.0, 255.0)));
             cur.deinit(allocator);
             cur = rot;
+            // Re-isolate primary text band when deskewing a tilted tall multi-line crop
+            // (e.g. `Alschmid Ludwig` tilted over `Geborene: Ang.`) unlocks a clean horizontal valley!
+            if (@abs(angle) > 0.6 and cur.height >= 150 and cur.width < cur.height * 6) {
+                const reband = try isolatePrimaryBand(allocator, cur, bg);
+                if (reband.image.height < cur.height - 20) {
+                    cur.deinit(allocator);
+                    cur = reband.image;
+                } else {
+                    reband.image.deinit(allocator);
+                }
+            }
         }
     }
 
@@ -808,6 +967,203 @@ pub fn cleanCardStrip(allocator: std.mem.Allocator, src: Image.GrayImage, opts: 
         .band_y0 = band_res.y0,
         .band_y1 = band_res.y1,
         .quality_score = final_res.quality,
+    };
+}
+
+/// Gentle grayscale-preserving card-strip preprocessor specifically tailored for
+/// grayscale handwriting recognition models (`.kraken_grayscale`, e.g. McCATMuS v2).
+/// Removes dark microfilm borders, right column dividers, and stacked secondary lines
+/// while preserving hairline cursive strokes (no dotted-line erasure, no hard white-knee
+/// clipping, no unsharp mask, and no whitespace compression).
+pub fn cleanCardStripSoft(allocator: std.mem.Allocator, src: Image.GrayImage, opts: Options) !CleanResult {
+    if (isSliver(src.width, src.height, opts.min_crop_width, opts.min_aspect_ratio)) {
+        return .{
+            .ok = false,
+            .reason = .sliver,
+            .image = null,
+            .orig_w = src.width,
+            .orig_h = src.height,
+            .out_w = 0,
+            .out_h = 0,
+            .band_y0 = 0,
+            .band_y1 = 0,
+            .quality_score = 0,
+        };
+    }
+
+    var cur = if (opts.trim_film_edge) (try trimFilmEdge(allocator, src)).image else try src.clone(allocator);
+    errdefer cur.deinit(allocator);
+
+    const bg = cur.percentile(85.0);
+
+    var trimmed_right_rule = false;
+    if (try removeRightColumnRuleOpt(allocator, cur, bg)) |next| {
+        cur.deinit(allocator);
+        cur = next;
+        trimmed_right_rule = true;
+    }
+
+    maskHorizontalBars(&cur, bg);
+
+    // Isolate the primary text band (skipping stacked Beruf/Geborene/Geb.-Datum rows),
+    // but keep generous vertical context so tall cursive loops/ascenders are never clipped!
+    const band_res = try isolatePrimaryBand(allocator, cur, bg);
+    // Expand band vertically by 12% inside `cur` when safe so delicate cursive flourishes stay intact.
+    const bh = if (band_res.y1 > band_res.y0) band_res.y1 - band_res.y0 else cur.height;
+    const extra_pad: u32 = @min(24, bh / 8);
+    const soft_y0: u32 = if (band_res.y0 > extra_pad) band_res.y0 - extra_pad else 0;
+    const soft_y1: u32 = @min(cur.height, band_res.y1 + extra_pad);
+    band_res.image.deinit(allocator);
+
+    const band_img = try cur.crop(allocator, 0, soft_y0, cur.width, @max(1, soft_y1 - soft_y0));
+    cur.deinit(allocator);
+    cur = band_img;
+
+    // Conservative left-edge form-label stub trim (`e:`, `me:`) that ONLY removes a narrow
+    // blob flush against the left margin (`x <= 12`, width <= 5.5%) followed by a blank gap,
+    // never clipping wide sweeping cursive initials (e.g. `Arendt`).
+    if (try stripLeftEdgeStubSoftOpt(allocator, cur, bg)) |next| {
+        cur.deinit(allocator);
+        cur = next;
+    }
+
+    if (!trimmed_right_rule) {
+        if (try stripFarRightBleedOpt(allocator, cur, bg)) |next| {
+            cur.deinit(allocator);
+            cur = next;
+        }
+    }
+
+    // Gentle linear percentile contrast stretch (preserves all hairline anti-aliased cursive ink).
+    const p_low = cur.percentile(1.0);
+    const p_high = cur.percentile(94.0);
+    const contrast = p_high - p_low;
+    var norm = try Image.GrayImage.init(allocator, cur.width, cur.height);
+    errdefer norm.deinit(allocator);
+    if (contrast >= 15.0) {
+        const inv = 255.0 / contrast;
+        for (cur.pixels, 0..) |px, idx| {
+            const v = (@as(f64, @floatFromInt(px)) - p_low) * inv;
+            norm.pixels[idx] = @intFromFloat(std.math.clamp(@round(v), 0.0, 255.0));
+        }
+    } else {
+        @memcpy(norm.pixels, cur.pixels);
+    }
+    cur.deinit(allocator);
+
+    const pad_y: u32 = @max(10, norm.height / 10);
+    const pad_x: u32 = @max(14, norm.height / 8);
+    const padded = try norm.pad(allocator, pad_x, pad_y, pad_x, pad_y, 255);
+    norm.deinit(allocator);
+
+    const quality: u8 = @intFromFloat(std.math.clamp(contrast * 0.6 + 30.0, 0.0, 100.0));
+    if (opts.target_height > 0 and padded.height > opts.target_height) {
+        defer padded.deinit(allocator);
+        const new_w: u32 = @max(32, @as(u32, @intFromFloat(@round(@as(f64, @floatFromInt(padded.width)) * (@as(f64, @floatFromInt(opts.target_height)) / @as(f64, @floatFromInt(padded.height)))))));
+        const resized = try padded.resizeLanczos3(allocator, new_w, opts.target_height);
+        return .{
+            .ok = true,
+            .reason = .none,
+            .image = resized,
+            .orig_w = src.width,
+            .orig_h = src.height,
+            .out_w = resized.width,
+            .out_h = resized.height,
+            .band_y0 = soft_y0,
+            .band_y1 = soft_y1,
+            .quality_score = quality,
+        };
+    }
+
+    return .{
+        .ok = true,
+        .reason = .none,
+        .image = padded,
+        .orig_w = src.width,
+        .orig_h = src.height,
+        .out_w = padded.width,
+        .out_h = padded.height,
+        .band_y0 = soft_y0,
+        .band_y1 = soft_y1,
+        .quality_score = quality,
+    };
+}
+
+/// Un-band-cropped gentle grayscale fallback for compact strips (`h <= 280`) where
+/// faint top-margin handwriting (e.g. a married surname written above a crossed-out typed
+/// name) or heavy dotted baselines could be clipped by vertical band isolation.
+pub fn cleanCardStripUnbanded(allocator: std.mem.Allocator, src: Image.GrayImage, opts: Options) !CleanResult {
+    if (isSliver(src.width, src.height, opts.min_crop_width, opts.min_aspect_ratio)) {
+        return .{
+            .ok = false,
+            .reason = .sliver,
+            .image = null,
+            .orig_w = src.width,
+            .orig_h = src.height,
+            .out_w = 0,
+            .out_h = 0,
+            .band_y0 = 0,
+            .band_y1 = 0,
+            .quality_score = 0,
+        };
+    }
+
+    var cur = if (opts.trim_film_edge) (try trimFilmEdge(allocator, src)).image else try src.clone(allocator);
+    errdefer cur.deinit(allocator);
+
+    const bg = cur.percentile(85.0);
+    if (try removeRightColumnRuleOpt(allocator, cur, bg)) |next| {
+        cur.deinit(allocator);
+        cur = next;
+    }
+    maskHorizontalBars(&cur, bg);
+
+    const p_low = cur.percentile(1.0);
+    const p_high = cur.percentile(94.0);
+    const contrast = p_high - p_low;
+    var norm = try Image.GrayImage.init(allocator, cur.width, cur.height);
+    errdefer norm.deinit(allocator);
+    if (contrast >= 15.0) {
+        const inv = 255.0 / contrast;
+        for (cur.pixels, 0..) |px, idx| {
+            const v = (@as(f64, @floatFromInt(px)) - p_low) * inv;
+            norm.pixels[idx] = @intFromFloat(std.math.clamp(@round(v), 0.0, 255.0));
+        }
+    } else {
+        @memcpy(norm.pixels, cur.pixels);
+    }
+    cur.deinit(allocator);
+
+    const quality: u8 = @intFromFloat(std.math.clamp(contrast * 0.6 + 30.0, 0.0, 100.0));
+    if (opts.target_height > 0 and norm.height > opts.target_height) {
+        defer norm.deinit(allocator);
+        const new_w: u32 = @max(32, @as(u32, @intFromFloat(@round(@as(f64, @floatFromInt(norm.width)) * (@as(f64, @floatFromInt(opts.target_height)) / @as(f64, @floatFromInt(norm.height)))))));
+        const resized = try norm.resizeLanczos3(allocator, new_w, opts.target_height);
+        return .{
+            .ok = true,
+            .reason = .none,
+            .image = resized,
+            .orig_w = src.width,
+            .orig_h = src.height,
+            .out_w = resized.width,
+            .out_h = resized.height,
+            .band_y0 = 0,
+            .band_y1 = src.height,
+            .quality_score = quality,
+        };
+    }
+
+    return .{
+        .ok = true,
+        .reason = .none,
+        .image = norm,
+        .orig_w = src.width,
+        .orig_h = src.height,
+        .out_w = norm.width,
+        .out_h = norm.height,
+        .band_y0 = 0,
+        .band_y1 = src.height,
+        .quality_score = quality,
     };
 }
 
