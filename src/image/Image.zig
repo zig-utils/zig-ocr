@@ -316,7 +316,7 @@ fn resampleAxisHorizontal(allocator: std.mem.Allocator, src: []const u8, src_w: 
                 while (t + 8 <= count) : (t += 8) {
                     const sv: @Vector(8, f32) = s_slice[t..][0..8].*;
                     const wv: @Vector(8, f32) = w_slice[t..][0..8].*;
-                    vacc = @mulAdd(@Vector(8, f32), sv, wv, vacc);
+                    vacc += sv * wv;
                 }
                 acc = @reduce(.Add, vacc);
             }
@@ -348,7 +348,7 @@ fn resampleAxisVertical(allocator: std.mem.Allocator, src: []const f32, w: u32, 
             while (x + 8 <= w) : (x += 8) {
                 const sv: @Vector(8, f32) = srow[x..][0..8].*;
                 const av: @Vector(8, f32) = acc_row[x..][0..8].*;
-                acc_row[x..][0..8].* = @mulAdd(@Vector(8, f32), sv, wv, av);
+                acc_row[x..][0..8].* = sv * wv + av;
             }
             while (x < w) : (x += 1) {
                 acc_row[x] += srow[x] * weight;

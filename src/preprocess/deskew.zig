@@ -81,7 +81,7 @@ fn scoreAngle(xs: []const f32, ys: []const f32, cy: f32, h: i32, angle_deg: f32,
     while (i + 8 <= xs.len) : (i += 8) {
         const xv: @Vector(8, f32) = xs[i..][0..8].*;
         const yv: @Vector(8, f32) = ys[i..][0..8].*;
-        const rv = @mulAdd(@Vector(8, f32), xv, ns_v, @mulAdd(@Vector(8, f32), yv, c_v, cy_v));
+        const rv = xv * ns_v + yv * c_v + cy_v;
         const rarr: [8]f32 = rv;
         inline for (0..8) |k| {
             const ry: i32 = @intFromFloat(@floor(rarr[k]));

@@ -43,6 +43,10 @@ jobs:
             tar -czf "dist/ocr-${{ matrix.slug }}.tar.gz" -C "zig-out/bin" "${{ matrix.bin_file }}"
           fi
           tar -czf "dist/zig-ocr-lib-${{ matrix.slug }}.tar.gz" -C "zig-out/${{ matrix.lib_dir }}" "${{ matrix.lib_file }}"
+          if [[ "${{ matrix.slug }}" == "linux-x64" ]]; then
+            zig build lib -Doptimize=fast -Dtarget="${{ matrix.target }}" -Dcpu=x86_64_v3
+            cp "zig-out/${{ matrix.lib_dir }}/${{ matrix.lib_file }}" "prebuilt/${{ matrix.slug }}/libzig-ocr-avx2.so"
+          fi
 
       - uses: actions/upload-artifact@v7
         with:

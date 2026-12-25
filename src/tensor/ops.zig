@@ -505,7 +505,7 @@ pub fn groupNormForward(
                 var p: usize = 0;
                 while (p + VL <= HW) : (p += VL) {
                     const dv = @as(Vec, slice[p..][0..VL].*) - mv;
-                    var_v = @mulAdd(Vec, dv, dv, var_v);
+                    var_v = gemm.fma(Vec, dv, dv, var_v);
                 }
                 while (p < HW) : (p += 1) {
                     const d = slice[p] - mean;
@@ -533,7 +533,7 @@ pub fn groupNormForward(
                     const dst_s = out.data[off .. off + HW];
                     var p: usize = 0;
                     while (p + VL <= HW) : (p += VL) {
-                        dst_s[p..][0..VL].* = @mulAdd(Vec, src_s[p..][0..VL].*, scale_v, shift_v);
+                        dst_s[p..][0..VL].* = gemm.fma(Vec, src_s[p..][0..VL].*, scale_v, shift_v);
                     }
                     const sc = inv_std * w;
                     const sh = b - mean * sc;

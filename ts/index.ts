@@ -5,7 +5,7 @@
  * keeping models and prefix lexicons resident in native memory with zero subprocess
  * or Python overhead.
  */
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { arch, platform } from 'node:os'
 import { join } from 'node:path'
 import { CString, dlopen, FFIType, ptr, read, suffix, toArrayBuffer } from 'bun:ffi'
@@ -28,13 +28,35 @@ export function platformSlug(): string | null {
   return slugs[key] ?? null
 }
 
+let cachedLinuxAvx2Fma: boolean | null = null
+function hostSupportsAvx2Fma(): boolean {
+  if (cachedLinuxAvx2Fma !== null) return cachedLinuxAvx2Fma
+  if (platform() !== 'linux' || arch() !== 'x64') {
+    cachedLinuxAvx2Fma = false
+    return false
+  }
+  try {
+    const info = readFileSync('/proc/cpuinfo', 'utf8')
+    cachedLinuxAvx2Fma = /\bavx2\b/.test(info) && /\bfma\b/.test(info)
+  }
+  catch {
+    cachedLinuxAvx2Fma = false
+  }
+  return cachedLinuxAvx2Fma
+}
+
 export function candidatePaths(root = join(import.meta.dir, '..')): string[] {
   const slug = platformSlug()
   const paths: string[] = []
   const envLib = typeof process !== 'undefined' ? process.env.ZIG_OCR_LIB : undefined
   if (envLib) paths.push(envLib)
   paths.push(join(root, 'zig-out', 'lib', LIB_FILE), join(root, 'zig-out', 'bin', LIB_FILE))
-  if (slug) paths.push(join(root, 'prebuilt', slug, LIB_FILE))
+  if (slug) {
+    if (slug === 'linux-x64' && hostSupportsAvx2Fma()) {
+      paths.push(join(root, 'prebuilt', slug, `lib${NAME}-avx2.${suffix}`))
+    }
+    paths.push(join(root, 'prebuilt', slug, LIB_FILE))
+  }
   return paths
 }
 

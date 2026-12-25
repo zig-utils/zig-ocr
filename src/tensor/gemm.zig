@@ -28,6 +28,16 @@ extern "c" fn cblas_sgemm(
 pub const VecLen = if (builtin.cpu.arch == .x86_64) 8 else 4;
 pub const Vec = @Vector(VecLen, f32);
 
+/// Hardware FMA availability: on x86_64 `-mcpu baseline` (no FMA), `@mulAdd` lowers
+/// to scalar `libm fmaf()` calls (10-20x slower!). Use `fma()` so non-FMA CPUs emit
+/// inline SIMD `mul + add` while AVX2+FMA and AArch64 NEON emit hardware FMA.
+pub const has_hw_fma: bool = builtin.cpu.arch == .aarch64 or
+    (builtin.cpu.arch == .x86_64 and std.Target.x86.featureSetHas(builtin.cpu.features, .fma));
+
+pub inline fn fma(comptime T: type, a: T, b: T, c: T) T {
+    return if (has_hw_fma) @mulAdd(T, a, b, c) else a * b + c;
+}
+
 /// General matrix multiply: `C = alpha * op(A) * op(B) + beta * C`.
 /// Row-major layout:
 /// - A: [M, K] (or [K, M] if `trans_a`)
@@ -133,10 +143,10 @@ fn sgemmNN(m: usize, n: usize, k: usize, alpha: f32, a: []const f32, lda: usize,
                             const a1: Vec = @splat(alpha * a[(i + 1) * lda + p]);
                             const a2: Vec = @splat(alpha * a[(i + 2) * lda + p]);
                             const a3: Vec = @splat(alpha * a[(i + 3) * lda + p]);
-                            c0 = @mulAdd(Vec, a0, bv, c0);
-                            c1 = @mulAdd(Vec, a1, bv, c1);
-                            c2 = @mulAdd(Vec, a2, bv, c2);
-                            c3 = @mulAdd(Vec, a3, bv, c3);
+                            c0 = fma(Vec, a0, bv, c0);
+                            c1 = fma(Vec, a1, bv, c1);
+                            c2 = fma(Vec, a2, bv, c2);
+                            c3 = fma(Vec, a3, bv, c3);
                         }
 
                         c[(i + 0) * ldc + j ..][0..VecLen].* = c0;
@@ -171,7 +181,7 @@ fn sgemmNN(m: usize, n: usize, k: usize, alpha: f32, a: []const f32, lda: usize,
                         for (p0..p_end) |p| {
                             const av: Vec = @splat(alpha * a[i * lda + p]);
                             const bv: Vec = b[p * ldb + j ..][0..VecLen].*;
-                            cv = @mulAdd(Vec, av, bv, cv);
+                            cv = fma(Vec, av, bv, cv);
                         }
                         c[i * ldc + j ..][0..VecLen].* = cv;
                     }
@@ -215,14 +225,14 @@ fn sgemmNT(m: usize, n: usize, k: usize, alpha: f32, a: []const f32, lda: usize,
                 const bv1: Vec = b1[p..][0..VecLen].*;
                 const bv2: Vec = b2[p..][0..VecLen].*;
                 const bv3: Vec = b3[p..][0..VecLen].*;
-                v00 = @mulAdd(Vec, av0, bv0, v00);
-                v01 = @mulAdd(Vec, av0, bv1, v01);
-                v02 = @mulAdd(Vec, av0, bv2, v02);
-                v03 = @mulAdd(Vec, av0, bv3, v03);
-                v10 = @mulAdd(Vec, av1, bv0, v10);
-                v11 = @mulAdd(Vec, av1, bv1, v11);
-                v12 = @mulAdd(Vec, av1, bv2, v12);
-                v13 = @mulAdd(Vec, av1, bv3, v13);
+                v00 = fma(Vec, av0, bv0, v00);
+                v01 = fma(Vec, av0, bv1, v01);
+                v02 = fma(Vec, av0, bv2, v02);
+                v03 = fma(Vec, av0, bv3, v03);
+                v10 = fma(Vec, av1, bv0, v10);
+                v11 = fma(Vec, av1, bv1, v11);
+                v12 = fma(Vec, av1, bv2, v12);
+                v13 = fma(Vec, av1, bv3, v13);
             }
             var s00 = @reduce(.Add, v00);
             var s01 = @reduce(.Add, v01);
@@ -264,8 +274,8 @@ fn sgemmNT(m: usize, n: usize, k: usize, alpha: f32, a: []const f32, lda: usize,
             var p: usize = 0;
             while (p + VecLen <= k) : (p += VecLen) {
                 const bv: Vec = brow[p..][0..VecLen].*;
-                v0 = @mulAdd(Vec, a0[p..][0..VecLen].*, bv, v0);
-                v1 = @mulAdd(Vec, a1[p..][0..VecLen].*, bv, v1);
+                v0 = fma(Vec, a0[p..][0..VecLen].*, bv, v0);
+                v1 = fma(Vec, a1[p..][0..VecLen].*, bv, v1);
             }
             var s0 = @reduce(.Add, v0);
             var s1 = @reduce(.Add, v1);
@@ -293,10 +303,10 @@ fn sgemmNT(m: usize, n: usize, k: usize, alpha: f32, a: []const f32, lda: usize,
             var p: usize = 0;
             while (p + VecLen <= k) : (p += VecLen) {
                 const av: Vec = arow[p..][0..VecLen].*;
-                v0 = @mulAdd(Vec, av, b0[p..][0..VecLen].*, v0);
-                v1 = @mulAdd(Vec, av, b1[p..][0..VecLen].*, v1);
-                v2 = @mulAdd(Vec, av, b2[p..][0..VecLen].*, v2);
-                v3 = @mulAdd(Vec, av, b3[p..][0..VecLen].*, v3);
+                v0 = fma(Vec, av, b0[p..][0..VecLen].*, v0);
+                v1 = fma(Vec, av, b1[p..][0..VecLen].*, v1);
+                v2 = fma(Vec, av, b2[p..][0..VecLen].*, v2);
+                v3 = fma(Vec, av, b3[p..][0..VecLen].*, v3);
             }
             var s0 = @reduce(.Add, v0);
             var s1 = @reduce(.Add, v1);
@@ -319,7 +329,7 @@ fn sgemmNT(m: usize, n: usize, k: usize, alpha: f32, a: []const f32, lda: usize,
             var v: Vec = @splat(0.0);
             var p: usize = 0;
             while (p + VecLen <= k) : (p += VecLen) {
-                v = @mulAdd(Vec, arow[p..][0..VecLen].*, brow[p..][0..VecLen].*, v);
+                v = fma(Vec, arow[p..][0..VecLen].*, brow[p..][0..VecLen].*, v);
             }
             var s = @reduce(.Add, v);
             while (p < k) : (p += 1) s += arow[p] * brow[p];
@@ -338,7 +348,7 @@ fn sgemmTN(m: usize, n: usize, k: usize, alpha: f32, a: []const f32, lda: usize,
             const crow = c[i * ldc .. i * ldc + n];
             var j: usize = 0;
             while (j + VecLen <= n) : (j += VecLen) {
-                crow[j..][0..VecLen].* = @mulAdd(Vec, av, brow[j..][0..VecLen].*, crow[j..][0..VecLen].*);
+                crow[j..][0..VecLen].* = fma(Vec, av, brow[j..][0..VecLen].*, crow[j..][0..VecLen].*);
             }
             while (j < n) : (j += 1) crow[j] += a_val * brow[j];
         }
@@ -372,10 +382,10 @@ fn sgemvNTUnit(n: usize, k: usize, a: []const f32, b: []const f32, ldb: usize, c
         var p: usize = 0;
         while (p + VecLen <= k) : (p += VecLen) {
             const av: Vec = a[p..][0..VecLen].*;
-            v0 = @mulAdd(Vec, av, b0[p..][0..VecLen].*, v0);
-            v1 = @mulAdd(Vec, av, b1[p..][0..VecLen].*, v1);
-            v2 = @mulAdd(Vec, av, b2[p..][0..VecLen].*, v2);
-            v3 = @mulAdd(Vec, av, b3[p..][0..VecLen].*, v3);
+            v0 = fma(Vec, av, b0[p..][0..VecLen].*, v0);
+            v1 = fma(Vec, av, b1[p..][0..VecLen].*, v1);
+            v2 = fma(Vec, av, b2[p..][0..VecLen].*, v2);
+            v3 = fma(Vec, av, b3[p..][0..VecLen].*, v3);
         }
         var s0 = @reduce(.Add, v0);
         var s1 = @reduce(.Add, v1);
@@ -398,7 +408,7 @@ fn sgemvNTUnit(n: usize, k: usize, a: []const f32, b: []const f32, ldb: usize, c
         var v: Vec = @splat(0.0);
         var p: usize = 0;
         while (p + VecLen <= k) : (p += VecLen) {
-            v = @mulAdd(Vec, a[p..][0..VecLen].*, brow[p..][0..VecLen].*, v);
+            v = fma(Vec, a[p..][0..VecLen].*, brow[p..][0..VecLen].*, v);
         }
         var s = @reduce(.Add, v);
         while (p < k) : (p += 1) s += a[p] * brow[p];
@@ -974,7 +984,7 @@ pub fn matmulInt8NT(
                 const xv: Vec = xrow[p..][0..VecLen].*;
                 const iv: @Vector(VecLen, i8) = wrow[p..][0..VecLen].*;
                 const wv: Vec = @floatFromInt(iv);
-                acc = @mulAdd(Vec, xv, wv, acc);
+                acc = fma(Vec, xv, wv, acc);
             }
             var sum = @reduce(.Add, acc);
             while (p < k) : (p += 1) sum += xrow[p] * @as(f32, @floatFromInt(wrow[p]));
@@ -996,7 +1006,7 @@ pub inline fn fastExpVec(x: Vec) Vec {
     const ln2_lo: Vec = @splat(-2.12194440e-4);
 
     const nf = @round(xc * log2e);
-    const r = @mulAdd(Vec, nf, -ln2_lo, @mulAdd(Vec, nf, -ln2_hi, xc));
+    const r = fma(Vec, nf, -ln2_lo, fma(Vec, nf, -ln2_hi, xc));
 
     // Degree-5 minimax / Taylor polynomial on |r| <= 0.3466 (error < 3e-7)
     const c5: Vec = @splat(0.0083333333);
@@ -1005,11 +1015,11 @@ pub inline fn fastExpVec(x: Vec) Vec {
     const c2: Vec = @splat(0.5);
     const one: Vec = @splat(1.0);
 
-    var p = @mulAdd(Vec, c5, r, c4);
-    p = @mulAdd(Vec, p, r, c3);
-    p = @mulAdd(Vec, p, r, c2);
-    p = @mulAdd(Vec, p, r, one);
-    p = @mulAdd(Vec, p, r, one);
+    var p = fma(Vec, c5, r, c4);
+    p = fma(Vec, p, r, c3);
+    p = fma(Vec, p, r, c2);
+    p = fma(Vec, p, r, one);
+    p = fma(Vec, p, r, one);
 
     const ni: IVec = @intFromFloat(nf);
     const pow2n_bits = (ni + @as(IVec, @splat(127))) << @splat(23);
@@ -1054,7 +1064,7 @@ pub fn matmulFp16NT(
                 const xv: Vec = xrow[p..][0..VecLen].*;
                 const hv: @Vector(VecLen, f16) = wrow[p..][0..VecLen].*;
                 const wv: Vec = @floatCast(hv);
-                acc = @mulAdd(Vec, xv, wv, acc);
+                acc = fma(Vec, xv, wv, acc);
             }
             var sum = @reduce(.Add, acc);
             while (p < k) : (p += 1) sum += xrow[p] * @as(f32, @floatCast(wrow[p]));

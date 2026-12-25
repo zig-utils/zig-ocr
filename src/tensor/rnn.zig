@@ -200,7 +200,7 @@ pub fn lstm1dForward(
                     const o_g = gemm.sigmoidVec(@as(Vec, x_proj[3 * H + j ..][0..VL].*) + @as(Vec, rec_b[3 * H + j ..][0..VL].*));
 
                     const cp: Vec = cp_b[j..][0..VL].*;
-                    const c_t = @mulAdd(Vec, f_g, cp, i_g * g_g);
+                    const c_t = gemm.fma(Vec, f_g, cp, i_g * g_g);
                     const h_t = o_g * gemm.tanhVec(c_t);
                     cp_b[j..][0..VL].* = c_t;
                     hp_b[j..][0..VL].* = h_t;
@@ -268,7 +268,7 @@ pub fn lstm1dForward(
                     const o_g = gemm.sigmoidVec(@as(Vec, x_proj[3 * H + j ..][0..VL].*) + @as(Vec, rec[3 * H + j ..][0..VL].*));
 
                     const cp: Vec = c_prev[j..][0..VL].*;
-                    const c_t = @mulAdd(Vec, f_g, cp, i_g * g_g);
+                    const c_t = gemm.fma(Vec, f_g, cp, i_g * g_g);
                     const h_t = o_g * gemm.tanhVec(c_t);
                     c_prev[j..][0..VL].* = c_t;
                     h_prev[j..][0..VL].* = h_t;

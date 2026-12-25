@@ -127,8 +127,8 @@ pub const AdamW = struct {
                 const finite_check = g_vec - g_vec;
                 const ok_mask = finite_check == @as(Vec, @splat(0.0));
                 if (@reduce(.And, ok_mask)) {
-                    const m_new = @mulAdd(Vec, b1_v, m_s[idx..][0..VL].*, om_b1_v * g_vec);
-                    const v_new = @mulAdd(Vec, b2_v, v_s[idx..][0..VL].*, om_b2_v * g_vec * g_vec);
+                    const m_new = b1_v * @as(Vec, m_s[idx..][0..VL].*) + om_b1_v * g_vec;
+                    const v_new = b2_v * @as(Vec, v_s[idx..][0..VL].*) + om_b2_v * g_vec * g_vec;
                     m_s[idx..][0..VL].* = m_new;
                     v_s[idx..][0..VL].* = v_new;
                     const w_old: Vec = p.data[idx..][0..VL].*;
@@ -159,7 +159,7 @@ pub const AdamW = struct {
                 const es = ema_all[pi];
                 var ei: usize = 0;
                 while (ei + VL <= p.data.len) : (ei += VL) {
-                    es[ei..][0..VL].* = @mulAdd(Vec, dec_v, es[ei..][0..VL].*, om_v * @as(Vec, p.data[ei..][0..VL].*));
+                    es[ei..][0..VL].* = dec_v * @as(Vec, es[ei..][0..VL].*) + om_v * @as(Vec, p.data[ei..][0..VL].*);
                 }
                 while (ei < p.data.len) : (ei += 1) es[ei] = decay * es[ei] + one_minus * p.data[ei];
             }
