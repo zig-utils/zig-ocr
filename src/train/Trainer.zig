@@ -292,6 +292,16 @@ pub fn train(
 }
 
 pub fn evaluateModel(allocator: std.mem.Allocator, net: *const Network, samples: []const Sample) !eval.EvalSummary {
+    const models = [_]*const Network{net};
+    return evaluateModelsWithOptions(allocator, &models, samples, .{ .mode = .line });
+}
+
+pub fn evaluateModelsWithOptions(
+    allocator: std.mem.Allocator,
+    models: []const *const Network,
+    samples: []const Sample,
+    read_opts: Recognizer.ReadOptions,
+) !eval.EvalSummary {
     const pairs = try allocator.alloc(eval.EvalPair, samples.len);
     defer allocator.free(pairs);
     const preds = try allocator.alloc([]u8, samples.len);
@@ -300,9 +310,8 @@ pub fn evaluateModel(allocator: std.mem.Allocator, net: *const Network, samples:
         allocator.free(preds);
     }
 
-    const models = [_]*const Network{net};
     for (samples, 0..) |s, i| {
-        const reading = try Recognizer.recognizeImage(allocator, &models, s.image, .{ .mode = .line });
+        const reading = try Recognizer.recognizeImage(allocator, models, s.image, read_opts);
         defer reading.deinit(allocator);
         preds[i] = try allocator.dupe(u8, reading.text);
         pairs[i] = .{ .expected = s.text, .predicted = preds[i] };

@@ -521,32 +521,89 @@ fn cmdTrain(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, 
 }
 
 fn cmdEval(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, out: anytype) !void {
-    var model_path: ?[]const u8 = null;
+    var model_paths: std.ArrayList([]const u8) = .empty;
+    defer model_paths.deinit(allocator);
     var eval_manifest: ?[]const u8 = null;
+    var lexicon_path: ?[]const u8 = null;
+    var use_int8 = false;
+    var read_opts = ocr.recognize.Recognizer.ReadOptions{ .mode = .line };
+
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
-        if ((std.mem.eql(u8, args[i], "-m") or std.mem.eql(u8, args[i], "--model")) and i + 1 < args.len) {
+        const arg = args[i];
+        if ((std.mem.eql(u8, arg, "-m") or std.mem.eql(u8, arg, "--model")) and i + 1 < args.len) {
             i += 1;
-            model_path = args[i];
-        } else if ((std.mem.eql(u8, args[i], "-e") or std.mem.eql(u8, args[i], "--eval")) and i + 1 < args.len) {
+            try model_paths.append(allocator, args[i]);
+        } else if ((std.mem.eql(u8, arg, "-e") or std.mem.eql(u8, arg, "--eval")) and i + 1 < args.len) {
             i += 1;
             eval_manifest = args[i];
+        } else if (std.mem.eql(u8, arg, "--preprocess") and i + 1 < args.len) {
+            i += 1;
+            if (std.mem.eql(u8, args[i], "card-strip") or std.mem.eql(u8, args[i], "card_strip")) read_opts.preprocess = .card_strip else if (std.mem.eql(u8, args[i], "nlbin")) read_opts.preprocess = .nlbin else if (std.mem.eql(u8, args[i], "sauvola")) read_opts.preprocess = .sauvola else read_opts.preprocess = .none;
+        } else if (std.mem.eql(u8, arg, "--clean-form-name")) {
+            read_opts.clean_form_name = true;
+        } else if (std.mem.eql(u8, arg, "--beam-width") and i + 1 < args.len) {
+            i += 1;
+            read_opts.beam_width = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--lexicon") and i + 1 < args.len) {
+            i += 1;
+            lexicon_path = args[i];
+            if (read_opts.beam_width <= 1) read_opts.beam_width = 5;
+        } else if (std.mem.eql(u8, arg, "--lexicon-weight") and i + 1 < args.len) {
+            i += 1;
+            read_opts.lexicon_weight = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, arg, "--int8")) {
+            use_int8 = true;
         }
     }
-    if (model_path == null or eval_manifest == null) {
-        std.debug.print("Usage: ocr eval -m <model> -e <evaluation.lst>\n", .{});
+    if (model_paths.items.len == 0 or eval_manifest == null) {
+        std.debug.print("Usage: ocr eval -m <model> [-m <model2>] -e <evaluation.lst> [--preprocess card-strip] [--clean-form-name] [--lexicon <words.txt>] [--beam-width 5] [--int8]\n", .{});
         std.process.exit(2);
     }
-    var net = try ocr.model.hub.loadFromFile(allocator, io, model_path.?);
-    defer net.deinit(allocator);
+
+    var nets = try allocator.alloc(ocr.model.Network.Network, model_paths.items.len);
+    var loaded: usize = 0;
+    defer {
+        for (0..loaded) |k| nets[k].deinit(allocator);
+        allocator.free(nets);
+    }
+    for (model_paths.items, 0..) |mp, idx| {
+        nets[idx] = try ocr.model.hub.loadFromFile(allocator, io, mp);
+        if (use_int8) try nets[idx].quantizeInt8(allocator);
+        loaded += 1;
+    }
+    const ptrs = try allocator.alloc(*const ocr.model.Network.Network, nets.len);
+    defer allocator.free(ptrs);
+    for (nets, 0..) |*n, idx| ptrs[idx] = n;
+
+    var lex_opt: ?ocr.recognize.ctc.Lexicon = null;
+    defer if (lex_opt) |*l| l.deinit(allocator);
+    if (lexicon_path) |lp| {
+        const lbytes = try std.Io.Dir.cwd().readFileAlloc(io, lp, allocator, .limited(32 * 1024 * 1024));
+        defer allocator.free(lbytes);
+        lex_opt = try ocr.recognize.ctc.Lexicon.loadFromText(allocator, lbytes);
+        read_opts.lexicon = &lex_opt.?;
+    }
+
     const samples = try ocr.train.Trainer.loadManifestPairs(allocator, io, eval_manifest.?);
     defer {
         for (samples) |s| s.deinit(allocator);
         allocator.free(samples);
     }
-    const summary = try ocr.train.Trainer.evaluateModel(allocator, &net, samples);
-    try out.print("{{\"total\":{d},\"cer\":{d:.4},\"wer\":{d:.4},\"exact\":{d:.4},\"case_insensitive\":{d:.4}}}\n", .{
-        summary.total, summary.cer, summary.wer, summary.exact_match_rate, summary.case_insensitive_rate,
+
+    const t0 = std.Io.Clock.awake.now(io);
+    const summary = try ocr.train.Trainer.evaluateModelsWithOptions(allocator, ptrs, samples, read_opts);
+    const elapsed_ns: u64 = @intCast(t0.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds());
+    const avg_ms = if (samples.len > 0) @as(f64, @floatFromInt(elapsed_ns)) / @as(f64, @floatFromInt(samples.len)) / 1_000_000.0 else 0.0;
+
+    try out.print("{{\"total\":{d},\"cer\":{d:.4},\"wer\":{d:.4},\"exact\":{d:.4},\"case_insensitive\":{d:.4},\"avg_ms\":{d:.2},\"lines_per_sec\":{d:.1}}}\n", .{
+        summary.total,
+        summary.cer,
+        summary.wer,
+        summary.exact_match_rate,
+        summary.case_insensitive_rate,
+        avg_ms,
+        if (avg_ms > 0.001) 1000.0 / avg_ms else 0.0,
     });
 }
 
