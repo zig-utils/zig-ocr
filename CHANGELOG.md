@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.2.0 - 2026-12-24
+
+- ci(release): parallelize 7-platform cross-compilation matrix (f24cb9a)
+- feat(api): add C ABI/FFI lexicon handles, model info, INT8 quantization, segmentation, and ocr bench/quantize CLI (6ac8bb7)
+- feat(codecs): add TIFF LZW + horizontal predictor decoding and morphological/slant HTR augmentation (bc32e67)
+- perf(tensor): add SIMD sgemv, vectorized LSTM gates, 4-row INT8 matmul, and native INT8 safetensors quantization (c431091)
+- feat(accuracy): add pad-exact word boxes, exact beam spans, scale-aware dotted-baseline erasure, and pageseg rule removal + valley splitting (fa85320)
+
 ## v0.1.0 - 2026-12-24
 
 - fix(cpu): use Linux AT_HWCAP constant for aarch64 runtime detection (94c5ea7)
