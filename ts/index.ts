@@ -2,7 +2,8 @@
  * Bun FFI binding for `zig-ocr` (`libzig-ocr`).
  *
  * Looks up the local Zig build (`zig-out/lib`) first, then `prebuilt/<platform>/`,
- * keeping models resident in native memory with zero subprocess or Python overhead.
+ * keeping models and prefix lexicons resident in native memory with zero subprocess
+ * or Python overhead.
  */
 import { existsSync } from 'node:fs'
 import { arch, platform } from 'node:os'
@@ -48,10 +49,17 @@ const symbols = {
   ocr_model_load_file_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
   ocr_model_load_bytes_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
   ocr_model_classes_v1: { args: [FFIType.ptr], returns: FFIType.u32 },
+  ocr_model_quantize_int8_v1: { args: [FFIType.ptr], returns: FFIType.i32 },
+  ocr_model_info_v1: { args: [FFIType.ptr, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
   ocr_model_free_v1: { args: [FFIType.ptr], returns: FFIType.void },
+  ocr_lexicon_load_file_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
+  ocr_lexicon_load_bytes_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
+  ocr_lexicon_free_v1: { args: [FFIType.ptr], returns: FFIType.void },
   ocr_recognize_file_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
   ocr_recognize_bytes_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
   ocr_result_free_v1: { args: [FFIType.ptr], returns: FFIType.void },
+  ocr_segment_file_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.u8, FFIType.u8, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
+  ocr_segment_bytes_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.u8, FFIType.u8, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
   ocr_preprocess_file_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.u64, FFIType.u32, FFIType.ptr], returns: FFIType.i32 },
   ocr_trim_film_edge_file_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
   ocr_clean_form_name_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
@@ -113,9 +121,36 @@ function lastError(): string {
   return new CString(p).toString()
 }
 
+function takeOwnedString(outPtr: BigUint64Array, outLen: BigUint64Array): string {
+  const p = Number(outPtr[0]!)
+  const len = Number(outLen[0]!)
+  try {
+    return p ? new CString(p as any, 0, len).toString() : ''
+  }
+  finally {
+    if (p) lib.symbols.ocr_string_free_v1(p, len)
+  }
+}
+
 /** Library version encoded as major * 10000 + minor * 100 + patch. */
 export function version(): number {
   return lib.symbols.ocr_version_v1()
+}
+
+export interface ModelInfo {
+  vgsl: string
+  layers: number
+  params: number
+  classes: number
+  quantized: boolean
+  seg_type: string
+  norm_mode: string
+}
+
+export interface SegmentationResult {
+  width: number
+  height: number
+  lines: Array<{ id: number, bbox: [number, number, number, number] }>
 }
 
 export interface ReadOptions {
@@ -125,6 +160,14 @@ export interface ReadOptions {
   unicodeNorm?: 'nfc' | 'nfd' | 'none'
   targetHeight?: number
   beamWidth?: number
+  /** Worker threads for multi-line pages (`0` = auto up to 4, `1` = single-threaded). */
+  threads?: number
+  /** Optional prefix lexicon handle for CTC prefix beam search shallow fusion. */
+  lexicon?: OcrLexicon
+  /** Lexicon shallow-fusion weight (default `0.35`). */
+  lexiconWeight?: number
+  /** Automatically deskew full-page images before segmentation. */
+  autoDeskew?: boolean
 }
 
 export interface OcrWord {
@@ -169,26 +212,32 @@ export interface PreprocessResult {
 }
 
 function encodeOptions(opts: ReadOptions = {}): ArrayBuffer {
-  // Matches C struct `zig_ocr_read_options` (16 bytes):
-  // u32 size, u8 page_seg_mode, u8 preprocess_mode, u8 clean_form_name, u8 unicode_norm, u32 target_height, u32 beam_width
-  const buf = new ArrayBuffer(16)
+  // Matches C struct `zig_ocr_read_options` (40 bytes):
+  // 0:  u32 size (40)
+  // 4:  u8 page_seg_mode, u8 preprocess_mode, u8 clean_form_name, u8 unicode_norm
+  // 8:  u32 target_height
+  // 12: u32 beam_width
+  // 16: u32 threads
+  // 20: f32 lexicon_weight
+  // 24: u64 lexicon ptr
+  // 32: u8 auto_deskew (+ 7 bytes padding)
+  const buf = new ArrayBuffer(40)
   const view = new DataView(buf)
-  view.setUint32(0, 16, true)
+  view.setUint32(0, 40, true)
   view.setUint8(4, PageSegMode[opts.mode ?? 'line'])
   view.setUint8(5, PreprocessMode[opts.preprocess ?? 'none'])
   view.setUint8(6, opts.cleanFormName ? 1 : 0)
   view.setUint8(7, opts.unicodeNorm === 'nfd' ? 1 : opts.unicodeNorm === 'none' ? 2 : 0)
   view.setUint32(8, opts.targetHeight ?? 120, true)
-  view.setUint32(12, opts.beamWidth ?? 1, true)
+  view.setUint32(12, opts.beamWidth ?? (opts.lexicon ? 5 : 1), true)
+  view.setUint32(16, opts.threads ?? 0, true)
+  view.setFloat32(20, opts.lexiconWeight ?? 0.35, true)
+  view.setBigUint64(24, opts.lexicon ? opts.lexicon.handle : 0n, true)
+  view.setUint8(32, opts.autoDeskew ? 1 : 0)
   return buf
 }
 
 function decodeResultPtr(resPtr: number): OcrReading {
-  // Struct `zig_ocr_result` on 64-bit little-endian:
-  // 0:  text* (8), 8: text_len (8)
-  // 16: raw_text* (8), 24: raw_text_len (8)
-  // 32: json* (8), 40: json_len (8)
-  // Using the pre-serialized UTF-8 JSON payload avoids manual nested pointer chasing and guarantees ABI safety!
   const jsonPtr = Number(read.ptr(resPtr as any, 32))
   const jsonStr = jsonPtr ? new CString(jsonPtr as any).toString() : '{}'
   const parsed = JSON.parse(jsonStr) as {
@@ -212,6 +261,54 @@ function decodeResultPtr(resPtr: number): OcrReading {
     rejectedSliver: false,
     lines,
     words,
+  }
+}
+
+/** Resident native frequency-weighted prefix lexicon for CTC beam-search shallow fusion. */
+export class OcrLexicon {
+  #handle: bigint
+
+  private constructor(handle: bigint) {
+    this.#handle = handle
+  }
+
+  /** Load newline-delimited words (or `word\tcount` TSV) from a file. */
+  static load(filePath: string): OcrLexicon {
+    const pathBytes = encoder.encode(filePath)
+    const outPtr = new BigUint64Array(1)
+    const status = lib.symbols.ocr_lexicon_load_file_v1(ptr(pathBytes), pathBytes.length, ptr(outPtr))
+    if (status !== Status.ok || outPtr[0] === 0n) {
+      throw new OcrError(status, lastError())
+    }
+    return new OcrLexicon(outPtr[0]!)
+  }
+
+  /** Build a resident lexicon directly from a UTF-8 string or word array. */
+  static fromText(textOrWords: string | readonly string[]): OcrLexicon {
+    const text = Array.isArray(textOrWords) ? textOrWords.join('\n') : textOrWords
+    const bytes = encoder.encode(text)
+    const outPtr = new BigUint64Array(1)
+    const status = lib.symbols.ocr_lexicon_load_bytes_v1(bytes.length > 0 ? ptr(bytes) : null, bytes.length, ptr(outPtr))
+    if (status !== Status.ok || outPtr[0] === 0n) {
+      throw new OcrError(status, lastError())
+    }
+    return new OcrLexicon(outPtr[0]!)
+  }
+
+  get handle(): bigint {
+    if (this.#handle === 0n) throw new OcrError(Status.invalidArgument, 'lexicon is closed')
+    return this.#handle
+  }
+
+  close(): void {
+    if (this.#handle !== 0n) {
+      lib.symbols.ocr_lexicon_free_v1(Number(this.#handle))
+      this.#handle = 0n
+    }
+  }
+
+  [Symbol.dispose](): void {
+    this.close()
   }
 }
 
@@ -256,6 +353,21 @@ export class OcrModel {
 
   get numClasses(): number {
     return lib.symbols.ocr_model_classes_v1(Number(this.handle))
+  }
+
+  /** Apply in-place per-row symmetric INT8 quantization for faster SIMD inference. */
+  quantizeInt8(): void {
+    const status = lib.symbols.ocr_model_quantize_int8_v1(Number(this.handle))
+    if (status !== Status.ok) throw new OcrError(status, lastError())
+  }
+
+  /** Inspect model VGSL architecture, parameter count, classes, and quantization state. */
+  info(): ModelInfo {
+    const outPtr = new BigUint64Array(1)
+    const outLen = new BigUint64Array(1)
+    const status = lib.symbols.ocr_model_info_v1(Number(this.handle), ptr(outPtr), ptr(outLen))
+    if (status !== Status.ok) throw new OcrError(status, lastError())
+    return JSON.parse(takeOwnedString(outPtr, outLen)) as ModelInfo
   }
 
   recognizeFile(imagePath: string, options: ReadOptions = {}): OcrReading {
@@ -343,7 +455,40 @@ export function recognizeBytesWithModels(models: readonly OcrModel[], imageBytes
   }
 }
 
-/** Preprocess an archival card-strip image in native Zig (20-50x faster than Python/Pillow/NumPy). */
+/** Segment a page image file into ordered line bounding boxes without running recognition. */
+export function segmentFile(imagePath: string, options: { mode?: PageSegModeName, autoDeskew?: boolean } = {}): SegmentationResult {
+  const pathBytes = encoder.encode(imagePath)
+  const outPtr = new BigUint64Array(1)
+  const outLen = new BigUint64Array(1)
+  const status = lib.symbols.ocr_segment_file_v1(
+    ptr(pathBytes),
+    pathBytes.length,
+    PageSegMode[options.mode ?? 'auto'],
+    options.autoDeskew ? 1 : 0,
+    ptr(outPtr),
+    ptr(outLen),
+  )
+  if (status !== Status.ok) throw new OcrError(status, lastError())
+  return JSON.parse(takeOwnedString(outPtr, outLen)) as SegmentationResult
+}
+
+/** Segment encoded image bytes into ordered line bounding boxes without running recognition. */
+export function segmentBytes(imageBytes: Uint8Array, options: { mode?: PageSegModeName, autoDeskew?: boolean } = {}): SegmentationResult {
+  const outPtr = new BigUint64Array(1)
+  const outLen = new BigUint64Array(1)
+  const status = lib.symbols.ocr_segment_bytes_v1(
+    ptr(imageBytes),
+    imageBytes.length,
+    PageSegMode[options.mode ?? 'auto'],
+    options.autoDeskew ? 1 : 0,
+    ptr(outPtr),
+    ptr(outLen),
+  )
+  if (status !== Status.ok) throw new OcrError(status, lastError())
+  return JSON.parse(takeOwnedString(outPtr, outLen)) as SegmentationResult
+}
+
+/** Preprocess an archival card-strip image in native Zig (20-100x faster than Python/Pillow/NumPy). */
 export function preprocessStrip(srcPath: string, dstPath: string, options: { targetHeight?: number } = {}): PreprocessResult {
   const srcBytes = encoder.encode(srcPath)
   const dstBytes = encoder.encode(dstPath)
@@ -401,12 +546,5 @@ export function cleanFormName(raw: string): string {
   const outLen = new BigUint64Array(1)
   const status = lib.symbols.ocr_clean_form_name_v1(bytes.length > 0 ? ptr(bytes) : null, bytes.length, ptr(outPtr), ptr(outLen))
   if (status !== Status.ok) throw new OcrError(status, lastError())
-  const p = Number(outPtr[0]!)
-  const len = Number(outLen[0]!)
-  try {
-    return p ? new CString(p as any, 0, len).toString() : ''
-  }
-  finally {
-    if (p) lib.symbols.ocr_string_free_v1(p, len)
-  }
+  return takeOwnedString(outPtr, outLen)
 }

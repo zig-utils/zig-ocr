@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'bun:test'
-import { cleanFormName, OcrError, OcrModel, Status, version } from './index'
+import { cleanFormName, OcrError, OcrLexicon, OcrModel, Status, version } from './index'
 
 const pkgVersion = (JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string }).version
 const [major = 0, minor = 0, patch = 0] = pkgVersion.split('.').map(Number)
@@ -16,6 +16,13 @@ describe('zig-ocr Bun FFI binding', () => {
     expect(cleanFormName('Alscher Ernst Wohnu')).toBe('Alscher Ernst')
     expect(cleanFormName('Abhöh Paul Wo')).toBe('Abhöh Paul')
     expect(cleanFormName('Akerman Barbara von')).toBe('Akerman Barbara von')
+  })
+
+  it('loads and closes resident frequency-weighted lexicons cleanly', () => {
+    const lex = OcrLexicon.fromText(['Zimmer\t200', 'Heinrich\t150', 'Müller'])
+    expect(lex.handle).not.toBe(0n)
+    lex.close()
+    expect(() => lex.handle).toThrow(OcrError)
   })
 
   it('rejects invalid model bytes cleanly without crashing', () => {

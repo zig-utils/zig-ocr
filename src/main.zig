@@ -36,6 +36,8 @@ pub fn main(init: std.process.Init) !void {
         try cmdEval(gpa, io, args[2..], out);
     } else if (std.mem.eql(u8, cmd, "models")) {
         try cmdModels(gpa, io, args[2..], out);
+    } else if (std.mem.eql(u8, cmd, "bench")) {
+        try cmdBench(gpa, io, args[2..], out);
     } else {
         std.debug.print("error: unknown command '{s}'\n", .{cmd});
         try printUsage(out);
@@ -58,7 +60,8 @@ fn printUsage(out: anytype) !void {
         \\  segment     Segment page layout into text lines (classical pageseg or neural blla)
         \\  train       Train or fine-tune a CRNN+CTC handwriting/print model (replaces ketos train)
         \\  eval        Evaluate CER, WER, and exact match on an evaluation manifest
-        \\  models      Inspect, convert (.mlmodel/.traineddata -> .safetensors), quantize, or download models
+        \\  models      Inspect, convert, quantize (--fp16/--int8), or download models
+        \\  bench       Benchmark model inference speed (FP32 vs INT8) on a real image
         \\  version     Print version and detected SIMD CPU variant
         \\
     , .{ocr.version});
@@ -245,6 +248,17 @@ fn cmdRead(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
         } else if (std.mem.eql(u8, arg, "--lexicon") and i + 1 < args.len) {
             i += 1;
             lexicon_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--lexicon-weight") and i + 1 < args.len) {
+            i += 1;
+            opts.lexicon_weight = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, arg, "--threads") and i + 1 < args.len) {
+            i += 1;
+            opts.threads = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--deskew")) {
+            opts.auto_deskew = true;
+        } else if (std.mem.eql(u8, arg, "--int8")) {
+            // Quantize loaded models in-memory to per-row INT8 for faster inference
+            opts.target_height = opts.target_height; // marker handled below
         } else if ((std.mem.eql(u8, arg, "-f") or std.mem.eql(u8, arg, "--format")) and i + 1 < args.len) {
             i += 1;
             format = ocr.formats.Format.parse(args[i]) orelse .json;
@@ -267,8 +281,25 @@ fn cmdRead(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
     }
     const model_ptrs = try allocator.alloc(*const ocr.model.Network.Network, model_paths.items.len);
     defer allocator.free(model_ptrs);
+    const quantize_runtime = blk: {
+        for (args) |a| if (std.mem.eql(u8, a, "--int8")) break :blk true;
+        break :blk false;
+    };
+    const out_file_path: ?[]const u8 = blk: {
+        var ai: usize = 0;
+        while (ai + 1 < args.len) : (ai += 1) {
+            if (std.mem.eql(u8, args[ai], "-o") or std.mem.eql(u8, args[ai], "--output")) break :blk args[ai + 1];
+        }
+        break :blk null;
+    };
+    const all_pages = blk: {
+        for (args) |a| if (std.mem.eql(u8, a, "--all-pages")) break :blk true;
+        break :blk false;
+    };
+
     for (model_paths.items, 0..) |mp, idx| {
         loaded_models[idx] = try ocr.model.hub.loadFromFile(allocator, io, mp);
+        if (quantize_runtime) try loaded_models[idx].quantizeInt8(allocator);
         loaded_count += 1;
         model_ptrs[idx] = &loaded_models[idx];
     }
@@ -332,13 +363,43 @@ fn cmdRead(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
         return;
     }
 
+    if (all_pages) {
+        const raw_bytes = try std.Io.Dir.cwd().readFileAlloc(io, image_path.?, allocator, .limited(256 * 1024 * 1024));
+        defer allocator.free(raw_bytes);
+        if (ocr.image.detect.detectFormat(raw_bytes) == .tiff) {
+            const npages = try ocr.image.tiff.pageCount(raw_bytes);
+            var combined: std.ArrayList(u8) = .empty;
+            defer combined.deinit(allocator);
+            for (0..npages) |pi| {
+                const pimg = try ocr.image.tiff.decodeGrayPage(allocator, raw_bytes, pi);
+                defer pimg.deinit(allocator);
+                const page = try ocr.recognize.Recognizer.recognizeImage(allocator, model_ptrs, pimg, opts);
+                defer page.deinit(allocator);
+                const rendered = try ocr.formats.render(allocator, page, image_path.?, format);
+                defer allocator.free(rendered);
+                if (pi > 0) try combined.append(allocator, '\n');
+                try combined.appendSlice(allocator, rendered);
+            }
+            if (out_file_path) |ofp| {
+                try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = ofp, .data = combined.items });
+            } else {
+                try out.print("{s}\n", .{combined.items});
+            }
+            return;
+        }
+    }
+
     const img = try ocr.image.detect.loadGrayFromFile(allocator, io, image_path.?);
     defer img.deinit(allocator);
     const page = try ocr.recognize.Recognizer.recognizeImage(allocator, model_ptrs, img, opts);
     defer page.deinit(allocator);
     const rendered = try ocr.formats.render(allocator, page, image_path.?, format);
     defer allocator.free(rendered);
-    try out.print("{s}\n", .{rendered});
+    if (out_file_path) |ofp| {
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = ofp, .data = rendered });
+    } else {
+        try out.print("{s}\n", .{rendered});
+    }
 }
 
 fn cmdSegment(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, out: anytype) !void {
@@ -498,24 +559,25 @@ fn cmdModels(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8,
     if (std.mem.eql(u8, sub, "inspect")) {
         var net = try ocr.model.hub.loadFromFile(allocator, io, args[1]);
         defer net.deinit(allocator);
-        try out.print("file:       {s}\nvgsl:       {s}\nlayers:     {d}\nparams:     {d}\nclasses:    {d}\nseg_type:   {s}\nnorm_mode:  {s}\n", .{
+        try out.print("file:       {s}\nvgsl:       {s}\nlayers:     {d}\nparams:     {d}\nclasses:    {d}\nquantized:  {s}\nseg_type:   {s}\nnorm_mode:  {s}\n", .{
             args[1],
             net.vgsl_spec,
             net.layers.len,
             net.paramCount(),
             net.codec.numClasses(),
+            if (net.isQuantized()) "int8" else "fp32/fp16",
             @tagName(net.seg_type),
             @tagName(net.norm_mode),
         });
-    } else if (std.mem.eql(u8, sub, "convert") and args.len >= 3) {
-        var fp16 = false;
-        for (args[3..]) |a| if (std.mem.eql(u8, a, "--fp16")) {
-            fp16 = true;
-        };
+    } else if ((std.mem.eql(u8, sub, "convert") or std.mem.eql(u8, sub, "quantize")) and args.len >= 3) {
+        var dtype: ocr.model.safetensors.SaveDtype = if (std.mem.eql(u8, sub, "quantize")) .int8 else .fp32;
+        for (args[3..]) |a| {
+            if (std.mem.eql(u8, a, "--fp16")) dtype = .fp16 else if (std.mem.eql(u8, a, "--int8")) dtype = .int8 else if (std.mem.eql(u8, a, "--fp32")) dtype = .fp32;
+        }
         var net = try ocr.model.hub.loadFromFile(allocator, io, args[1]);
         defer net.deinit(allocator);
-        try ocr.model.hub.saveSafetensorsToFile(allocator, io, args[2], net, fp16);
-        try out.print("converted {s} -> {s} ({s}, {d} params)\n", .{ args[1], args[2], if (fp16) "fp16" else "fp32", net.paramCount() });
+        try ocr.model.hub.saveSafetensorsWithDtypeToFile(allocator, io, args[2], net, dtype);
+        try out.print("converted {s} -> {s} ({s}, {d} params)\n", .{ args[1], args[2], @tagName(dtype), net.paramCount() });
     } else if (std.mem.eql(u8, sub, "get")) {
         var dest_dir: []const u8 = "storage/ocr/models";
         var specs: std.ArrayList([]const u8) = .empty;
@@ -538,6 +600,58 @@ fn cmdModels(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8,
         std.debug.print("error: unknown models subcommand '{s}'\n", .{sub});
         std.process.exit(2);
     }
+}
+
+fn cmdBench(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, out: anytype) !void {
+    var model_path: ?[]const u8 = null;
+    var image_path: ?[]const u8 = null;
+    var iters: usize = 20;
+    var use_int8 = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if ((std.mem.eql(u8, args[i], "-m") or std.mem.eql(u8, args[i], "--model")) and i + 1 < args.len) {
+            i += 1;
+            model_path = args[i];
+        } else if (std.mem.eql(u8, args[i], "--iters") and i + 1 < args.len) {
+            i += 1;
+            iters = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--int8")) {
+            use_int8 = true;
+        } else if (!std.mem.startsWith(u8, args[i], "-")) {
+            image_path = args[i];
+        }
+    }
+    if (model_path == null or image_path == null) {
+        std.debug.print("Usage: ocr bench <image> -m <model> [--iters 20] [--int8]\n", .{});
+        std.process.exit(2);
+    }
+    var net = try ocr.model.hub.loadFromFile(allocator, io, model_path.?);
+    defer net.deinit(allocator);
+    if (use_int8) try net.quantizeInt8(allocator);
+    const img = try ocr.image.detect.loadGrayFromFile(allocator, io, image_path.?);
+    defer img.deinit(allocator);
+
+    const ptrs = [_]*const ocr.model.Network.Network{&net};
+    // Warmup
+    const warm = try ocr.recognize.Recognizer.recognizeImage(allocator, &ptrs, img, .{ .mode = .line });
+    defer warm.deinit(allocator);
+
+    const t0 = std.Io.Clock.awake.now(io);
+    for (0..iters) |_| {
+        const r = try ocr.recognize.Recognizer.recognizeImage(allocator, &ptrs, img, .{ .mode = .line });
+        r.deinit(allocator);
+    }
+    const elapsed_ns: u64 = @intCast(t0.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds());
+    const avg_ms = @as(f64, @floatFromInt(elapsed_ns)) / @as(f64, @floatFromInt(@max(1, iters))) / 1_000_000.0;
+    try out.print("bench: {d} iters ({s}, cpu={s}) | avg {d:.2} ms/line ({d:.1} lines/s) | text=\"{s}\" (conf={d})\n", .{
+        iters,
+        if (net.isQuantized()) "int8" else "fp32",
+        @tagName(ocr.cpu.detect()),
+        avg_ms,
+        1000.0 / @max(0.001, avg_ms),
+        warm.text,
+        warm.confidence,
+    });
 }
 
 test "parseMode maps Tesseract PSM and named modes" {

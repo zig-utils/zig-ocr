@@ -29,9 +29,10 @@ typedef enum zig_ocr_status {
 } zig_ocr_status;
 
 typedef struct zig_ocr_model zig_ocr_model;
+typedef struct zig_ocr_lexicon zig_ocr_lexicon;
 
 typedef struct zig_ocr_read_options {
-  /* Must be sizeof(zig_ocr_read_options). */
+  /* Must be >= 16 (v0.1.0 layout) or sizeof(zig_ocr_read_options) (40 bytes). */
   uint32_t size;
   /* Page segmentation mode: 0=line, 1=column, 2=block, 3=sparse, 4=auto, 5=multi. */
   uint8_t page_seg_mode;
@@ -45,6 +46,15 @@ typedef struct zig_ocr_read_options {
   uint32_t target_height;
   /* CTC decoder beam width: 1=greedy, >1=prefix beam search. */
   uint32_t beam_width;
+  /* Worker threads for multi-line pages (0 = auto, 1 = single-threaded). */
+  uint32_t threads;
+  /* Lexicon shallow-fusion weight (default 0.35 when <= 0). */
+  float lexicon_weight;
+  /* Optional prefix lexicon handle for beam-search shallow fusion. */
+  const zig_ocr_lexicon *lexicon;
+  /* 1 = automatically deskew full-page images before segmentation. */
+  uint8_t auto_deskew;
+  uint8_t _reserved[7];
 } zig_ocr_read_options;
 
 typedef struct zig_ocr_word {
@@ -94,7 +104,14 @@ const char *ocr_last_error_v1(void);
 zig_ocr_status ocr_model_load_file_v1(const char *path, size_t path_len, zig_ocr_model **out_model);
 zig_ocr_status ocr_model_load_bytes_v1(const uint8_t *bytes, size_t len, const char *hint, size_t hint_len, zig_ocr_model **out_model);
 uint32_t ocr_model_classes_v1(const zig_ocr_model *model);
+zig_ocr_status ocr_model_quantize_int8_v1(zig_ocr_model *model);
+zig_ocr_status ocr_model_info_v1(const zig_ocr_model *model, char **out_json, size_t *out_len);
 void ocr_model_free_v1(zig_ocr_model *model);
+
+/* Load a newline-delimited (or word\tcount TSV) lexicon for CTC prefix beam search fusion. */
+zig_ocr_status ocr_lexicon_load_file_v1(const char *path, size_t path_len, zig_ocr_lexicon **out_lex);
+zig_ocr_status ocr_lexicon_load_bytes_v1(const uint8_t *bytes, size_t len, zig_ocr_lexicon **out_lex);
+void ocr_lexicon_free_v1(zig_ocr_lexicon *lex);
 
 /* Recognize a single image using one or more loaded models (e.g. German + Fraktur). */
 zig_ocr_status ocr_recognize_file_v1(
@@ -116,6 +133,25 @@ zig_ocr_status ocr_recognize_bytes_v1(
 );
 
 void ocr_result_free_v1(zig_ocr_result *result);
+
+/* Segment a page image into JSON line bounding boxes without running recognition. */
+zig_ocr_status ocr_segment_file_v1(
+  const char *img_path,
+  size_t img_path_len,
+  uint8_t page_seg_mode,
+  uint8_t auto_deskew,
+  char **out_json,
+  size_t *out_len
+);
+
+zig_ocr_status ocr_segment_bytes_v1(
+  const uint8_t *img_bytes,
+  size_t img_len,
+  uint8_t page_seg_mode,
+  uint8_t auto_deskew,
+  char **out_json,
+  size_t *out_len
+);
 
 /* Preprocess an archival card strip PNG -> cleaned PNG. */
 zig_ocr_status ocr_preprocess_file_v1(

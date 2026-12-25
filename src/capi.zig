@@ -14,6 +14,10 @@ pub const Status = enum(c_int) {
     unsupported = 7,
 };
 
+pub const LexiconHandle = struct {
+    lex: ocr.recognize.ctc.Lexicon,
+};
+
 pub const ReadOptions = extern struct {
     size: u32,
     page_seg_mode: u8,
@@ -22,6 +26,11 @@ pub const ReadOptions = extern struct {
     unicode_norm: u8,
     target_height: u32,
     beam_width: u32,
+    threads: u32 = 0,
+    lexicon_weight: f32 = 0.0,
+    lexicon: ?*const LexiconHandle = null,
+    auto_deskew: u8 = 0,
+    _reserved: [7]u8 = @splat(0),
 };
 
 pub const Word = extern struct {
@@ -106,6 +115,12 @@ fn mapError(err: anyerror) Status {
     };
 }
 
+fn dupeZ(a: std.mem.Allocator, s: []const u8) ![:0]u8 {
+    const buf = try a.allocSentinel(u8, s.len, 0);
+    @memcpy(buf, s);
+    return buf;
+}
+
 export fn ocr_version_v1() u32 {
     const v = ocr.version;
     return @intCast(v.major * 10_000 + v.minor * 100 + v.patch);
@@ -160,6 +175,40 @@ export fn ocr_model_classes_v1(model: ?*const ModelHandle) u32 {
     return @intCast(m.net.codec.numClasses());
 }
 
+export fn ocr_model_quantize_int8_v1(model: ?*ModelHandle) Status {
+    clearLastError();
+    const m = model orelse return .invalid_argument;
+    const a = capiAllocator();
+    m.net.quantizeInt8(a) catch |err| return mapError(err);
+    return .ok;
+}
+
+export fn ocr_model_info_v1(model: ?*const ModelHandle, out_json: ?*?[*]u8, out_len: ?*usize) Status {
+    clearLastError();
+    const m = model orelse return .invalid_argument;
+    const oj = out_json orelse return .invalid_argument;
+    const ol = out_len orelse return .invalid_argument;
+
+    const a = capiAllocator();
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    buf.appendSlice(a, "{\"vgsl\":") catch return .out_of_memory;
+    ocr.formats.appendJsonStr(a, &buf, m.net.vgsl_spec) catch return .out_of_memory;
+    buf.print(a, ",\"layers\":{d},\"params\":{d},\"classes\":{d},\"quantized\":{s},\"seg_type\":\"{s}\",\"norm_mode\":\"{s}\"}}", .{
+        m.net.layers.len,
+        m.net.paramCount(),
+        m.net.codec.numClasses(),
+        if (m.net.isQuantized()) "true" else "false",
+        @tagName(m.net.seg_type),
+        @tagName(m.net.norm_mode),
+    }) catch return .out_of_memory;
+
+    const z = dupeZ(a, buf.items) catch return .out_of_memory;
+    oj.* = z.ptr;
+    ol.* = z.len;
+    return .ok;
+}
+
 export fn ocr_model_free_v1(model: ?*ModelHandle) void {
     const m = model orelse return;
     const a = capiAllocator();
@@ -167,22 +216,77 @@ export fn ocr_model_free_v1(model: ?*ModelHandle) void {
     a.destroy(m);
 }
 
-fn dupeZ(a: std.mem.Allocator, s: []const u8) ![:0]u8 {
-    const buf = try a.allocSentinel(u8, s.len, 0);
-    @memcpy(buf, s);
-    return buf;
+export fn ocr_lexicon_load_file_v1(path: ?[*]const u8, path_len: usize, out_lex: ?*?*LexiconHandle) Status {
+    clearLastError();
+    const out = out_lex orelse return .invalid_argument;
+    const p = path orelse return .invalid_argument;
+    if (path_len == 0) return .invalid_argument;
+
+    const a = capiAllocator();
+    var threaded = initIo();
+    defer threaded.deinit();
+
+    const content = std.Io.Dir.cwd().readFileAlloc(threaded.io(), p[0..path_len], a, .limited(32 * 1024 * 1024)) catch |err| return mapError(err);
+    defer a.free(content);
+
+    const lex = ocr.recognize.ctc.Lexicon.loadFromText(a, content) catch |err| return mapError(err);
+    const handle = a.create(LexiconHandle) catch {
+        var tmp = lex;
+        tmp.deinit(a);
+        return .out_of_memory;
+    };
+    handle.* = .{ .lex = lex };
+    out.* = handle;
+    return .ok;
+}
+
+export fn ocr_lexicon_load_bytes_v1(bytes: ?[*]const u8, len: usize, out_lex: ?*?*LexiconHandle) Status {
+    clearLastError();
+    const out = out_lex orelse return .invalid_argument;
+    if (len > 0 and bytes == null) return .invalid_argument;
+
+    const a = capiAllocator();
+    const slice = if (len == 0) "" else bytes.?[0..len];
+    const lex = ocr.recognize.ctc.Lexicon.loadFromText(a, slice) catch |err| return mapError(err);
+    const handle = a.create(LexiconHandle) catch {
+        var tmp = lex;
+        tmp.deinit(a);
+        return .out_of_memory;
+    };
+    handle.* = .{ .lex = lex };
+    out.* = handle;
+    return .ok;
+}
+
+export fn ocr_lexicon_free_v1(lex: ?*LexiconHandle) void {
+    const l = lex orelse return;
+    const a = capiAllocator();
+    l.lex.deinit(a);
+    a.destroy(l);
 }
 
 fn parseReadOptions(options: ?*const ReadOptions) !ocr.recognize.Recognizer.ReadOptions {
     var opts = ocr.recognize.Recognizer.ReadOptions{};
     if (options) |o| {
-        if (o.size < @sizeOf(ReadOptions)) return error.InvalidArgument;
+        if (o.size < 16) return error.InvalidArgument;
         opts.mode = std.enums.fromInt(ocr.segment.types.PageSegMode, o.page_seg_mode) orelse .line;
         opts.preprocess = std.enums.fromInt(ocr.recognize.Recognizer.PreprocessPreset, o.preprocess_mode) orelse .none;
         opts.clean_form_name = o.clean_form_name != 0;
         opts.norm_form = std.enums.fromInt(ocr.unicode.Form, o.unicode_norm) orelse .nfc;
         if (o.target_height > 0) opts.target_height = o.target_height;
         if (o.beam_width > 0) opts.beam_width = o.beam_width;
+        if (o.size >= @offsetOf(ReadOptions, "threads") + @sizeOf(u32)) {
+            opts.threads = o.threads;
+        }
+        if (o.size >= @offsetOf(ReadOptions, "lexicon_weight") + @sizeOf(f32)) {
+            if (o.lexicon_weight > 0.0 and std.math.isFinite(o.lexicon_weight)) opts.lexicon_weight = o.lexicon_weight;
+        }
+        if (o.size >= @offsetOf(ReadOptions, "lexicon") + @sizeOf(?*const LexiconHandle)) {
+            if (o.lexicon) |lh| opts.lexicon = &lh.lex;
+        }
+        if (o.size >= @offsetOf(ReadOptions, "auto_deskew") + 1) {
+            opts.auto_deskew = o.auto_deskew != 0;
+        }
     }
     return opts;
 }
@@ -333,6 +437,75 @@ export fn ocr_result_free_v1(result: ?*Result) void {
     a.destroy(owned);
 }
 
+fn serializeSegmentation(a: std.mem.Allocator, seg: ocr.segment.types.Segmentation) ![:0]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    try buf.print(a, "{{\"width\":{d},\"height\":{d},\"lines\":[", .{ seg.width, seg.height });
+    for (seg.lines, 0..) |l, idx| {
+        if (idx > 0) try buf.append(a, ',');
+        try buf.print(a, "{{\"id\":{d},\"bbox\":[{d},{d},{d},{d}]}}", .{ l.id, l.bbox.x, l.bbox.y, l.bbox.w, l.bbox.h });
+    }
+    try buf.appendSlice(a, "]}");
+    return dupeZ(a, buf.items);
+}
+
+export fn ocr_segment_file_v1(
+    img_path: ?[*]const u8,
+    img_path_len: usize,
+    page_seg_mode: u8,
+    auto_deskew: u8,
+    out_json: ?*?[*]u8,
+    out_len: ?*usize,
+) Status {
+    clearLastError();
+    const ip = img_path orelse return .invalid_argument;
+    const oj = out_json orelse return .invalid_argument;
+    const ol = out_len orelse return .invalid_argument;
+    if (img_path_len == 0) return .invalid_argument;
+
+    const a = capiAllocator();
+    var threaded = initIo();
+    defer threaded.deinit();
+
+    const img = ocr.image.detect.loadGrayFromFile(a, threaded.io(), ip[0..img_path_len]) catch |err| return mapError(err);
+    defer img.deinit(a);
+    const mode = std.enums.fromInt(ocr.segment.types.PageSegMode, page_seg_mode) orelse .auto;
+    const seg = ocr.segment.pageseg.segment(a, img, .{ .mode = mode, .auto_deskew = auto_deskew != 0 }) catch |err| return mapError(err);
+    defer seg.deinit(a);
+
+    const z = serializeSegmentation(a, seg) catch |err| return mapError(err);
+    oj.* = z.ptr;
+    ol.* = z.len;
+    return .ok;
+}
+
+export fn ocr_segment_bytes_v1(
+    img_bytes: ?[*]const u8,
+    img_len: usize,
+    page_seg_mode: u8,
+    auto_deskew: u8,
+    out_json: ?*?[*]u8,
+    out_len: ?*usize,
+) Status {
+    clearLastError();
+    const ib = img_bytes orelse return .invalid_argument;
+    const oj = out_json orelse return .invalid_argument;
+    const ol = out_len orelse return .invalid_argument;
+    if (img_len == 0) return .invalid_argument;
+
+    const a = capiAllocator();
+    const img = ocr.image.detect.loadGrayFromBytes(a, ib[0..img_len]) catch |err| return mapError(err);
+    defer img.deinit(a);
+    const mode = std.enums.fromInt(ocr.segment.types.PageSegMode, page_seg_mode) orelse .auto;
+    const seg = ocr.segment.pageseg.segment(a, img, .{ .mode = mode, .auto_deskew = auto_deskew != 0 }) catch |err| return mapError(err);
+    defer seg.deinit(a);
+
+    const z = serializeSegmentation(a, seg) catch |err| return mapError(err);
+    oj.* = z.ptr;
+    ol.* = z.len;
+    return .ok;
+}
+
 export fn ocr_preprocess_file_v1(
     src_path: ?[*]const u8,
     src_len: usize,
@@ -427,9 +600,15 @@ export fn ocr_string_free_v1(ptr: ?[*]u8, len: usize) void {
     capiAllocator().free(p[0 .. len + 1]);
 }
 
-test "C ABI version and form-name cleaning" {
+test "C ABI version, lexicon handle, and form-name cleaning" {
     const v = ocr.version;
     try std.testing.expectEqual(@as(u32, @intCast(v.major * 10_000 + v.minor * 100 + v.patch)), ocr_version_v1());
+
+    var lex: ?*LexiconHandle = null;
+    const lex_txt = "Zimmer\t100\nHeinrich\t50\n";
+    try std.testing.expectEqual(Status.ok, ocr_lexicon_load_bytes_v1(lex_txt.ptr, lex_txt.len, &lex));
+    defer ocr_lexicon_free_v1(lex);
+    try std.testing.expect(lex != null);
 
     var out_ptr: ?[*]u8 = null;
     var out_len: usize = 0;
