@@ -38,21 +38,45 @@ pub fn cleanFormNameReading(allocator: std.mem.Allocator, raw: []const u8) ![]u8
     // 1. Strip leading form label prefix: `^(?:(?:na|a)?me|[a-zäöü]{1,2})\s*[:;,]+\s*`
     if (stripLeadingLabelPrefix(s)) |after| s = after;
 
-    // 2. Remove inline `Vorname[:.;,]?` and `First name[:.;,]?`
+    // 2. Remove inline `Vorname[:.;,]?`, `First name[:.;,]?`, and isolated punctuation debris tokens.
     const mid = try stripInlineFormTokens(allocator, s);
     defer allocator.free(mid);
     s = mid;
 
-    // 3. Strip trailing adjacent-column bleed (`Wohnung`, `Wohnun`, `Wohnu`, `Wohn`, `Ortsgr`, `Wo`)
-    s = stripTrailingColumnToken(s);
+    // 3. Strip trailing adjacent-column bleed (`Wohnung`, `Wohnu`, `Wohn`, `Woh`, `Wohr`, `Ortsgr`, `Wo`)
+    //    repeatedly in case trailing debris sat after it.
+    var prev_len: usize = s.len + 1;
+    while (s.len < prev_len) {
+        prev_len = s.len;
+        s = stripTrailingColumnToken(s);
+    }
 
     // 4. Trim edge punctuation & normalize spaces one final time.
-    s = std.mem.trim(u8, s, " .,:;-");
+    s = std.mem.trim(u8, s, " .,:;-/|=&_~'\"");
     return normalizeWhitespace(allocator, s);
 }
 
 fn isLetterOrUmlautByte(c: u8) bool {
     return std.ascii.isAlphabetic(c) or c >= 0x80;
+}
+
+fn hasAnyLetter(tok: []const u8) bool {
+    var i: usize = 0;
+    while (i < tok.len) {
+        const b = tok[i];
+        if (std.ascii.isAlphabetic(b)) return true;
+        if (b >= 0xC0) {
+            const step = std.unicode.utf8ByteSequenceLength(b) catch 1;
+            const end = @min(tok.len, i + step);
+            const cp = std.unicode.utf8Decode(tok[i..end]) catch 0;
+            // Latin-1 Supplement / Latin Extended letters (ÄÖÜäöüß etc.), NOT quotes/dashes (0x2013..0x2022)
+            if ((cp >= 0x00C0 and cp <= 0x024F) and cp != 0x00D7 and cp != 0x00F7) return true;
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    return false;
 }
 
 fn stripLeadingLabelPrefix(s: []const u8) ?[]const u8 {
@@ -66,14 +90,15 @@ fn stripLeadingLabelPrefix(s: []const u8) ?[]const u8 {
         }
     }
     const pi = punct_idx orelse return null;
+    const punct = s[pi];
     const head = std.mem.trim(u8, s[0..pi], " ");
     if (head.len == 0) return null;
 
     var match = std.ascii.eqlIgnoreCase(head, "name") or
         std.ascii.eqlIgnoreCase(head, "ame") or
         std.ascii.eqlIgnoreCase(head, "me");
-    if (!match) {
-        // 1-2 UTF-8 letters (e.g. `e:`, `Ae:`, `ä:`)
+    if (!match and (punct == ':' or punct == ';')) {
+        // 1-2 UTF-8 letters followed by `:` or `;` (e.g. `e:`, `Ae:`, `ä:`), NEVER stripping `Dr,` / `v,`!
         var cp_count: usize = 0;
         var all_alpha = true;
         var i: usize = 0;
@@ -119,6 +144,11 @@ fn stripInlineFormTokens(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
                 continue;
             }
         }
+        // Drop standalone OCR punctuation/dash/quote debris tokens containing zero letters (`=&`, `‘—`, `2——`, `/`, `‚`)
+        if (!hasAnyLetter(t)) {
+            i += 1;
+            continue;
+        }
         if (out.items.len > 0) try out.append(allocator, ' ');
         try out.appendSlice(allocator, t);
         i += 1;
@@ -129,17 +159,20 @@ fn stripInlineFormTokens(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
 fn stripTrailingColumnToken(s: []const u8) []const u8 {
     const trimmed = std.mem.trimEnd(u8, s, " ");
     const last_sp = std.mem.lastIndexOfScalar(u8, trimmed, ' ') orelse return trimmed;
-    const tail = std.mem.trimEnd(u8, trimmed[last_sp + 1 ..], ".:;,");
+    const tail = std.mem.trimEnd(u8, trimmed[last_sp + 1 ..], ".:;,/-");
     const drop = std.ascii.eqlIgnoreCase(tail, "wohnung") or
         std.ascii.eqlIgnoreCase(tail, "wohnun") or
         std.ascii.eqlIgnoreCase(tail, "wohnu") or
         std.ascii.eqlIgnoreCase(tail, "wohn") or
+        std.ascii.eqlIgnoreCase(tail, "wohr") or
+        std.ascii.eqlIgnoreCase(tail, "woh") or
         std.ascii.eqlIgnoreCase(tail, "ortsgr") or
+        std.ascii.eqlIgnoreCase(tail, "orts") or
         std.ascii.eqlIgnoreCase(tail, "wo");
     return if (drop) std.mem.trimEnd(u8, trimmed[0..last_sp], " ") else trimmed;
 }
 
-test "cleanFormNameReading matches nsdap-registry test suite exactly" {
+test "cleanFormNameReading matches nsdap-registry test suite and archival edge cases" {
     const a = std.testing.allocator;
     const cases = [_][2][]const u8{
         .{ "me: Abbing Vorname: Elisabeth", "Abbing Elisabeth" },
@@ -148,6 +181,9 @@ test "cleanFormNameReading matches nsdap-registry test suite exactly" {
         .{ "Alscher Ernst Wohnu", "Alscher Ernst" },
         .{ "Abhöh Paul Wo", "Abhöh Paul" },
         .{ "Akerman Barbara von", "Akerman Barbara von" },
+        .{ "Dr, Helmut Zimmer", "Dr, Helmut Zimmer" },
+        .{ "=& Zimmer Henriette ‘—", "Zimmer Henriette" },
+        .{ "Zimmer Erhard 2—— Woh", "Zimmer Erhard" },
     };
     for (cases) |tc| {
         const cleaned = try cleanFormNameReading(a, tc[0]);

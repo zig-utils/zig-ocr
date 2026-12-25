@@ -118,11 +118,12 @@ pub const Lexicon = struct {
             if (self.words.get(low)) |w| return 2.2 * w;
             return 0.0;
         }
-        // Only reward valid lexicon prefixes; never penalize OOV words character-by-character!
-        if (self.prefixes.contains(partial_word)) return 0.20;
+        // Only reward valid lexicon prefixes of length >= 2; never penalize OOV words!
+        if (partial_word.len < 2) return 0.0;
+        if (self.prefixes.contains(partial_word)) return 0.08;
         const low = foldLowercase(allocator, partial_word) catch return 0.0;
         defer allocator.free(low);
-        if (self.prefixes.contains(low)) return 0.15;
+        if (self.prefixes.contains(low)) return 0.06;
         return 0.0;
     }
 };
@@ -331,10 +332,22 @@ fn decodePrefixBeam(
         const row = log_probs[t * num_classes .. (t + 1) * num_classes];
         const t_u32: u32 = @intCast(t);
 
-        // Select top_k classes at timestep t (always including blank=0).
+        // Fast blank-frame skip: when blank probability > 98.5% (empty margins / word gaps),
+        // advance all beams with blank-only in O(B) instead of expanding low-prob punctuation noise!
+        if (row[0] > -0.015) {
+            for (beams.items) |*beam| {
+                const p_total = logAddExp(beam.p_blank, beam.p_non_blank);
+                beam.p_blank = p_total + row[0];
+                beam.p_non_blank = -std.math.inf(f32);
+            }
+            continue;
+        }
+
+        // Select top_k classes at timestep t (always including blank=0), filtering sub-0.4% noise.
         var n_top: usize = 0;
         for (0..num_classes) |c| {
             const lp = row[c];
+            if (c != 0 and lp < -5.5) continue;
             if (n_top < top_k) {
                 top_buf[n_top] = .{ .c = @intCast(c), .lp = lp };
                 n_top += 1;
@@ -351,7 +364,14 @@ fn decodePrefixBeam(
             has_blank = true;
             break;
         };
-        if (!has_blank and n_top > 0) top_buf[n_top - 1] = .{ .c = 0, .lp = row[0] };
+        if (!has_blank) {
+            if (n_top < top_k) {
+                top_buf[n_top] = .{ .c = 0, .lp = row[0] };
+                n_top += 1;
+            } else if (n_top > 0) {
+                top_buf[n_top - 1] = .{ .c = 0, .lp = row[0] };
+            }
+        }
 
         var next_beams: std.ArrayList(Beam) = .empty;
         errdefer {
@@ -469,9 +489,9 @@ fn mergeBeam(
             const old_total = logAddExp(existing.p_blank, existing.p_non_blank);
             existing.p_blank = logAddExp(existing.p_blank, p_b);
             existing.p_non_blank = logAddExp(existing.p_non_blank, p_nb);
-            existing.lm_score = @max(existing.lm_score, lm);
-            if (new_total > old_total and existing.spans.len == spans.len) {
-                @memcpy(existing.spans, spans);
+            if (new_total > old_total) {
+                existing.lm_score = lm;
+                if (existing.spans.len == spans.len) @memcpy(existing.spans, spans);
             }
             return;
         }

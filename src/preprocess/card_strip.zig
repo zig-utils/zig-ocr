@@ -5,6 +5,7 @@
 //! `nsdap-ocr.ts:contentWidth(pgmPath)` — 20-50x faster with zero Python/Pillow/NumPy.
 const std = @import("std");
 const Image = @import("../image/Image.zig");
+const deskew = @import("deskew.zig");
 
 pub const Options = struct {
     target_height: u32 = 120,
@@ -12,6 +13,8 @@ pub const Options = struct {
     min_aspect_ratio: f32 = 1.3,
     suppress_dotted_baseline: bool = true,
     trim_film_edge: bool = true,
+    auto_deskew: bool = true,
+    compress_wide_gaps: bool = true,
 };
 
 pub const RejectReason = enum {
@@ -152,7 +155,8 @@ fn suppressDottedBaseline(img: *Image.GrayImage, bg: f64) void {
     const w = img.width;
     const h = img.height;
     if (w < 64 or h < 24) return;
-    const thresh: u8 = @intFromFloat(std.math.clamp(@max(40.0, bg - 26.0), 0.0, 255.0));
+    const thresh: u8 = @intFromFloat(std.math.clamp(@max(40.0, bg - 24.0), 0.0, 255.0));
+    const halo_thresh: u8 = @intFromFloat(std.math.clamp(@max(40.0, bg - 9.0), 0.0, 255.0));
     const bg_u8: u8 = @intFromFloat(std.math.clamp(@round(bg), 0.0, 255.0));
 
     // Scale dot diameter & vertical isolation probe to strip height (600-DPI dots are 7..15px!).
@@ -160,7 +164,7 @@ fn suppressDottedBaseline(img: *Image.GrayImage, bg: f64) void {
     const probe_dy: u32 = std.math.clamp(h / 16, 5, 16);
     if (h <= 2 * probe_dy + 4) return;
 
-    // Identify horizontal rows belonging to a pre-printed dotted rule (>= 8 isolated dots
+    // Identify horizontal rows belonging to a pre-printed dotted rule (>= 6 isolated dots
     // whose ink does not connect to a letter stem probe_dy pixels above or below).
     for (probe_dy..h - probe_dy) |y_u| {
         const y: u32 = @intCast(y_u);
@@ -186,8 +190,8 @@ fn suppressDottedBaseline(img: *Image.GrayImage, bg: f64) void {
                 if (!connected) isolated_dots += 1;
             }
         }
-        if (isolated_dots >= 8) {
-            const half_h: u32 = @max(2, probe_dy / 2);
+        if (isolated_dots >= 6) {
+            const half_h: u32 = @max(3, (probe_dy * 2) / 3);
             x = 0;
             while (x < w) {
                 if (srow[x] >= thresh) {
@@ -205,14 +209,15 @@ fn suppressDottedBaseline(img: *Image.GrayImage, bg: f64) void {
                         }
                     }
                     if (!connected) {
-                        const x_lo: usize = if (start > 1) start - 1 else 0;
-                        const x_hi: usize = @min(@as(usize, w), x + 1);
+                        // Erase both the dark dot core AND its gray anti-aliased halo ring!
+                        const x_lo: usize = if (start > 3) start - 3 else 0;
+                        const x_hi: usize = @min(@as(usize, w), x + 3);
                         const y_lo: usize = if (y > half_h) y - half_h else 0;
                         const y_hi: usize = @min(@as(usize, h), y + half_h + 1);
                         for (y_lo..y_hi) |ry| {
                             const mrow = img.rowMut(@intCast(ry));
                             for (x_lo..x_hi) |cx| {
-                                if (mrow[cx] < thresh) mrow[cx] = bg_u8;
+                                if (mrow[cx] < halo_thresh) mrow[cx] = bg_u8;
                             }
                         }
                     }
@@ -424,46 +429,162 @@ fn stripFarRightBleed(allocator: std.mem.Allocator, img: Image.GrayImage, bg: f6
     const last = spans.items[spans.items.len - 1];
     const prev = spans.items[spans.items.len - 2];
     const last_w = last.e - last.s;
-    if (last.e >= (w * 90) / 100 and
-        last.s >= (w * 76) / 100 and
-        last_w <= (w * 18) / 100 and
-        last.s >= prev.e + (w * 11) / 100)
-    {
+    const gap = if (last.s > prev.e) last.s - prev.e else 0;
+    const far_right_token = last.e >= (w * 88) / 100 and
+        last.s >= (w * 72) / 100 and
+        last_w <= (w * 20) / 100 and
+        (gap >= (w * 11) / 100 or gap >= (h * 18) / 10);
+    if (far_right_token) {
         return img.crop(allocator, 0, 0, @min(w, prev.e + 24), h);
     }
     return img.clone(allocator);
 }
 
-fn normalizeAndTrim(allocator: std.mem.Allocator, img: Image.GrayImage, target_height: u32) !struct { image: Image.GrayImage, quality: u8 } {
+/// Remove uneven microfilm illumination and gray dot halos using an O(1) integral-image
+/// local background estimate + soft white-floor knee (preserves anti-aliased strokes while
+/// turning mottled gray paper into clean pure white `255`).
+fn flattenAndNormalize(allocator: std.mem.Allocator, img: Image.GrayImage) !struct { image: Image.GrayImage, contrast: f64 } {
+    const w: usize = img.width;
+    const h: usize = img.height;
     const p_low = img.percentile(1.0);
     const p_high = img.percentile(90.0);
     const contrast = p_high - p_low;
 
-    var norm = try Image.GrayImage.init(allocator, img.width, img.height);
-    defer norm.deinit(allocator);
+    var out = try Image.GrayImage.init(allocator, img.width, img.height);
+    errdefer out.deinit(allocator);
 
-    if (contrast < 15.0) {
-        @memcpy(norm.pixels, img.pixels);
-    } else {
-        const scale = 245.0 / contrast;
-        const boost_faint = p_low > 95.0;
-        for (img.pixels, 0..) |px, i| {
-            var v = std.math.clamp((@as(f64, @floatFromInt(px)) - p_low) * scale + 10.0, 0.0, 255.0);
-            if (boost_faint) {
-                v = 255.0 * std.math.pow(f64, v / 255.0, 1.25);
-            }
-            norm.pixels[i] = @intFromFloat(std.math.clamp(@round(v), 0.0, 255.0));
+    if (contrast < 15.0 or w < 16 or h < 16) {
+        @memcpy(out.pixels, img.pixels);
+        return .{ .image = out, .contrast = contrast };
+    }
+
+    // Integral image of grayscale intensities for O(1) local background estimation.
+    const stride = w + 1;
+    const integ = try allocator.alloc(u64, (h + 1) * stride);
+    defer allocator.free(integ);
+    @memset(integ[0..stride], 0);
+    for (0..h) |y| {
+        const srow = img.row(@intCast(y));
+        var row_sum: u64 = 0;
+        const cur = (y + 1) * stride;
+        const prev = y * stride;
+        integ[cur] = 0;
+        for (0..w) |x| {
+            row_sum += srow[x];
+            integ[cur + x + 1] = integ[prev + x + 1] + row_sum;
         }
     }
 
-    // Tight horizontal trim around foreground ink (< 215).
+    // Large local window (~half strip height) captures smooth paper illumination without tracking glyphs.
+    const rad: usize = std.math.clamp(h / 2, 16, 48);
+    const boost_faint = p_low > 95.0;
+
+    // First pass: illumination-flattened image into `out`.
+    for (0..h) |y| {
+        const y0 = if (y > rad) y - rad else 0;
+        const y1 = @min(h, y + rad + 1);
+        const srow = img.row(@intCast(y));
+        const drow = out.rowMut(@intCast(y));
+        for (0..w) |x| {
+            const x0 = if (x > rad) x - rad else 0;
+            const x1 = @min(w, x + rad + 1);
+            const area: f64 = @floatFromInt((y1 - y0) * (x1 - x0));
+            const sum = integ[y1 * stride + x1] + integ[y0 * stride + x0] - integ[y1 * stride + x0] - integ[y0 * stride + x1];
+            const local_mean = @as(f64, @floatFromInt(sum)) / area;
+            // Anchor local background ceiling at max(local_mean, p_high * 0.88) so dark dense letters
+            // never pull the local background down!
+            const local_bg = @max(@max(local_mean, p_high * 0.88), 80.0);
+            const raw_v: f64 = @floatFromInt(srow[x]);
+            // Normalize relative to [p_low, local_bg] with soft white-floor knee above 0.86!
+            const denom = @max(18.0, local_bg - p_low);
+            var t = std.math.clamp((raw_v - p_low) / denom, 0.0, 1.0);
+            if (boost_faint) t = std.math.pow(f64, t, 1.25);
+            // Soft background whitening: pixels within top 14% of local background snap cleanly to 255,
+            // eliminating dot halo rings and microfilm grain without binarizing letter edges!
+            const v = if (t >= 0.86)
+                255.0
+            else
+                std.math.clamp((t / 0.86) * 245.0, 0.0, 255.0);
+            drow[x] = @intFromFloat(@round(v));
+        }
+    }
+
+    return .{ .image = out, .contrast = contrast };
+}
+
+/// Collapse huge blank typewriter tab gaps (e.g. 500px between Surname and Given Name on
+/// NSDAP index cards) down to a natural word space (~0.55 * h), cutting LSTM sequence
+/// length by 30-50% and preventing mid-gap CTC hallucinations.
+fn compressWideWhitespaceGaps(allocator: std.mem.Allocator, img: Image.GrayImage) !Image.GrayImage {
+    const w = img.width;
+    const h = img.height;
+    const max_gap: u32 = @max(80, (h * 135) / 100);
+    const keep_gap: u32 = @max(24, (h * 55) / 100);
+    if (w <= max_gap + 32) return img.clone(allocator);
+
+    const min_ink_px: u32 = @max(2, h / 40);
+    const is_blank = try allocator.alloc(bool, w);
+    defer allocator.free(is_blank);
+    for (0..w) |x| {
+        var dark: u32 = 0;
+        for (0..h) |y| {
+            if (img.at(@intCast(x), @intCast(y)) < 210) dark += 1;
+        }
+        is_blank[x] = dark < min_ink_px;
+    }
+
+    const Span = struct { x0: u32, x1: u32, blank: bool };
+    var spans: std.ArrayList(Span) = .empty;
+    defer spans.deinit(allocator);
+    var x: u32 = 0;
+    var out_w: u32 = 0;
+    var any_compressed = false;
+    while (x < w) {
+        const b = is_blank[x];
+        const s = x;
+        while (x < w and is_blank[x] == b) x += 1;
+        const len = x - s;
+        if (b and s > 0 and x < w and len > max_gap) {
+            try spans.append(allocator, .{ .x0 = s, .x1 = s + keep_gap, .blank = true });
+            out_w += keep_gap;
+            any_compressed = true;
+        } else {
+            try spans.append(allocator, .{ .x0 = s, .x1 = x, .blank = b });
+            out_w += len;
+        }
+    }
+    if (!any_compressed or out_w == 0) return img.clone(allocator);
+
+    var out = try Image.GrayImage.initFill(allocator, out_w, h, 255);
+    var dst_x: u32 = 0;
+    for (spans.items) |sp| {
+        const span_w = sp.x1 - sp.x0;
+        if (!sp.blank) {
+            for (0..h) |y| {
+                const srow = img.row(@intCast(y));
+                const drow = out.rowMut(@intCast(y));
+                @memcpy(drow[dst_x .. dst_x + span_w], srow[sp.x0..sp.x1]);
+            }
+        }
+        dst_x += span_w;
+    }
+    return out;
+}
+
+fn normalizeAndTrim(allocator: std.mem.Allocator, img: Image.GrayImage, target_height: u32, compress_gaps: bool) !struct { image: Image.GrayImage, quality: u8 } {
+    const flat = try flattenAndNormalize(allocator, img);
+    const norm = flat.image;
+    defer norm.deinit(allocator);
+    const contrast = flat.contrast;
+
+    // Tight horizontal trim around foreground ink (< 210).
     const min_col: u32 = @max(2, @as(u32, @intFromFloat(@as(f64, @floatFromInt(norm.height)) * 0.015)));
     var first_x: ?u32 = null;
     var last_x: u32 = 0;
     for (0..norm.width) |x| {
         var cnt: u32 = 0;
         for (0..norm.height) |y| {
-            if (norm.at(@intCast(x), @intCast(y)) < 215) cnt += 1;
+            if (norm.at(@intCast(x), @intCast(y)) < 210) cnt += 1;
         }
         if (cnt >= min_col) {
             if (first_x == null) first_x = @intCast(x);
@@ -472,16 +593,22 @@ fn normalizeAndTrim(allocator: std.mem.Allocator, img: Image.GrayImage, target_h
     }
 
     var trimmed = if (first_x) |fx| blk: {
-        const x0: u32 = if (fx >= 20) fx - 20 else 0;
-        const x1: u32 = @min(norm.width, last_x + 21);
+        const x0: u32 = if (fx >= 16) fx - 16 else 0;
+        const x1: u32 = @min(norm.width, last_x + 17);
         break :blk try norm.crop(allocator, x0, 0, x1 - x0, norm.height);
     } else try norm.clone(allocator);
     defer trimmed.deinit(allocator);
 
-    // Add clean white CTC boundary padding.
-    const pad_y: u32 = @max(10, @as(u32, @intFromFloat(@as(f64, @floatFromInt(trimmed.height)) * 0.08)));
-    const pad_x: u32 = @max(16, @as(u32, @intFromFloat(@as(f64, @floatFromInt(trimmed.height)) * 0.12)));
-    const padded = try trimmed.pad(allocator, pad_x, pad_y, pad_x, pad_y, 255);
+    var compact = if (compress_gaps)
+        try compressWideWhitespaceGaps(allocator, trimmed)
+    else
+        try trimmed.clone(allocator);
+    defer compact.deinit(allocator);
+
+    // Add clean white CTC boundary padding (~12% vertical margin matches Tesseract x-height distribution!).
+    const pad_y: u32 = @max(12, @as(u32, @intFromFloat(@as(f64, @floatFromInt(compact.height)) * 0.12)));
+    const pad_x: u32 = @max(16, @as(u32, @intFromFloat(@as(f64, @floatFromInt(compact.height)) * 0.14)));
+    const padded = try compact.pad(allocator, pad_x, pad_y, pad_x, pad_y, 255);
 
     const quality: u8 = @intFromFloat(std.math.clamp(contrast * 0.6 + (if (first_x != null) @as(f64, 30.0) else @as(f64, 0.0)), 0.0, 100.0));
 
@@ -539,7 +666,16 @@ pub fn cleanCardStrip(allocator: std.mem.Allocator, src: Image.GrayImage, opts: 
         cur = next;
     }
 
-    const final_res = try normalizeAndTrim(allocator, cur, opts.target_height);
+    if (opts.auto_deskew and cur.width >= 200 and cur.height >= 40) {
+        const angle = try deskew.estimateSkewDegrees(allocator, cur, 4.5);
+        if (@abs(angle) > 0.4) {
+            const rot = try deskew.rotateDegrees(allocator, cur, -angle, @intFromFloat(std.math.clamp(@round(bg), 0.0, 255.0)));
+            cur.deinit(allocator);
+            cur = rot;
+        }
+    }
+
+    const final_res = try normalizeAndTrim(allocator, cur, opts.target_height, opts.compress_wide_gaps);
     cur.deinit(allocator);
 
     return .{

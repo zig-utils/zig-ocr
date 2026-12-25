@@ -144,7 +144,15 @@ pub fn lineToInputTensor(allocator: std.mem.Allocator, net: *const Network, line
     return info.tensor;
 }
 
-/// Strip a single low-confidence punctuation artifact emitted at the extreme left/right
+fn isEdgePunctArtifact(lbl: []const u8) bool {
+    if (lbl.len == 1) {
+        return lbl[0] == '_' or lbl[0] == '-' or lbl[0] == '.' or lbl[0] == ',' or
+            lbl[0] == '|' or lbl[0] == '~' or lbl[0] == '/' or lbl[0] == '=';
+    }
+    return std.mem.eql(u8, lbl, "—") or std.mem.eql(u8, lbl, "–") or std.mem.eql(u8, lbl, "‚");
+}
+
+/// Strip single low-confidence punctuation artifacts emitted at the extreme left/right
 /// padding boundary (`t` inside the white pad margin) by uninitialized LSTM edge state.
 fn filterEdgeArtifacts(
     spans: []const ctc.CharSpan,
@@ -156,24 +164,34 @@ fn filterEdgeArtifacts(
     if (spans.len < 2 or seq_len == 0 or pad_px == 0) return spans;
     const padded_w: f64 = @floatFromInt(scaled_w + 2 * pad_px);
     const pad_t_left: f64 = (@as(f64, @floatFromInt(pad_px)) / padded_w) * @as(f64, @floatFromInt(seq_len));
+    const pad_t_right: f64 = ((@as(f64, @floatFromInt(scaled_w + pad_px))) / padded_w) * @as(f64, @floatFromInt(seq_len));
 
     var start: usize = 0;
-    // If first non-space char sits inside the left padding margin with low confidence (< 0.65)
-    // and is punctuation (`_`, `-`, `.`, `,`, `|`, `~`), drop it and any immediately following space.
-    if (start < spans.len) {
+    var end: usize = spans.len;
+
+    if (start < end) {
         const s0 = spans[start];
         const lbl = if (s0.label < codec.labels.len) codec.labels[s0.label] else "";
-        if (@as(f64, @floatFromInt(s0.end_t)) <= pad_t_left + 1.5 and s0.prob < 0.65 and lbl.len == 1 and
-            (lbl[0] == '_' or lbl[0] == '-' or lbl[0] == '.' or lbl[0] == ',' or lbl[0] == '|' or lbl[0] == '~'))
-        {
+        if (@as(f64, @floatFromInt(s0.end_t)) <= pad_t_left + 1.5 and s0.prob < 0.72 and isEdgePunctArtifact(lbl)) {
             start += 1;
-            if (start < spans.len) {
+            if (start < end) {
                 const s1_lbl = if (spans[start].label < codec.labels.len) codec.labels[spans[start].label] else "";
                 if (std.mem.eql(u8, s1_lbl, " ")) start += 1;
             }
         }
     }
-    return spans[start..];
+    if (end > start + 1) {
+        const s_last = spans[end - 1];
+        const lbl = if (s_last.label < codec.labels.len) codec.labels[s_last.label] else "";
+        if (@as(f64, @floatFromInt(s_last.start_t)) >= pad_t_right - 1.5 and s_last.prob < 0.72 and isEdgePunctArtifact(lbl)) {
+            end -= 1;
+            if (end > start) {
+                const sp_lbl = if (spans[end - 1].label < codec.labels.len) codec.labels[spans[end - 1].label] else "";
+                if (std.mem.eql(u8, sp_lbl, " ")) end -= 1;
+            }
+        }
+    }
+    return spans[start..end];
 }
 
 /// Recognize one cropped text line with one or more models (picking the highest-confidence /
@@ -222,6 +240,11 @@ pub fn recognizeLine(
             best_scaled_w = info.scaled_w;
             best_pad_px = info.pad_px;
             best_codec_idx = mi;
+            // Multi-model fast short-circuit: when primary model (e.g. modern German `deu`)
+            // already reads cleanly with >= 91% confidence and low entropy, skip fallback models (`deu_latf`).
+            if (mi == 0 and models.len > 1 and dec.text.len > 0 and dec.confidence >= 91 and dec.entropy <= 0.10) {
+                break;
+            }
         } else {
             dec.deinit(allocator);
         }
