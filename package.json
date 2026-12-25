@@ -1,6 +1,6 @@
 {
   "name": "zig-ocr",
-  "version": "0.8.4",
+  "version": "0.8.5",
   "description": "High-performance pure-Zig OCR & HTR engine, trainer, C ABI, Bun FFI binding, and ocr CLI replacing Kraken and Tesseract",
   "license": "MIT",
   "repository": {

@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.8.5 (2026-12-25)
+
+[Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.4...v0.8.5)
+
+### Bug Fixes
+
+- **deskew**: restore full f32 bilinear precision in rotateDegrees ([`a7d2686`](https://github.com/zig-utils/zig-ocr/commit/a7d2686303c36c5264972c688c9e505e55e846bf)) by [@chrisbbreuer](https://github.com/chrisbbreuer)
+
+### Contributors
+
+- [@chrisbbreuer](https://github.com/chrisbbreuer)
+
 ## v0.8.4 - 2026-12-25
 
 - perf(preprocess): lazy cardStripSoft, L1 sliding box-sum flatten, fixed-point deskew, and fast histogram (1e11451)
@@ -99,4 +111,3 @@
 - feat(preprocess): add nlbin, Sauvola, deskew, dewarp, card-strip cleaner, and page/blla segmentation (6483b2e)
 - feat(image): add pure-Zig PNG, JPEG, TIFF, BMP, PNM codecs, Lanczos3, and Unicode NFC/NFD (b0473d8)
 - chore: scaffold zig-ocr package, Zig 0.17.1 build, and Pantry CI/release workflows (27648a6)
-
