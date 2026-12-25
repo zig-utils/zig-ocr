@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.8.2 - 2026-12-25
+
+- feat(recognize): add heterogeneous ensemble token fusion, hybrid consensus, and archival cleanup (6eb6efa)
+- feat(preprocess): add soft grayscale card-strip pipeline and border/valley isolation upgrades (643e19e)
+- perf(tensor): avoid scalar libm fmaf on baseline x86_64 and ship AVX2+FMA linux-x64 lib (2961edb)
+
 ## v0.8.1 - 2026-12-25
 
 - fix(recognize): use proportional resize for Kraken L models and improve name postprocessing (4815505)
