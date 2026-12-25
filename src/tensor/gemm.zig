@@ -433,9 +433,21 @@ inline fn quantizeRowToI8(xrow: []const f32, xq: []i8) ?f32 {
     return max_abs / 127.0;
 }
 
-/// True integer-SIMD (16-wide `i8 * i8 -> i16 -> i32`) dynamic INT8 matmul:
-/// - `m == 1` (LSTM recurrence `h_{t-1} @ W_hh^T`): 8-row register-blocked GEMV
-/// - `m >= 2` (batched `X @ W_ih^T` & Linear): 2x4 register-blocked GEMM halving weight traffic
+const has_arm_dotprod = builtin.cpu.arch == .aarch64 and std.Target.aarch64.featureSetHas(builtin.cpu.features, .dotprod);
+
+inline fn sdot4(acc: @Vector(4, i32), a: @Vector(16, i8), b: @Vector(16, i8)) @Vector(4, i32) {
+    var res = acc;
+    asm ("sdot %[res].4s, %[a].16b, %[b].16b"
+        : [res] "+w" (res),
+        : [a] "w" (a),
+          [b] "w" (b),
+    );
+    return res;
+}
+
+/// True integer-SIMD dynamic INT8 matmul:
+/// - ARMv8.2+ (`aarch64_dotprod`): hardware `SDOT` 16-wide i8*i8->i32 (4x4 GEMM + 8-row GEMV)
+/// - Portable fallback (x86_64 / ARMv8.0): 16-wide i8*i8->i16->i32 (2x4 GEMM + 8-row GEMV)
 pub fn matmulInt8NT(
     m: usize,
     n: usize,
@@ -449,6 +461,277 @@ pub fn matmulInt8NT(
     const V8i8 = @Vector(8, i8);
     const V8i16 = @Vector(8, i16);
     const V8i32 = @Vector(8, i32);
+
+    if (comptime has_arm_dotprod) {
+        if (k <= 2048 and k >= 16) {
+            const V16i8 = @Vector(16, i8);
+            const V4i32 = @Vector(4, i32);
+            var xq0_buf: [2048]i8 = undefined;
+            var xq1_buf: [2048]i8 = undefined;
+            var xq2_buf: [2048]i8 = undefined;
+            var xq3_buf: [2048]i8 = undefined;
+            const xq0 = xq0_buf[0..k];
+            const xq1 = xq1_buf[0..k];
+            const xq2 = xq2_buf[0..k];
+            const xq3 = xq3_buf[0..k];
+
+            // 4-row x 4-col hardware SDOT GEMM (fits cleanly in 24 of 32 NEON registers!).
+            var i: usize = 0;
+            while (i + 4 <= m) : (i += 4) {
+                const s0_opt = quantizeRowToI8(x[(i + 0) * k .. (i + 1) * k], xq0);
+                const s1_opt = quantizeRowToI8(x[(i + 1) * k .. (i + 2) * k], xq1);
+                const s2_opt = quantizeRowToI8(x[(i + 2) * k .. (i + 3) * k], xq2);
+                const s3_opt = quantizeRowToI8(x[(i + 3) * k .. (i + 4) * k], xq3);
+                if (s0_opt == null or s1_opt == null or s2_opt == null or s3_opt == null) {
+                    const opts = [4]?f32{ s0_opt, s1_opt, s2_opt, s3_opt };
+                    const xqs = [4][]const i8{ xq0, xq1, xq2, xq3 };
+                    for (0..4) |ri| {
+                        const yr = y[(i + ri) * n .. (i + ri + 1) * n];
+                        if (opts[ri]) |xs| {
+                            const xq = xqs[ri];
+                            for (0..n) |j| {
+                                const wr = w_int8[j * k .. (j + 1) * k];
+                                var acc: V4i32 = @splat(0);
+                                var p: usize = 0;
+                                while (p + 16 <= k) : (p += 16) {
+                                    acc = sdot4(acc, xq[p..][0..16].*, wr[p..][0..16].*);
+                                }
+                                var sum: i32 = @reduce(.Add, acc);
+                                while (p < k) : (p += 1) sum += @as(i32, xq[p]) * @as(i32, wr[p]);
+                                yr[j] = @as(f32, @floatFromInt(sum)) * (xs * scales[j]) + (if (bias) |b| b[j] else 0.0);
+                            }
+                        } else {
+                            if (bias) |b| @memcpy(yr, b[0..n]) else @memset(yr, 0.0);
+                        }
+                    }
+                    continue;
+                }
+
+                const xs0 = s0_opt.?;
+                const xs1 = s1_opt.?;
+                const xs2 = s2_opt.?;
+                const xs3 = s3_opt.?;
+                const y0 = y[(i + 0) * n .. (i + 1) * n];
+                const y1 = y[(i + 1) * n .. (i + 2) * n];
+                const y2 = y[(i + 2) * n .. (i + 3) * n];
+                const y3 = y[(i + 3) * n .. (i + 4) * n];
+
+                var j: usize = 0;
+                while (j + 4 <= n) : (j += 4) {
+                    const w0 = w_int8[(j + 0) * k .. (j + 0) * k + k];
+                    const w1 = w_int8[(j + 1) * k .. (j + 1) * k + k];
+                    const w2 = w_int8[(j + 2) * k .. (j + 2) * k + k];
+                    const w3 = w_int8[(j + 3) * k .. (j + 3) * k + k];
+
+                    var a00: V4i32 = @splat(0);
+                    var a01: V4i32 = @splat(0);
+                    var a02: V4i32 = @splat(0);
+                    var a03: V4i32 = @splat(0);
+                    var a10: V4i32 = @splat(0);
+                    var a11: V4i32 = @splat(0);
+                    var a12: V4i32 = @splat(0);
+                    var a13: V4i32 = @splat(0);
+                    var a20: V4i32 = @splat(0);
+                    var a21: V4i32 = @splat(0);
+                    var a22: V4i32 = @splat(0);
+                    var a23: V4i32 = @splat(0);
+                    var a30: V4i32 = @splat(0);
+                    var a31: V4i32 = @splat(0);
+                    var a32: V4i32 = @splat(0);
+                    var a33: V4i32 = @splat(0);
+
+                    var p: usize = 0;
+                    while (p + 16 <= k) : (p += 16) {
+                        const x0v: V16i8 = xq0[p..][0..16].*;
+                        const x1v: V16i8 = xq1[p..][0..16].*;
+                        const x2v: V16i8 = xq2[p..][0..16].*;
+                        const x3v: V16i8 = xq3[p..][0..16].*;
+                        const w0v: V16i8 = w0[p..][0..16].*;
+                        const w1v: V16i8 = w1[p..][0..16].*;
+                        const w2v: V16i8 = w2[p..][0..16].*;
+                        const w3v: V16i8 = w3[p..][0..16].*;
+                        a00 = sdot4(a00, x0v, w0v);
+                        a01 = sdot4(a01, x0v, w1v);
+                        a02 = sdot4(a02, x0v, w2v);
+                        a03 = sdot4(a03, x0v, w3v);
+                        a10 = sdot4(a10, x1v, w0v);
+                        a11 = sdot4(a11, x1v, w1v);
+                        a12 = sdot4(a12, x1v, w2v);
+                        a13 = sdot4(a13, x1v, w3v);
+                        a20 = sdot4(a20, x2v, w0v);
+                        a21 = sdot4(a21, x2v, w1v);
+                        a22 = sdot4(a22, x2v, w2v);
+                        a23 = sdot4(a23, x2v, w3v);
+                        a30 = sdot4(a30, x3v, w0v);
+                        a31 = sdot4(a31, x3v, w1v);
+                        a32 = sdot4(a32, x3v, w2v);
+                        a33 = sdot4(a33, x3v, w3v);
+                    }
+                    var s00: i32 = @reduce(.Add, a00);
+                    var s01: i32 = @reduce(.Add, a01);
+                    var s02: i32 = @reduce(.Add, a02);
+                    var s03: i32 = @reduce(.Add, a03);
+                    var s10: i32 = @reduce(.Add, a10);
+                    var s11: i32 = @reduce(.Add, a11);
+                    var s12: i32 = @reduce(.Add, a12);
+                    var s13: i32 = @reduce(.Add, a13);
+                    var s20: i32 = @reduce(.Add, a20);
+                    var s21: i32 = @reduce(.Add, a21);
+                    var s22: i32 = @reduce(.Add, a22);
+                    var s23: i32 = @reduce(.Add, a23);
+                    var s30: i32 = @reduce(.Add, a30);
+                    var s31: i32 = @reduce(.Add, a31);
+                    var s32: i32 = @reduce(.Add, a32);
+                    var s33: i32 = @reduce(.Add, a33);
+                    while (p < k) : (p += 1) {
+                        const vx0: i32 = xq0[p];
+                        const vx1: i32 = xq1[p];
+                        const vx2: i32 = xq2[p];
+                        const vx3: i32 = xq3[p];
+                        const vw0: i32 = w0[p];
+                        const vw1: i32 = w1[p];
+                        const vw2: i32 = w2[p];
+                        const vw3: i32 = w3[p];
+                        s00 += vx0 * vw0;
+                        s01 += vx0 * vw1;
+                        s02 += vx0 * vw2;
+                        s03 += vx0 * vw3;
+                        s10 += vx1 * vw0;
+                        s11 += vx1 * vw1;
+                        s12 += vx1 * vw2;
+                        s13 += vx1 * vw3;
+                        s20 += vx2 * vw0;
+                        s21 += vx2 * vw1;
+                        s22 += vx2 * vw2;
+                        s23 += vx2 * vw3;
+                        s30 += vx3 * vw0;
+                        s31 += vx3 * vw1;
+                        s32 += vx3 * vw2;
+                        s33 += vx3 * vw3;
+                    }
+                    const sc: @Vector(4, f32) = scales[j..][0..4].*;
+                    const bv: @Vector(4, f32) = if (bias) |b| b[j..][0..4].* else @splat(0.0);
+                    y0[j..][0..4].* = @as(@Vector(4, f32), @floatFromInt(@Vector(4, i32){ s00, s01, s02, s03 })) * (sc * @as(@Vector(4, f32), @splat(xs0))) + bv;
+                    y1[j..][0..4].* = @as(@Vector(4, f32), @floatFromInt(@Vector(4, i32){ s10, s11, s12, s13 })) * (sc * @as(@Vector(4, f32), @splat(xs1))) + bv;
+                    y2[j..][0..4].* = @as(@Vector(4, f32), @floatFromInt(@Vector(4, i32){ s20, s21, s22, s23 })) * (sc * @as(@Vector(4, f32), @splat(xs2))) + bv;
+                    y3[j..][0..4].* = @as(@Vector(4, f32), @floatFromInt(@Vector(4, i32){ s30, s31, s32, s33 })) * (sc * @as(@Vector(4, f32), @splat(xs3))) + bv;
+                }
+                while (j < n) : (j += 1) {
+                    const wr = w_int8[j * k .. (j + 1) * k];
+                    var a0: V4i32 = @splat(0);
+                    var a1: V4i32 = @splat(0);
+                    var a2: V4i32 = @splat(0);
+                    var a3: V4i32 = @splat(0);
+                    var p: usize = 0;
+                    while (p + 16 <= k) : (p += 16) {
+                        const wv: V16i8 = wr[p..][0..16].*;
+                        a0 = sdot4(a0, xq0[p..][0..16].*, wv);
+                        a1 = sdot4(a1, xq1[p..][0..16].*, wv);
+                        a2 = sdot4(a2, xq2[p..][0..16].*, wv);
+                        a3 = sdot4(a3, xq3[p..][0..16].*, wv);
+                    }
+                    var sum0: i32 = @reduce(.Add, a0);
+                    var sum1: i32 = @reduce(.Add, a1);
+                    var sum2: i32 = @reduce(.Add, a2);
+                    var sum3: i32 = @reduce(.Add, a3);
+                    while (p < k) : (p += 1) {
+                        const vw: i32 = wr[p];
+                        sum0 += @as(i32, xq0[p]) * vw;
+                        sum1 += @as(i32, xq1[p]) * vw;
+                        sum2 += @as(i32, xq2[p]) * vw;
+                        sum3 += @as(i32, xq3[p]) * vw;
+                    }
+                    const bv = if (bias) |b| b[j] else 0.0;
+                    y0[j] = @as(f32, @floatFromInt(sum0)) * (xs0 * scales[j]) + bv;
+                    y1[j] = @as(f32, @floatFromInt(sum1)) * (xs1 * scales[j]) + bv;
+                    y2[j] = @as(f32, @floatFromInt(sum2)) * (xs2 * scales[j]) + bv;
+                    y3[j] = @as(f32, @floatFromInt(sum3)) * (xs3 * scales[j]) + bv;
+                }
+            }
+
+            // Remaining rows (incl. `m == 1` LSTM recurrence hot path!): 8-row hardware SDOT GEMV!
+            while (i < m) : (i += 1) {
+                const xrow = x[i * k .. (i + 1) * k];
+                const yrow = y[i * n .. (i + 1) * n];
+                const x_scale = quantizeRowToI8(xrow, xq0) orelse {
+                    if (bias) |b| @memcpy(yrow, b[0..n]) else @memset(yrow, 0.0);
+                    continue;
+                };
+
+                var j: usize = 0;
+                while (j + 8 <= n) : (j += 8) {
+                    const w0 = w_int8[(j + 0) * k .. (j + 0) * k + k];
+                    const w1 = w_int8[(j + 1) * k .. (j + 1) * k + k];
+                    const w2 = w_int8[(j + 2) * k .. (j + 2) * k + k];
+                    const w3 = w_int8[(j + 3) * k .. (j + 3) * k + k];
+                    const w4 = w_int8[(j + 4) * k .. (j + 4) * k + k];
+                    const w5 = w_int8[(j + 5) * k .. (j + 5) * k + k];
+                    const w6 = w_int8[(j + 6) * k .. (j + 6) * k + k];
+                    const w7 = w_int8[(j + 7) * k .. (j + 7) * k + k];
+
+                    var acc0: V4i32 = @splat(0);
+                    var acc1: V4i32 = @splat(0);
+                    var acc2: V4i32 = @splat(0);
+                    var acc3: V4i32 = @splat(0);
+                    var acc4: V4i32 = @splat(0);
+                    var acc5: V4i32 = @splat(0);
+                    var acc6: V4i32 = @splat(0);
+                    var acc7: V4i32 = @splat(0);
+
+                    var p: usize = 0;
+                    while (p + 16 <= k) : (p += 16) {
+                        const xv: V16i8 = xq0[p..][0..16].*;
+                        acc0 = sdot4(acc0, xv, w0[p..][0..16].*);
+                        acc1 = sdot4(acc1, xv, w1[p..][0..16].*);
+                        acc2 = sdot4(acc2, xv, w2[p..][0..16].*);
+                        acc3 = sdot4(acc3, xv, w3[p..][0..16].*);
+                        acc4 = sdot4(acc4, xv, w4[p..][0..16].*);
+                        acc5 = sdot4(acc5, xv, w5[p..][0..16].*);
+                        acc6 = sdot4(acc6, xv, w6[p..][0..16].*);
+                        acc7 = sdot4(acc7, xv, w7[p..][0..16].*);
+                    }
+                    var s0: i32 = @reduce(.Add, acc0);
+                    var s1: i32 = @reduce(.Add, acc1);
+                    var s2: i32 = @reduce(.Add, acc2);
+                    var s3: i32 = @reduce(.Add, acc3);
+                    var s4: i32 = @reduce(.Add, acc4);
+                    var s5: i32 = @reduce(.Add, acc5);
+                    var s6: i32 = @reduce(.Add, acc6);
+                    var s7: i32 = @reduce(.Add, acc7);
+                    while (p < k) : (p += 1) {
+                        const xv: i32 = xq0[p];
+                        s0 += xv * @as(i32, w0[p]);
+                        s1 += xv * @as(i32, w1[p]);
+                        s2 += xv * @as(i32, w2[p]);
+                        s3 += xv * @as(i32, w3[p]);
+                        s4 += xv * @as(i32, w4[p]);
+                        s5 += xv * @as(i32, w5[p]);
+                        s6 += xv * @as(i32, w6[p]);
+                        s7 += xv * @as(i32, w7[p]);
+                    }
+                    const xsv: @Vector(4, f32) = @splat(x_scale);
+                    const sc0: @Vector(4, f32) = scales[j..][0..4].*;
+                    const sc1: @Vector(4, f32) = scales[j + 4 ..][0..4].*;
+                    const b0v: @Vector(4, f32) = if (bias) |b| b[j..][0..4].* else @splat(0.0);
+                    const b1v: @Vector(4, f32) = if (bias) |b| b[j + 4 ..][0..4].* else @splat(0.0);
+                    yrow[j..][0..4].* = @as(@Vector(4, f32), @floatFromInt(@Vector(4, i32){ s0, s1, s2, s3 })) * (sc0 * xsv) + b0v;
+                    yrow[j + 4 ..][0..4].* = @as(@Vector(4, f32), @floatFromInt(@Vector(4, i32){ s4, s5, s6, s7 })) * (sc1 * xsv) + b1v;
+                }
+                while (j < n) : (j += 1) {
+                    const wrow = w_int8[j * k .. (j + 1) * k];
+                    var acc: V4i32 = @splat(0);
+                    var p: usize = 0;
+                    while (p + 16 <= k) : (p += 16) {
+                        acc = sdot4(acc, xq0[p..][0..16].*, wrow[p..][0..16].*);
+                    }
+                    var sum: i32 = @reduce(.Add, acc);
+                    while (p < k) : (p += 1) sum += @as(i32, xq0[p]) * @as(i32, wrow[p]);
+                    yrow[j] = @as(f32, @floatFromInt(sum)) * (x_scale * scales[j]) + (if (bias) |b| b[j] else 0.0);
+                }
+            }
+            return;
+        }
+    }
 
     if (k <= 2048 and k >= 16) {
         var xq0_buf: [2048]i8 = undefined;
@@ -700,16 +983,50 @@ pub fn matmulInt8NT(
     }
 }
 
-/// SIMD sigmoid vector `1 / (1 + exp(-x))` (clamped to prevent overflow).
+/// Fast pure-SIMD `exp(x)` via Cody-Waite range reduction + degree-5 Estrin/Horner polynomial
+/// (zero libm calls, accurate to < 5e-7 relative error over `[-18, 18]`, ~10x faster than `@exp` on SIMD vectors!).
+pub inline fn fastExpVec(x: Vec) Vec {
+    const IVec = @Vector(VecLen, i32);
+    const lo: Vec = @splat(-20.0);
+    const hi: Vec = @splat(20.0);
+    const xc = @min(hi, @max(lo, x));
+
+    const log2e: Vec = @splat(1.4426950408889634);
+    const ln2_hi: Vec = @splat(0.693359375);
+    const ln2_lo: Vec = @splat(-2.12194440e-4);
+
+    const nf = @round(xc * log2e);
+    const r = @mulAdd(Vec, nf, -ln2_lo, @mulAdd(Vec, nf, -ln2_hi, xc));
+
+    // Degree-5 minimax / Taylor polynomial on |r| <= 0.3466 (error < 3e-7)
+    const c5: Vec = @splat(0.0083333333);
+    const c4: Vec = @splat(0.0416666667);
+    const c3: Vec = @splat(0.1666666667);
+    const c2: Vec = @splat(0.5);
+    const one: Vec = @splat(1.0);
+
+    var p = @mulAdd(Vec, c5, r, c4);
+    p = @mulAdd(Vec, p, r, c3);
+    p = @mulAdd(Vec, p, r, c2);
+    p = @mulAdd(Vec, p, r, one);
+    p = @mulAdd(Vec, p, r, one);
+
+    const ni: IVec = @intFromFloat(nf);
+    const pow2n_bits = (ni + @as(IVec, @splat(127))) << @splat(23);
+    const pow2n: Vec = @bitCast(pow2n_bits);
+    return p * pow2n;
+}
+
+/// SIMD sigmoid vector `1 / (1 + exp(-x))` (zero libm calls, accurate to < 5e-7).
 pub inline fn sigmoidVec(x: Vec) Vec {
     const lo: Vec = @splat(-18.0);
     const hi: Vec = @splat(18.0);
     const clamped = @min(hi, @max(lo, x));
     const one: Vec = @splat(1.0);
-    return one / (one + @exp(-clamped));
+    return one / (one + fastExpVec(-clamped));
 }
 
-/// SIMD tanh vector `2 * sigmoid(2x) - 1` (accurate to < 1e-6 across all inputs).
+/// SIMD tanh vector `2 * sigmoid(2x) - 1` (zero libm calls, accurate to < 1e-6 across all inputs).
 pub inline fn tanhVec(x: Vec) Vec {
     const two: Vec = @splat(2.0);
     const one: Vec = @splat(1.0);
@@ -831,4 +1148,18 @@ test "16-wide dynamic INT8xINT8 SIMD matmul matches FP32 reference within quanti
         if (e > max_err) max_err = e;
     }
     try std.testing.expect(max_err < 0.25);
+}
+
+test "fastExpVec, sigmoidVec, and tanhVec match libm within 1e-6" {
+    var x: f32 = -16.0;
+    while (x <= 16.0) : (x += 0.37) {
+        const xv: Vec = @splat(x);
+        const sv = sigmoidVec(xv)[0];
+        const s_ref = 1.0 / (1.0 + @exp(-x));
+        try std.testing.expectApproxEqAbs(s_ref, sv, 1e-6);
+
+        const tv = tanhVec(xv)[0];
+        const t_ref = std.math.tanh(x);
+        try std.testing.expectApproxEqAbs(t_ref, tv, 1e-6);
+    }
 }

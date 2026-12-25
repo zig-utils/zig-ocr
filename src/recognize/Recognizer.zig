@@ -271,9 +271,10 @@ pub fn recognizeLine(
     var best_codec_idx: usize = 0;
     errdefer if (best_dec) |d| d.deinit(allocator);
 
+    const parallel_bidir = opts.threads != 1;
     for (models, 0..) |net, mi| {
         const info = try lineToInputTensorDetailed(sa, net, line_img);
-        const fwd = try net.forward(sa, info.tensor, null);
+        const fwd = try net.forwardWithOptions(sa, info.tensor, null, .{ .parallel_bidir = parallel_bidir });
 
         const C = fwd.logits.shape.c;
         const T = fwd.logits.shape.w;
@@ -312,7 +313,7 @@ pub fn recognizeLine(
         };
         for (tta_views) |view_img| {
             const info = try lineToInputTensorDetailed(sa, net0, view_img);
-            const fwd = try net0.forward(sa, info.tensor, null);
+            const fwd = try net0.forwardWithOptions(sa, info.tensor, null, .{ .parallel_bidir = parallel_bidir });
             const dec = try ctc.decode(allocator, fwd.logits.data, fwd.logits.shape.c, fwd.logits.shape.w, net0.codec, .{
                 .beam_width = opts.beam_width,
                 .lexicon = opts.lexicon,
@@ -593,12 +594,14 @@ pub fn recognizeImage(
             }
         };
 
+        var worker_opts = opts;
+        worker_opts.threads = 1; // outer line-level threads already saturate cores; avoid nested BiLSTM threads
         var ctx = WorkerCtx{
             .allocator = allocator,
             .models = models,
             .work = work,
             .lines = seg.lines,
-            .opts = opts,
+            .opts = worker_opts,
             .out = line_results,
             .next_idx = &next_idx,
             .failed = &failed,

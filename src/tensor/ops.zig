@@ -185,6 +185,7 @@ fn im2col(
     col: []f32,
 ) void {
     const out_hw = oh * ow;
+    const unit_stride = (spec.sx == 1 and spec.dx == 1);
     var row_idx: usize = 0;
     for (0..in_c) |c| {
         const c_base = c * in_h * in_w;
@@ -192,19 +193,40 @@ fn im2col(
             for (0..spec.kw) |kx| {
                 const col_row = col[row_idx * out_hw .. (row_idx + 1) * out_hw];
                 row_idx += 1;
-                for (0..oh) |oy| {
-                    const iy_s: isize = @as(isize, @intCast(oy * spec.sy + ky * spec.dy)) - @as(isize, @intCast(pt));
-                    if (iy_s < 0 or iy_s >= @as(isize, @intCast(in_h))) {
-                        @memset(col_row[oy * ow .. (oy + 1) * ow], spec.pad_value);
-                        continue;
+                if (unit_stride) {
+                    const kx_off: isize = @as(isize, @intCast(kx)) - @as(isize, @intCast(pl));
+                    const ox_lo: usize = @min(ow, @as(usize, @intCast(@max(@as(isize, 0), -kx_off))));
+                    const ox_hi: usize = @min(ow, @as(usize, @intCast(@max(@as(isize, 0), @as(isize, @intCast(in_w)) - kx_off))));
+                    const ix_lo: usize = if (ox_hi > ox_lo) @intCast(@as(isize, @intCast(ox_lo)) + kx_off) else 0;
+                    const span: usize = if (ox_hi > ox_lo) ox_hi - ox_lo else 0;
+
+                    for (0..oh) |oy| {
+                        const dst = col_row[oy * ow .. (oy + 1) * ow];
+                        const iy_s: isize = @as(isize, @intCast(oy * spec.sy + ky * spec.dy)) - @as(isize, @intCast(pt));
+                        if (iy_s < 0 or iy_s >= @as(isize, @intCast(in_h))) {
+                            @memset(dst, spec.pad_value);
+                            continue;
+                        }
+                        const src_base = c_base + @as(usize, @intCast(iy_s)) * in_w;
+                        if (ox_lo > 0) @memset(dst[0..ox_lo], spec.pad_value);
+                        if (span > 0) @memcpy(dst[ox_lo..ox_hi], x[src_base + ix_lo .. src_base + ix_lo + span]);
+                        if (ox_hi < ow) @memset(dst[ox_hi..ow], spec.pad_value);
                     }
-                    const iy: usize = @intCast(iy_s);
-                    for (0..ow) |ox| {
-                        const ix_s: isize = @as(isize, @intCast(ox * spec.sx + kx * spec.dx)) - @as(isize, @intCast(pl));
-                        if (ix_s < 0 or ix_s >= @as(isize, @intCast(in_w))) {
-                            col_row[oy * ow + ox] = spec.pad_value;
-                        } else {
-                            col_row[oy * ow + ox] = x[c_base + iy * in_w + @as(usize, @intCast(ix_s))];
+                } else {
+                    for (0..oh) |oy| {
+                        const iy_s: isize = @as(isize, @intCast(oy * spec.sy + ky * spec.dy)) - @as(isize, @intCast(pt));
+                        if (iy_s < 0 or iy_s >= @as(isize, @intCast(in_h))) {
+                            @memset(col_row[oy * ow .. (oy + 1) * ow], spec.pad_value);
+                            continue;
+                        }
+                        const iy: usize = @intCast(iy_s);
+                        for (0..ow) |ox| {
+                            const ix_s: isize = @as(isize, @intCast(ox * spec.sx + kx * spec.dx)) - @as(isize, @intCast(pl));
+                            if (ix_s < 0 or ix_s >= @as(isize, @intCast(in_w))) {
+                                col_row[oy * ow + ox] = spec.pad_value;
+                            } else {
+                                col_row[oy * ow + ox] = x[c_base + iy * in_w + @as(usize, @intCast(ix_s))];
+                            }
                         }
                     }
                 }

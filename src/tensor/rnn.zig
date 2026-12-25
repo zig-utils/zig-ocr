@@ -59,8 +59,8 @@ pub const LstmWeights = struct {
     }
 
     pub fn deinit(self: LstmWeights, allocator: std.mem.Allocator) void {
-        allocator.free(self.w_ih);
-        allocator.free(self.w_hh);
+        if (self.w_ih.len > 0) allocator.free(self.w_ih);
+        if (self.w_hh.len > 0) allocator.free(self.w_hh);
         allocator.free(self.b_ih);
         allocator.free(self.b_hh);
         if (self.w_ih_q8) |q| q.deinit(allocator);
@@ -113,9 +113,11 @@ pub fn lstm1dForward(
     const g4 = 4 * H;
     const total_steps = b_seq * seq_len;
 
-    // Pre-sum combined biases `b_ih + b_hh` ONCE and fuse directly into `pre[t]`!
-    const bias_sum = try allocator.alloc(f32, g4);
-    defer allocator.free(bias_sum);
+    // Pre-sum combined biases `b_ih + b_hh` ONCE (stack-allocated for typical layers <= 1024 gates).
+    var bias_stack: [1024]f32 = undefined;
+    const bias_heap = if (g4 > bias_stack.len) try allocator.alloc(f32, g4) else null;
+    defer if (bias_heap) |bh| allocator.free(bh);
+    const bias_sum = if (bias_heap) |bh| bh else bias_stack[0..g4];
     for (0..g4) |k| bias_sum[k] = w.b_ih[k] + w.b_hh[k];
 
     // 1. Batched input projection for ALL timesteps at once: pre[B_seq*T, 4H] = x[B_seq*T, I] @ W_ih^T[I, 4H] + bias_sum
@@ -155,16 +157,85 @@ pub fn lstm1dForward(
         };
     }
 
-    const c_prev = try allocator.alloc(f32, H);
-    defer allocator.free(c_prev);
-    const h_prev = try allocator.alloc(f32, H);
-    defer allocator.free(h_prev);
-    const rec = try allocator.alloc(f32, g4);
-    defer allocator.free(rec);
-
     const use_q8_hh = !need_cache and w.w_hh_q8 != null;
     const Vec = gemm.Vec;
     const VL = gemm.VecLen;
+
+    // Fast time-major batched recurrence when `b_seq >= 2` (e.g. vertical `Lfys48` across 75-200 columns!):
+    // Replaces `b_seq * seq_len` separate GEMVs with `seq_len - 1` batched GEMMs (up to 75x less W_hh cache traffic!).
+    if (!need_cache and b_seq >= 2) {
+        const c_batch = try allocator.alloc(f32, b_seq * H);
+        defer allocator.free(c_batch);
+        const h_batch = try allocator.alloc(f32, b_seq * H);
+        defer allocator.free(h_batch);
+        const rec_batch = try allocator.alloc(f32, b_seq * g4);
+        defer allocator.free(rec_batch);
+        @memset(c_batch, 0.0);
+        @memset(h_batch, 0.0);
+
+        for (0..seq_len) |step| {
+            const t = if (reverse) (seq_len - 1 - step) else step;
+            if (step == 0) {
+                @memset(rec_batch, 0.0);
+            } else if (use_q8_hh) {
+                const q = w.w_hh_q8.?;
+                gemm.matmulInt8NT(b_seq, g4, H, h_batch, q.weights, q.scales, null, rec_batch);
+            } else {
+                gemm.sgemm(false, true, b_seq, g4, H, 1.0, h_batch, H, w.w_hh, H, 0.0, rec_batch, g4);
+            }
+
+            for (0..b_seq) |b| {
+                const flat_t = b * seq_len + t;
+                const x_proj = pre[flat_t * g4 .. (flat_t + 1) * g4];
+                const rec_b = rec_batch[b * g4 .. (b + 1) * g4];
+                const cp_b = c_batch[b * H .. (b + 1) * H];
+                const hp_b = h_batch[b * H .. (b + 1) * H];
+                const h_dst = h_out[flat_t * H .. (flat_t + 1) * H];
+
+                var j: usize = 0;
+                while (j + VL <= H) : (j += VL) {
+                    const i_g = gemm.sigmoidVec(@as(Vec, x_proj[0 * H + j ..][0..VL].*) + @as(Vec, rec_b[0 * H + j ..][0..VL].*));
+                    const f_g = gemm.sigmoidVec(@as(Vec, x_proj[1 * H + j ..][0..VL].*) + @as(Vec, rec_b[1 * H + j ..][0..VL].*));
+                    const g_g = gemm.tanhVec(@as(Vec, x_proj[2 * H + j ..][0..VL].*) + @as(Vec, rec_b[2 * H + j ..][0..VL].*));
+                    const o_g = gemm.sigmoidVec(@as(Vec, x_proj[3 * H + j ..][0..VL].*) + @as(Vec, rec_b[3 * H + j ..][0..VL].*));
+
+                    const cp: Vec = cp_b[j..][0..VL].*;
+                    const c_t = @mulAdd(Vec, f_g, cp, i_g * g_g);
+                    const h_t = o_g * gemm.tanhVec(c_t);
+                    cp_b[j..][0..VL].* = c_t;
+                    hp_b[j..][0..VL].* = h_t;
+                    h_dst[j..][0..VL].* = h_t;
+                }
+                while (j < H) : (j += 1) {
+                    const i_g = ops.sigmoidScalar(x_proj[0 * H + j] + rec_b[0 * H + j]);
+                    const f_g = ops.sigmoidScalar(x_proj[1 * H + j] + rec_b[1 * H + j]);
+                    const g_g = std.math.tanh(x_proj[2 * H + j] + rec_b[2 * H + j]);
+                    const o_g = ops.sigmoidScalar(x_proj[3 * H + j] + rec_b[3 * H + j]);
+                    const c_t = f_g * cp_b[j] + i_g * g_g;
+                    const h_t = o_g * std.math.tanh(c_t);
+                    cp_b[j] = c_t;
+                    hp_b[j] = h_t;
+                    h_dst[j] = h_t;
+                }
+            }
+        }
+        return .{ .h_out = h_out, .cache = null };
+    }
+
+    var c_stack: [256]f32 = undefined;
+    const c_heap = if (H > c_stack.len) try allocator.alloc(f32, H) else null;
+    defer if (c_heap) |ch| allocator.free(ch);
+    const c_prev = if (c_heap) |ch| ch else c_stack[0..H];
+
+    var h_stack: [256]f32 = undefined;
+    const h_heap = if (H > h_stack.len) try allocator.alloc(f32, H) else null;
+    defer if (h_heap) |hh| allocator.free(hh);
+    const h_prev = if (h_heap) |hh| hh else h_stack[0..H];
+
+    var rec_stack: [1024]f32 = undefined;
+    const rec_heap = if (g4 > rec_stack.len) try allocator.alloc(f32, g4) else null;
+    defer if (rec_heap) |rh| allocator.free(rh);
+    const rec = if (rec_heap) |rh| rh else rec_stack[0..g4];
 
     for (0..b_seq) |b| {
         @memset(c_prev, 0.0);
@@ -353,6 +424,11 @@ pub const RnnCache = struct {
     }
 };
 
+pub const VgslLstmOutput = struct {
+    out: Tensor,
+    cache: ?RnnCache,
+};
+
 /// NCHW VGSL LSTM wrapper (`L(f|r|b)(x|y)[s]<H>`).
 /// Packs `[N, C, H, W]` into sequence-major `[B_seq, T, C]`, runs LSTM/BiLSTM,
 /// and unpacks back to `[N, out_C, out_H, out_W]`.
@@ -365,7 +441,21 @@ pub fn vgslLstmForward(
     axis: Axis,
     summarize: bool,
     need_cache: bool,
-) !struct { out: Tensor, cache: ?RnnCache } {
+) !VgslLstmOutput {
+    return vgslLstmForwardWithOptions(allocator, x, fwd_w, bwd_w, dir, axis, summarize, need_cache, false);
+}
+
+pub fn vgslLstmForwardWithOptions(
+    allocator: std.mem.Allocator,
+    x: Tensor,
+    fwd_w: LstmWeights,
+    bwd_w: ?LstmWeights,
+    dir: Direction,
+    axis: Axis,
+    summarize: bool,
+    need_cache: bool,
+    parallel_bidir: bool,
+) !VgslLstmOutput {
     const N = x.shape.n;
     const C = x.shape.c;
     const H = x.shape.h;
@@ -374,17 +464,24 @@ pub fn vgslLstmForward(
     const other_dim = if (axis == .x) H else W;
     const b_seq = N * other_dim;
 
-    // Pack NCHW -> [B_seq, T, C]
+    // Pack NCHW -> [B_seq, T, C] with fast contiguous path for 1D OCR sequences (`N==1, H==1, axis==.x`).
     const x_seq = try allocator.alloc(f32, b_seq * seq_len * C);
     defer allocator.free(x_seq);
-    for (0..N) |n| {
-        for (0..other_dim) |o| {
-            const b_idx = n * other_dim + o;
-            for (0..seq_len) |t| {
-                const dst = x_seq[(b_idx * seq_len + t) * C ..][0..C];
-                const h_i = if (axis == .x) o else t;
-                const w_i = if (axis == .x) t else o;
-                for (0..C) |c| dst[c] = x.at(n, c, h_i, w_i);
+    if (N == 1 and H == 1 and axis == .x) {
+        for (0..C) |c| {
+            const src_row = x.data[c * W .. (c + 1) * W];
+            for (0..W) |t| x_seq[t * C + c] = src_row[t];
+        }
+    } else {
+        for (0..N) |n| {
+            for (0..other_dim) |o| {
+                const b_idx = n * other_dim + o;
+                for (0..seq_len) |t| {
+                    const dst = x_seq[(b_idx * seq_len + t) * C ..][0..C];
+                    const h_i = if (axis == .x) o else t;
+                    const w_i = if (axis == .x) t else o;
+                    for (0..C) |c| dst[c] = x.at(n, c, h_i, w_i);
+                }
             }
         }
     }
@@ -408,6 +505,50 @@ pub fn vgslLstmForward(
             unpackSeqToNchw(res.h_out, b_seq, seq_len, hid, 0, N, other_dim, axis, summarize, rev, &out);
         },
         .bidirectional => {
+            // Run forward & reverse passes concurrently on 2 cores for single-line OCR inference!
+            // Uses `std.heap.smp_allocator` inside the worker thread so non-thread-safe caller arenas are never touched.
+            if (parallel_bidir and !need_cache and b_seq * seq_len * hid >= 4096) {
+                const BwdTask = struct {
+                    x_seq: []const f32,
+                    b_seq: usize,
+                    seq_len: usize,
+                    w: LstmWeights,
+                    h_out: ?[]f32 = null,
+                    failed: bool = false,
+
+                    fn run(self: *@This()) void {
+                        const res = lstm1dForward(std.heap.smp_allocator, self.x_seq, self.b_seq, self.seq_len, self.w, true, false) catch {
+                            self.failed = true;
+                            return;
+                        };
+                        self.h_out = res.h_out;
+                    }
+                };
+                var task = BwdTask{
+                    .x_seq = x_seq,
+                    .b_seq = b_seq,
+                    .seq_len = seq_len,
+                    .w = bwd_w.?,
+                };
+                if (std.Thread.spawn(.{}, BwdTask.run, .{&task})) |th| {
+                    const f_res = lstm1dForward(allocator, x_seq, b_seq, seq_len, fwd_w, false, false) catch |err| {
+                        th.join();
+                        if (task.h_out) |ho| std.heap.smp_allocator.free(ho);
+                        return err;
+                    };
+                    defer allocator.free(f_res.h_out);
+                    th.join();
+                    defer if (task.h_out) |ho| std.heap.smp_allocator.free(ho);
+                    if (task.failed or task.h_out == null) return error.OutOfMemory;
+
+                    unpackSeqToNchw(f_res.h_out, b_seq, seq_len, hid, 0, N, other_dim, axis, summarize, false, &out);
+                    unpackSeqToNchw(task.h_out.?, b_seq, seq_len, hid, hid, N, other_dim, axis, summarize, true, &out);
+                    return .{ .out = out, .cache = null };
+                } else |_| {
+                    // Thread spawn failed (resource limits): fall through seamlessly to sequential path.
+                }
+            }
+
             const f_res = try lstm1dForward(allocator, x_seq, b_seq, seq_len, fwd_w, false, need_cache);
             defer allocator.free(f_res.h_out);
             if (cache) |*ca| ca.fwd = f_res.cache;
@@ -438,6 +579,14 @@ fn unpackSeqToNchw(
     out: *Tensor,
 ) void {
     _ = b_seq;
+    if (N == 1 and other_dim == 1 and axis == .x and !summarize) {
+        const W = seq_len;
+        for (0..hid) |c| {
+            const dst_row = out.data[(c_offset + c) * W .. (c_offset + c + 1) * W];
+            for (0..W) |t| dst_row[t] = h_seq[t * hid + c];
+        }
+        return;
+    }
     for (0..N) |n| {
         for (0..other_dim) |o| {
             const b_idx = n * other_dim + o;
