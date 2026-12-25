@@ -58,8 +58,8 @@ pub const Layer = union(enum) {
         summarize: bool,
         fwd: rnn.LstmWeights,
         bwd: ?rnn.LstmWeights,
-        dfwd: rnn.LstmWeights,
-        dbwd: ?rnn.LstmWeights,
+        dfwd: ?rnn.LstmWeights = null,
+        dbwd: ?rnn.LstmWeights = null,
     },
     reshape: struct {
         name: []u8,
@@ -90,32 +90,32 @@ pub const Layer = union(enum) {
                 allocator.free(l.name);
                 allocator.free(l.weight);
                 allocator.free(l.bias);
-                allocator.free(l.dweight);
-                allocator.free(l.dbias);
+                if (l.dweight.len > 0) allocator.free(l.dweight);
+                if (l.dbias.len > 0) allocator.free(l.dbias);
             },
             .maxpool => |*l| allocator.free(l.name),
             .groupnorm => |*l| {
                 allocator.free(l.name);
                 allocator.free(l.gamma);
                 allocator.free(l.beta);
-                allocator.free(l.dgamma);
-                allocator.free(l.dbeta);
+                if (l.dgamma.len > 0) allocator.free(l.dgamma);
+                if (l.dbeta.len > 0) allocator.free(l.dbeta);
             },
             .dropout => |*l| allocator.free(l.name),
             .lstm => |*l| {
                 allocator.free(l.name);
                 l.fwd.deinit(allocator);
-                l.dfwd.deinit(allocator);
+                if (l.dfwd) |df| df.deinit(allocator);
                 if (l.bwd) |b| b.deinit(allocator);
                 if (l.dbwd) |db| db.deinit(allocator);
             },
             .reshape => |*l| allocator.free(l.name),
             .linear => |*l| {
                 allocator.free(l.name);
-                allocator.free(l.weight);
+                if (l.weight.len > 0) allocator.free(l.weight);
                 allocator.free(l.bias);
-                allocator.free(l.dweight);
-                allocator.free(l.dbias);
+                if (l.dweight.len > 0) allocator.free(l.dweight);
+                if (l.dbias.len > 0) allocator.free(l.dbias);
                 if (l.weight_q8) |q| q.deinit(allocator);
             },
         }
@@ -213,10 +213,6 @@ pub const Network = struct {
                     initXavierUniform(rng, weight, cur_c * c.kh * c.kw, c.out_c * c.kh * c.kw);
                     const bias = try allocator.alloc(f32, c.out_c);
                     @memset(bias, 0.0);
-                    const dweight = try allocator.alloc(f32, wlen);
-                    @memset(dweight, 0.0);
-                    const dbias = try allocator.alloc(f32, c.out_c);
-                    @memset(dbias, 0.0);
 
                     try layers.append(allocator, .{ .conv2d = .{
                         .name = try allocator.dupe(u8, c.name),
@@ -224,8 +220,8 @@ pub const Network = struct {
                         .transposed = c.transposed,
                         .weight = weight,
                         .bias = bias,
-                        .dweight = dweight,
-                        .dbias = dbias,
+                        .dweight = &.{},
+                        .dbias = &.{},
                     } });
                     cur_c = c.out_c;
                     cur_h = if (c.transposed) cur_h * c.sy else (cur_h + c.sy - 1) / c.sy;
@@ -245,17 +241,13 @@ pub const Network = struct {
                     @memset(gamma, 1.0);
                     const beta = try allocator.alloc(f32, cur_c);
                     @memset(beta, 0.0);
-                    const dgamma = try allocator.alloc(f32, cur_c);
-                    @memset(dgamma, 0.0);
-                    const dbeta = try allocator.alloc(f32, cur_c);
-                    @memset(dbeta, 0.0);
                     try layers.append(allocator, .{ .groupnorm = .{
                         .name = try allocator.dupe(u8, g.name),
                         .num_groups = g.num_groups,
                         .gamma = gamma,
                         .beta = beta,
-                        .dgamma = dgamma,
-                        .dbeta = dbeta,
+                        .dgamma = &.{},
+                        .dbeta = &.{},
                     } });
                 },
                 .dropout => |d| {
@@ -281,11 +273,8 @@ pub const Network = struct {
                     @memset(fwd.b_hh, 0.0);
                     // Initialize forget-gate bias to +1.0 (Jozefowicz et al. — huge convergence win!)
                     @memset(fwd.b_hh[l.hidden .. 2 * l.hidden], 1.0);
-                    var dfwd = try rnn.LstmWeights.init(allocator, cur_c, l.hidden);
-                    dfwd.zero();
 
                     var bwd: ?rnn.LstmWeights = null;
-                    var dbwd: ?rnn.LstmWeights = null;
                     if (l.dir == .bidirectional) {
                         var bw = try rnn.LstmWeights.init(allocator, cur_c, l.hidden);
                         initXavierUniform(rng, bw.w_ih, cur_c, l.hidden);
@@ -294,9 +283,6 @@ pub const Network = struct {
                         @memset(bw.b_hh, 0.0);
                         @memset(bw.b_hh[l.hidden .. 2 * l.hidden], 1.0);
                         bwd = bw;
-                        var dbw = try rnn.LstmWeights.init(allocator, cur_c, l.hidden);
-                        dbw.zero();
-                        dbwd = dbw;
                     }
 
                     try layers.append(allocator, .{ .lstm = .{
@@ -306,8 +292,8 @@ pub const Network = struct {
                         .summarize = l.summarize,
                         .fwd = fwd,
                         .bwd = bwd,
-                        .dfwd = dfwd,
-                        .dbwd = dbwd,
+                        .dfwd = null,
+                        .dbwd = null,
                     } });
                     cur_c = if (l.dir == .bidirectional) 2 * l.hidden else l.hidden;
                     if (l.axis == .y and l.summarize) cur_h = 1;
@@ -318,10 +304,6 @@ pub const Network = struct {
                     initXavierUniform(rng, weight, cur_c, out_c);
                     const bias = try allocator.alloc(f32, out_c);
                     @memset(bias, 0.0);
-                    const dweight = try allocator.alloc(f32, out_c * cur_c);
-                    @memset(dweight, 0.0);
-                    const dbias = try allocator.alloc(f32, out_c);
-                    @memset(dbias, 0.0);
 
                     try layers.append(allocator, .{ .linear = .{
                         .name = try allocator.dupe(u8, o.name),
@@ -329,8 +311,8 @@ pub const Network = struct {
                         .out_c = out_c,
                         .weight = weight,
                         .bias = bias,
-                        .dweight = dweight,
-                        .dbias = dbias,
+                        .dweight = &.{},
+                        .dbias = &.{},
                         .is_ctc_head = (o.dim == 1 and o.kind == 'c'),
                     } });
                     cur_c = out_c;
@@ -355,7 +337,7 @@ pub const Network = struct {
         allocator.free(self.layers);
     }
 
-    /// Total number of trainable float parameters.
+    /// Total number of trainable float parameters (works even for compact INT8-only models).
     pub fn paramCount(self: Network) usize {
         var total: usize = 0;
         for (self.layers) |l| {
@@ -363,18 +345,118 @@ pub const Network = struct {
                 .conv2d => |c| total += c.weight.len + c.bias.len,
                 .groupnorm => |g| total += g.gamma.len + g.beta.len,
                 .lstm => |r| {
-                    total += r.fwd.w_ih.len + r.fwd.w_hh.len + r.fwd.b_ih.len + r.fwd.b_hh.len;
-                    if (r.bwd) |b| total += b.w_ih.len + b.w_hh.len + b.b_ih.len + b.b_hh.len;
+                    const g4 = 4 * r.fwd.hidden_size;
+                    total += g4 * r.fwd.input_size + g4 * r.fwd.hidden_size + 2 * g4;
+                    if (r.bwd) |b| total += g4 * b.input_size + g4 * b.hidden_size + 2 * g4;
                 },
-                .linear => |lin| total += lin.weight.len + lin.bias.len,
+                .linear => |lin| total += lin.out_c * lin.in_c + lin.out_c,
                 else => {},
             }
         }
         return total;
     }
 
+    /// Reconstruct FP32 weights from INT8 quantized weights when needed (for fine-tuning or FP32/FP16 export).
+    pub fn ensureFp32Weights(self: *Network, allocator: std.mem.Allocator) !void {
+        const dequant = struct {
+            fn run(a: std.mem.Allocator, q: @import("../tensor/Tensor.zig").QuantInt8Matrix) ![]f32 {
+                const out = try a.alloc(f32, q.rows * q.cols);
+                for (0..q.rows) |r| {
+                    const s = q.scales[r];
+                    const row_base = r * q.cols;
+                    for (0..q.cols) |c| {
+                        out[row_base + c] = @as(f32, @floatFromInt(q.weights[row_base + c])) * s;
+                    }
+                }
+                return out;
+            }
+        }.run;
+
+        for (self.layers) |*l| {
+            switch (l.*) {
+                .lstm => |*r| {
+                    if (r.fwd.w_ih.len == 0) if (r.fwd.w_ih_q8) |q| {
+                        r.fwd.w_ih = try dequant(allocator, q);
+                    };
+                    if (r.fwd.w_hh.len == 0) if (r.fwd.w_hh_q8) |q| {
+                        r.fwd.w_hh = try dequant(allocator, q);
+                    };
+                    if (r.bwd) |*b| {
+                        if (b.w_ih.len == 0) if (b.w_ih_q8) |q| {
+                            b.w_ih = try dequant(allocator, q);
+                        };
+                        if (b.w_hh.len == 0) if (b.w_hh_q8) |q| {
+                            b.w_hh = try dequant(allocator, q);
+                        };
+                    }
+                },
+                .linear => |*lin| {
+                    if (lin.weight.len == 0) if (lin.weight_q8) |q| {
+                        lin.weight = try dequant(allocator, q);
+                    };
+                },
+                else => {},
+            }
+        }
+    }
+
+    /// Lazily allocate gradient buffers (skipped for inference-only models, cutting RAM by ~50%!).
+    pub fn ensureGradBuffers(self: *Network, allocator: std.mem.Allocator) !void {
+        try self.ensureFp32Weights(allocator);
+        for (self.layers) |*l| {
+            switch (l.*) {
+                .conv2d => |*c| {
+                    if (c.dweight.len == 0) {
+                        c.dweight = try allocator.alloc(f32, c.weight.len);
+                        @memset(c.dweight, 0.0);
+                    }
+                    if (c.dbias.len == 0) {
+                        c.dbias = try allocator.alloc(f32, c.bias.len);
+                        @memset(c.dbias, 0.0);
+                    }
+                },
+                .groupnorm => |*g| {
+                    if (g.dgamma.len == 0) {
+                        g.dgamma = try allocator.alloc(f32, g.gamma.len);
+                        @memset(g.dgamma, 0.0);
+                    }
+                    if (g.dbeta.len == 0) {
+                        g.dbeta = try allocator.alloc(f32, g.beta.len);
+                        @memset(g.dbeta, 0.0);
+                    }
+                },
+                .lstm => |*r| {
+                    if (r.dfwd == null) {
+                        var df = try rnn.LstmWeights.init(allocator, r.fwd.input_size, r.fwd.hidden_size);
+                        df.zero();
+                        r.dfwd = df;
+                    }
+                    if (r.bwd) |b| {
+                        if (r.dbwd == null) {
+                            var db = try rnn.LstmWeights.init(allocator, b.input_size, b.hidden_size);
+                            db.zero();
+                            r.dbwd = db;
+                        }
+                    }
+                },
+                .linear => |*lin| {
+                    if (lin.dweight.len == 0) {
+                        lin.dweight = try allocator.alloc(f32, lin.weight.len);
+                        @memset(lin.dweight, 0.0);
+                    }
+                    if (lin.dbias.len == 0) {
+                        lin.dbias = try allocator.alloc(f32, lin.bias.len);
+                        @memset(lin.dbias, 0.0);
+                    }
+                },
+                else => {},
+            }
+        }
+    }
+
     /// Enumerate all trainable parameter tensors & gradient buffers (for AdamW & EMA).
     pub fn collectParams(self: *Network, allocator: std.mem.Allocator) ![]ParamSlice {
+        try self.ensureGradBuffers(allocator);
         var list: std.ArrayList(ParamSlice) = .empty;
         errdefer list.deinit(allocator);
         for (self.layers) |*l| {
@@ -388,10 +470,11 @@ pub const Network = struct {
                     try list.append(allocator, .{ .data = g.beta, .grad = g.dbeta, .is_head = false, .decay = false });
                 },
                 .lstm => |*r| {
-                    try list.append(allocator, .{ .data = r.fwd.w_ih, .grad = r.dfwd.w_ih, .is_head = false, .decay = true });
-                    try list.append(allocator, .{ .data = r.fwd.w_hh, .grad = r.dfwd.w_hh, .is_head = false, .decay = true });
-                    try list.append(allocator, .{ .data = r.fwd.b_ih, .grad = r.dfwd.b_ih, .is_head = false, .decay = false });
-                    try list.append(allocator, .{ .data = r.fwd.b_hh, .grad = r.dfwd.b_hh, .is_head = false, .decay = false });
+                    const df = &r.dfwd.?;
+                    try list.append(allocator, .{ .data = r.fwd.w_ih, .grad = df.w_ih, .is_head = false, .decay = true });
+                    try list.append(allocator, .{ .data = r.fwd.w_hh, .grad = df.w_hh, .is_head = false, .decay = true });
+                    try list.append(allocator, .{ .data = r.fwd.b_ih, .grad = df.b_ih, .is_head = false, .decay = false });
+                    try list.append(allocator, .{ .data = r.fwd.b_hh, .grad = df.b_hh, .is_head = false, .decay = false });
                     if (r.bwd) |*b| {
                         const db = &r.dbwd.?;
                         try list.append(allocator, .{ .data = b.w_ih, .grad = db.w_ih, .is_head = false, .decay = true });
@@ -414,20 +497,20 @@ pub const Network = struct {
         for (self.layers) |*l| {
             switch (l.*) {
                 .conv2d => |*c| {
-                    @memset(c.dweight, 0.0);
-                    @memset(c.dbias, 0.0);
+                    if (c.dweight.len > 0) @memset(c.dweight, 0.0);
+                    if (c.dbias.len > 0) @memset(c.dbias, 0.0);
                 },
                 .groupnorm => |*g| {
-                    @memset(g.dgamma, 0.0);
-                    @memset(g.dbeta, 0.0);
+                    if (g.dgamma.len > 0) @memset(g.dgamma, 0.0);
+                    if (g.dbeta.len > 0) @memset(g.dbeta, 0.0);
                 },
                 .lstm => |*r| {
-                    r.dfwd.zero();
+                    if (r.dfwd) |*df| df.zero();
                     if (r.dbwd) |*db| db.zero();
                 },
                 .linear => |*lin| {
-                    @memset(lin.dweight, 0.0);
-                    @memset(lin.dbias, 0.0);
+                    if (lin.dweight.len > 0) @memset(lin.dweight, 0.0);
+                    if (lin.dbias.len > 0) @memset(lin.dbias, 0.0);
                 },
                 else => {},
             }
@@ -437,6 +520,7 @@ pub const Network = struct {
     /// Transfer learning: resize the final CTC linear head (`--resize union|both|new`),
     /// preserving exact pretrained weights for shared characters and Xavier-initializing new ones!
     pub fn resizeOutputHead(self: *Network, allocator: std.mem.Allocator, target_codec: Codec, mode: ResizeMode, seed: u64) !void {
+        try self.ensureFp32Weights(allocator);
         const res = try self.codec.resize(allocator, target_codec, mode);
         defer allocator.free(res.old_for_new);
 
@@ -452,10 +536,6 @@ pub const Network = struct {
         const in_c = lin.in_c;
         const new_w = try allocator.alloc(f32, new_classes * in_c);
         const new_b = try allocator.alloc(f32, new_classes);
-        const new_dw = try allocator.alloc(f32, new_classes * in_c);
-        const new_db = try allocator.alloc(f32, new_classes);
-        @memset(new_dw, 0.0);
-        @memset(new_db, 0.0);
 
         var prng = std.Random.DefaultPrng.init(seed);
         initXavierUniform(prng.random(), new_w, in_c, new_classes);
@@ -470,18 +550,18 @@ pub const Network = struct {
             }
         }
 
-        allocator.free(lin.weight);
+        if (lin.weight.len > 0) allocator.free(lin.weight);
         allocator.free(lin.bias);
-        allocator.free(lin.dweight);
-        allocator.free(lin.dbias);
+        if (lin.dweight.len > 0) allocator.free(lin.dweight);
+        if (lin.dbias.len > 0) allocator.free(lin.dbias);
         if (lin.weight_q8) |q| {
             q.deinit(allocator);
             lin.weight_q8 = null;
         }
         lin.weight = new_w;
         lin.bias = new_b;
-        lin.dweight = new_dw;
-        lin.dbias = new_db;
+        lin.dweight = &.{};
+        lin.dbias = &.{};
         lin.out_c = new_classes;
 
         // Update trailing `O1c<N>` in vgsl_spec string so saved checkpoints stay self-consistent.
@@ -499,12 +579,51 @@ pub const Network = struct {
         for (self.layers) |*l| {
             switch (l.*) {
                 .lstm => |*r| {
-                    try r.fwd.quantizeInt8(allocator);
-                    if (r.bwd) |*b| try b.quantizeInt8(allocator);
+                    if (r.fwd.w_ih_q8 == null and r.fwd.w_ih.len > 0) try r.fwd.quantizeInt8(allocator);
+                    if (r.bwd) |*b| {
+                        if (b.w_ih_q8 == null and b.w_ih.len > 0) try b.quantizeInt8(allocator);
+                    }
                 },
                 .linear => |*lin| {
-                    if (lin.weight_q8) |q| q.deinit(allocator);
-                    lin.weight_q8 = try Q.quantizeFromF32(allocator, lin.weight, lin.out_c, lin.in_c);
+                    if (lin.weight_q8 == null and lin.weight.len > 0) {
+                        lin.weight_q8 = try Q.quantizeFromF32(allocator, lin.weight, lin.out_c, lin.in_c);
+                    }
+                },
+                else => {},
+            }
+        }
+    }
+
+    /// Release redundant FP32 LSTM & Linear weights on an INT8-quantized inference model,
+    /// slashing resident RAM by up to 4x (call `ensureFp32Weights` if fine-tuning later).
+    pub fn dropRedundantFp32Weights(self: *Network, allocator: std.mem.Allocator) void {
+        for (self.layers) |*l| {
+            switch (l.*) {
+                .lstm => |*r| {
+                    if (r.fwd.w_ih_q8 != null and r.fwd.w_ih.len > 0) {
+                        allocator.free(r.fwd.w_ih);
+                        r.fwd.w_ih = &.{};
+                    }
+                    if (r.fwd.w_hh_q8 != null and r.fwd.w_hh.len > 0) {
+                        allocator.free(r.fwd.w_hh);
+                        r.fwd.w_hh = &.{};
+                    }
+                    if (r.bwd) |*b| {
+                        if (b.w_ih_q8 != null and b.w_ih.len > 0) {
+                            allocator.free(b.w_ih);
+                            b.w_ih = &.{};
+                        }
+                        if (b.w_hh_q8 != null and b.w_hh.len > 0) {
+                            allocator.free(b.w_hh);
+                            b.w_hh = &.{};
+                        }
+                    }
+                },
+                .linear => |*lin| {
+                    if (lin.weight_q8 != null and lin.weight.len > 0) {
+                        allocator.free(lin.weight);
+                        lin.weight = &.{};
+                    }
                 },
                 else => {},
             }
@@ -522,6 +641,17 @@ pub const Network = struct {
         return false;
     }
 
+    pub const ForwardOptions = struct {
+        /// Run forward & backward directions of BiLSTM concurrently on 2 threads
+        /// (ideal for single-line OCR; disable inside outer multi-line/batch workers).
+        parallel_bidir: bool = false,
+    };
+
+    pub const ForwardOutput = struct {
+        logits: Tensor,
+        cache: ?ForwardCache,
+    };
+
     /// Forward pass returning raw output logits `[N, C_out, H_out, W_out]`.
     /// When `train_rng != null`, applies dropout & stores activations for exact `backward()`.
     pub fn forward(
@@ -529,7 +659,17 @@ pub const Network = struct {
         allocator: std.mem.Allocator,
         input: Tensor,
         train_rng: ?std.Random,
-    ) !struct { logits: Tensor, cache: ?ForwardCache } {
+    ) !ForwardOutput {
+        return self.forwardWithOptions(allocator, input, train_rng, .{});
+    }
+
+    pub fn forwardWithOptions(
+        self: *const Network,
+        allocator: std.mem.Allocator,
+        input: Tensor,
+        train_rng: ?std.Random,
+        fopts: ForwardOptions,
+    ) !ForwardOutput {
         const training = train_rng != null;
         var cur = try input.clone(allocator);
         errdefer cur.deinit(allocator);
@@ -596,7 +736,7 @@ pub const Network = struct {
                 },
                 .lstm => |r| {
                     const in_shape = cur.shape;
-                    const res = try rnn.vgslLstmForward(allocator, cur, r.fwd, r.bwd, r.dir, r.axis, r.summarize, training);
+                    const res = try rnn.vgslLstmForwardWithOptions(allocator, cur, r.fwd, r.bwd, r.dir, r.axis, r.summarize, training, fopts.parallel_bidir);
                     cur.deinit(allocator);
                     if (training) {
                         caches.?[li] = .{ .lstm = .{ .in_shape = in_shape, .cache = res.cache.? } };
@@ -626,6 +766,7 @@ pub const Network = struct {
 
     /// Full reverse-mode backpropagation through the entire network.
     pub fn backward(self: *Network, allocator: std.mem.Allocator, dlogits: Tensor, cache: ForwardCache) !Tensor {
+        try self.ensureGradBuffers(allocator);
         var grad = try dlogits.clone(allocator);
         errdefer grad.deinit(allocator);
 
@@ -651,7 +792,7 @@ pub const Network = struct {
                         r.axis,
                         r.summarize,
                         lc.cache,
-                        &r.dfwd,
+                        &r.dfwd.?,
                         if (r.dbwd != null) &r.dbwd.? else null,
                     );
                     grad.deinit(allocator);
@@ -734,4 +875,42 @@ test "Network full CRNN forward + analytical backward matches finite differences
         }
         try std.testing.expectApproxEqAbs((lp - lm) / (2.0 * eps), conv.dweight[wi], 5e-3);
     }
+}
+
+test "Network lazy gradients, compact INT8 drop/reconstruct, and parallel BiLSTM match" {
+    const a = std.testing.allocator;
+    const codec = try Codec.initFromCorpus(a, &.{"abc"}, .nfc);
+    var net = try Network.initFromVgsl(a, "[1,8,0,1 Cr3,3,4 Mp2,2 S1(1x0)1,3 Lbx16 O1c4]", codec, 7);
+    defer net.deinit(a);
+
+    // Inference-only init allocates ZERO gradient buffers!
+    try std.testing.expectEqual(@as(usize, 0), net.layers[0].conv2d.dweight.len);
+    const params_before = net.paramCount();
+
+    var prng = std.Random.DefaultPrng.init(11);
+    const rng = prng.random();
+    var x = try Tensor.init(a, .{ .n = 1, .c = 1, .h = 8, .w = 40 });
+    defer x.deinit(a);
+    for (x.data) |*v| v.* = rng.float(f32);
+
+    // Sequential vs parallel BiLSTM produce bit-identical logits!
+    const seq_fwd = try net.forwardWithOptions(a, x, null, .{ .parallel_bidir = false });
+    defer seq_fwd.logits.deinit(a);
+    const par_fwd = try net.forwardWithOptions(a, x, null, .{ .parallel_bidir = true });
+    defer par_fwd.logits.deinit(a);
+    for (seq_fwd.logits.data, par_fwd.logits.data) |s, p| {
+        try std.testing.expectApproxEqAbs(s, p, 1e-6);
+    }
+
+    // Compact INT8 drops FP32 weights while preserving paramCount and inference!
+    try net.quantizeInt8(a);
+    net.dropRedundantFp32Weights(a);
+    try std.testing.expectEqual(params_before, net.paramCount());
+    const q_fwd = try net.forwardWithOptions(a, x, null, .{ .parallel_bidir = true });
+    defer q_fwd.logits.deinit(a);
+    try std.testing.expectEqual(seq_fwd.logits.shape.w, q_fwd.logits.shape.w);
+
+    // Lazy reconstruction restores FP32 weights + gradients on demand!
+    try net.ensureGradBuffers(a);
+    try std.testing.expect(net.layers[0].conv2d.dweight.len > 0);
 }

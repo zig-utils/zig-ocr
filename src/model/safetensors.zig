@@ -202,19 +202,19 @@ pub fn loadFromBytes(allocator: std.mem.Allocator, bytes: []const u8) !Network {
                 try loadTensorMatch(bytes, &hdr.entries, prefix, g.name, "layer.bias", g.beta);
             },
             .lstm => |*r| {
-                try loadMatrixOrInt8(allocator, bytes, &hdr.entries, prefix, r.name, "layer.weight_ih_l0", 4 * r.fwd.hidden_size, r.fwd.input_size, r.fwd.w_ih, &r.fwd.w_ih_q8);
-                try loadMatrixOrInt8(allocator, bytes, &hdr.entries, prefix, r.name, "layer.weight_hh_l0", 4 * r.fwd.hidden_size, r.fwd.hidden_size, r.fwd.w_hh, &r.fwd.w_hh_q8);
+                try loadMatrixOrInt8(allocator, bytes, &hdr.entries, prefix, r.name, "layer.weight_ih_l0", 4 * r.fwd.hidden_size, r.fwd.input_size, &r.fwd.w_ih, &r.fwd.w_ih_q8);
+                try loadMatrixOrInt8(allocator, bytes, &hdr.entries, prefix, r.name, "layer.weight_hh_l0", 4 * r.fwd.hidden_size, r.fwd.hidden_size, &r.fwd.w_hh, &r.fwd.w_hh_q8);
                 try loadTensorMatch(bytes, &hdr.entries, prefix, r.name, "layer.bias_ih_l0", r.fwd.b_ih);
                 try loadTensorMatch(bytes, &hdr.entries, prefix, r.name, "layer.bias_hh_l0", r.fwd.b_hh);
                 if (r.bwd) |*b| {
-                    try loadMatrixOrInt8(allocator, bytes, &hdr.entries, prefix, r.name, "layer.weight_ih_l0_reverse", 4 * b.hidden_size, b.input_size, b.w_ih, &b.w_ih_q8);
-                    try loadMatrixOrInt8(allocator, bytes, &hdr.entries, prefix, r.name, "layer.weight_hh_l0_reverse", 4 * b.hidden_size, b.hidden_size, b.w_hh, &b.w_hh_q8);
+                    try loadMatrixOrInt8(allocator, bytes, &hdr.entries, prefix, r.name, "layer.weight_ih_l0_reverse", 4 * b.hidden_size, b.input_size, &b.w_ih, &b.w_ih_q8);
+                    try loadMatrixOrInt8(allocator, bytes, &hdr.entries, prefix, r.name, "layer.weight_hh_l0_reverse", 4 * b.hidden_size, b.hidden_size, &b.w_hh, &b.w_hh_q8);
                     try loadTensorMatch(bytes, &hdr.entries, prefix, r.name, "layer.bias_ih_l0_reverse", b.b_ih);
                     try loadTensorMatch(bytes, &hdr.entries, prefix, r.name, "layer.bias_hh_l0_reverse", b.b_hh);
                 }
             },
             .linear => |*lin| {
-                try loadMatrixOrInt8(allocator, bytes, &hdr.entries, prefix, lin.name, "lin.weight", lin.out_c, lin.in_c, lin.weight, &lin.weight_q8);
+                try loadMatrixOrInt8(allocator, bytes, &hdr.entries, prefix, lin.name, "lin.weight", lin.out_c, lin.in_c, &lin.weight, &lin.weight_q8);
                 try loadTensorMatch(bytes, &hdr.entries, prefix, lin.name, "lin.bias", lin.bias);
             },
             else => {},
@@ -258,7 +258,7 @@ fn loadMatrixOrInt8(
     param_suffix: []const u8,
     rows: usize,
     cols: usize,
-    dst_f32: []f32,
+    dst_f32: *[]f32,
     dst_q8: *?@import("../tensor/Tensor.zig").QuantInt8Matrix,
 ) !void {
     const entry = findTensorEntry(entries, prefix, layer_name, param_suffix) orelse return;
@@ -271,24 +271,23 @@ fn loadMatrixOrInt8(
 
         const q_data = try allocator.alloc(i8, rows * cols);
         errdefer allocator.free(q_data);
-        for (0..raw.len) |i| q_data[i] = @bitCast(raw[i]);
+        @memcpy(std.mem.sliceAsBytes(q_data), raw);
 
         const scales = try allocator.alloc(f32, rows);
         errdefer allocator.free(scales);
         try copyTensorData(bytes, scale_entry, scales);
 
-        // Also populate f32 fallback so the model can still be inspected or fine-tuned.
-        for (0..rows) |r| {
-            const s = scales[r];
-            for (0..cols) |c| {
-                dst_f32[r * cols + c] = @as(f32, @floatFromInt(q_data[r * cols + c])) * s;
-            }
+        // Keep INT8 models compact in memory: release redundant FP32 matrix immediately
+        // (lazy `Network.ensureFp32Weights` reconstructs it if fine-tuning or FP32 export is requested).
+        if (dst_f32.*.len > 0) {
+            allocator.free(dst_f32.*);
+            dst_f32.* = &.{};
         }
         if (dst_q8.*) |old| old.deinit(allocator);
         dst_q8.* = .{ .rows = rows, .cols = cols, .weights = q_data, .scales = scales };
         return;
     }
-    try copyTensorData(bytes, entry, dst_f32);
+    try copyTensorData(bytes, entry, dst_f32.*);
 }
 
 fn loadTensorMatch(
@@ -371,12 +370,29 @@ pub fn saveToBytesWithDtype(allocator: std.mem.Allocator, net: Network, dtype: S
     }
 
     const appendMat = struct {
-        fn run(a: std.mem.Allocator, list: *std.ArrayList(SavedTensor), key: []u8, rows: usize, cols: usize, data: []const f32, dt: SaveDtype) !void {
+        fn run(a: std.mem.Allocator, list: *std.ArrayList(SavedTensor), key: []u8, rows: usize, cols: usize, data: []const f32, existing_q8: ?Q, dt: SaveDtype) !void {
             if (dt == .int8) {
+                if (existing_q8) |q| {
+                    const q_copy = try a.dupe(i8, q.weights);
+                    errdefer a.free(q_copy);
+                    const s_copy = try a.dupe(f32, q.scales);
+                    const scale_key = try std.fmt.allocPrint(a, "{s}.scale", .{key});
+                    try list.append(a, .{ .key = key, .shape = .{ rows, cols, 0, 0 }, .ndims = 2, .dtype = .int8, .data_i8 = q_copy });
+                    try list.append(a, .{ .key = scale_key, .shape = .{ rows, 0, 0, 0 }, .ndims = 1, .dtype = .fp32, .data_f32 = s_copy, .owned_f32 = s_copy });
+                    return;
+                }
                 const q = try Q.quantizeFromF32(a, data, rows, cols);
                 const scale_key = try std.fmt.allocPrint(a, "{s}.scale", .{key});
                 try list.append(a, .{ .key = key, .shape = .{ rows, cols, 0, 0 }, .ndims = 2, .dtype = .int8, .data_i8 = q.weights });
                 try list.append(a, .{ .key = scale_key, .shape = .{ rows, 0, 0, 0 }, .ndims = 1, .dtype = .fp32, .data_f32 = q.scales, .owned_f32 = q.scales });
+            } else if (data.len == 0 and existing_q8 != null) {
+                const q = existing_q8.?;
+                const deq = try a.alloc(f32, rows * cols);
+                for (0..rows) |r| {
+                    const s = q.scales[r];
+                    for (0..cols) |c| deq[r * cols + c] = @as(f32, @floatFromInt(q.weights[r * cols + c])) * s;
+                }
+                try list.append(a, .{ .key = key, .shape = .{ rows, cols, 0, 0 }, .ndims = 2, .dtype = dt, .data_f32 = deq, .owned_f32 = deq });
             } else {
                 try list.append(a, .{ .key = key, .shape = .{ rows, cols, 0, 0 }, .ndims = 2, .dtype = dt, .data_f32 = data });
             }
@@ -421,8 +437,8 @@ pub fn saveToBytesWithDtype(allocator: std.mem.Allocator, net: Network, dtype: S
             },
             .lstm => |r| {
                 const g4 = 4 * r.fwd.hidden_size;
-                try appendMat(allocator, &tensors, try std.fmt.allocPrint(allocator, "{s}.nn.{s}.layer.weight_ih_l0", .{ uuid, r.name }), g4, r.fwd.input_size, r.fwd.w_ih, dtype);
-                try appendMat(allocator, &tensors, try std.fmt.allocPrint(allocator, "{s}.nn.{s}.layer.weight_hh_l0", .{ uuid, r.name }), g4, r.fwd.hidden_size, r.fwd.w_hh, dtype);
+                try appendMat(allocator, &tensors, try std.fmt.allocPrint(allocator, "{s}.nn.{s}.layer.weight_ih_l0", .{ uuid, r.name }), g4, r.fwd.input_size, r.fwd.w_ih, r.fwd.w_ih_q8, dtype);
+                try appendMat(allocator, &tensors, try std.fmt.allocPrint(allocator, "{s}.nn.{s}.layer.weight_hh_l0", .{ uuid, r.name }), g4, r.fwd.hidden_size, r.fwd.w_hh, r.fwd.w_hh_q8, dtype);
                 try tensors.append(allocator, .{
                     .key = try std.fmt.allocPrint(allocator, "{s}.nn.{s}.layer.bias_ih_l0", .{ uuid, r.name }),
                     .shape = .{ g4, 0, 0, 0 },
@@ -438,8 +454,8 @@ pub fn saveToBytesWithDtype(allocator: std.mem.Allocator, net: Network, dtype: S
                     .data_f32 = r.fwd.b_hh,
                 });
                 if (r.bwd) |b| {
-                    try appendMat(allocator, &tensors, try std.fmt.allocPrint(allocator, "{s}.nn.{s}.layer.weight_ih_l0_reverse", .{ uuid, r.name }), g4, b.input_size, b.w_ih, dtype);
-                    try appendMat(allocator, &tensors, try std.fmt.allocPrint(allocator, "{s}.nn.{s}.layer.weight_hh_l0_reverse", .{ uuid, r.name }), g4, b.hidden_size, b.w_hh, dtype);
+                    try appendMat(allocator, &tensors, try std.fmt.allocPrint(allocator, "{s}.nn.{s}.layer.weight_ih_l0_reverse", .{ uuid, r.name }), g4, b.input_size, b.w_ih, b.w_ih_q8, dtype);
+                    try appendMat(allocator, &tensors, try std.fmt.allocPrint(allocator, "{s}.nn.{s}.layer.weight_hh_l0_reverse", .{ uuid, r.name }), g4, b.hidden_size, b.w_hh, b.w_hh_q8, dtype);
                     try tensors.append(allocator, .{
                         .key = try std.fmt.allocPrint(allocator, "{s}.nn.{s}.layer.bias_ih_l0_reverse", .{ uuid, r.name }),
                         .shape = .{ g4, 0, 0, 0 },
@@ -457,7 +473,7 @@ pub fn saveToBytesWithDtype(allocator: std.mem.Allocator, net: Network, dtype: S
                 }
             },
             .linear => |lin| {
-                try appendMat(allocator, &tensors, try std.fmt.allocPrint(allocator, "{s}.nn.{s}.lin.weight", .{ uuid, lin.name }), lin.out_c, lin.in_c, lin.weight, dtype);
+                try appendMat(allocator, &tensors, try std.fmt.allocPrint(allocator, "{s}.nn.{s}.lin.weight", .{ uuid, lin.name }), lin.out_c, lin.in_c, lin.weight, lin.weight_q8, dtype);
                 try tensors.append(allocator, .{
                     .key = try std.fmt.allocPrint(allocator, "{s}.nn.{s}.lin.bias", .{ uuid, lin.name }),
                     .shape = .{ lin.out_c, 0, 0, 0 },
