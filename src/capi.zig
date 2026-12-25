@@ -196,9 +196,10 @@ export fn ocr_model_info_v1(model: ?*const ModelHandle, out_json: ?*?[*]u8, out_
     defer buf.deinit(a);
     buf.appendSlice(a, "{\"vgsl\":") catch return .out_of_memory;
     ocr.formats.appendJsonStr(a, &buf, m.net.vgsl_spec) catch return .out_of_memory;
-    buf.print(a, ",\"layers\":{d},\"params\":{d},\"classes\":{d},\"quantized\":{s},\"seg_type\":\"{s}\",\"norm_mode\":\"{s}\"}}", .{
+    buf.print(a, ",\"layers\":{d},\"params\":{d},\"ram_bytes\":{d},\"classes\":{d},\"quantized\":{s},\"seg_type\":\"{s}\",\"norm_mode\":\"{s}\"}}", .{
         m.net.layers.len,
         m.net.paramCount(),
+        m.net.memoryBytes(),
         m.net.codec.numClasses(),
         if (m.net.isQuantized()) "true" else "false",
         @tagName(m.net.seg_type),

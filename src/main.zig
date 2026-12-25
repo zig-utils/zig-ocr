@@ -751,7 +751,7 @@ fn cmdModels(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8,
         if (as_json) {
             try out.writeAll("[");
         } else {
-            try out.print("{s:<28} {s:>9} {s:<12} {s:<9} {s:>10} {s:>7}\n", .{ "MODEL", "SIZE", "FORMAT", "DTYPE", "PARAMS", "CLASSES" });
+            try out.print("{s:<28} {s:>9} {s:>9} {s:<12} {s:<8} {s:>10} {s:>7}\n", .{ "MODEL", "DISK", "RAM", "FORMAT", "DTYPE", "PARAMS", "CLASSES" });
         }
         var first = true;
         for (names.items) |name| {
@@ -763,6 +763,7 @@ fn cmdModels(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8,
             var net = ocr.model.hub.loadFromBytes(allocator, raw, name) catch continue;
             defer net.deinit(allocator);
             const dtype_s = if (net.isQuantized()) "int8" else "fp32/16";
+            const ram = net.memoryBytes();
             if (as_json) {
                 if (!first) try out.writeAll(",");
                 first = false;
@@ -772,28 +773,38 @@ fn cmdModels(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8,
                 try ocr.formats.appendJsonStr(allocator, &jb, name);
                 try jb.appendSlice(allocator, ",\"path\":");
                 try ocr.formats.appendJsonStr(allocator, &jb, full);
-                try jb.print(allocator, ",\"bytes\":{d},\"format\":\"{s}\",\"quantized\":{s},\"params\":{d},\"classes\":{d}}}", .{
-                    raw.len, @tagName(fmt), if (net.isQuantized()) "true" else "false", net.paramCount(), net.codec.numClasses(),
+                try jb.print(allocator, ",\"bytes\":{d},\"ram_bytes\":{d},\"format\":\"{s}\",\"quantized\":{s},\"params\":{d},\"classes\":{d}}}", .{
+                    raw.len, ram, @tagName(fmt), if (net.isQuantized()) "true" else "false", net.paramCount(), net.codec.numClasses(),
                 });
                 try out.writeAll(jb.items);
             } else {
-                const kb = @as(f64, @floatFromInt(raw.len)) / 1024.0;
-                if (kb >= 1024.0) {
-                    try out.print("{s:<28} {d:>6.1} MB {s:<12} {s:<9} {d:>10} {d:>7}\n", .{ name, kb / 1024.0, @tagName(fmt), dtype_s, net.paramCount(), net.codec.numClasses() });
-                } else {
-                    try out.print("{s:<28} {d:>6.0} KB {s:<12} {s:<9} {d:>10} {d:>7}\n", .{ name, kb, @tagName(fmt), dtype_s, net.paramCount(), net.codec.numClasses() });
-                }
+                var disk_buf: [24]u8 = undefined;
+                var ram_buf: [24]u8 = undefined;
+                const disk_kb = @as(f64, @floatFromInt(raw.len)) / 1024.0;
+                const ram_kb = @as(f64, @floatFromInt(ram)) / 1024.0;
+                const disk_s = if (disk_kb >= 1024.0)
+                    std.fmt.bufPrint(&disk_buf, "{d:.1} MB", .{disk_kb / 1024.0}) catch "?"
+                else
+                    std.fmt.bufPrint(&disk_buf, "{d:.0} KB", .{disk_kb}) catch "?";
+                const ram_s = if (ram_kb >= 1024.0)
+                    std.fmt.bufPrint(&ram_buf, "{d:.1} MB", .{ram_kb / 1024.0}) catch "?"
+                else
+                    std.fmt.bufPrint(&ram_buf, "{d:.0} KB", .{ram_kb}) catch "?";
+                try out.print("{s:<28} {s:>9} {s:>9} {s:<12} {s:<8} {d:>10} {d:>7}\n", .{ name, disk_s, ram_s, @tagName(fmt), dtype_s, net.paramCount(), net.codec.numClasses() });
             }
         }
         if (as_json) try out.writeAll("]\n");
     } else if (std.mem.eql(u8, sub, "inspect") and args.len >= 2) {
         var net = try ocr.model.hub.loadFromFile(allocator, io, args[1]);
         defer net.deinit(allocator);
-        try out.print("file:       {s}\nvgsl:       {s}\nlayers:     {d}\nparams:     {d}\nclasses:    {d}\nquantized:  {s}\nseg_type:   {s}\nnorm_mode:  {s}\n", .{
+        const ram_mb = @as(f64, @floatFromInt(net.memoryBytes())) / (1024.0 * 1024.0);
+        try out.print("file:       {s}\nvgsl:       {s}\nlayers:     {d}\nparams:     {d}\nram:        {d:.2} MB ({d} bytes)\nclasses:    {d}\nquantized:  {s}\nseg_type:   {s}\nnorm_mode:  {s}\n", .{
             args[1],
             net.vgsl_spec,
             net.layers.len,
             net.paramCount(),
+            ram_mb,
+            net.memoryBytes(),
             net.codec.numClasses(),
             if (net.isQuantized()) "int8" else "fp32/fp16",
             @tagName(net.seg_type),
@@ -837,6 +848,7 @@ fn cmdBench(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, 
     var image_path: ?[]const u8 = null;
     var iters: usize = 20;
     var use_int8 = false;
+    var preprocess: ocr.recognize.Recognizer.PreprocessPreset = .none;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         if ((std.mem.eql(u8, args[i], "-m") or std.mem.eql(u8, args[i], "--model")) and i + 1 < args.len) {
@@ -847,12 +859,14 @@ fn cmdBench(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, 
             iters = try std.fmt.parseInt(usize, args[i], 10);
         } else if (std.mem.eql(u8, args[i], "--int8")) {
             use_int8 = true;
+        } else if (std.mem.eql(u8, args[i], "--preprocess")) {
+            preprocess = .card_strip;
         } else if (!std.mem.startsWith(u8, args[i], "-")) {
             image_path = args[i];
         }
     }
     if (model_path == null or image_path == null) {
-        std.debug.print("Usage: ocr bench <image> -m <model> [--iters 20] [--int8]\n", .{});
+        std.debug.print("Usage: ocr bench <image> -m <model> [--iters 20] [--int8] [--preprocess]\n", .{});
         std.process.exit(2);
     }
     var net = try ocr.model.hub.loadFromFile(allocator, io, model_path.?);
@@ -865,22 +879,37 @@ fn cmdBench(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, 
     defer img.deinit(allocator);
 
     const ptrs = [_]*const ocr.model.Network.Network{&net};
+    const read_opts = ocr.recognize.Recognizer.ReadOptions{ .mode = .line, .preprocess = preprocess };
     // Warmup
-    const warm = try ocr.recognize.Recognizer.recognizeImage(allocator, &ptrs, img, .{ .mode = .line });
+    const warm = try ocr.recognize.Recognizer.recognizeImage(allocator, &ptrs, img, read_opts);
     defer warm.deinit(allocator);
 
-    const t0 = std.Io.Clock.awake.now(io);
-    for (0..iters) |_| {
-        const r = try ocr.recognize.Recognizer.recognizeImage(allocator, &ptrs, img, .{ .mode = .line });
+    const n_iters = @max(1, iters);
+    const samples_ms = try allocator.alloc(f64, n_iters);
+    defer allocator.free(samples_ms);
+    var total_ms: f64 = 0.0;
+    for (0..n_iters) |k| {
+        const t0 = std.Io.Clock.awake.now(io);
+        const r = try ocr.recognize.Recognizer.recognizeImage(allocator, &ptrs, img, read_opts);
         r.deinit(allocator);
+        const ns: u64 = @intCast(@max(0, t0.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds()));
+        const ms = @as(f64, @floatFromInt(ns)) / 1_000_000.0;
+        samples_ms[k] = ms;
+        total_ms += ms;
     }
-    const elapsed_ns: u64 = @intCast(t0.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds());
-    const avg_ms = @as(f64, @floatFromInt(elapsed_ns)) / @as(f64, @floatFromInt(@max(1, iters))) / 1_000_000.0;
-    try out.print("bench: {d} iters ({s}, cpu={s}) | avg {d:.2} ms/line ({d:.1} lines/s) | text=\"{s}\" (conf={d})\n", .{
-        iters,
+    std.mem.sort(f64, samples_ms, {}, std.sort.asc(f64));
+    const avg_ms = total_ms / @as(f64, @floatFromInt(n_iters));
+    const p50_ms = samples_ms[n_iters / 2];
+    const p95_ms = samples_ms[@min(n_iters - 1, (n_iters * 95) / 100)];
+    const ram_mb = @as(f64, @floatFromInt(net.memoryBytes())) / (1024.0 * 1024.0);
+    try out.print("bench: {d} iters ({s}, ram={d:.2} MB, cpu={s}) | avg {d:.2} ms (p50 {d:.2} ms, p95 {d:.2} ms | {d:.1} lines/s) | text=\"{s}\" (conf={d})\n", .{
+        n_iters,
         if (net.isQuantized()) "int8" else "fp32",
+        ram_mb,
         @tagName(ocr.cpu.detect()),
         avg_ms,
+        p50_ms,
+        p95_ms,
         1000.0 / @max(0.001, avg_ms),
         warm.text,
         warm.confidence,

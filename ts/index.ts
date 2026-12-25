@@ -161,6 +161,7 @@ export interface ModelInfo {
   vgsl: string
   layers: number
   params: number
+  ram_bytes: number
   classes: number
   quantized: boolean
   seg_type: string
