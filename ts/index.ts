@@ -126,7 +126,7 @@ function takeOwnedString(outPtr: BigUint64Array, outLen: BigUint64Array): string
   const p = Number(handle)
   const len = Number(outLen[0]!)
   try {
-    return p ? new CString(p as any, 0, len).toString() : ''
+    return p && len > 0 ? new CString(p as any, 0, len).toString() : ''
   }
   finally {
     if (handle !== 0n) lib.symbols.ocr_string_free_v1(handle, len)

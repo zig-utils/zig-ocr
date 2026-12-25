@@ -16,6 +16,8 @@ describe('zig-ocr Bun FFI binding', () => {
     expect(cleanFormName('Alscher Ernst Wohnu')).toBe('Alscher Ernst')
     expect(cleanFormName('Abhöh Paul Wo')).toBe('Abhöh Paul')
     expect(cleanFormName('Akerman Barbara von')).toBe('Akerman Barbara von')
+    expect(cleanFormName('Name:')).toBe('')
+    expect(cleanFormName('')).toBe('')
   })
 
   it('loads and closes resident frequency-weighted lexicons cleanly', () => {
