@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.2.3 - 2026-12-24
+
+- fix(ts): guard zero-length CString in takeOwnedString (2f5f367)
+
 ## v0.2.2 - 2026-12-24
 
 - fix(ts): narrow readonly string[] cleanly in OcrLexicon.fromText and cancel superseded CI runs (4e77704)
