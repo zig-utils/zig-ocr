@@ -8,7 +8,7 @@
 import { existsSync } from 'node:fs'
 import { arch, platform } from 'node:os'
 import { join } from 'node:path'
-import { CString, dlopen, FFIType, ptr, read, suffix } from 'bun:ffi'
+import { CString, dlopen, FFIType, ptr, read, suffix, toArrayBuffer } from 'bun:ffi'
 
 const NAME = 'zig-ocr'
 const LIB_FILE = suffix === 'dll' ? `${NAME}.dll` : `lib${NAME}.${suffix}`
@@ -58,13 +58,17 @@ const symbols = {
   ocr_recognize_file_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
   ocr_recognize_bytes_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
   ocr_recognize_batch_files_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
+  ocr_recognize_batch_bytes_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
   ocr_result_free_v1: { args: [FFIType.ptr], returns: FFIType.void },
   ocr_segment_file_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.u8, FFIType.u8, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
   ocr_segment_bytes_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.u8, FFIType.u8, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
   ocr_preprocess_file_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.u64, FFIType.u32, FFIType.ptr], returns: FFIType.i32 },
+  ocr_preprocess_bytes_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.u32, FFIType.ptr, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
   ocr_trim_film_edge_file_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
+  ocr_trim_film_edge_bytes_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
   ocr_clean_form_name_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
   ocr_string_free_v1: { args: [FFIType.ptr, FFIType.u64], returns: FFIType.void },
+  ocr_bytes_free_v1: { args: [FFIType.ptr, FFIType.u64], returns: FFIType.void },
 } as const
 
 function load() {
@@ -131,6 +135,20 @@ function takeOwnedString(outPtr: BigUint64Array, outLen: BigUint64Array): string
   }
   finally {
     if (handle !== 0n) lib.symbols.ocr_string_free_v1(handle, len)
+  }
+}
+
+function takeOwnedBytes(outPtr: BigUint64Array, outLen: BigUint64Array): Uint8Array | null {
+  const handle = outPtr[0]!
+  const p = Number(handle)
+  const len = Number(outLen[0]!)
+  if (handle === 0n || !p || len <= 0) return null
+  try {
+    // Copy into a JS-owned Uint8Array before freeing the native buffer.
+    return new Uint8Array(toArrayBuffer(p as any, 0, len)).slice()
+  }
+  finally {
+    lib.symbols.ocr_bytes_free_v1(handle, len)
   }
 }
 
@@ -215,6 +233,21 @@ export interface BatchReadingItem {
   text: string
   rawText: string
   error?: string
+}
+
+export interface BatchPageReadingItem extends BatchReadingItem {
+  lines: OcrLineReading[]
+  words: OcrWord[]
+}
+
+export interface PreprocessBytesResult {
+  ok: boolean
+  reason?: string
+  png?: Uint8Array
+  orig?: [number, number]
+  out?: [number, number]
+  bandY?: [number, number]
+  quality?: number
 }
 
 export interface PreprocessResult {
@@ -400,6 +433,10 @@ export class OcrModel {
     return recognizeBatchFilesWithModels([this], imagePaths, options)
   }
 
+  recognizeBatchBytes(images: readonly Uint8Array[], options: ReadOptions = {}): BatchPageReadingItem[] {
+    return recognizeBatchBytesWithModels([this], images, options)
+  }
+
   close(): void {
     if (this.#handle !== 0n) {
       lib.symbols.ocr_model_free_v1(this.#handle)
@@ -533,6 +570,85 @@ export function recognizeBatchFilesWithModels(
   }))
 }
 
+/**
+ * Recognize a batch of in-memory encoded images (PNG/JPEG/TIFF/BMP/PNM) in parallel
+ * across native Zig worker threads in a single zero-disk FFI call, returning full
+ * line & word bounding boxes for every page!
+ */
+export function recognizeBatchBytesWithModels(
+  models: readonly OcrModel[],
+  images: readonly Uint8Array[],
+  options: ReadOptions = {},
+): BatchPageReadingItem[] {
+  if (models.length === 0) throw new OcrError(Status.invalidArgument, 'at least one model required')
+  if (images.length === 0) return []
+
+  const handles = new BigUint64Array(models.map(m => m.handle))
+  let totalBytes = 0
+  for (const img of images) totalBytes += img.byteLength
+
+  const blobs = new Uint8Array(Math.max(1, totalBytes))
+  const offsets = new BigUint64Array(images.length)
+  const lengths = new BigUint64Array(images.length)
+  let cursor = 0
+  for (let i = 0; i < images.length; i++) {
+    const img = images[i]!
+    offsets[i] = BigInt(cursor)
+    lengths[i] = BigInt(img.byteLength)
+    blobs.set(img, cursor)
+    cursor += img.byteLength
+  }
+
+  const optsBuf = encodeOptions(options)
+  const outPtr = new BigUint64Array(1)
+  const outLen = new BigUint64Array(1)
+
+  const status = lib.symbols.ocr_recognize_batch_bytes_v1(
+    ptr(handles),
+    handles.length,
+    ptr(blobs),
+    totalBytes,
+    ptr(offsets),
+    ptr(lengths),
+    images.length,
+    ptr(optsBuf),
+    ptr(outPtr),
+    ptr(outLen),
+  )
+  if (status !== Status.ok) throw new OcrError(status, lastError())
+
+  const raw = JSON.parse(takeOwnedString(outPtr, outLen)) as Array<{
+    ok?: boolean
+    rejected_sliver?: boolean
+    confidence?: number
+    entropy?: number
+    width?: number
+    height?: number
+    ms?: number
+    text?: string
+    raw_text?: string
+    lines?: OcrLineReading[]
+    error?: string
+  }>
+  return raw.map((item) => {
+    const lines = Array.isArray(item.lines) ? item.lines : []
+    return {
+      ok: Boolean(item.ok),
+      rejectedSliver: Boolean(item.rejected_sliver),
+      confidence: item.confidence ?? 0,
+      entropy: item.entropy ?? 1,
+      width: item.width ?? 0,
+      height: item.height ?? 0,
+      ms: item.ms ?? 0,
+      text: item.text ?? '',
+      rawText: item.raw_text ?? '',
+      lines,
+      words: lines.flatMap(l => l.words ?? []),
+      error: item.error,
+    }
+  })
+}
+
 /** Segment a page image file into ordered line bounding boxes without running recognition. */
 export function segmentFile(imagePath: string, options: { mode?: PageSegModeName, autoDeskew?: boolean } = {}): SegmentationResult {
   const pathBytes = encoder.encode(imagePath)
@@ -607,6 +723,50 @@ export function preprocessStrip(srcPath: string, dstPath: string, options: { tar
   }
 }
 
+/** Preprocess an archival card-strip image completely in memory (zero temp files). */
+export function preprocessStripBytes(
+  imageBytes: Uint8Array,
+  options: { targetHeight?: number } = {},
+): PreprocessBytesResult {
+  const infoBuf = new ArrayBuffer(28)
+  const view = new DataView(infoBuf)
+  const outPtr = new BigUint64Array(1)
+  const outLen = new BigUint64Array(1)
+
+  const status = lib.symbols.ocr_preprocess_bytes_v1(
+    ptr(imageBytes),
+    imageBytes.length,
+    options.targetHeight ?? 120,
+    ptr(infoBuf),
+    ptr(outPtr),
+    ptr(outLen),
+  )
+
+  const origW = view.getUint32(0, true)
+  const origH = view.getUint32(4, true)
+  const outW = view.getUint32(8, true)
+  const outH = view.getUint32(12, true)
+  const bandY0 = view.getUint32(16, true)
+  const bandY1 = view.getUint32(20, true)
+  const quality = view.getUint8(24)
+  const png = takeOwnedBytes(outPtr, outLen) ?? undefined
+
+  if (status === Status.sliverRejected) {
+    return { ok: false, reason: 'sliver', orig: [origW, origH] }
+  }
+  if (status !== Status.ok || !png) {
+    return { ok: false, reason: lastError() || `status_${status}` }
+  }
+  return {
+    ok: true,
+    png,
+    orig: [origW, origH],
+    out: [outW, outH],
+    bandY: [bandY0, bandY1],
+    quality,
+  }
+}
+
 /** Trim dark unexposed microfilm border band on a PNG strip in-place. */
 export function trimFilmEdge(pngPath: string): { trimmed: boolean, width: number } {
   const pathBytes = encoder.encode(pngPath)
@@ -615,6 +775,25 @@ export function trimFilmEdge(pngPath: string): { trimmed: boolean, width: number
   const status = lib.symbols.ocr_trim_film_edge_file_v1(ptr(pathBytes), pathBytes.length, ptr(outTrimmed), ptr(outWidth))
   if (status !== Status.ok) throw new OcrError(status, lastError())
   return { trimmed: outTrimmed[0] === 1, width: outWidth[0]! }
+}
+
+/** Trim dark unexposed microfilm border band in memory; returns `png` only when trimmed. */
+export function trimFilmEdgeBytes(imageBytes: Uint8Array): { trimmed: boolean, width: number, png?: Uint8Array } {
+  const outTrimmed = new Uint8Array(1)
+  const outWidth = new Uint32Array(1)
+  const outPtr = new BigUint64Array(1)
+  const outLen = new BigUint64Array(1)
+  const status = lib.symbols.ocr_trim_film_edge_bytes_v1(
+    ptr(imageBytes),
+    imageBytes.length,
+    ptr(outTrimmed),
+    ptr(outWidth),
+    ptr(outPtr),
+    ptr(outLen),
+  )
+  if (status !== Status.ok) throw new OcrError(status, lastError())
+  const png = takeOwnedBytes(outPtr, outLen) ?? undefined
+  return { trimmed: outTrimmed[0] === 1, width: outWidth[0]!, png }
 }
 
 /** Strip archival form furniture (`me:`, `Vorname:`, `Wohnu`) while preserving German umlauts & `ß`. */

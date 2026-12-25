@@ -1,9 +1,63 @@
 import { readFileSync } from 'node:fs'
+import { deflateSync } from 'node:zlib'
 import { describe, expect, it } from 'bun:test'
-import { cleanFormName, OcrError, OcrLexicon, OcrModel, Status, version } from './index'
+import {
+  cleanFormName,
+  OcrError,
+  OcrLexicon,
+  OcrModel,
+  preprocessStripBytes,
+  segmentBytes,
+  Status,
+  trimFilmEdgeBytes,
+  version,
+} from './index'
 
 const pkgVersion = (JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string }).version
 const [major = 0, minor = 0, patch = 0] = pkgVersion.split('.').map(Number)
+
+function makeSyntheticGrayPng(width: number, height: number, draw: (x: number, y: number) => number): Uint8Array {
+  const raw = new Uint8Array(height * (1 + width))
+  for (let y = 0; y < height; y++) {
+    raw[y * (1 + width)] = 0
+    for (let x = 0; x < width; x++) raw[y * (1 + width) + 1 + x] = draw(x, y) & 0xFF
+  }
+  const idat = new Uint8Array(deflateSync(raw))
+  const crc32 = (buf: Uint8Array): number => {
+    let c = 0xFFFFFFFF
+    for (const b of buf) {
+      c ^= b
+      for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (0xEDB88320 & -(c & 1))
+    }
+    return (c ^ 0xFFFFFFFF) >>> 0
+  }
+  const chunk = (type: string, data: Uint8Array): Uint8Array => {
+    const out = new Uint8Array(12 + data.length)
+    const dv = new DataView(out.buffer)
+    dv.setUint32(0, data.length, false)
+    for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i)
+    out.set(data, 8)
+    dv.setUint32(8 + data.length, crc32(out.subarray(4, 8 + data.length)), false)
+    return out
+  }
+  const ihdr = new Uint8Array(13)
+  const idv = new DataView(ihdr.buffer)
+  idv.setUint32(0, width, false)
+  idv.setUint32(4, height, false)
+  ihdr[8] = 8
+  ihdr[9] = 0
+  const sig = new Uint8Array([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+  const c1 = chunk('IHDR', ihdr)
+  const c2 = chunk('IDAT', idat)
+  const c3 = chunk('IEND', new Uint8Array(0))
+  const png = new Uint8Array(sig.length + c1.length + c2.length + c3.length)
+  let off = 0
+  for (const part of [sig, c1, c2, c3]) {
+    png.set(part, off)
+    off += part.length
+  }
+  return png
+}
 
 describe('zig-ocr Bun FFI binding', () => {
   it('reports the exact package version', () => {
@@ -25,6 +79,28 @@ describe('zig-ocr Bun FFI binding', () => {
     expect(lex.handle).not.toBe(0n)
     lex.close()
     expect(() => lex.handle).toThrow(OcrError)
+  })
+
+  it('segments and preprocesses PNG images completely in memory (zero disk)', () => {
+    const png = makeSyntheticGrayPng(160, 48, (x, y) =>
+      (y >= 16 && y <= 32 && x >= 20 && x <= 140 && (x % 8) < 4) ? 20 : 240,
+    )
+    const seg = segmentBytes(png, { mode: 'auto' })
+    expect(seg.width).toBe(160)
+    expect(seg.height).toBe(48)
+    expect(seg.lines.length).toBeGreaterThanOrEqual(1)
+
+    const prep = preprocessStripBytes(png, { targetHeight: 120 })
+    expect(prep.ok).toBe(true)
+    expect(prep.png).toBeInstanceOf(Uint8Array)
+    expect(prep.png!.length).toBeGreaterThan(32)
+    expect(prep.out?.[1]).toBeGreaterThanOrEqual(48)
+    expect(prep.out?.[1]).toBeLessThanOrEqual(160)
+
+    const trim = trimFilmEdgeBytes(png)
+    expect(trim.trimmed).toBe(false)
+    expect(trim.width).toBe(160)
+    expect(trim.png).toBeUndefined()
   })
 
   it('rejects invalid model bytes cleanly without crashing', () => {

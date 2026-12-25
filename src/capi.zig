@@ -181,6 +181,7 @@ export fn ocr_model_quantize_int8_v1(model: ?*ModelHandle) Status {
     const m = model orelse return .invalid_argument;
     const a = capiAllocator();
     m.net.quantizeInt8(a) catch |err| return mapError(err);
+    m.net.dropRedundantFp32Weights(a);
     return .ok;
 }
 
@@ -601,6 +602,197 @@ export fn ocr_recognize_batch_files_v1(
     return .ok;
 }
 
+fn formatBatchPageJson(a: std.mem.Allocator, page: ocr.recognize.Recognizer.PageReading, ms: u64) ![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(a);
+    try buf.appendSlice(a, "{\"ok\":true,\"rejected_sliver\":");
+    try buf.appendSlice(a, if (page.rejected_sliver) "true" else "false");
+    try buf.print(a, ",\"confidence\":{d},\"entropy\":{d:.4},\"width\":{d},\"height\":{d},\"ms\":{d},\"text\":", .{
+        page.confidence, page.entropy, page.width, page.height, ms,
+    });
+    try ocr.formats.appendJsonStr(a, &buf, page.text);
+    try buf.appendSlice(a, ",\"raw_text\":");
+    try ocr.formats.appendJsonStr(a, &buf, page.raw_text);
+    try buf.appendSlice(a, ",\"lines\":[");
+    for (page.lines, 0..) |line, li| {
+        if (li > 0) try buf.append(a, ',');
+        try buf.print(a, "{{\"id\":{d},\"bbox\":[{d},{d},{d},{d}],\"confidence\":{d},\"entropy\":{d:.4},\"text\":", .{
+            line.line_idx, line.bbox.x, line.bbox.y, line.bbox.w, line.bbox.h, line.confidence, line.entropy,
+        });
+        try ocr.formats.appendJsonStr(a, &buf, line.text);
+        try buf.appendSlice(a, ",\"words\":[");
+        for (line.words, 0..) |w, wi| {
+            if (wi > 0) try buf.append(a, ',');
+            try buf.appendSlice(a, "{\"text\":");
+            try ocr.formats.appendJsonStr(a, &buf, w.text);
+            try buf.print(a, ",\"conf\":{d},\"left\":{d},\"top\":{d},\"width\":{d},\"height\":{d}}}", .{
+                w.conf, w.bbox.x, w.bbox.y, w.bbox.w, w.bbox.h,
+            });
+        }
+        try buf.appendSlice(a, "]}");
+    }
+    try buf.appendSlice(a, "]}");
+    return try buf.toOwnedSlice(a);
+}
+
+export fn ocr_recognize_batch_bytes_v1(
+    models_ptr: ?[*]const ?*const ModelHandle,
+    model_count: usize,
+    blobs: ?[*]const u8,
+    blobs_len: usize,
+    offsets: ?[*]const u64,
+    lengths: ?[*]const u64,
+    item_count: usize,
+    options: ?*const ReadOptions,
+    out_json: ?*?[*]u8,
+    out_len: ?*usize,
+) Status {
+    clearLastError();
+    const mp = models_ptr orelse return .invalid_argument;
+    const oj = out_json orelse return .invalid_argument;
+    const ol = out_len orelse return .invalid_argument;
+    if (model_count == 0) return .invalid_argument;
+
+    const a = capiAllocator();
+    if (item_count == 0) {
+        const z = dupeZ(a, "[]") catch return .out_of_memory;
+        oj.* = z.ptr;
+        ol.* = z.len;
+        return .ok;
+    }
+    const bl = blobs orelse return .invalid_argument;
+    const offs = offsets orelse return .invalid_argument;
+    const lens = lengths orelse return .invalid_argument;
+
+    // Validate all item slices up front before spawning worker threads.
+    for (0..item_count) |i| {
+        const off: usize = @intCast(offs[i]);
+        const ln: usize = @intCast(lens[i]);
+        if (off > blobs_len or ln > blobs_len - off) return .invalid_argument;
+    }
+
+    const opts = parseReadOptions(options) catch |err| return mapError(err);
+    const nets = a.alloc(*const ocr.model.Network.Network, model_count) catch return .out_of_memory;
+    defer a.free(nets);
+    for (0..model_count) |i| {
+        const m = mp[i] orelse return .invalid_argument;
+        nets[i] = &m.net;
+    }
+
+    const slots = a.alloc(?[]u8, item_count) catch return .out_of_memory;
+    defer {
+        for (slots) |s| if (s) |buf| a.free(buf);
+        a.free(slots);
+    }
+    @memset(slots, null);
+
+    var threaded = initIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const cpu_n: usize = std.Thread.getCpuCount() catch 1;
+    const max_t: usize = if (opts.threads == 0) @min(4, cpu_n) else @as(usize, opts.threads);
+    const num_workers = @min(item_count, @max(1, max_t));
+
+    var inner_opts = opts;
+    inner_opts.threads = 1;
+
+    var next_idx = std.atomic.Value(usize).init(0);
+    var oom_flag = std.atomic.Value(bool).init(false);
+
+    const WorkerCtx = struct {
+        a: std.mem.Allocator,
+        io: std.Io,
+        nets: []const *const ocr.model.Network.Network,
+        blobs: []const u8,
+        offsets: []const u64,
+        lengths: []const u64,
+        opts: ocr.recognize.Recognizer.ReadOptions,
+        slots: []?[]u8,
+        next_idx: *std.atomic.Value(usize),
+        oom_flag: *std.atomic.Value(bool),
+
+        fn run(ctx: *@This()) void {
+            while (true) {
+                if (ctx.oom_flag.load(.acquire)) return;
+                const idx = ctx.next_idx.fetchAdd(1, .monotonic);
+                if (idx >= ctx.offsets.len) return;
+                const off: usize = @intCast(ctx.offsets[idx]);
+                const ln: usize = @intCast(ctx.lengths[idx]);
+                const slice = ctx.blobs[off .. off + ln];
+
+                const t0 = std.Io.Clock.awake.now(ctx.io);
+                const img = ocr.image.detect.loadGrayFromBytes(ctx.a, slice) catch |err| {
+                    ctx.slots[idx] = formatBatchErrorJson(ctx.a, @errorName(err)) catch {
+                        ctx.oom_flag.store(true, .release);
+                        return;
+                    };
+                    continue;
+                };
+                defer img.deinit(ctx.a);
+
+                const page = ocr.recognize.Recognizer.recognizeImage(ctx.a, ctx.nets, img, ctx.opts) catch |err| {
+                    ctx.slots[idx] = formatBatchErrorJson(ctx.a, @errorName(err)) catch {
+                        ctx.oom_flag.store(true, .release);
+                        return;
+                    };
+                    continue;
+                };
+                defer page.deinit(ctx.a);
+
+                const ns: u64 = @intCast(@max(0, t0.durationTo(std.Io.Clock.awake.now(ctx.io)).toNanoseconds()));
+                ctx.slots[idx] = formatBatchPageJson(ctx.a, page, ns / 1_000_000) catch {
+                    ctx.oom_flag.store(true, .release);
+                    return;
+                };
+            }
+        }
+    };
+
+    var ctx = WorkerCtx{
+        .a = a,
+        .io = io,
+        .nets = nets,
+        .blobs = bl[0..blobs_len],
+        .offsets = offs[0..item_count],
+        .lengths = lens[0..item_count],
+        .opts = inner_opts,
+        .slots = slots,
+        .next_idx = &next_idx,
+        .oom_flag = &oom_flag,
+    };
+
+    if (num_workers <= 1) {
+        WorkerCtx.run(&ctx);
+    } else {
+        const threads = a.alloc(std.Thread, num_workers - 1) catch return .out_of_memory;
+        defer a.free(threads);
+        var spawned: usize = 0;
+        for (0..num_workers - 1) |ti| {
+            threads[ti] = std.Thread.spawn(.{}, WorkerCtx.run, .{&ctx}) catch break;
+            spawned += 1;
+        }
+        WorkerCtx.run(&ctx);
+        for (threads[0..spawned]) |th| th.join();
+    }
+
+    if (oom_flag.load(.acquire)) return .out_of_memory;
+
+    var joined: std.ArrayList(u8) = .empty;
+    defer joined.deinit(a);
+    joined.append(a, '[') catch return .out_of_memory;
+    for (slots, 0..) |s, idx| {
+        if (idx > 0) joined.append(a, ',') catch return .out_of_memory;
+        joined.appendSlice(a, s orelse "{\"ok\":false,\"error\":\"internal\"}") catch return .out_of_memory;
+    }
+    joined.append(a, ']') catch return .out_of_memory;
+
+    const z = dupeZ(a, joined.items) catch return .out_of_memory;
+    oj.* = z.ptr;
+    ol.* = z.len;
+    return .ok;
+}
+
 export fn ocr_result_free_v1(result: ?*Result) void {
     const r = result orelse return;
     const a = capiAllocator();
@@ -725,6 +917,50 @@ export fn ocr_preprocess_file_v1(
     return .ok;
 }
 
+export fn ocr_preprocess_bytes_v1(
+    src_bytes: ?[*]const u8,
+    src_len: usize,
+    target_height: u32,
+    out_info: ?*PreprocessInfo,
+    out_png: ?*?[*]u8,
+    out_png_len: ?*usize,
+) Status {
+    clearLastError();
+    const sb = src_bytes orelse return .invalid_argument;
+    const op = out_png orelse return .invalid_argument;
+    const ol = out_png_len orelse return .invalid_argument;
+    if (src_len == 0) return .invalid_argument;
+    op.* = null;
+    ol.* = 0;
+
+    const a = capiAllocator();
+    const img = ocr.image.detect.loadGrayFromBytes(a, sb[0..src_len]) catch |err| return mapError(err);
+    defer img.deinit(a);
+
+    const res = ocr.preprocess.card_strip.cleanCardStrip(a, img, .{
+        .target_height = if (target_height > 0) target_height else 120,
+    }) catch |err| return mapError(err);
+    defer if (res.image) |im| im.deinit(a);
+
+    if (out_info) |info| {
+        info.* = .{
+            .orig_w = res.orig_w,
+            .orig_h = res.orig_h,
+            .out_w = res.out_w,
+            .out_h = res.out_h,
+            .band_y0 = res.band_y0,
+            .band_y1 = res.band_y1,
+            .quality_score = res.quality_score,
+        };
+    }
+    if (!res.ok) return .sliver_rejected;
+
+    const encoded = ocr.image.png.encodeGray(a, res.image.?) catch |err| return mapError(err);
+    op.* = encoded.ptr;
+    ol.* = encoded.len;
+    return .ok;
+}
+
 export fn ocr_trim_film_edge_file_v1(
     png_path: ?[*]const u8,
     path_len: usize,
@@ -753,6 +989,39 @@ export fn ocr_trim_film_edge_file_v1(
     return .ok;
 }
 
+export fn ocr_trim_film_edge_bytes_v1(
+    src_bytes: ?[*]const u8,
+    src_len: usize,
+    out_trimmed: ?*u8,
+    out_width: ?*u32,
+    out_png: ?*?[*]u8,
+    out_png_len: ?*usize,
+) Status {
+    clearLastError();
+    const sb = src_bytes orelse return .invalid_argument;
+    const op = out_png orelse return .invalid_argument;
+    const ol = out_png_len orelse return .invalid_argument;
+    if (src_len == 0) return .invalid_argument;
+    op.* = null;
+    ol.* = 0;
+
+    const a = capiAllocator();
+    const img = ocr.image.detect.loadGrayFromBytes(a, sb[0..src_len]) catch |err| return mapError(err);
+    defer img.deinit(a);
+
+    const trimmed = ocr.preprocess.card_strip.trimFilmEdge(a, img) catch |err| return mapError(err);
+    defer trimmed.image.deinit(a);
+
+    if (out_trimmed) |ot| ot.* = if (trimmed.trimmed) 1 else 0;
+    if (out_width) |ow| ow.* = trimmed.image.width;
+    if (trimmed.trimmed) {
+        const encoded = ocr.image.png.encodeGray(a, trimmed.image) catch |err| return mapError(err);
+        op.* = encoded.ptr;
+        ol.* = encoded.len;
+    }
+    return .ok;
+}
+
 export fn ocr_clean_form_name_v1(raw: ?[*]const u8, raw_len: usize, out_text: ?*?[*]u8, out_len: ?*usize) Status {
     clearLastError();
     const ot = out_text orelse return .invalid_argument;
@@ -775,6 +1044,11 @@ export fn ocr_clean_form_name_v1(raw: ?[*]const u8, raw_len: usize, out_text: ?*
 export fn ocr_string_free_v1(ptr: ?[*]u8, len: usize) void {
     const p = ptr orelse return;
     capiAllocator().free(p[0 .. len + 1]);
+}
+
+export fn ocr_bytes_free_v1(ptr: ?[*]u8, len: usize) void {
+    const p = ptr orelse return;
+    capiAllocator().free(p[0..len]);
 }
 
 test "C ABI version, lexicon handle, and form-name cleaning" {

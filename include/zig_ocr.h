@@ -146,6 +146,23 @@ zig_ocr_status ocr_recognize_batch_files_v1(
   size_t *out_len
 );
 
+/* Recognize a batch of encoded in-memory image buffers (PNG/JPEG/TIFF/BMP/PNM) packed into
+ * a single contiguous `blobs` buffer with per-item `offsets` and `lengths` arrays in parallel
+ * across native worker threads, returning a JSON array of full PageReading objects (including
+ * lines and word bounding boxes). Free with ocr_string_free_v1. */
+zig_ocr_status ocr_recognize_batch_bytes_v1(
+  const zig_ocr_model *const *models,
+  size_t model_count,
+  const uint8_t *blobs,
+  size_t blobs_len,
+  const uint64_t *offsets,
+  const uint64_t *lengths,
+  size_t item_count,
+  const zig_ocr_read_options *options,
+  char **out_json,
+  size_t *out_len
+);
+
 void ocr_result_free_v1(zig_ocr_result *result);
 
 /* Segment a page image into JSON line bounding boxes without running recognition. */
@@ -177,12 +194,34 @@ zig_ocr_status ocr_preprocess_file_v1(
   zig_ocr_preprocess_info *out_info
 );
 
+/* Preprocess an archival card strip completely in memory (encoded image bytes -> cleaned PNG bytes).
+ * Free returned `out_png` with `ocr_bytes_free_v1`. */
+zig_ocr_status ocr_preprocess_bytes_v1(
+  const uint8_t *src_bytes,
+  size_t src_len,
+  uint32_t target_height,
+  zig_ocr_preprocess_info *out_info,
+  uint8_t **out_png,
+  size_t *out_png_len
+);
+
 /* Trim dark microfilm edge band in-place on a PNG file. Writes 1 to *out_trimmed if trimmed. */
 zig_ocr_status ocr_trim_film_edge_file_v1(
   const char *png_path,
   size_t path_len,
   uint8_t *out_trimmed,
   uint32_t *out_width
+);
+
+/* Trim dark microfilm edge band in memory. When trimmed, sets *out_trimmed=1 and allocates
+ * PNG bytes in *out_png (free with ocr_bytes_free_v1); otherwise sets *out_png=NULL. */
+zig_ocr_status ocr_trim_film_edge_bytes_v1(
+  const uint8_t *src_bytes,
+  size_t src_len,
+  uint8_t *out_trimmed,
+  uint32_t *out_width,
+  uint8_t **out_png,
+  size_t *out_png_len
 );
 
 /* Strip archival form furniture from a raw UTF-8 string. Free result with ocr_string_free_v1. */
@@ -194,6 +233,7 @@ zig_ocr_status ocr_clean_form_name_v1(
 );
 
 void ocr_string_free_v1(char *ptr, size_t len);
+void ocr_bytes_free_v1(uint8_t *ptr, size_t len);
 
 #ifdef __cplusplus
 }
