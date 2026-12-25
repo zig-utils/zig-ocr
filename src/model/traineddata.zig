@@ -382,8 +382,6 @@ fn deserializeTessNetwork(allocator: std.mem.Allocator, fp: *TFile, info: *TessI
 
         var lw = try rnn.LstmWeights.init(allocator, in_dim, hid);
         errdefer lw.deinit(allocator);
-        var dlw = try rnn.LstmWeights.init(allocator, in_dim, hid);
-        dlw.zero();
         @memset(lw.b_ih, 0.0);
 
         // Map Tesseract gate order [CI(0), GI(1), GF(2), GO(3)] -> PyTorch [i(0), f(1), g(2), o(3)]
@@ -406,7 +404,7 @@ fn deserializeTessNetwork(allocator: std.mem.Allocator, fp: *TFile, info: *TessI
             .summarize = summarize,
             .fwd = lw,
             .bwd = null,
-            .dfwd = dlw,
+            .dfwd = null,
             .dbwd = null,
         } });
     } else if (std.mem.eql(u8, type_name, "Tanh") or
@@ -451,35 +449,27 @@ fn deserializeTessNetwork(allocator: std.mem.Allocator, fp: *TFile, info: *TessI
                     }
                 }
             }
-            const dweight = try allocator.alloc(f32, weight.len);
-            @memset(dweight, 0.0);
-            const dbias = try allocator.alloc(f32, bias.len);
-            @memset(dbias, 0.0);
             try info.layers.append(allocator, .{ .conv2d = .{
                 .name = try std.fmt.allocPrint(allocator, "C_{d}", .{info.layers.items.len}),
                 .spec = .{ .in_c = conv_in_c, .out_c = out_c, .kh = kh, .kw = kw, .pad_value = if (info.layers.items.len == 0) 1.0 else 0.0, .act = act },
                 .transposed = false,
                 .weight = weight,
                 .bias = bias,
-                .dweight = dweight,
-                .dbias = dbias,
+                .dweight = &.{},
+                .dbias = &.{},
             } });
         } else {
             const weight = try allocator.alloc(f32, out_c * in_c);
             const bias = try allocator.alloc(f32, out_c);
             try splitWeightAndBias(mat, weight, bias);
-            const dweight = try allocator.alloc(f32, weight.len);
-            @memset(dweight, 0.0);
-            const dbias = try allocator.alloc(f32, bias.len);
-            @memset(dbias, 0.0);
             try info.layers.append(allocator, .{ .linear = .{
                 .name = try std.fmt.allocPrint(allocator, "O1c_{d}", .{info.layers.items.len}),
                 .in_c = in_c,
                 .out_c = out_c,
                 .weight = weight,
                 .bias = bias,
-                .dweight = dweight,
-                .dbias = dbias,
+                .dweight = &.{},
+                .dbias = &.{},
                 .is_ctc_head = std.mem.startsWith(u8, type_name, "Softmax"),
             } });
         }

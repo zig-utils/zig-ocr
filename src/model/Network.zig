@@ -356,6 +356,39 @@ pub const Network = struct {
         return total;
     }
 
+    /// Exact resident RAM bytes occupied by this model's weight & gradient tensors.
+    pub fn memoryBytes(self: Network) usize {
+        var bytes: usize = 0;
+        for (self.layers) |l| {
+            switch (l) {
+                .conv2d => |c| {
+                    bytes += (c.weight.len + c.bias.len + c.dweight.len + c.dbias.len) * @sizeOf(f32);
+                },
+                .groupnorm => |g| {
+                    bytes += (g.gamma.len + g.beta.len + g.dgamma.len + g.dbeta.len) * @sizeOf(f32);
+                },
+                .lstm => |r| {
+                    bytes += (r.fwd.w_ih.len + r.fwd.w_hh.len + r.fwd.b_ih.len + r.fwd.b_hh.len) * @sizeOf(f32);
+                    if (r.fwd.w_ih_q8) |q| bytes += q.weights.len + q.scales.len * @sizeOf(f32);
+                    if (r.fwd.w_hh_q8) |q| bytes += q.weights.len + q.scales.len * @sizeOf(f32);
+                    if (r.dfwd) |df| bytes += (df.w_ih.len + df.w_hh.len + df.b_ih.len + df.b_hh.len) * @sizeOf(f32);
+                    if (r.bwd) |b| {
+                        bytes += (b.w_ih.len + b.w_hh.len + b.b_ih.len + b.b_hh.len) * @sizeOf(f32);
+                        if (b.w_ih_q8) |q| bytes += q.weights.len + q.scales.len * @sizeOf(f32);
+                        if (b.w_hh_q8) |q| bytes += q.weights.len + q.scales.len * @sizeOf(f32);
+                    }
+                    if (r.dbwd) |db| bytes += (db.w_ih.len + db.w_hh.len + db.b_ih.len + db.b_hh.len) * @sizeOf(f32);
+                },
+                .linear => |lin| {
+                    bytes += (lin.weight.len + lin.bias.len + lin.dweight.len + lin.dbias.len) * @sizeOf(f32);
+                    if (lin.weight_q8) |q| bytes += q.weights.len + q.scales.len * @sizeOf(f32);
+                },
+                else => {},
+            }
+        }
+        return bytes;
+    }
+
     /// Reconstruct FP32 weights from INT8 quantized weights when needed (for fine-tuning or FP32/FP16 export).
     pub fn ensureFp32Weights(self: *Network, allocator: std.mem.Allocator) !void {
         const dequant = struct {
@@ -902,10 +935,12 @@ test "Network lazy gradients, compact INT8 drop/reconstruct, and parallel BiLSTM
         try std.testing.expectApproxEqAbs(s, p, 1e-6);
     }
 
-    // Compact INT8 drops FP32 weights while preserving paramCount and inference!
+    // Compact INT8 drops FP32 weights while preserving paramCount and slashing resident RAM!
+    const ram_fp32 = net.memoryBytes();
     try net.quantizeInt8(a);
     net.dropRedundantFp32Weights(a);
     try std.testing.expectEqual(params_before, net.paramCount());
+    try std.testing.expect(net.memoryBytes() * 2 < ram_fp32);
     const q_fwd = try net.forwardWithOptions(a, x, null, .{ .parallel_bidir = true });
     defer q_fwd.logits.deinit(a);
     try std.testing.expectEqual(seq_fwd.logits.shape.w, q_fwd.logits.shape.w);
