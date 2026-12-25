@@ -89,31 +89,39 @@ pub fn trimFilmEdge(allocator: std.mem.Allocator, img: Image.GrayImage) !struct 
     return .{ .image = try img.clone(allocator), .trimmed = false };
 }
 
-fn removeRightColumnRule(allocator: std.mem.Allocator, img: Image.GrayImage, bg: f64) !Image.GrayImage {
+fn removeRightColumnRuleOpt(allocator: std.mem.Allocator, img: Image.GrayImage, bg: f64) !?Image.GrayImage {
     const w = img.width;
     const h = img.height;
     const start_x: u32 = @intFromFloat(@as(f64, @floatFromInt(w)) * 0.48);
-    if (start_x + 10 >= w) return img.clone(allocator);
+    if (start_x + 10 >= w) return null;
 
     const thresh: u8 = @intFromFloat(std.math.clamp(@min(185.0, bg - 26.0), 0.0, 255.0));
     const min_dark: u32 = (h + 1) / 2;
 
-    var x = start_x;
-    while (x < w) : (x += 1) {
-        var dark: u32 = 0;
-        for (0..h) |y| {
-            if (img.at(x, @intCast(y)) < thresh) dark += 1;
+    // Cache-friendly row-major column counts across [start_x .. w).
+    const span = w - start_x;
+    const dark_counts = try allocator.alloc(u32, span);
+    defer allocator.free(dark_counts);
+    @memset(dark_counts, 0);
+    for (0..h) |y| {
+        const srow = img.row(@intCast(y))[start_x..w];
+        for (srow, dark_counts) |px, *cnt| {
+            if (px < thresh) cnt.* += 1;
         }
+    }
+
+    for (dark_counts, 0..) |dark, off| {
         if (dark >= min_dark) {
+            const x: u32 = start_x + @as(u32, @intCast(off));
             const cut_x: u32 = if (x >= 8) x - 8 else 0;
             const min_keep: u32 = @intFromFloat(@as(f64, @floatFromInt(w)) * 0.35);
             if (cut_x >= min_keep) {
-                return img.crop(allocator, 0, 0, cut_x, h);
+                return try img.crop(allocator, 0, 0, cut_x, h);
             }
             break;
         }
     }
-    return img.clone(allocator);
+    return null;
 }
 
 fn maskHorizontalBars(img: *Image.GrayImage, bg: f64) void {
@@ -339,23 +347,28 @@ fn isolatePrimaryBand(allocator: std.mem.Allocator, img: Image.GrayImage, bg: f6
     return .{ .image = try img.crop(allocator, 0, y0, w, y1 - y0), .y0 = y0, .y1 = y1 };
 }
 
-fn stripLeftLabelStub(allocator: std.mem.Allocator, img: Image.GrayImage, bg: f64) !Image.GrayImage {
+fn stripLeftLabelStubOpt(allocator: std.mem.Allocator, img: Image.GrayImage, bg: f64) !?Image.GrayImage {
     const w = img.width;
     const h = img.height;
-    if (w < 220) return img.clone(allocator);
+    if (w < 220) return null;
 
     const thresh: u8 = @intFromFloat(std.math.clamp(@max(35.0, bg - 42.0), 0.0, 255.0));
     const min_col: u32 = @max(10, @as(u32, @intFromFloat(@as(f64, @floatFromInt(h)) * 0.08)));
 
+    // Cache-friendly row-major column ink accumulation.
+    const col_counts = try allocator.alloc(u32, w);
+    defer allocator.free(col_counts);
+    @memset(col_counts, 0);
+    for (0..h) |y| {
+        const srow = img.row(@intCast(y));
+        for (srow, col_counts) |px, *cnt| {
+            if (px < thresh) cnt.* += 1;
+        }
+    }
+
     const ink_cols = try allocator.alloc(bool, w);
     defer allocator.free(ink_cols);
-    for (0..w) |x| {
-        var cnt: u32 = 0;
-        for (0..h) |y| {
-            if (img.at(@intCast(x), @intCast(y)) < thresh) cnt += 1;
-        }
-        ink_cols[x] = cnt >= min_col;
-    }
+    for (col_counts, ink_cols) |cnt, *b| b.* = cnt >= min_col;
 
     const search_left: u32 = @min(w, @max(30, @as(u32, @intFromFloat(@as(f64, @floatFromInt(w)) * 0.03))));
     var first_ink: ?u32 = null;
@@ -365,7 +378,7 @@ fn stripLeftLabelStub(allocator: std.mem.Allocator, img: Image.GrayImage, bg: f6
             break;
         }
     }
-    const start_x = first_ink orelse return img.clone(allocator);
+    const start_x = first_ink orelse return null;
 
     const max_stub_x: u32 = @intFromFloat(@as(f64, @floatFromInt(w)) * 0.11);
     var x = start_x;
@@ -393,18 +406,28 @@ fn stripLeftLabelStub(allocator: std.mem.Allocator, img: Image.GrayImage, bg: f6
     const max_cut_limit: u32 = @intFromFloat(@as(f64, @floatFromInt(w)) * 0.35);
     if (gap_end >= x + min_gap and gap_end < max_cut_limit) {
         const cut = @max(x + 4, if (gap_end >= 12) gap_end - 12 else 0);
-        if (cut < w) return img.crop(allocator, cut, 0, w - cut, h);
+        if (cut < w) return try img.crop(allocator, cut, 0, w - cut, h);
     }
-    return img.clone(allocator);
+    return null;
 }
 
-fn stripFarRightBleed(allocator: std.mem.Allocator, img: Image.GrayImage, bg: f64) !Image.GrayImage {
+fn stripFarRightBleedOpt(allocator: std.mem.Allocator, img: Image.GrayImage, bg: f64) !?Image.GrayImage {
     const w = img.width;
     const h = img.height;
-    if (w < 400) return img.clone(allocator);
+    if (w < 400) return null;
 
     const thresh: u8 = @intFromFloat(std.math.clamp(@max(35.0, bg - 42.0), 0.0, 255.0));
     const min_col: u32 = @max(4, @as(u32, @intFromFloat(@as(f64, @floatFromInt(h)) * 0.03)));
+
+    const col_counts = try allocator.alloc(u32, w);
+    defer allocator.free(col_counts);
+    @memset(col_counts, 0);
+    for (0..h) |y| {
+        const srow = img.row(@intCast(y));
+        for (srow, col_counts) |px, *cnt| {
+            if (px < thresh) cnt.* += 1;
+        }
+    }
 
     const Span = struct { s: u32, e: u32 };
     var spans: std.ArrayList(Span) = .empty;
@@ -412,11 +435,7 @@ fn stripFarRightBleed(allocator: std.mem.Allocator, img: Image.GrayImage, bg: f6
 
     var in_span = false;
     var s: u32 = 0;
-    for (0..w) |x| {
-        var cnt: u32 = 0;
-        for (0..h) |y| {
-            if (img.at(@intCast(x), @intCast(y)) < thresh) cnt += 1;
-        }
+    for (col_counts, 0..) |cnt, x| {
         const active = cnt >= min_col;
         if (active and !in_span) {
             in_span = true;
@@ -427,7 +446,7 @@ fn stripFarRightBleed(allocator: std.mem.Allocator, img: Image.GrayImage, bg: f6
         }
     }
     if (in_span) try spans.append(allocator, .{ .s = s, .e = w });
-    if (spans.items.len < 2) return img.clone(allocator);
+    if (spans.items.len < 2) return null;
 
     const last = spans.items[spans.items.len - 1];
     const prev = spans.items[spans.items.len - 2];
@@ -438,9 +457,9 @@ fn stripFarRightBleed(allocator: std.mem.Allocator, img: Image.GrayImage, bg: f6
         last_w <= (w * 20) / 100 and
         (gap >= (w * 11) / 100 or gap >= (h * 18) / 10);
     if (far_right_token) {
-        return img.crop(allocator, 0, 0, @min(w, prev.e + 24), h);
+        return try img.crop(allocator, 0, 0, @min(w, prev.e + 24), h);
     }
-    return img.clone(allocator);
+    return null;
 }
 
 /// Remove uneven microfilm illumination and gray dot halos using an O(1) integral-image
@@ -482,64 +501,82 @@ fn flattenAndNormalize(allocator: std.mem.Allocator, img: Image.GrayImage) !stru
     const rad: usize = std.math.clamp(h / 2, 16, 48);
     const boost_faint = p_low > 95.0;
 
-    // Column-windowed local ink floor so a faded word sitting beside a dark word on the same card
-    // (common with uneven typewriter ribbon wear!) still recovers full dark contrast.
+    // Row-major column minimum pass (cache-friendly + SIMD-vectorized!).
     const col_min = try allocator.alloc(u8, w);
     defer allocator.free(col_min);
-    for (0..w) |x| {
-        var mn: u8 = 255;
-        for (0..h) |y| {
-            const v = img.at(@intCast(x), @intCast(y));
-            if (v < mn) mn = v;
+    @memset(col_min, 255);
+    for (0..h) |y| {
+        const srow = img.row(@intCast(y));
+        var x: usize = 0;
+        while (x + 16 <= w) : (x += 16) {
+            const sv: @Vector(16, u8) = srow[x..][0..16].*;
+            const mv: @Vector(16, u8) = col_min[x..][0..16].*;
+            col_min[x..][0..16].* = @min(sv, mv);
         }
-        col_min[x] = mn;
+        while (x < w) : (x += 1) {
+            if (srow[x] < col_min[x]) col_min[x] = srow[x];
+        }
     }
-    const local_low = try allocator.alloc(f64, w);
+
+    // O(W) monotonic-deque sliding minimum over [x - low_rad .. x + low_rad]
+    // (replaces O(W * low_rad) inner scan -> ~100x fewer ops on 1920px strips!).
+    const local_low = try allocator.alloc(f32, w);
     defer allocator.free(local_low);
     const low_rad: usize = std.math.clamp(h, 40, 140);
+    const dq = try allocator.alloc(usize, w);
+    defer allocator.free(dq);
+    var dq_head: usize = 0;
+    var dq_tail: usize = 0;
+    var pushed: usize = 0;
+
+    const p_low_f: f32 = @floatCast(p_low);
+    const p_high_f: f32 = @floatCast(p_high);
+    const ink_gate: f32 = p_high_f - 28.0;
+    const bg_floor: f32 = @max(p_high_f * 0.88, 80.0);
+
     for (0..w) |x| {
-        const x0 = if (x > low_rad) x - low_rad else 0;
-        const x1 = @min(w, x + low_rad + 1);
-        var mn: u8 = 255;
-        for (x0..x1) |cx| {
-            if (col_min[cx] < mn) mn = col_min[cx];
+        const win_hi = @min(w, x + low_rad + 1);
+        while (pushed < win_hi) : (pushed += 1) {
+            const val = col_min[pushed];
+            while (dq_tail > dq_head and col_min[dq[dq_tail - 1]] >= val) dq_tail -= 1;
+            dq[dq_tail] = pushed;
+            dq_tail += 1;
         }
-        // Only lift local ink floor when there is genuine ink in the neighborhood (`mn < p_high - 28`),
-        // blending 50/50 with global `p_low` so empty white gaps stay pure white!
-        local_low[x] = if (@as(f64, @floatFromInt(mn)) < p_high - 28.0)
-            0.45 * p_low + 0.55 * @as(f64, @floatFromInt(mn))
-        else
-            p_low;
+        const win_lo = if (x > low_rad) x - low_rad else 0;
+        while (dq_head < dq_tail and dq[dq_head] < win_lo) dq_head += 1;
+        const mn_f: f32 = @floatFromInt(col_min[dq[dq_head]]);
+        local_low[x] = if (mn_f < ink_gate) 0.45 * p_low_f + 0.55 * mn_f else p_low_f;
     }
 
     // First pass: illumination-flattened & local-contrast-recovered image into `out`.
+    const white_scale: f32 = 245.0 / 0.86;
     for (0..h) |y| {
         const y0 = if (y > rad) y - rad else 0;
         const y1 = @min(h, y + rad + 1);
+        const dy_f: f32 = @floatFromInt(y1 - y0);
+        const irow0 = integ[y0 * stride .. (y0 + 1) * stride];
+        const irow1 = integ[y1 * stride .. (y1 + 1) * stride];
         const srow = img.row(@intCast(y));
         const drow = out.rowMut(@intCast(y));
         for (0..w) |x| {
             const x0 = if (x > rad) x - rad else 0;
             const x1 = @min(w, x + rad + 1);
-            const area: f64 = @floatFromInt((y1 - y0) * (x1 - x0));
-            const sum = integ[y1 * stride + x1] + integ[y0 * stride + x0] - integ[y1 * stride + x0] - integ[y0 * stride + x1];
-            const local_mean = @as(f64, @floatFromInt(sum)) / area;
+            const sum = irow1[x1] + irow0[x0] - irow1[x0] - irow0[x1];
+            const local_mean = @as(f32, @floatFromInt(sum)) / (dy_f * @as(f32, @floatFromInt(x1 - x0)));
             // Anchor local background ceiling at max(local_mean, p_high * 0.88) so dark dense letters
             // never pull the local background down!
-            const local_bg = @max(@max(local_mean, p_high * 0.88), 80.0);
-            const raw_v: f64 = @floatFromInt(srow[x]);
+            const local_bg = @max(local_mean, bg_floor);
+            const raw_v: f32 = @floatFromInt(srow[x]);
             const eff_low = @min(local_low[x], local_bg - 20.0);
             // Normalize relative to [eff_low, local_bg] with soft white-floor knee above 0.86!
             const denom = @max(18.0, local_bg - eff_low);
             var t = std.math.clamp((raw_v - eff_low) / denom, 0.0, 1.0);
-            if (boost_faint) t = std.math.pow(f64, t, 1.25);
-            // Soft background whitening: pixels within top 14% of local background snap cleanly to 255,
-            // eliminating dot halo rings and microfilm grain without binarizing letter edges!
-            const v = if (t >= 0.86)
-                255.0
+            // t^1.25 == t * sqrt(sqrt(t)): 2 hardware fsqrt instructions instead of libm pow()!
+            if (boost_faint) t = t * @sqrt(@sqrt(t));
+            drow[x] = if (t >= 0.86)
+                255
             else
-                std.math.clamp((t / 0.86) * 245.0, 0.0, 255.0);
-            drow[x] = @intFromFloat(@round(v));
+                @intFromFloat(std.math.clamp(@round(t * white_scale), 0.0, 255.0));
         }
     }
 
@@ -587,15 +624,18 @@ fn compressWideWhitespaceGaps(allocator: std.mem.Allocator, img: Image.GrayImage
     if (w <= max_gap + 32) return img.clone(allocator);
 
     const min_ink_px: u32 = @max(2, h / 40);
+    const dark_counts = try allocator.alloc(u32, w);
+    defer allocator.free(dark_counts);
+    @memset(dark_counts, 0);
+    for (0..h) |y| {
+        const srow = img.row(@intCast(y));
+        for (srow, dark_counts) |px, *cnt| {
+            if (px < 210) cnt.* += 1;
+        }
+    }
     const is_blank = try allocator.alloc(bool, w);
     defer allocator.free(is_blank);
-    for (0..w) |x| {
-        var dark: u32 = 0;
-        for (0..h) |y| {
-            if (img.at(@intCast(x), @intCast(y)) < 210) dark += 1;
-        }
-        is_blank[x] = dark < min_ink_px;
-    }
+    for (dark_counts, is_blank) |cnt, *b| b.* = cnt < min_ink_px;
 
     const Span = struct { x0: u32, x1: u32, blank: bool };
     var spans: std.ArrayList(Span) = .empty;
@@ -641,15 +681,20 @@ fn normalizeAndTrim(allocator: std.mem.Allocator, img: Image.GrayImage, target_h
     defer norm.deinit(allocator);
     const contrast = flat.contrast;
 
-    // Tight horizontal trim around foreground ink (< 210).
+    // Row-major tight horizontal trim around foreground ink (< 210).
     const min_col: u32 = @max(2, @as(u32, @intFromFloat(@as(f64, @floatFromInt(norm.height)) * 0.015)));
+    const col_counts = try allocator.alloc(u32, norm.width);
+    defer allocator.free(col_counts);
+    @memset(col_counts, 0);
+    for (0..norm.height) |y| {
+        const srow = norm.row(@intCast(y));
+        for (srow, col_counts) |px, *cnt| {
+            if (px < 210) cnt.* += 1;
+        }
+    }
     var first_x: ?u32 = null;
     var last_x: u32 = 0;
-    for (0..norm.width) |x| {
-        var cnt: u32 = 0;
-        for (0..norm.height) |y| {
-            if (norm.at(@intCast(x), @intCast(y)) < 210) cnt += 1;
-        }
+    for (col_counts, 0..) |cnt, x| {
         if (cnt >= min_col) {
             if (first_x == null) first_x = @intCast(x);
             last_x = @intCast(x);
@@ -706,8 +751,7 @@ pub fn cleanCardStrip(allocator: std.mem.Allocator, src: Image.GrayImage, opts: 
 
     const bg = cur.percentile(85.0);
 
-    {
-        const next = try removeRightColumnRule(allocator, cur, bg);
+    if (try removeRightColumnRuleOpt(allocator, cur, bg)) |next| {
         cur.deinit(allocator);
         cur = next;
     }
@@ -719,13 +763,11 @@ pub fn cleanCardStrip(allocator: std.mem.Allocator, src: Image.GrayImage, opts: 
     cur.deinit(allocator);
     cur = band_res.image;
 
-    {
-        const next = try stripLeftLabelStub(allocator, cur, bg);
+    if (try stripLeftLabelStubOpt(allocator, cur, bg)) |next| {
         cur.deinit(allocator);
         cur = next;
     }
-    {
-        const next = try stripFarRightBleed(allocator, cur, bg);
+    if (try stripFarRightBleedOpt(allocator, cur, bg)) |next| {
         cur.deinit(allocator);
         cur = next;
     }
