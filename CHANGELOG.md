@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.4.2 - 2026-12-24
+
+- feat(preprocess): add column-windowed local ink-floor contrast recovery for uneven ribbon wear and restore 0.86 white-floor knee (810af6c)
+
 ## v0.4.1 - 2026-12-24
 
 - fix(accuracy): preserve faint ink strokes in baseline erasure/flattening, add thickened TTA view, and clean comma/wom/slash debris (74373bd)
