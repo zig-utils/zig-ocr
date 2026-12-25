@@ -134,6 +134,18 @@ zig_ocr_status ocr_recognize_bytes_v1(
   zig_ocr_result **out_result
 );
 
+/* Recognize a newline-delimited list of image file paths in parallel across native worker threads,
+ * returning a JSON array of per-image reading objects (free with ocr_string_free_v1). */
+zig_ocr_status ocr_recognize_batch_files_v1(
+  const zig_ocr_model *const *models,
+  size_t model_count,
+  const char *paths_newline_utf8,
+  size_t paths_len,
+  const zig_ocr_read_options *options,
+  char **out_json,
+  size_t *out_len
+);
+
 void ocr_result_free_v1(zig_ocr_result *result);
 
 /* Segment a page image into JSON line bounding boxes without running recognition. */

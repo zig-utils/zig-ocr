@@ -428,6 +428,179 @@ export fn ocr_recognize_bytes_v1(
     return if (page.rejected_sliver) .sliver_rejected else .ok;
 }
 
+fn formatBatchItemJson(a: std.mem.Allocator, page: ocr.recognize.Recognizer.PageReading, ms: u64) ![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(a);
+    try buf.appendSlice(a, "{\"ok\":true,\"rejected_sliver\":");
+    try buf.appendSlice(a, if (page.rejected_sliver) "true" else "false");
+    try buf.print(a, ",\"confidence\":{d},\"entropy\":{d:.4},\"width\":{d},\"height\":{d},\"ms\":{d},\"text\":", .{
+        page.confidence, page.entropy, page.width, page.height, ms,
+    });
+    try ocr.formats.appendJsonStr(a, &buf, page.text);
+    try buf.appendSlice(a, ",\"raw_text\":");
+    try ocr.formats.appendJsonStr(a, &buf, page.raw_text);
+    try buf.append(a, '}');
+    return try buf.toOwnedSlice(a);
+}
+
+fn formatBatchErrorJson(a: std.mem.Allocator, err_name: []const u8) ![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(a);
+    try buf.appendSlice(a, "{\"ok\":false,\"rejected_sliver\":false,\"confidence\":0,\"entropy\":1.0,\"width\":0,\"height\":0,\"ms\":0,\"text\":\"\",\"raw_text\":\"\",\"error\":");
+    try ocr.formats.appendJsonStr(a, &buf, err_name);
+    try buf.append(a, '}');
+    return try buf.toOwnedSlice(a);
+}
+
+export fn ocr_recognize_batch_files_v1(
+    models_ptr: ?[*]const ?*const ModelHandle,
+    model_count: usize,
+    paths_utf8: ?[*]const u8,
+    paths_len: usize,
+    options: ?*const ReadOptions,
+    out_json: ?*?[*]u8,
+    out_len: ?*usize,
+) Status {
+    clearLastError();
+    const mp = models_ptr orelse return .invalid_argument;
+    const oj = out_json orelse return .invalid_argument;
+    const ol = out_len orelse return .invalid_argument;
+    if (model_count == 0) return .invalid_argument;
+
+    const a = capiAllocator();
+    if (paths_len == 0 or paths_utf8 == null) {
+        const z = dupeZ(a, "[]") catch return .out_of_memory;
+        oj.* = z.ptr;
+        ol.* = z.len;
+        return .ok;
+    }
+
+    const opts = parseReadOptions(options) catch |err| return mapError(err);
+    const nets = a.alloc(*const ocr.model.Network.Network, model_count) catch return .out_of_memory;
+    defer a.free(nets);
+    for (0..model_count) |i| {
+        const m = mp[i] orelse return .invalid_argument;
+        nets[i] = &m.net;
+    }
+
+    var paths: std.ArrayList([]const u8) = .empty;
+    defer paths.deinit(a);
+    var it = std.mem.splitScalar(u8, paths_utf8.?[0..paths_len], '\n');
+    while (it.next()) |raw| {
+        const trimmed = std.mem.trim(u8, raw, "\r");
+        if (trimmed.len > 0) paths.append(a, trimmed) catch return .out_of_memory;
+    }
+    if (paths.items.len == 0) {
+        const z = dupeZ(a, "[]") catch return .out_of_memory;
+        oj.* = z.ptr;
+        ol.* = z.len;
+        return .ok;
+    }
+
+    const slots = a.alloc(?[]u8, paths.items.len) catch return .out_of_memory;
+    defer {
+        for (slots) |s| if (s) |buf| a.free(buf);
+        a.free(slots);
+    }
+    @memset(slots, null);
+
+    var threaded = initIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const cpu_n: usize = std.Thread.getCpuCount() catch 1;
+    const max_t: usize = if (opts.threads == 0) @min(4, cpu_n) else @as(usize, opts.threads);
+    const num_workers = @min(paths.items.len, @max(1, max_t));
+
+    var inner_opts = opts;
+    inner_opts.threads = 1;
+
+    var next_idx = std.atomic.Value(usize).init(0);
+    var oom_flag = std.atomic.Value(bool).init(false);
+
+    const WorkerCtx = struct {
+        a: std.mem.Allocator,
+        io: std.Io,
+        nets: []const *const ocr.model.Network.Network,
+        paths: []const []const u8,
+        opts: ocr.recognize.Recognizer.ReadOptions,
+        slots: []?[]u8,
+        next_idx: *std.atomic.Value(usize),
+        oom_flag: *std.atomic.Value(bool),
+
+        fn run(ctx: *@This()) void {
+            while (true) {
+                if (ctx.oom_flag.load(.acquire)) return;
+                const idx = ctx.next_idx.fetchAdd(1, .monotonic);
+                if (idx >= ctx.paths.len) return;
+                const t0 = std.Io.Clock.awake.now(ctx.io);
+                const img = ocr.image.detect.loadGrayFromFile(ctx.a, ctx.io, ctx.paths[idx]) catch |err| {
+                    ctx.slots[idx] = formatBatchErrorJson(ctx.a, @errorName(err)) catch {
+                        ctx.oom_flag.store(true, .release);
+                        return;
+                    };
+                    continue;
+                };
+                defer img.deinit(ctx.a);
+                const page = ocr.recognize.Recognizer.recognizeImage(ctx.a, ctx.nets, img, ctx.opts) catch |err| {
+                    ctx.slots[idx] = formatBatchErrorJson(ctx.a, @errorName(err)) catch {
+                        ctx.oom_flag.store(true, .release);
+                        return;
+                    };
+                    continue;
+                };
+                defer page.deinit(ctx.a);
+                const ns: u64 = @intCast(@max(0, t0.durationTo(std.Io.Clock.awake.now(ctx.io)).toNanoseconds()));
+                ctx.slots[idx] = formatBatchItemJson(ctx.a, page, ns / 1_000_000) catch {
+                    ctx.oom_flag.store(true, .release);
+                    return;
+                };
+            }
+        }
+    };
+
+    var ctx = WorkerCtx{
+        .a = a,
+        .io = io,
+        .nets = nets,
+        .paths = paths.items,
+        .opts = inner_opts,
+        .slots = slots,
+        .next_idx = &next_idx,
+        .oom_flag = &oom_flag,
+    };
+
+    if (num_workers <= 1) {
+        WorkerCtx.run(&ctx);
+    } else {
+        const threads = a.alloc(std.Thread, num_workers - 1) catch return .out_of_memory;
+        defer a.free(threads);
+        var spawned: usize = 0;
+        for (0..num_workers - 1) |ti| {
+            threads[ti] = std.Thread.spawn(.{}, WorkerCtx.run, .{&ctx}) catch break;
+            spawned += 1;
+        }
+        WorkerCtx.run(&ctx);
+        for (threads[0..spawned]) |th| th.join();
+    }
+
+    if (oom_flag.load(.acquire)) return .out_of_memory;
+
+    var joined: std.ArrayList(u8) = .empty;
+    defer joined.deinit(a);
+    joined.append(a, '[') catch return .out_of_memory;
+    for (slots, 0..) |s, idx| {
+        if (idx > 0) joined.append(a, ',') catch return .out_of_memory;
+        joined.appendSlice(a, s orelse "{\"ok\":false,\"error\":\"internal\"}") catch return .out_of_memory;
+    }
+    joined.append(a, ']') catch return .out_of_memory;
+
+    const z = dupeZ(a, joined.items) catch return .out_of_memory;
+    oj.* = z.ptr;
+    ol.* = z.len;
+    return .ok;
+}
+
 export fn ocr_result_free_v1(result: ?*Result) void {
     const r = result orelse return;
     const a = capiAllocator();
