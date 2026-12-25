@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.8.6 (2026-12-25)
+
+[Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.5...v0.8.6)
+
+### Performance Improvements
+
+- **png**: SIMD-4 Paeth/Sub unfilter, SIMD-8 RGB-to-gray, zero-clone unsharp, and 8-thread bytes batch pool ([`53b8b72`](https://github.com/zig-utils/zig-ocr/commit/53b8b7240753fcc2f7566c73a33256f6692429a4)) by [@chrisbbreuer](https://github.com/chrisbbreuer)
+
+### Contributors
+
+- [@chrisbbreuer](https://github.com/chrisbbreuer)
+
 ## v0.8.5 (2026-12-25)
 
 [Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.4...v0.8.5)
