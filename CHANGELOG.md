@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.5.0 - 2026-12-24
+
+- feat(api): add multi-threaded native ocr_recognize_batch_files_v1 C ABI and Bun FFI batch recognition (9880e1d)
+- perf(pipeline): use u64 integral Sauvola/NLBin, incremental deskew, banded CTC loss, SIMD AdamW, and parallel eval (8e86a2d)
+- perf(tensor): add 8-row INT8 GEMV, 2x4 INT8 GEMM, fused LSTM bias, SIMD GroupNorm, and fast 2x2 MaxPool (cbab650)
+
 ## v0.4.2 - 2026-12-24
 
 - feat(preprocess): add column-windowed local ink-floor contrast recovery for uneven ribbon wear and restore 0.86 white-floor knee (810af6c)
