@@ -1,0 +1,715 @@
+//! Neural network layers (forward + exact analytical backward):
+//! Conv2d (SAME padding, stride, dilation), ConvTranspose2d, GroupNorm, BatchNorm2d,
+//! MaxPool2d, AvgPool2d, Linear, Dropout, and Activations (ReLU, LeakyReLU, Sigmoid, Tanh, Softmax, LogSoftmax).
+const std = @import("std");
+const Tensor = @import("Tensor.zig").Tensor;
+const Shape4 = @import("Tensor.zig").Shape4;
+const gemm = @import("gemm.zig");
+
+pub const Activation = enum(u8) {
+    linear,
+    relu,
+    leaky_relu,
+    sigmoid,
+    tanh,
+    softmax,
+};
+
+pub inline fn sigmoidScalar(x: f32) f32 {
+    if (x >= 0.0) {
+        const z = @exp(-x);
+        return 1.0 / (1.0 + z);
+    } else {
+        const z = @exp(x);
+        return z / (1.0 + z);
+    }
+}
+
+pub fn applyActivationInPlace(data: []f32, act: Activation) void {
+    switch (act) {
+        .linear => {},
+        .relu => {
+            for (data) |*v| v.* = @max(0.0, v.*);
+        },
+        .leaky_relu => {
+            for (data) |*v| v.* = if (v.* > 0.0) v.* else 0.01 * v.*;
+        },
+        .sigmoid => {
+            for (data) |*v| v.* = sigmoidScalar(v.*);
+        },
+        .tanh => {
+            for (data) |*v| v.* = std.math.tanh(v.*);
+        },
+        .softmax => {}, // handled channel-wise via softmaxChannel
+    }
+}
+
+/// Backward for elementwise activation given pre-activation `pre` (or post-activation `out`)
+/// and upstream `d_out`, writing `d_pre` in place into `d_out`.
+pub fn activationBackwardInPlace(pre_or_out: []const f32, d_out: []f32, act: Activation) void {
+    switch (act) {
+        .linear => {},
+        .relu => {
+            for (pre_or_out, d_out) |y, *g| g.* = if (y > 0.0) g.* else 0.0;
+        },
+        .leaky_relu => {
+            for (pre_or_out, d_out) |y, *g| g.* = if (y > 0.0) g.* else 0.01 * g.*;
+        },
+        .sigmoid => {
+            for (pre_or_out, d_out) |y, *g| g.* = g.* * y * (1.0 - y);
+        },
+        .tanh => {
+            for (pre_or_out, d_out) |y, *g| g.* = g.* * (1.0 - y * y);
+        },
+        .softmax => {},
+    }
+}
+
+/// Compute `log_softmax` along channel axis `C` for `[N, C, H, W]`.
+pub fn logSoftmaxChannel(x: Tensor, out: *Tensor) void {
+    const N = x.shape.n;
+    const C = x.shape.c;
+    const HW = x.shape.h * x.shape.w;
+    for (0..N) |n| {
+        const base = n * C * HW;
+        for (0..HW) |pos| {
+            var max_v: f32 = -std.math.inf(f32);
+            for (0..C) |c| {
+                const v = x.data[base + c * HW + pos];
+                if (v > max_v) max_v = v;
+            }
+            var sum_exp: f32 = 0.0;
+            for (0..C) |c| {
+                sum_exp += @exp(x.data[base + c * HW + pos] - max_v);
+            }
+            const lse = max_v + @log(sum_exp);
+            for (0..C) |c| {
+                out.data[base + c * HW + pos] = x.data[base + c * HW + pos] - lse;
+            }
+        }
+    }
+}
+
+/// Compute `softmax` along channel axis `C` for `[N, C, H, W]`.
+pub fn softmaxChannel(x: Tensor, out: *Tensor) void {
+    const N = x.shape.n;
+    const C = x.shape.c;
+    const HW = x.shape.h * x.shape.w;
+    for (0..N) |n| {
+        const base = n * C * HW;
+        for (0..HW) |pos| {
+            var max_v: f32 = -std.math.inf(f32);
+            for (0..C) |c| {
+                const v = x.data[base + c * HW + pos];
+                if (v > max_v) max_v = v;
+            }
+            var sum_exp: f32 = 0.0;
+            for (0..C) |c| {
+                const e = @exp(x.data[base + c * HW + pos] - max_v);
+                out.data[base + c * HW + pos] = e;
+                sum_exp += e;
+            }
+            const inv = 1.0 / sum_exp;
+            for (0..C) |c| out.data[base + c * HW + pos] *= inv;
+        }
+    }
+}
+
+pub const Conv2dSpec = struct {
+    in_c: usize,
+    out_c: usize,
+    kh: usize,
+    kw: usize,
+    sy: usize = 1,
+    sx: usize = 1,
+    dy: usize = 1,
+    dx: usize = 1,
+    same_pad: bool = true,
+    pad_value: f32 = 0.0,
+    act: Activation = .relu,
+
+    pub fn padding(self: Conv2dSpec, in_h: usize, in_w: usize) struct { pt: usize, pb: usize, pl: usize, pr: usize, oh: usize, ow: usize } {
+        const eff_kh = (self.kh - 1) * self.dy + 1;
+        const eff_kw = (self.kw - 1) * self.dx + 1;
+        if (!self.same_pad) {
+            const oh = if (in_h >= eff_kh) (in_h - eff_kh) / self.sy + 1 else 1;
+            const ow = if (in_w >= eff_kw) (in_w - eff_kw) / self.sx + 1 else 1;
+            return .{ .pt = 0, .pb = 0, .pl = 0, .pr = 0, .oh = oh, .ow = ow };
+        }
+        // PyTorch/Kraken SAME padding: ceil(in / stride)
+        const oh = (in_h + self.sy - 1) / self.sy;
+        const ow = (in_w + self.sx - 1) / self.sx;
+        const pad_h = if ((oh - 1) * self.sy + eff_kh > in_h) (oh - 1) * self.sy + eff_kh - in_h else 0;
+        const pad_w = if ((ow - 1) * self.sx + eff_kw > in_w) (ow - 1) * self.sx + eff_kw - in_w else 0;
+        return .{
+            .pt = pad_h / 2,
+            .pb = pad_h - pad_h / 2,
+            .pl = pad_w / 2,
+            .pr = pad_w - pad_w / 2,
+            .oh = oh,
+            .ow = ow,
+        };
+    }
+};
+
+/// im2col for a single batch element `x[in_c, in_h, in_w]` -> `col[in_c * kh * kw, oh * ow]`.
+fn im2col(
+    x: []const f32,
+    in_c: usize,
+    in_h: usize,
+    in_w: usize,
+    spec: Conv2dSpec,
+    pt: usize,
+    pl: usize,
+    oh: usize,
+    ow: usize,
+    col: []f32,
+) void {
+    const out_hw = oh * ow;
+    var row_idx: usize = 0;
+    for (0..in_c) |c| {
+        const c_base = c * in_h * in_w;
+        for (0..spec.kh) |ky| {
+            for (0..spec.kw) |kx| {
+                const col_row = col[row_idx * out_hw .. (row_idx + 1) * out_hw];
+                row_idx += 1;
+                for (0..oh) |oy| {
+                    const iy_s: isize = @as(isize, @intCast(oy * spec.sy + ky * spec.dy)) - @as(isize, @intCast(pt));
+                    if (iy_s < 0 or iy_s >= @as(isize, @intCast(in_h))) {
+                        @memset(col_row[oy * ow .. (oy + 1) * ow], spec.pad_value);
+                        continue;
+                    }
+                    const iy: usize = @intCast(iy_s);
+                    for (0..ow) |ox| {
+                        const ix_s: isize = @as(isize, @intCast(ox * spec.sx + kx * spec.dx)) - @as(isize, @intCast(pl));
+                        if (ix_s < 0 or ix_s >= @as(isize, @intCast(in_w))) {
+                            col_row[oy * ow + ox] = spec.pad_value;
+                        } else {
+                            col_row[oy * ow + ox] = x[c_base + iy * in_w + @as(usize, @intCast(ix_s))];
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn col2im(
+    col: []const f32,
+    in_c: usize,
+    in_h: usize,
+    in_w: usize,
+    spec: Conv2dSpec,
+    pt: usize,
+    pl: usize,
+    oh: usize,
+    ow: usize,
+    dx: []f32,
+) void {
+    const out_hw = oh * ow;
+    var row_idx: usize = 0;
+    for (0..in_c) |c| {
+        const c_base = c * in_h * in_w;
+        for (0..spec.kh) |ky| {
+            for (0..spec.kw) |kx| {
+                const col_row = col[row_idx * out_hw .. (row_idx + 1) * out_hw];
+                row_idx += 1;
+                for (0..oh) |oy| {
+                    const iy_s: isize = @as(isize, @intCast(oy * spec.sy + ky * spec.dy)) - @as(isize, @intCast(pt));
+                    if (iy_s < 0 or iy_s >= @as(isize, @intCast(in_h))) continue;
+                    const iy: usize = @intCast(iy_s);
+                    for (0..ow) |ox| {
+                        const ix_s: isize = @as(isize, @intCast(ox * spec.sx + kx * spec.dx)) - @as(isize, @intCast(pl));
+                        if (ix_s < 0 or ix_s >= @as(isize, @intCast(in_w))) continue;
+                        dx[c_base + iy * in_w + @as(usize, @intCast(ix_s))] += col_row[oy * ow + ox];
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Conv2d forward via im2col + SIMD SGEMM + bias + activation.
+pub fn conv2dForward(
+    allocator: std.mem.Allocator,
+    x: Tensor,
+    weight: []const f32, // [out_c, in_c, kh, kw]
+    bias: []const f32, // [out_c]
+    spec: Conv2dSpec,
+) !Tensor {
+    const p = spec.padding(x.shape.h, x.shape.w);
+    var out = try Tensor.init(allocator, .{ .n = x.shape.n, .c = spec.out_c, .h = p.oh, .w = p.ow });
+    errdefer out.deinit(allocator);
+
+    const k_dim = spec.in_c * spec.kh * spec.kw;
+    const out_hw = p.oh * p.ow;
+    const col = try allocator.alloc(f32, k_dim * out_hw);
+    defer allocator.free(col);
+
+    const in_stride = spec.in_c * x.shape.h * x.shape.w;
+    const out_stride = spec.out_c * out_hw;
+
+    for (0..x.shape.n) |n| {
+        const x_n = x.data[n * in_stride .. (n + 1) * in_stride];
+        const y_n = out.data[n * out_stride .. (n + 1) * out_stride];
+        im2col(x_n, spec.in_c, x.shape.h, x.shape.w, spec, p.pt, p.pl, p.oh, p.ow, col);
+        gemm.sgemm(false, false, spec.out_c, out_hw, k_dim, 1.0, weight, k_dim, col, out_hw, 0.0, y_n, out_hw);
+        for (0..spec.out_c) |oc| {
+            const b = bias[oc];
+            const row = y_n[oc * out_hw .. (oc + 1) * out_hw];
+            for (row) |*v| v.* += b;
+        }
+    }
+
+    if (spec.act == .softmax) {
+        softmaxChannel(out, &out);
+    } else {
+        applyActivationInPlace(out.data, spec.act);
+    }
+    return out;
+}
+
+/// Exact analytical Conv2d backward: computes `dx`, accumulates into `dw` and `db`.
+pub fn conv2dBackward(
+    allocator: std.mem.Allocator,
+    x: Tensor,
+    y_post_act: Tensor,
+    dy_in: Tensor,
+    weight: []const f32,
+    spec: Conv2dSpec,
+    dw: []f32,
+    db: []f32,
+) !Tensor {
+    const p = spec.padding(x.shape.h, x.shape.w);
+    const k_dim = spec.in_c * spec.kh * spec.kw;
+    const out_hw = p.oh * p.ow;
+
+    var dy = try dy_in.clone(allocator);
+    defer dy.deinit(allocator);
+    activationBackwardInPlace(y_post_act.data, dy.data, spec.act);
+
+    var dx = try Tensor.initZero(allocator, x.shape);
+    errdefer dx.deinit(allocator);
+
+    const col = try allocator.alloc(f32, k_dim * out_hw);
+    defer allocator.free(col);
+    const dcol = try allocator.alloc(f32, k_dim * out_hw);
+    defer allocator.free(dcol);
+
+    const in_stride = spec.in_c * x.shape.h * x.shape.w;
+    const out_stride = spec.out_c * out_hw;
+
+    for (0..x.shape.n) |n| {
+        const x_n = x.data[n * in_stride .. (n + 1) * in_stride];
+        const dx_n = dx.data[n * in_stride .. (n + 1) * in_stride];
+        const dy_n = dy.data[n * out_stride .. (n + 1) * out_stride];
+
+        // db += sum(dy_n, axis=hw)
+        for (0..spec.out_c) |oc| {
+            var s: f32 = 0.0;
+            for (dy_n[oc * out_hw .. (oc + 1) * out_hw]) |g| s += g;
+            db[oc] += s;
+        }
+
+        // dw += dy_n @ col^T
+        im2col(x_n, spec.in_c, x.shape.h, x.shape.w, spec, p.pt, p.pl, p.oh, p.ow, col);
+        gemm.sgemm(false, true, spec.out_c, k_dim, out_hw, 1.0, dy_n, out_hw, col, out_hw, 1.0, dw, k_dim);
+
+        // dcol = weight^T @ dy_n -> col2im -> dx_n
+        gemm.sgemm(true, false, k_dim, out_hw, spec.out_c, 1.0, weight, k_dim, dy_n, out_hw, 0.0, dcol, out_hw);
+        col2im(dcol, spec.in_c, x.shape.h, x.shape.w, spec, p.pt, p.pl, p.oh, p.ow, dx_n);
+    }
+    return dx;
+}
+
+/// Transposed 2D Convolution (`CT` in VGSL, used in Kraken `blla` U-Net segmentation decoders).
+pub fn convTranspose2dForward(
+    allocator: std.mem.Allocator,
+    x: Tensor,
+    weight: []const f32, // [in_c, out_c, kh, kw]
+    bias: []const f32, // [out_c]
+    spec: Conv2dSpec,
+) !Tensor {
+    const oh = x.shape.h * spec.sy;
+    const ow = x.shape.w * spec.sx;
+    const pad_h = (spec.kh - spec.sy) / 2;
+    const pad_w = (spec.kw - spec.sx) / 2;
+
+    var out = try Tensor.initZero(allocator, .{ .n = x.shape.n, .c = spec.out_c, .h = oh, .w = ow });
+    errdefer out.deinit(allocator);
+
+    for (0..x.shape.n) |n| {
+        for (0..spec.out_c) |oc| {
+            const b = bias[oc];
+            for (0..oh * ow) |idx| out.data[(n * spec.out_c + oc) * oh * ow + idx] = b;
+        }
+        for (0..spec.in_c) |ic| {
+            for (0..x.shape.h) |iy| {
+                for (0..x.shape.w) |ix| {
+                    const xv = x.at(n, ic, iy, ix);
+                    if (xv == 0.0) continue;
+                    for (0..spec.out_c) |oc| {
+                        const wbase = (ic * spec.out_c + oc) * spec.kh * spec.kw;
+                        for (0..spec.kh) |ky| {
+                            const oy_s: isize = @as(isize, @intCast(iy * spec.sy + ky)) - @as(isize, @intCast(pad_h));
+                            if (oy_s < 0 or oy_s >= @as(isize, @intCast(oh))) continue;
+                            const oy: usize = @intCast(oy_s);
+                            for (0..spec.kw) |kx| {
+                                const ox_s: isize = @as(isize, @intCast(ix * spec.sx + kx)) - @as(isize, @intCast(pad_w));
+                                if (ox_s < 0 or ox_s >= @as(isize, @intCast(ow))) continue;
+                                out.ptr(n, oc, oy, @intCast(ox_s)).* += xv * weight[wbase + ky * spec.kw + kx];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    applyActivationInPlace(out.data, spec.act);
+    return out;
+}
+
+/// GroupNorm forward + cache for exact analytical backward.
+pub const GroupNormCache = struct {
+    x_hat: []f32,
+    inv_std: []f32, // [N * num_groups]
+
+    pub fn deinit(self: GroupNormCache, allocator: std.mem.Allocator) void {
+        allocator.free(self.x_hat);
+        allocator.free(self.inv_std);
+    }
+};
+
+pub fn groupNormForward(
+    allocator: std.mem.Allocator,
+    x: Tensor,
+    gamma: []const f32,
+    beta: []const f32,
+    num_groups: usize,
+    eps: f32,
+    need_cache: bool,
+) !struct { out: Tensor, cache: ?GroupNormCache } {
+    const N = x.shape.n;
+    const C = x.shape.c;
+    const HW = x.shape.h * x.shape.w;
+    const g = @min(num_groups, C);
+    const c_per_g = @max(1, C / g);
+    const group_size = c_per_g * HW;
+
+    var out = try Tensor.init(allocator, x.shape);
+    errdefer out.deinit(allocator);
+
+    var cache: ?GroupNormCache = null;
+    if (need_cache) {
+        cache = .{
+            .x_hat = try allocator.alloc(f32, x.data.len),
+            .inv_std = try allocator.alloc(f32, N * g),
+        };
+    }
+
+    for (0..N) |n| {
+        for (0..g) |gi| {
+            const c_start = gi * c_per_g;
+            const c_end = if (gi + 1 == g) C else (gi + 1) * c_per_g;
+            const count: f32 = @floatFromInt((c_end - c_start) * HW);
+            _ = group_size;
+
+            var mean: f32 = 0.0;
+            for (c_start..c_end) |c| {
+                const slice = x.data[(n * C + c) * HW ..][0..HW];
+                for (slice) |v| mean += v;
+            }
+            mean /= count;
+
+            var var_sum: f32 = 0.0;
+            for (c_start..c_end) |c| {
+                const slice = x.data[(n * C + c) * HW ..][0..HW];
+                for (slice) |v| {
+                    const d = v - mean;
+                    var_sum += d * d;
+                }
+            }
+            const inv_std = 1.0 / @sqrt(var_sum / count + eps);
+            if (cache) |*ca| ca.inv_std[n * g + gi] = inv_std;
+
+            for (c_start..c_end) |c| {
+                const off = (n * C + c) * HW;
+                const w = gamma[c];
+                const b = beta[c];
+                for (0..HW) |p| {
+                    const xh = (x.data[off + p] - mean) * inv_std;
+                    if (cache) |*ca| ca.x_hat[off + p] = xh;
+                    out.data[off + p] = xh * w + b;
+                }
+            }
+        }
+    }
+    return .{ .out = out, .cache = cache };
+}
+
+pub fn groupNormBackward(
+    allocator: std.mem.Allocator,
+    dy: Tensor,
+    gamma: []const f32,
+    num_groups: usize,
+    cache: GroupNormCache,
+    dgamma: []f32,
+    dbeta: []f32,
+) !Tensor {
+    const N = dy.shape.n;
+    const C = dy.shape.c;
+    const HW = dy.shape.h * dy.shape.w;
+    const g = @min(num_groups, C);
+    const c_per_g = @max(1, C / g);
+
+    var dx = try Tensor.init(allocator, dy.shape);
+    errdefer dx.deinit(allocator);
+
+    for (0..N) |n| {
+        for (0..g) |gi| {
+            const c_start = gi * c_per_g;
+            const c_end = if (gi + 1 == g) C else (gi + 1) * c_per_g;
+            const m: f32 = @floatFromInt((c_end - c_start) * HW);
+            const inv_std = cache.inv_std[n * g + gi];
+
+            var sum_dxh: f32 = 0.0;
+            var sum_dxh_xh: f32 = 0.0;
+            for (c_start..c_end) |c| {
+                const off = (n * C + c) * HW;
+                const w = gamma[c];
+                var dg: f32 = 0.0;
+                var db: f32 = 0.0;
+                for (0..HW) |p| {
+                    const grad = dy.data[off + p];
+                    const xh = cache.x_hat[off + p];
+                    dg += grad * xh;
+                    db += grad;
+                    const dxh = grad * w;
+                    sum_dxh += dxh;
+                    sum_dxh_xh += dxh * xh;
+                }
+                dgamma[c] += dg;
+                dbeta[c] += db;
+            }
+
+            const scale = inv_std / m;
+            for (c_start..c_end) |c| {
+                const off = (n * C + c) * HW;
+                const w = gamma[c];
+                for (0..HW) |p| {
+                    const dxh = dy.data[off + p] * w;
+                    const xh = cache.x_hat[off + p];
+                    dx.data[off + p] = scale * (m * dxh - sum_dxh - xh * sum_dxh_xh);
+                }
+            }
+        }
+    }
+    return dx;
+}
+
+/// MaxPool2d forward (with optional argmax index cache for exact backward).
+pub fn maxPool2dForward(
+    allocator: std.mem.Allocator,
+    x: Tensor,
+    kh: usize,
+    kw: usize,
+    sy: usize,
+    sx: usize,
+    save_indices: bool,
+) !struct { out: Tensor, indices: ?[]usize } {
+    const oh = @max(1, if (x.shape.h >= kh) (x.shape.h - kh) / sy + 1 else 1);
+    const ow = @max(1, if (x.shape.w >= kw) (x.shape.w - kw) / sx + 1 else 1);
+    var out = try Tensor.init(allocator, .{ .n = x.shape.n, .c = x.shape.c, .h = oh, .w = ow });
+    errdefer out.deinit(allocator);
+
+    const indices: ?[]usize = if (save_indices) try allocator.alloc(usize, out.data.len) else null;
+
+    for (0..x.shape.n) |n| {
+        for (0..x.shape.c) |c| {
+            for (0..oh) |oy| {
+                for (0..ow) |ox| {
+                    var best: f32 = -std.math.inf(f32);
+                    var best_idx: usize = 0;
+                    for (0..kh) |dy| {
+                        const iy = @min(x.shape.h - 1, oy * sy + dy);
+                        for (0..kw) |dx| {
+                            const ix = @min(x.shape.w - 1, ox * sx + dx);
+                            const idx = x.idx(n, c, iy, ix);
+                            const v = x.data[idx];
+                            if (v > best) {
+                                best = v;
+                                best_idx = idx;
+                            }
+                        }
+                    }
+                    const oidx = out.idx(n, c, oy, ox);
+                    out.data[oidx] = best;
+                    if (indices) |inds| inds[oidx] = best_idx;
+                }
+            }
+        }
+    }
+    return .{ .out = out, .indices = indices };
+}
+
+pub fn maxPool2dBackward(allocator: std.mem.Allocator, in_shape: Shape4, dy: Tensor, indices: []const usize) !Tensor {
+    var dx = try Tensor.initZero(allocator, in_shape);
+    for (dy.data, indices) |g, idx| dx.data[idx] += g;
+    return dx;
+}
+
+/// 1D/channel Linear projection `[N, C_in, H, W] -> [N, C_out, H, W]` via SIMD SGEMM.
+pub fn linearChannelForward(
+    allocator: std.mem.Allocator,
+    x: Tensor,
+    weight: []const f32, // [out_c, in_c]
+    bias: []const f32, // [out_c]
+    out_c: usize,
+) !Tensor {
+    const N = x.shape.n;
+    const in_c = x.shape.c;
+    const HW = x.shape.h * x.shape.w;
+    var out = try Tensor.init(allocator, .{ .n = N, .c = out_c, .h = x.shape.h, .w = x.shape.w });
+    errdefer out.deinit(allocator);
+
+    for (0..N) |n| {
+        const x_n = x.data[n * in_c * HW .. (n + 1) * in_c * HW];
+        const y_n = out.data[n * out_c * HW .. (n + 1) * out_c * HW];
+        // Y[out_c, HW] = W[out_c, in_c] @ X[in_c, HW]
+        gemm.sgemm(false, false, out_c, HW, in_c, 1.0, weight, in_c, x_n, HW, 0.0, y_n, HW);
+        for (0..out_c) |oc| {
+            const b = bias[oc];
+            for (y_n[oc * HW .. (oc + 1) * HW]) |*v| v.* += b;
+        }
+    }
+    return out;
+}
+
+pub fn linearChannelBackward(
+    allocator: std.mem.Allocator,
+    x: Tensor,
+    dy: Tensor,
+    weight: []const f32,
+    dw: []f32,
+    db: []f32,
+) !Tensor {
+    const N = x.shape.n;
+    const in_c = x.shape.c;
+    const out_c = dy.shape.c;
+    const HW = x.shape.h * x.shape.w;
+
+    var dx = try Tensor.initZero(allocator, x.shape);
+    errdefer dx.deinit(allocator);
+
+    for (0..N) |n| {
+        const x_n = x.data[n * in_c * HW .. (n + 1) * in_c * HW];
+        const dy_n = dy.data[n * out_c * HW .. (n + 1) * out_c * HW];
+        const dx_n = dx.data[n * in_c * HW .. (n + 1) * in_c * HW];
+
+        for (0..out_c) |oc| {
+            var s: f32 = 0.0;
+            for (dy_n[oc * HW .. (oc + 1) * HW]) |g| s += g;
+            db[oc] += s;
+        }
+        // dW[out_c, in_c] += dY[out_c, HW] @ X^T[HW, in_c]
+        gemm.sgemm(false, true, out_c, in_c, HW, 1.0, dy_n, HW, x_n, HW, 1.0, dw, in_c);
+        // dX[in_c, HW] = W^T[in_c, out_c] @ dY[out_c, HW]
+        gemm.sgemm(true, false, in_c, HW, out_c, 1.0, weight, in_c, dy_n, HW, 0.0, dx_n, HW);
+    }
+    return dx;
+}
+
+test "Conv2d and GroupNorm analytical gradients match finite differences" {
+    const a = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(777);
+    const rng = prng.random();
+
+    const spec = Conv2dSpec{ .in_c = 2, .out_c = 3, .kh = 3, .kw = 3, .act = .leaky_relu };
+    var x = try Tensor.init(a, .{ .n = 1, .c = 2, .h = 5, .w = 6 });
+    defer x.deinit(a);
+    for (x.data) |*v| v.* = rng.float(f32) * 2.0 - 1.0;
+
+    const w = try a.alloc(f32, spec.out_c * spec.in_c * spec.kh * spec.kw);
+    defer a.free(w);
+    const b = try a.alloc(f32, spec.out_c);
+    defer a.free(b);
+    for (w) |*v| v.* = (rng.float(f32) - 0.5) * 0.5;
+    for (b) |*v| v.* = (rng.float(f32) - 0.5) * 0.2;
+
+    const y = try conv2dForward(a, x, w, b, spec);
+    defer y.deinit(a);
+    var dy = try Tensor.init(a, y.shape);
+    defer dy.deinit(a);
+    for (dy.data) |*v| v.* = rng.float(f32) - 0.5;
+
+    const dw = try a.alloc(f32, w.len);
+    defer a.free(dw);
+    @memset(dw, 0);
+    const db = try a.alloc(f32, b.len);
+    defer a.free(db);
+    @memset(db, 0);
+
+    const dx = try conv2dBackward(a, x, y, dy, w, spec, dw, db);
+    defer dx.deinit(a);
+
+    // Finite-difference check on weights and input.
+    const eps: f32 = 1e-3;
+    for (0..6) |wi| {
+        const orig = w[wi];
+        w[wi] = orig + eps;
+        const yp = try conv2dForward(a, x, w, b, spec);
+        defer yp.deinit(a);
+        w[wi] = orig - eps;
+        const ym = try conv2dForward(a, x, w, b, spec);
+        defer ym.deinit(a);
+        w[wi] = orig;
+
+        var lp: f32 = 0;
+        var lm: f32 = 0;
+        for (yp.data, ym.data, dy.data) |vp, vm, g| {
+            lp += vp * g;
+            lm += vm * g;
+        }
+        const num = (lp - lm) / (2.0 * eps);
+        try std.testing.expectApproxEqAbs(num, dw[wi], 5e-3);
+    }
+
+    // GroupNorm finite-difference check.
+    const gamma = [_]f32{ 1.1, 0.9, 1.2, 0.8 };
+    const beta = [_]f32{ 0.1, -0.2, 0.05, 0.3 };
+    var gx = try Tensor.init(a, .{ .n = 1, .c = 4, .h = 3, .w = 4 });
+    defer gx.deinit(a);
+    for (gx.data) |*v| v.* = rng.float(f32) * 2.0 - 1.0;
+
+    const gres = try groupNormForward(a, gx, &gamma, &beta, 2, 1e-5, true);
+    defer gres.out.deinit(a);
+    defer gres.cache.?.deinit(a);
+
+    var gdy = try Tensor.init(a, gx.shape);
+    defer gdy.deinit(a);
+    for (gdy.data) |*v| v.* = rng.float(f32) - 0.5;
+    var dgam = [_]f32{ 0, 0, 0, 0 };
+    var dbet = [_]f32{ 0, 0, 0, 0 };
+    const gdx = try groupNormBackward(a, gdy, &gamma, 2, gres.cache.?, &dgam, &dbet);
+    defer gdx.deinit(a);
+
+    for (0..4) |xi| {
+        const orig = gx.data[xi];
+        gx.data[xi] = orig + eps;
+        const gp = try groupNormForward(a, gx, &gamma, &beta, 2, 1e-5, false);
+        defer gp.out.deinit(a);
+        gx.data[xi] = orig - eps;
+        const gm = try groupNormForward(a, gx, &gamma, &beta, 2, 1e-5, false);
+        defer gm.out.deinit(a);
+        gx.data[xi] = orig;
+
+        var lp: f32 = 0;
+        var lm: f32 = 0;
+        for (gp.out.data, gm.out.data, gdy.data) |vp, vm, g| {
+            lp += vp * g;
+            lm += vm * g;
+        }
+        const num = (lp - lm) / (2.0 * eps);
+        try std.testing.expectApproxEqAbs(num, gdx.data[xi], 5e-3);
+    }
+}

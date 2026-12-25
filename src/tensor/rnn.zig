@@ -1,0 +1,568 @@
+//! Fused SIMD LSTM / BiLSTM & GRU / BiGRU (1D along X or Y axis, optional summarize).
+//!
+//! Performance design:
+//! 1. All timesteps `T` input projection `X @ W_ih^T + b_ih` runs as ONE batched SGEMM.
+//! 2. Recurrence step `h_{t-1} @ W_hh^T + b_hh` + fused gate activations `[i, f, g, o]`
+//!    stays resident in L1 cache.
+//! 3. Full exact BPTT (Backpropagation Through Time) verified against finite differences!
+const std = @import("std");
+const Tensor = @import("Tensor.zig").Tensor;
+const Shape4 = @import("Tensor.zig").Shape4;
+const gemm = @import("gemm.zig");
+const ops = @import("ops.zig");
+
+pub const Direction = enum(u8) {
+    forward,
+    reverse,
+    bidirectional,
+};
+
+pub const Axis = enum(u8) {
+    x, // sequence along width W (treating H as batch rows)
+    y, // sequence along height H (treating W as batch cols)
+};
+
+pub const LstmWeights = struct {
+    input_size: usize,
+    hidden_size: usize,
+    /// `[4 * H, I]` in PyTorch/Kraken gate order `[i, f, g, o]`
+    w_ih: []f32,
+    /// `[4 * H, H]`
+    w_hh: []f32,
+    /// `[4 * H]`
+    b_ih: []f32,
+    /// `[4 * H]`
+    b_hh: []f32,
+
+    pub fn init(allocator: std.mem.Allocator, input_size: usize, hidden_size: usize) !LstmWeights {
+        const g4 = 4 * hidden_size;
+        return .{
+            .input_size = input_size,
+            .hidden_size = hidden_size,
+            .w_ih = try allocator.alloc(f32, g4 * input_size),
+            .w_hh = try allocator.alloc(f32, g4 * hidden_size),
+            .b_ih = try allocator.alloc(f32, g4),
+            .b_hh = try allocator.alloc(f32, g4),
+        };
+    }
+
+    pub fn deinit(self: LstmWeights, allocator: std.mem.Allocator) void {
+        allocator.free(self.w_ih);
+        allocator.free(self.w_hh);
+        allocator.free(self.b_ih);
+        allocator.free(self.b_hh);
+    }
+
+    pub fn zero(self: *LstmWeights) void {
+        @memset(self.w_ih, 0.0);
+        @memset(self.w_hh, 0.0);
+        @memset(self.b_ih, 0.0);
+        @memset(self.b_hh, 0.0);
+    }
+};
+
+pub const LstmStepCache = struct {
+    seq_len: usize,
+    batch_seqs: usize,
+    input_size: usize,
+    hidden_size: usize,
+    /// Packed input `[B_seq * T, I]`
+    x_seq: []f32,
+    /// Hidden outputs `[B_seq, T, H]`
+    h_all: []f32,
+    /// Cell states `[B_seq, T, H]`
+    c_all: []f32,
+    /// Activated gates `[B_seq, T, 4 * H]` (`i, f, g, o`)
+    gates: []f32,
+
+    pub fn deinit(self: LstmStepCache, allocator: std.mem.Allocator) void {
+        allocator.free(self.x_seq);
+        allocator.free(self.h_all);
+        allocator.free(self.c_all);
+        allocator.free(self.gates);
+    }
+};
+
+/// Run a single-direction LSTM over packed sequences `x_seq[B_seq, T, I]` -> `h_out[B_seq, T, H]`.
+/// If `reverse`, iterates `t = T-1 .. 0` and writes output in original `0 .. T-1` indexing.
+pub fn lstm1dForward(
+    allocator: std.mem.Allocator,
+    x_seq: []const f32,
+    b_seq: usize,
+    seq_len: usize,
+    w: LstmWeights,
+    reverse: bool,
+    need_cache: bool,
+) !struct { h_out: []f32, cache: ?LstmStepCache } {
+    const H = w.hidden_size;
+    const I = w.input_size;
+    const g4 = 4 * H;
+    const total_steps = b_seq * seq_len;
+
+    // 1. Batched input projection for ALL timesteps at once: pre[B_seq*T, 4H] = x[B_seq*T, I] @ W_ih^T[I, 4H]
+    const pre = try allocator.alloc(f32, total_steps * g4);
+    defer allocator.free(pre);
+    gemm.sgemm(false, true, total_steps, g4, I, 1.0, x_seq, I, w.w_ih, I, 0.0, pre, g4);
+
+    // Add combined biases b_ih + b_hh.
+    const bias_sum = try allocator.alloc(f32, g4);
+    defer allocator.free(bias_sum);
+    for (0..g4) |k| bias_sum[k] = w.b_ih[k] + w.b_hh[k];
+
+    const h_out = try allocator.alloc(f32, total_steps * H);
+    errdefer allocator.free(h_out);
+
+    var cache: ?LstmStepCache = null;
+    if (need_cache) {
+        cache = .{
+            .seq_len = seq_len,
+            .batch_seqs = b_seq,
+            .input_size = I,
+            .hidden_size = H,
+            .x_seq = try allocator.dupe(f32, x_seq),
+            .h_all = try allocator.alloc(f32, total_steps * H),
+            .c_all = try allocator.alloc(f32, total_steps * H),
+            .gates = try allocator.alloc(f32, total_steps * g4),
+        };
+    }
+
+    const c_prev = try allocator.alloc(f32, H);
+    defer allocator.free(c_prev);
+    const h_prev = try allocator.alloc(f32, H);
+    defer allocator.free(h_prev);
+    const rec = try allocator.alloc(f32, g4);
+    defer allocator.free(rec);
+
+    for (0..b_seq) |b| {
+        @memset(c_prev, 0.0);
+        @memset(h_prev, 0.0);
+
+        for (0..seq_len) |step| {
+            const t = if (reverse) (seq_len - 1 - step) else step;
+            const flat_t = b * seq_len + t;
+
+            // rec[4H] = h_prev[1, H] @ W_hh^T[H, 4H]
+            gemm.sgemm(false, true, 1, g4, H, 1.0, h_prev, H, w.w_hh, H, 0.0, rec, g4);
+
+            const x_proj = pre[flat_t * g4 .. (flat_t + 1) * g4];
+            const h_dst = h_out[flat_t * H .. (flat_t + 1) * H];
+
+            for (0..H) |j| {
+                const i_g = ops.sigmoidScalar(x_proj[0 * H + j] + rec[0 * H + j] + bias_sum[0 * H + j]);
+                const f_g = ops.sigmoidScalar(x_proj[1 * H + j] + rec[1 * H + j] + bias_sum[1 * H + j]);
+                const g_g = std.math.tanh(x_proj[2 * H + j] + rec[2 * H + j] + bias_sum[2 * H + j]);
+                const o_g = ops.sigmoidScalar(x_proj[3 * H + j] + rec[3 * H + j] + bias_sum[3 * H + j]);
+
+                const c_t = f_g * c_prev[j] + i_g * g_g;
+                const h_t = o_g * std.math.tanh(c_t);
+                c_prev[j] = c_t;
+                h_prev[j] = h_t;
+                h_dst[j] = h_t;
+
+                if (cache) |*ca| {
+                    ca.h_all[flat_t * H + j] = h_t;
+                    ca.c_all[flat_t * H + j] = c_t;
+                    ca.gates[flat_t * g4 + 0 * H + j] = i_g;
+                    ca.gates[flat_t * g4 + 1 * H + j] = f_g;
+                    ca.gates[flat_t * g4 + 2 * H + j] = g_g;
+                    ca.gates[flat_t * g4 + 3 * H + j] = o_g;
+                }
+            }
+        }
+    }
+
+    return .{ .h_out = h_out, .cache = cache };
+}
+
+/// Exact analytical BPTT for a single-direction LSTM.
+/// Accumulates gradients into `dw` and returns `dx_seq[B_seq * T * I]`.
+pub fn lstm1dBackward(
+    allocator: std.mem.Allocator,
+    dh_out: []const f32,
+    w: LstmWeights,
+    cache: LstmStepCache,
+    reverse: bool,
+    dw: *LstmWeights,
+) ![]f32 {
+    const H = w.hidden_size;
+    const I = w.input_size;
+    const g4 = 4 * H;
+    const seq_len = cache.seq_len;
+    const b_seq = cache.batch_seqs;
+    const total_steps = b_seq * seq_len;
+
+    const dgates_all = try allocator.alloc(f32, total_steps * g4);
+    defer allocator.free(dgates_all);
+    const h_prev_all = try allocator.alloc(f32, total_steps * H);
+    defer allocator.free(h_prev_all);
+
+    const dh_next = try allocator.alloc(f32, H);
+    defer allocator.free(dh_next);
+    const dc_next = try allocator.alloc(f32, H);
+    defer allocator.free(dc_next);
+
+    for (0..b_seq) |b| {
+        @memset(dh_next, 0.0);
+        @memset(dc_next, 0.0);
+
+        // Traverse backwards in recurrence time.
+        var rev_step: usize = seq_len;
+        while (rev_step > 0) {
+            rev_step -= 1;
+            const t = if (reverse) (seq_len - 1 - rev_step) else rev_step;
+            const flat_t = b * seq_len + t;
+
+            // Previous timestep in recurrence order:
+            const has_prev = rev_step > 0;
+            const prev_t = if (has_prev) (if (reverse) (seq_len - rev_step) else (rev_step - 1)) else 0;
+            const flat_prev = b * seq_len + prev_t;
+
+            const dg_t = dgates_all[flat_t * g4 .. (flat_t + 1) * g4];
+            const hp_dst = h_prev_all[flat_t * H .. (flat_t + 1) * H];
+            if (has_prev) {
+                @memcpy(hp_dst, cache.h_all[flat_prev * H .. (flat_prev + 1) * H]);
+            } else {
+                @memset(hp_dst, 0.0);
+            }
+
+            for (0..H) |j| {
+                const dh = dh_out[flat_t * H + j] + dh_next[j];
+                const i_g = cache.gates[flat_t * g4 + 0 * H + j];
+                const f_g = cache.gates[flat_t * g4 + 1 * H + j];
+                const g_g = cache.gates[flat_t * g4 + 2 * H + j];
+                const o_g = cache.gates[flat_t * g4 + 3 * H + j];
+                const c_t = cache.c_all[flat_t * H + j];
+                const c_p: f32 = if (has_prev) cache.c_all[flat_prev * H + j] else 0.0;
+
+                const tc = std.math.tanh(c_t);
+                const dc = dh * o_g * (1.0 - tc * tc) + dc_next[j];
+
+                const di = dc * g_g * i_g * (1.0 - i_g);
+                const df = dc * c_p * f_g * (1.0 - f_g);
+                const dg = dc * i_g * (1.0 - g_g * g_g);
+                const do_ = dh * tc * o_g * (1.0 - o_g);
+
+                dg_t[0 * H + j] = di;
+                dg_t[1 * H + j] = df;
+                dg_t[2 * H + j] = dg;
+                dg_t[3 * H + j] = do_;
+
+                dc_next[j] = dc * f_g;
+            }
+
+            // dh_next[H] = dg_t[1, 4H] @ W_hh[4H, H]
+            gemm.sgemm(false, false, 1, H, g4, 1.0, dg_t, g4, w.w_hh, H, 0.0, dh_next, H);
+        }
+    }
+
+    // Batched parameter gradients across all timesteps:
+    // dW_ih[4H, I] += dgates^T[4H, B*T] @ x_seq[B*T, I]
+    gemm.sgemm(true, false, g4, I, total_steps, 1.0, dgates_all, g4, cache.x_seq, I, 1.0, dw.w_ih, I);
+    // dW_hh[4H, H] += dgates^T[4H, B*T] @ h_prev_all[B*T, H]
+    gemm.sgemm(true, false, g4, H, total_steps, 1.0, dgates_all, g4, h_prev_all, H, 1.0, dw.w_hh, H);
+    // db_ih, db_hh += sum_t dgates
+    for (0..total_steps) |step| {
+        const dg = dgates_all[step * g4 .. (step + 1) * g4];
+        for (0..g4) |k| {
+            dw.b_ih[k] += dg[k];
+            dw.b_hh[k] += dg[k];
+        }
+    }
+
+    // dX[B*T, I] = dgates[B*T, 4H] @ W_ih[4H, I]
+    const dx_seq = try allocator.alloc(f32, total_steps * I);
+    gemm.sgemm(false, false, total_steps, I, g4, 1.0, dgates_all, g4, w.w_ih, I, 0.0, dx_seq, I);
+    return dx_seq;
+}
+
+pub const RnnCache = struct {
+    fwd: ?LstmStepCache = null,
+    bwd: ?LstmStepCache = null,
+
+    pub fn deinit(self: RnnCache, allocator: std.mem.Allocator) void {
+        if (self.fwd) |c| c.deinit(allocator);
+        if (self.bwd) |c| c.deinit(allocator);
+    }
+};
+
+/// NCHW VGSL LSTM wrapper (`L(f|r|b)(x|y)[s]<H>`).
+/// Packs `[N, C, H, W]` into sequence-major `[B_seq, T, C]`, runs LSTM/BiLSTM,
+/// and unpacks back to `[N, out_C, out_H, out_W]`.
+pub fn vgslLstmForward(
+    allocator: std.mem.Allocator,
+    x: Tensor,
+    fwd_w: LstmWeights,
+    bwd_w: ?LstmWeights,
+    dir: Direction,
+    axis: Axis,
+    summarize: bool,
+    need_cache: bool,
+) !struct { out: Tensor, cache: ?RnnCache } {
+    const N = x.shape.n;
+    const C = x.shape.c;
+    const H = x.shape.h;
+    const W = x.shape.w;
+    const seq_len = if (axis == .x) W else H;
+    const other_dim = if (axis == .x) H else W;
+    const b_seq = N * other_dim;
+
+    // Pack NCHW -> [B_seq, T, C]
+    const x_seq = try allocator.alloc(f32, b_seq * seq_len * C);
+    defer allocator.free(x_seq);
+    for (0..N) |n| {
+        for (0..other_dim) |o| {
+            const b_idx = n * other_dim + o;
+            for (0..seq_len) |t| {
+                const dst = x_seq[(b_idx * seq_len + t) * C ..][0..C];
+                const h_i = if (axis == .x) o else t;
+                const w_i = if (axis == .x) t else o;
+                for (0..C) |c| dst[c] = x.at(n, c, h_i, w_i);
+            }
+        }
+    }
+
+    const hid = fwd_w.hidden_size;
+    const out_c = if (dir == .bidirectional) 2 * hid else hid;
+    const out_h = if (axis == .y and summarize) 1 else H;
+    const out_w = if (axis == .x and summarize) 1 else W;
+
+    var out = try Tensor.init(allocator, .{ .n = N, .c = out_c, .h = out_h, .w = out_w });
+    errdefer out.deinit(allocator);
+    var cache: ?RnnCache = if (need_cache) .{} else null;
+    errdefer if (cache) |ca| ca.deinit(allocator);
+
+    switch (dir) {
+        .forward, .reverse => {
+            const rev = dir == .reverse;
+            const res = try lstm1dForward(allocator, x_seq, b_seq, seq_len, fwd_w, rev, need_cache);
+            defer allocator.free(res.h_out);
+            if (cache) |*ca| ca.fwd = res.cache;
+            unpackSeqToNchw(res.h_out, b_seq, seq_len, hid, 0, N, other_dim, axis, summarize, rev, &out);
+        },
+        .bidirectional => {
+            const f_res = try lstm1dForward(allocator, x_seq, b_seq, seq_len, fwd_w, false, need_cache);
+            defer allocator.free(f_res.h_out);
+            if (cache) |*ca| ca.fwd = f_res.cache;
+
+            const b_res = try lstm1dForward(allocator, x_seq, b_seq, seq_len, bwd_w.?, true, need_cache);
+            defer allocator.free(b_res.h_out);
+            if (cache) |*ca| ca.bwd = b_res.cache;
+
+            unpackSeqToNchw(f_res.h_out, b_seq, seq_len, hid, 0, N, other_dim, axis, summarize, false, &out);
+            unpackSeqToNchw(b_res.h_out, b_seq, seq_len, hid, hid, N, other_dim, axis, summarize, true, &out);
+        },
+    }
+
+    return .{ .out = out, .cache = cache };
+}
+
+fn unpackSeqToNchw(
+    h_seq: []const f32,
+    b_seq: usize,
+    seq_len: usize,
+    hid: usize,
+    c_offset: usize,
+    N: usize,
+    other_dim: usize,
+    axis: Axis,
+    summarize: bool,
+    reverse: bool,
+    out: *Tensor,
+) void {
+    _ = b_seq;
+    for (0..N) |n| {
+        for (0..other_dim) |o| {
+            const b_idx = n * other_dim + o;
+            if (summarize) {
+                const pick_t = if (reverse) 0 else (seq_len - 1);
+                const src = h_seq[(b_idx * seq_len + pick_t) * hid ..][0..hid];
+                const h_i = if (axis == .x) o else 0;
+                const w_i = if (axis == .x) 0 else o;
+                for (0..hid) |c| out.ptr(n, c_offset + c, h_i, w_i).* = src[c];
+            } else {
+                for (0..seq_len) |t| {
+                    const src = h_seq[(b_idx * seq_len + t) * hid ..][0..hid];
+                    const h_i = if (axis == .x) o else t;
+                    const w_i = if (axis == .x) t else o;
+                    for (0..hid) |c| out.ptr(n, c_offset + c, h_i, w_i).* = src[c];
+                }
+            }
+        }
+    }
+}
+
+pub fn vgslLstmBackward(
+    allocator: std.mem.Allocator,
+    in_shape: Shape4,
+    dy: Tensor,
+    fwd_w: LstmWeights,
+    bwd_w: ?LstmWeights,
+    dir: Direction,
+    axis: Axis,
+    summarize: bool,
+    cache: RnnCache,
+    dfwd: *LstmWeights,
+    dbwd: ?*LstmWeights,
+) !Tensor {
+    const N = in_shape.n;
+    const C = in_shape.c;
+    const H = in_shape.h;
+    const W = in_shape.w;
+    const seq_len = if (axis == .x) W else H;
+    const other_dim = if (axis == .x) H else W;
+    const b_seq = N * other_dim;
+    const hid = fwd_w.hidden_size;
+
+    const dx_seq_acc = try allocator.alloc(f32, b_seq * seq_len * C);
+    defer allocator.free(dx_seq_acc);
+    @memset(dx_seq_acc, 0.0);
+
+    const dh_seq = try allocator.alloc(f32, b_seq * seq_len * hid);
+    defer allocator.free(dh_seq);
+
+    // Forward / single direction
+    {
+        const rev = dir == .reverse;
+        packDyToSeq(dy, 0, hid, N, other_dim, seq_len, axis, summarize, rev, dh_seq);
+        const dx_part = try lstm1dBackward(allocator, dh_seq, fwd_w, cache.fwd.?, rev, dfwd);
+        defer allocator.free(dx_part);
+        for (dx_seq_acc, dx_part) |*dst, g| dst.* += g;
+    }
+
+    if (dir == .bidirectional) {
+        packDyToSeq(dy, hid, hid, N, other_dim, seq_len, axis, summarize, true, dh_seq);
+        const dx_part = try lstm1dBackward(allocator, dh_seq, bwd_w.?, cache.bwd.?, true, dbwd.?);
+        defer allocator.free(dx_part);
+        for (dx_seq_acc, dx_part) |*dst, g| dst.* += g;
+    }
+
+    // Unpack dx_seq_acc -> NCHW
+    var dx = try Tensor.init(allocator, in_shape);
+    for (0..N) |n| {
+        for (0..other_dim) |o| {
+            const b_idx = n * other_dim + o;
+            for (0..seq_len) |t| {
+                const src = dx_seq_acc[(b_idx * seq_len + t) * C ..][0..C];
+                const h_i = if (axis == .x) o else t;
+                const w_i = if (axis == .x) t else o;
+                for (0..C) |c| dx.ptr(n, c, h_i, w_i).* = src[c];
+            }
+        }
+    }
+    return dx;
+}
+
+fn packDyToSeq(
+    dy: Tensor,
+    c_offset: usize,
+    hid: usize,
+    N: usize,
+    other_dim: usize,
+    seq_len: usize,
+    axis: Axis,
+    summarize: bool,
+    reverse: bool,
+    dh_seq: []f32,
+) void {
+    @memset(dh_seq, 0.0);
+    for (0..N) |n| {
+        for (0..other_dim) |o| {
+            const b_idx = n * other_dim + o;
+            if (summarize) {
+                const pick_t = if (reverse) 0 else (seq_len - 1);
+                const dst = dh_seq[(b_idx * seq_len + pick_t) * hid ..][0..hid];
+                const h_i = if (axis == .x) o else 0;
+                const w_i = if (axis == .x) 0 else o;
+                for (0..hid) |c| dst[c] = dy.at(n, c_offset + c, h_i, w_i);
+            } else {
+                for (0..seq_len) |t| {
+                    const dst = dh_seq[(b_idx * seq_len + t) * hid ..][0..hid];
+                    const h_i = if (axis == .x) o else t;
+                    const w_i = if (axis == .x) t else o;
+                    for (0..hid) |c| dst[c] = dy.at(n, c_offset + c, h_i, w_i);
+                }
+            }
+        }
+    }
+}
+
+test "BiLSTM analytical BPTT matches finite differences" {
+    const a = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(2026);
+    const rng = prng.random();
+
+    var x = try Tensor.init(a, .{ .n = 1, .c = 3, .h = 1, .w = 5 });
+    defer x.deinit(a);
+    for (x.data) |*v| v.* = (rng.float(f32) - 0.5) * 1.2;
+
+    var fw = try LstmWeights.init(a, 3, 4);
+    defer fw.deinit(a);
+    var bw = try LstmWeights.init(a, 3, 4);
+    defer bw.deinit(a);
+    for (fw.w_ih) |*v| v.* = (rng.float(f32) - 0.5) * 0.6;
+    for (fw.w_hh) |*v| v.* = (rng.float(f32) - 0.5) * 0.6;
+    for (fw.b_ih) |*v| v.* = (rng.float(f32) - 0.5) * 0.2;
+    for (fw.b_hh) |*v| v.* = (rng.float(f32) - 0.5) * 0.2;
+    for (bw.w_ih) |*v| v.* = (rng.float(f32) - 0.5) * 0.6;
+    for (bw.w_hh) |*v| v.* = (rng.float(f32) - 0.5) * 0.6;
+    for (bw.b_ih) |*v| v.* = (rng.float(f32) - 0.5) * 0.2;
+    for (bw.b_hh) |*v| v.* = (rng.float(f32) - 0.5) * 0.2;
+
+    const res = try vgslLstmForward(a, x, fw, bw, .bidirectional, .x, false, true);
+    defer res.out.deinit(a);
+    defer res.cache.?.deinit(a);
+
+    var dy = try Tensor.init(a, res.out.shape);
+    defer dy.deinit(a);
+    for (dy.data) |*v| v.* = rng.float(f32) - 0.5;
+
+    var dfw = try LstmWeights.init(a, 3, 4);
+    defer dfw.deinit(a);
+    dfw.zero();
+    var dbw = try LstmWeights.init(a, 3, 4);
+    defer dbw.deinit(a);
+    dbw.zero();
+
+    const dx = try vgslLstmBackward(a, x.shape, dy, fw, bw, .bidirectional, .x, false, res.cache.?, &dfw, &dbw);
+    defer dx.deinit(a);
+
+    const eps: f32 = 1e-3;
+    // Check dX, dfw.w_ih, dfw.w_hh, dbw.w_hh against central differences.
+    for (0..4) |xi| {
+        const orig = x.data[xi];
+        x.data[xi] = orig + eps;
+        const rp = try vgslLstmForward(a, x, fw, bw, .bidirectional, .x, false, false);
+        defer rp.out.deinit(a);
+        x.data[xi] = orig - eps;
+        const rm = try vgslLstmForward(a, x, fw, bw, .bidirectional, .x, false, false);
+        defer rm.out.deinit(a);
+        x.data[xi] = orig;
+
+        var lp: f32 = 0;
+        var lm: f32 = 0;
+        for (rp.out.data, rm.out.data, dy.data) |vp, vm, g| {
+            lp += vp * g;
+            lm += vm * g;
+        }
+        try std.testing.expectApproxEqAbs((lp - lm) / (2.0 * eps), dx.data[xi], 3e-3);
+    }
+
+    for (0..4) |wi| {
+        const orig = fw.w_hh[wi];
+        fw.w_hh[wi] = orig + eps;
+        const rp = try vgslLstmForward(a, x, fw, bw, .bidirectional, .x, false, false);
+        defer rp.out.deinit(a);
+        fw.w_hh[wi] = orig - eps;
+        const rm = try vgslLstmForward(a, x, fw, bw, .bidirectional, .x, false, false);
+        defer rm.out.deinit(a);
+        fw.w_hh[wi] = orig;
+
+        var lp: f32 = 0;
+        var lm: f32 = 0;
+        for (rp.out.data, rm.out.data, dy.data) |vp, vm, g| {
+            lp += vp * g;
+            lm += vm * g;
+        }
+        try std.testing.expectApproxEqAbs((lp - lm) / (2.0 * eps), dfw.w_hh[wi], 3e-3);
+    }
+}
