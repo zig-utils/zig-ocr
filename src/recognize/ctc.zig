@@ -191,7 +191,7 @@ pub const Lexicon = struct {
     /// Returns an owned canonical lexicon word only when the match is tight, unambiguous,
     /// and visually plausible (never mangles numbers, short particles, or unrelated OOV words!).
     pub fn correctWord(self: *const Lexicon, allocator: std.mem.Allocator, raw_word: []const u8) !?[]u8 {
-        if (self.entries.len == 0 or raw_word.len < 4) return null;
+        if (self.entries.len == 0 or raw_word.len < 3) return null;
         if (self.words.contains(raw_word)) return null;
 
         var low_buf: [128]u8 = undefined;
@@ -203,7 +203,7 @@ pub const Lexicon = struct {
 
         const src_cps = try utf8ToCodepoints(allocator, lower);
         defer allocator.free(src_cps);
-        if (src_cps.len < 4 or src_cps.len > 44) return null;
+        if (src_cps.len < 3 or src_cps.len > 44) return null;
 
         // Guardrail: at least 60% of codepoints must be alphabetic (never touch membership numbers/dates!).
         var alpha_cnt: usize = 0;
@@ -242,7 +242,8 @@ pub const Lexicon = struct {
 
         const bi = best_idx orelse return null;
         const winner = self.entries[bi];
-        if (best_norm > 0.36) return null;
+        const max_norm: f32 = if (src_cps.len <= 3) 0.34 else 0.36;
+        if (best_norm > max_norm) return null;
         // Require a clear margin over 2nd-best candidate OR stronger frequency prior.
         const clear_margin = (second_score - best_score >= 0.03) or (winner.weight >= second_weight * 1.15);
         if (!clear_margin) return null;
@@ -266,6 +267,74 @@ pub const Lexicon = struct {
         }
         return try out.toOwnedSlice(allocator);
     }
+
+    /// Two-view / two-model hybrid consensus match: given two OCR readings `word_a` and `word_b`
+    /// for the SAME word position (e.g. `deu="Achonbach"` and `mc="Ackenbach"`), find a canonical
+    /// lexicon entry whose combined OCR confusion distance to BOTH readings is tighter than either alone.
+    pub fn matchHybridConsensus(self: *const Lexicon, allocator: std.mem.Allocator, word_a: []const u8, word_b: []const u8) !?[]u8 {
+        if (self.entries.len == 0 or word_a.len < 3 or word_b.len < 3) return null;
+        var low_a_buf: [128]u8 = undefined;
+        var low_b_buf: [128]u8 = undefined;
+        const low_a = foldLowercaseIntoBuf(&low_a_buf, word_a) orelse return null;
+        const low_b = foldLowercaseIntoBuf(&low_b_buf, word_b) orelse return null;
+        if (std.mem.eql(u8, low_a, low_b)) return null;
+
+        const cps_a = try utf8ToCodepoints(allocator, low_a);
+        defer allocator.free(cps_a);
+        const cps_b = try utf8ToCodepoints(allocator, low_b);
+        defer allocator.free(cps_b);
+        if (cps_a.len < 3 or cps_b.len < 3 or cps_a.len > 44 or cps_b.len > 44) return null;
+
+        var best_idx: ?usize = null;
+        var best_score: f32 = 1e9;
+        var second_score: f32 = 1e9;
+        var best_avg: f32 = 1e9;
+
+        for (self.entries, 0..) |entry, idx| {
+            const da_len = if (cps_a.len >= entry.cps.len) cps_a.len - entry.cps.len else entry.cps.len - cps_a.len;
+            const db_len = if (cps_b.len >= entry.cps.len) cps_b.len - entry.cps.len else entry.cps.len - cps_b.len;
+            if (da_len > 3 or db_len > 3) continue;
+            const da = ocrConfusionDistance(cps_a, entry.cps) / @as(f32, @floatFromInt(@max(cps_a.len, entry.cps.len)));
+            const db = ocrConfusionDistance(cps_b, entry.cps) / @as(f32, @floatFromInt(@max(cps_b.len, entry.cps.len)));
+            if (da > 0.45 or db > 0.45) continue;
+            const avg = 0.5 * (da + db);
+            var hybrid_bonus: f32 = 0.0;
+            if (cps_a.len == entry.cps.len and cps_b.len == entry.cps.len) {
+                var all_covered = true;
+                for (entry.cps, 0..) |ec, ci| {
+                    if (ec != cps_a[ci] and ec != cps_b[ci]) {
+                        all_covered = false;
+                        break;
+                    }
+                }
+                if (all_covered) hybrid_bonus = 0.14;
+            }
+            const score = avg - hybrid_bonus - 0.02 * (entry.weight - 1.0);
+            if (score < best_score) {
+                if (best_idx != null) second_score = best_score;
+                best_score = score;
+                best_avg = avg;
+                best_idx = idx;
+            } else if (score < second_score) {
+                second_score = score;
+            }
+        }
+
+        const bi = best_idx orelse return null;
+        if (best_avg > 0.30) return null;
+        if (second_score - best_score < 0.025) return null;
+        return try allocator.dupe(u8, self.entries[bi].word);
+    }
+
+    pub fn hasExactWord(self: *const Lexicon, word: []const u8) bool {
+        if (self.entries.len == 0 or word.len < 2) return false;
+        if (self.words.contains(word)) return true;
+        var buf: [128]u8 = undefined;
+        if (foldLowercaseIntoBuf(&buf, word)) |low| {
+            return self.words.contains(low) or self.lower_to_canon.contains(low);
+        }
+        return false;
+    }
 };
 
 fn utf8ToCodepoints(allocator: std.mem.Allocator, s: []const u8) ![]u21 {
@@ -286,20 +355,21 @@ fn isVisualConfusionPair(a: u21, b: u21) bool {
     const x = @min(a, b);
     const y = @max(a, b);
     const pairs = [_][2]u21{
-        .{ 'a', 'e' }, .{ 'a', 'o' }, .{ 'a', 'z' }, .{ 'a', 0x00E4 }, // ä
-        .{ 'b', 'd' },    .{ 'b', 'h' }, .{ 'b', 'z' }, .{ 'b', 0x00DF }, // ß
-        .{ 'c', 'e' },    .{ 'c', 'o' }, .{ 'd', 'o' }, .{ 'e', 'o' },
-        .{ 'e', 0x00E4 }, .{ 'f', 'p' }, .{ 'f', 't' }, .{ '7', 'f' },
-        .{ 'g', 'q' },    .{ 'h', 'k' }, .{ 'h', 'l' }, .{ 'h', 'm' },
-        .{ 'h', 'n' },    .{ 'h', 'w' },
-        .{ '1', 'i' }, .{ 'i', 'l' }, .{ 'i', 't' },    .{ 'i', 0x0131 }, // dotless ı
-        .{ '1', 'l' }, .{ 'l', 't' }, .{ 'm', 'n' },    .{ 'm', 'p' },
-        .{ 'm', 'r' }, .{ 'm', 's' }, .{ 'm', 'u' },    .{ 'n', 'p' },
-        .{ 'n', 'r' }, .{ 'n', 'u' }, .{ 'n', 0x00E4 },
+        .{ 'a', 'e' }, .{ 'a', 'o' }, .{ 'a', 'r' }, .{ 'a', 'u' }, .{ 'a', 'z' }, .{ 'a', 0x00E4 }, // ä
+        .{ 'b', 'd' }, .{ 'b', 'h' }, .{ 'b', 'l' }, .{ 'b', 'z' },    .{ 'b', 0x00DF }, // ß
+        .{ 'c', 'e' }, .{ 'c', 'k' }, .{ 'c', 'o' }, .{ 'd', 'l' },    .{ 'd', 'o' },
+        .{ 'd', 't' }, .{ 'e', 'g' }, .{ 'e', 'o' }, .{ 'e', 0x00E4 }, .{ 'f', 'p' },
+        .{ 'f', 't' }, .{ '7', 'f' }, .{ 'g', 'q' }, .{ 'h', 'k' },    .{ 'h', 'l' },
+        .{ 'h', 'm' }, .{ 'h', 'n' }, .{ 'h', 'r' }, .{ 'h', 'w' },
+        .{ '1', 'i' },    .{ 'i', 'l' }, .{ 'i', 'r' }, .{ 'i', 't' }, .{ 'i', 0x0131 }, // dotless ı
+        .{ '1', 'l' },    .{ 'l', 't' }, .{ 'm', 'n' }, .{ 'm', 'p' }, .{ 'm', 'r' },
+        .{ 'm', 's' },    .{ 'm', 'u' }, .{ 'n', 'p' }, .{ 'n', 'r' }, .{ 'n', 'u' },
+        .{ 'n', 0x00E4 },
         .{ 'o', 0x00F6 }, // ö
         .{ 'r', 't' },
         .{ 'r', 'v' },
         .{ 'u', 0x00FC }, // ü
+        .{ 'v', 'z' },
         .{ '2', 'z' }, .{ 's', 'z' }, .{ 'z', 0x00AE }, // ®
     };
     for (pairs) |pr| {
@@ -312,8 +382,11 @@ fn isVisualStrokeSplit(c1: u21, c2: u21, single: u21) bool {
     return switch (single) {
         'm' => (c1 == 'r' and c2 == 'n') or (c1 == 'n' and c2 == 'm') or (c1 == 'm' and c2 == 'n') or
             (c1 == 'i' and c2 == 'n') or (c1 == 'i' and c2 == 'm') or (c1 == 'n' and c2 == 'n') or
-            (c1 == 'r' and c2 == 'm') or (c1 == 'm' and c2 == 'a') or (c1 == 'i' and c2 == 'i'),
-        'h' => (c1 == 'l' and c2 == 'i') or (c1 == 'l' and c2 == 'l') or (c1 == 'i' and c2 == 'i'),
+            (c1 == 'r' and c2 == 'm') or (c1 == 'm' and c2 == 'a') or (c1 == 'i' and c2 == 'i') or
+            (c1 == 'd' and c2 == 'm'),
+        'h' => (c1 == 'l' and c2 == 'i') or (c1 == 'l' and c2 == 'l') or (c1 == 'i' and c2 == 'i') or
+            (c1 == 'i' and c2 == 'h') or (c1 == 'h' and c2 == 'i'),
+        'c' => (c1 == 'i' and c2 == 'c'),
         'n' => (c1 == 'i' and c2 == 'i') or (c1 == 'r' and c2 == 'i'),
         'u' => (c1 == 'i' and c2 == 'i'),
         'w' => (c1 == 'v' and c2 == 'v') or (c1 == 'u' and c2 == 'u'),

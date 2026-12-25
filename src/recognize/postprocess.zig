@@ -133,6 +133,34 @@ fn stripInlineFormTokens(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
     while (i < tokens.items.len) {
         const t = tokens.items[i];
         const bare = std.mem.trimEnd(u8, t, ".:;,");
+        // Strip leading left-margin form-label stub tokens (`e`, `me`, `ne`, `ae`, `ai`, `ei`, `aei`, `aer`)
+        // or short occupation abbreviations (`Kfm.`, `Ang.`, `Arb.`, `Ing.`) when >= 2 full name tokens follow.
+        if (out.items.len == 0 and i + 2 < tokens.items.len and
+            tokens.items[i + 1].len >= 3 and tokens.items[i + 2].len >= 3 and
+            (std.ascii.eqlIgnoreCase(bare, "kfm") or std.ascii.eqlIgnoreCase(bare, "ang") or
+                std.ascii.eqlIgnoreCase(bare, "arb") or std.ascii.eqlIgnoreCase(bare, "ing") or
+                std.ascii.eqlIgnoreCase(bare, "e") or std.ascii.eqlIgnoreCase(bare, "me") or
+                std.ascii.eqlIgnoreCase(bare, "ne") or std.ascii.eqlIgnoreCase(bare, "ae") or
+                std.ascii.eqlIgnoreCase(bare, "ai") or std.ascii.eqlIgnoreCase(bare, "ei") or
+                std.ascii.eqlIgnoreCase(bare, "aei") or std.ascii.eqlIgnoreCase(bare, "aer")))
+        {
+            i += 1;
+            continue;
+        }
+        // Collapse German typewriter Sperrschrift (letter-spaced words: `A c h` -> `Ach`, `A d a m i` -> `Adami`)
+        // when >= 3 consecutive single-letter tokens appear in a row.
+        if (isSingleLetterToken(t)) {
+            var run_end = i + 1;
+            while (run_end < tokens.items.len and run_end - i < 12 and isSingleLetterToken(tokens.items[run_end])) {
+                run_end += 1;
+            }
+            if (run_end - i >= 3) {
+                if (out.items.len > 0) try out.append(allocator, ' ');
+                for (tokens.items[i..run_end]) |lt| try out.appendSlice(allocator, lt);
+                i = run_end;
+                continue;
+            }
+        }
         if (std.ascii.eqlIgnoreCase(bare, "vorname") or
             std.ascii.eqlIgnoreCase(bare, "vormname") or
             std.ascii.eqlIgnoreCase(bare, "vormame") or
@@ -140,15 +168,26 @@ fn stripInlineFormTokens(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
             std.ascii.eqlIgnoreCase(bare, "vornam") or
             std.ascii.eqlIgnoreCase(bare, "vornarne") or
             std.ascii.eqlIgnoreCase(bare, "vornme") or
-            std.ascii.eqlIgnoreCase(bare, "vornmae"))
+            std.ascii.eqlIgnoreCase(bare, "vornmae") or
+            std.ascii.eqlIgnoreCase(bare, "firstname") or
+            std.ascii.eqlIgnoreCase(bare, "birstname") or
+            std.ascii.eqlIgnoreCase(bare, "birstna") or
+            std.ascii.eqlIgnoreCase(bare, "firstna") or
+            std.ascii.eqlIgnoreCase(bare, "nrst"))
         {
             i += 1;
             continue;
         }
-        if (std.ascii.eqlIgnoreCase(bare, "first") and i + 1 < tokens.items.len) {
-            const next_bare = std.mem.trimEnd(u8, tokens.items[i + 1], ".:;,");
-            if (std.ascii.eqlIgnoreCase(next_bare, "name")) {
-                i += 2;
+        if (std.ascii.eqlIgnoreCase(bare, "first") and (i > 0 or i + 1 < tokens.items.len)) {
+            if (i + 1 < tokens.items.len) {
+                const next_bare = std.mem.trimEnd(u8, tokens.items[i + 1], ".:;,");
+                if (std.ascii.eqlIgnoreCase(next_bare, "name") or std.ascii.eqlIgnoreCase(next_bare, "nam")) {
+                    i += 2;
+                    continue;
+                }
+            }
+            if (i > 0) {
+                i += 1;
                 continue;
             }
         }
@@ -185,6 +224,19 @@ fn stripInlineFormTokens(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
         if (clean_tok.len == 0 or !hasAnyLetter(clean_tok)) {
             i += 1;
             continue;
+        }
+        // Strip glued trailing `oh` from right-column `Woh` bleed (`Elfriedeoh` -> `Elfriede`).
+        if (clean_tok.len >= 7 and std.mem.endsWith(u8, clean_tok, "eoh")) {
+            clean_tok = clean_tok[0 .. clean_tok.len - 2];
+        }
+        // Collapse doubled identical leading capital ASCII letter (`AAdams` -> `Adams`, `AAlschner` -> `Alschner`)
+        // caused by a left-margin `e:` / border fragment fusing into the initial letter.
+        if (clean_tok.len >= 4 and
+            std.ascii.isUpper(clean_tok[0]) and
+            clean_tok[0] == clean_tok[1] and
+            std.ascii.isLower(clean_tok[2]))
+        {
+            clean_tok = clean_tok[1..];
         }
         // Split glued honorifics like `Dr.Helmut` / `Dr,Helmut` -> `Dr. Helmut` / `Dr, Helmut`
         if (clean_tok.len >= 5 and
@@ -244,6 +296,15 @@ fn stripInlineFormTokens(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
     return try out.toOwnedSlice(allocator);
 }
 
+fn isSingleLetterToken(tok: []const u8) bool {
+    if (tok.len == 1) return std.ascii.isAlphabetic(tok[0]);
+    if (tok.len == 2 and tok[0] >= 0xC0) {
+        const cp = std.unicode.utf8Decode(tok) catch return false;
+        return (cp >= 0x00C0 and cp <= 0x024F) and cp != 0x00D7 and cp != 0x00F7;
+    }
+    return false;
+}
+
 fn stripTrailingColumnToken(s: []const u8) []const u8 {
     const trimmed = std.mem.trimEnd(u8, s, " ");
     const last_sp = std.mem.lastIndexOfScalar(u8, trimmed, ' ') orelse return trimmed;
@@ -266,6 +327,7 @@ fn stripTrailingColumnToken(s: []const u8) []const u8 {
         std.ascii.eqlIgnoreCase(tail, "ortser") or
         std.ascii.eqlIgnoreCase(tail, "ortzer") or
         std.ascii.eqlIgnoreCase(tail, "orts") or
+        std.ascii.eqlIgnoreCase(tail, "first") or
         std.ascii.eqlIgnoreCase(tail, "wo") or
         // Isolated trailing vertical-rule slash or truncated `Woh` bleed (`ı`, `i`, `l`, `I`, `oh`, `ohn`) after >= 2 words
         (std.mem.indexOfScalar(u8, prefix, ' ') != null and
@@ -296,6 +358,10 @@ test "cleanFormNameReading matches nsdap-registry test suite and archival edge c
         .{ "Abbing Vormname: Elisabeth", "Abbing Elisabeth" },
         .{ "Adam Vormame Emma", "Adam Emma" },
         .{ "Abel Elfriede oh", "Abel Elfriede" },
+        .{ "Egon A c h", "Egon Ach" },
+        .{ "A d a m i Paul", "Adami Paul" },
+        .{ "Kfm. Abel Edmund", "Abel Edmund" },
+        .{ "Abe First", "Abe" },
     };
     for (cases) |tc| {
         const cleaned = try cleanFormNameReading(a, tc[0]);

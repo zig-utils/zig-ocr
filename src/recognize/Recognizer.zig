@@ -143,7 +143,7 @@ pub fn lineToInputTensorDetailed(allocator: std.mem.Allocator, net: *const Netwo
             while (i + 8 <= padded.pixels.len) : (i += 8) {
                 const pv: @Vector(8, u8) = padded.pixels[i..][0..8].*;
                 const fv: @Vector(8, f32) = @floatFromInt(pv);
-                t.data[i..][0..8].* = @mulAdd(@Vector(8, f32), fv, scale_v, off_v);
+                t.data[i..][0..8].* = fv * scale_v + off_v;
             }
             while (i < padded.pixels.len) : (i += 1) {
                 t.data[i] = (@as(f32, @floatFromInt(padded.pixels[i])) * (1.0 / 127.5)) - 1.0;
@@ -248,8 +248,15 @@ fn makeDarkenedView(allocator: std.mem.Allocator, src: Image.GrayImage, gamma_va
     return dst;
 }
 
-fn candidateQualityScore(allocator: std.mem.Allocator, dec: ctc.DecodedSequence, lex: ?*const ctc.Lexicon) f32 {
-    var score = @as(f32, @floatFromInt(dec.confidence)) - 35.0 * dec.entropy;
+fn candidateQualityScore(allocator: std.mem.Allocator, dec: ctc.DecodedSequence, eff_conf: u8, lex: ?*const ctc.Lexicon, norm_mode: @import("../model/Network.zig").InputNormMode) f32 {
+    var score = @as(f32, @floatFromInt(eff_conf)) - 35.0 * dec.entropy;
+    // Printed German models (`.tesseract_signed`, e.g. `deu`) are slightly more conservative
+    // in raw CTC posterior confidence than multilingual Kraken HTR models, yet significantly
+    // more faithful to exact German typewriter orthography (`Adamitschka`, `Akkermann`, `Ahrem`,
+    // `Ahlbäumer`) when they read a printed strip cleanly (`conf >= 84`, `entropy <= 0.14`).
+    if (norm_mode == .tesseract_signed and eff_conf >= 84 and dec.entropy <= 0.14 and dec.text.len >= 4) {
+        score += 8.5;
+    }
     if (lex) |l| {
         const hits = l.countExactHits(allocator, dec.text);
         score += @as(f32, @floatFromInt(hits)) * 8.0;
@@ -257,12 +264,177 @@ fn candidateQualityScore(allocator: std.mem.Allocator, dec: ctc.DecodedSequence,
     return score;
 }
 
+fn effectiveDecConfidence(
+    dec: ctc.DecodedSequence,
+    seq_len: usize,
+    scaled_w: u32,
+    pad_px: u32,
+    net: *const Network,
+) u8 {
+    if (net.norm_mode != .tesseract_signed or dec.spans.len == 0) return dec.confidence;
+    const clean_spans = filterEdgeArtifacts(dec.spans, seq_len, scaled_w, pad_px, net.codec);
+    if (clean_spans.len == 0) return dec.confidence;
+    var sum: f64 = 0.0;
+    for (clean_spans) |sp| sum += sp.prob;
+    return @intFromFloat(std.math.clamp(@round((sum / @as(f64, @floatFromInt(clean_spans.len))) * 100.0), 0.0, 100.0));
+}
+
+fn isCleanAlphaWord(w: []const u8) bool {
+    if (w.len < 2) return false;
+    var i: usize = 0;
+    while (i < w.len) {
+        const c = w[i];
+        if ((c >= 'A' and c <= 'Z') or (c >= 'a' and c <= 'z') or c == '-') {
+            i += 1;
+        } else if (c == 0xC3 and i + 1 < w.len) {
+            i += 2; // Latin-1 German umlauts & ß
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn containsGermanUmlaut(w: []const u8) bool {
+    var i: usize = 0;
+    while (i + 1 < w.len) : (i += 1) {
+        if (w[i] == 0xC3) {
+            const b = w[i + 1];
+            // ä(A4), ö(B6), ü(BC), Ä(84), Ö(96), Ü(9C), ß(9F)
+            if (b == 0xA4 or b == 0xB6 or b == 0xBC or b == 0x84 or b == 0x96 or b == 0x9C or b == 0x9F) return true;
+        }
+    }
+    return false;
+}
+
+/// Token-level multi-model / multi-view consensus fusion.
+/// When multiple models/views decode the same line (e.g. printed `deu` + handwritten `McCATMuS`),
+/// picks the strongest token per position using exact lexicon hits, token cleanliness, confidence,
+/// and 2-way character-hybrid lexicon consensus (`Achonbach` + `Ackenbach` -> `Achenbach`).
+fn fuseCandidateTokens(
+    allocator: std.mem.Allocator,
+    sa: std.mem.Allocator,
+    best_clean: []const u8,
+    best_conf: u8,
+    alt_cleans: []const []const u8,
+    alt_confs: []const u8,
+    lex: ?*const ctc.Lexicon,
+) ![]u8 {
+    if (alt_cleans.len == 0 or best_clean.len == 0) return allocator.dupe(u8, best_clean);
+
+    var best_toks: std.ArrayList([]const u8) = .empty;
+    var bit = std.mem.tokenizeScalar(u8, best_clean, ' ');
+    while (bit.next()) |tok| try best_toks.append(sa, tok);
+    if (best_toks.items.len == 0) return allocator.dupe(u8, best_clean);
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    for (best_toks.items, 0..) |btok, pos| {
+        if (out.items.len > 0) try out.append(allocator, ' ');
+        var chosen: []const u8 = btok;
+        var chosen_owned: ?[]u8 = null;
+        defer if (chosen_owned) |o| allocator.free(o);
+
+        const b_exact = if (lex) |l| l.hasExactWord(btok) else false;
+        const b_clean = isCleanAlphaWord(btok);
+        var chosen_score: f32 = @as(f32, @floatFromInt(best_conf)) * 0.45 +
+            (if (b_exact) @as(f32, 34.0) else 0.0) +
+            (if (b_clean) @as(f32, 10.0) else -15.0);
+
+        for (alt_cleans, alt_confs) |ac, aconf| {
+            if (aconf < 48) continue;
+            var atoks: std.ArrayList([]const u8) = .empty;
+            var ait = std.mem.tokenizeScalar(u8, ac, ' ');
+            while (ait.next()) |t| try atoks.append(sa, t);
+            // Align word positions when token counts match, OR when an alternate model has
+            // one extra short trailing right-column bleed token (e.g. `Ahlbäumer Friedrich wu` vs `Ahlbkumer Friedrich`).
+            const aligned = (atoks.items.len == best_toks.items.len) or
+                (best_toks.items.len == 2 and atoks.items.len == 3 and atoks.items[2].len <= 5);
+            if (!aligned or pos >= atoks.items.len) continue;
+            const atok = atoks.items[pos];
+            if (std.mem.eql(u8, atok, chosen)) continue;
+
+            const a_exact = if (lex) |l| l.hasExactWord(atok) else false;
+            const a_clean = isCleanAlphaWord(atok);
+            // Native German models (`deu`) preserve umlauts (`ä`/`ö`/`ü`/`ß`) far better than
+            // multilingual HTR models (`Ahlbäumer` vs `Ahlbkumer`, `Abhöh` vs `Abhoh`).
+            const umlaut_bonus: f32 = if (a_clean and aconf >= 78 and containsGermanUmlaut(atok) and !containsGermanUmlaut(chosen) and
+                atok.len >= 4 and chosen.len >= 4 and atok[0] == chosen[0] and
+                (if (atok.len >= chosen.len) atok.len - chosen.len else chosen.len - atok.len) <= 3)
+                12.0
+            else
+                0.0;
+            const a_score: f32 = @as(f32, @floatFromInt(aconf)) * 0.45 +
+                (if (a_exact) @as(f32, 34.0) else 0.0) +
+                (if (a_clean) @as(f32, 10.0) else -15.0) +
+                umlaut_bonus;
+
+            if (a_score > chosen_score + 6.0) {
+                if (chosen_owned) |o| allocator.free(o);
+                chosen_owned = null;
+                chosen = atok;
+                chosen_score = a_score;
+            } else if (a_clean and isCleanAlphaWord(chosen) and aconf >= 85 and best_conf >= 85 and
+                chosen.len == atok.len and chosen.len >= 7 and
+                std.mem.endsWith(u8, atok, "mann") and !std.mem.endsWith(u8, chosen, "mann") and
+                std.mem.endsWith(u8, chosen, "ann"))
+            {
+                // German `-mann` suffix fusion (`Aberzann` + `Abormann` -> `Abermann`):
+                // preserve the cleaner prefix (e.g. `deu`'s open `e`) while adopting `-mann`!
+                const merged = try allocator.dupe(u8, chosen);
+                merged[merged.len - 4] = 'm';
+                if (chosen_owned) |o| allocator.free(o);
+                chosen_owned = merged;
+                chosen = merged;
+                chosen_score += 12.0;
+            } else if (a_clean and isCleanAlphaWord(chosen) and aconf >= 82 and
+                chosen.len == atok.len and
+                std.mem.indexOf(u8, chosen, "zch") != null and
+                std.mem.indexOf(u8, atok, "sch") != null)
+            {
+                // German orthography preference: `sch` over impossible `zch` (`Alzchmid` -> `Alschmid`).
+                if (chosen_owned) |o| allocator.free(o);
+                chosen_owned = null;
+                chosen = atok;
+                chosen_score += 10.0;
+            } else if (lex) |l| {
+                // Neither is exact in lexicon: try 2-way hybrid consensus (`Achonbach` + `Ackenbach` -> `Achenbach`).
+                if (!l.hasExactWord(chosen) and !a_exact) {
+                    if (try l.matchHybridConsensus(allocator, chosen, atok)) |hyb| {
+                        if (chosen_owned) |o| allocator.free(o);
+                        chosen_owned = hyb;
+                        chosen = hyb;
+                        chosen_score += 24.0;
+                    }
+                }
+            }
+        }
+        try out.appendSlice(allocator, chosen);
+    }
+
+    return try out.toOwnedSlice(allocator);
+}
+
 /// Recognize one cropped text line with one or more models (picking the highest-confidence /
-/// lowest-entropy reading when multiple models such as German + Fraktur are supplied!).
+/// lowest-entropy reading and fusing per-word consensus when multiple models/views are supplied!).
 pub fn recognizeLine(
     allocator: std.mem.Allocator,
     models: []const *const Network,
     line_img: Image.GrayImage,
+    bbox: seg_types.BBox,
+    line_idx: u32,
+    opts: ReadOptions,
+) !LineReading {
+    return recognizeLineWithSoft(allocator, models, line_img, null, null, bbox, line_idx, opts);
+}
+
+fn recognizeLineWithSoft(
+    allocator: std.mem.Allocator,
+    models: []const *const Network,
+    line_img: Image.GrayImage,
+    soft_line_img: ?Image.GrayImage,
+    unbanded_line_img: ?Image.GrayImage,
     bbox: seg_types.BBox,
     line_idx: u32,
     opts: ReadOptions,
@@ -282,56 +454,137 @@ pub fn recognizeLine(
     var best_codec_idx: usize = 0;
     errdefer if (best_dec) |d| d.deinit(allocator);
 
-    const parallel_bidir = opts.threads != 1;
-    for (models, 0..) |net, mi| {
-        const info = try lineToInputTensorDetailed(sa, net, line_img);
-        const fwd = try net.forwardWithOptions(sa, info.tensor, null, .{ .parallel_bidir = parallel_bidir });
+    var alt_cleans: std.ArrayList([]const u8) = .empty;
+    var alt_confs: std.ArrayList(u8) = .empty;
 
-        const C = fwd.logits.shape.c;
-        const T = fwd.logits.shape.w;
-        const dec = try ctc.decode(allocator, fwd.logits.data, C, T, net.codec, .{
-            .beam_width = opts.beam_width,
-            .lexicon = opts.lexicon,
-            .lexicon_weight = opts.lexicon_weight,
-            .norm_form = opts.norm_form,
-        });
-        const sc = candidateQualityScore(sa, dec, opts.lexicon);
-
-        if (best_dec == null or sc > best_score) {
-            if (best_dec) |old| old.deinit(allocator);
-            best_dec = dec;
-            best_score = sc;
-            best_seq_len = T;
-            best_scaled_w = info.scaled_w;
-            best_pad_px = info.pad_px;
-            best_codec_idx = mi;
-            // Multi-model fast short-circuit: when primary model (e.g. modern German `deu`)
-            // already reads cleanly with >= 91% confidence and low entropy, skip fallback models (`deu_latf`).
-            if (mi == 0 and models.len > 1 and dec.text.len > 0 and dec.confidence >= 91 and dec.entropy <= 0.10) {
-                break;
-            }
-        } else {
-            dec.deinit(allocator);
+    // Only allow early short-circuit when all models share the same normalization family
+    // (e.g. `deu` + `deu_latf` printed fallback). Heterogeneous ensembles (`deu` + Kraken HTR)
+    // ALWAYS evaluate every model family so printed & handwritten specialists both vote!
+    var same_family = true;
+    for (models[1..]) |m| {
+        if (m.norm_mode != models[0].norm_mode) {
+            same_family = false;
+            break;
         }
     }
 
-    // Optional multi-view morphological TTA when primary reading is uncertain (< 95% conf or entropy > 0.06).
-    if (opts.tta and best_dec != null and (best_dec.?.confidence < 95 or best_dec.?.entropy > 0.06)) {
-        const net0 = models[0];
-        const tta_views = [_]Image.GrayImage{
-            try makeThinnedView(sa, line_img),
-            try makeDarkenedView(sa, line_img, 1.55),
-        };
-        for (tta_views) |view_img| {
-            const info = try lineToInputTensorDetailed(sa, net0, view_img);
-            const fwd = try net0.forwardWithOptions(sa, info.tensor, null, .{ .parallel_bidir = parallel_bidir });
-            const dec = try ctc.decode(allocator, fwd.logits.data, fwd.logits.shape.c, fwd.logits.shape.w, net0.codec, .{
+    const parallel_bidir = opts.threads != 1;
+    for (models, 0..) |net, mi| {
+        const view_count: usize = if (net.norm_mode == .kraken_invert and soft_line_img != null) 2 else 1;
+        for (0..view_count) |vi| {
+            const view_img = if (vi == 0) line_img else soft_line_img.?;
+            const info = try lineToInputTensorDetailed(sa, net, view_img);
+            const fwd = try net.forwardWithOptions(sa, info.tensor, null, .{ .parallel_bidir = parallel_bidir });
+
+            const C = fwd.logits.shape.c;
+            const T = fwd.logits.shape.w;
+            const dec = try ctc.decode(allocator, fwd.logits.data, C, T, net.codec, .{
                 .beam_width = opts.beam_width,
                 .lexicon = opts.lexicon,
                 .lexicon_weight = opts.lexicon_weight,
                 .norm_form = opts.norm_form,
             });
-            const sc = candidateQualityScore(sa, dec, opts.lexicon);
+            const eff_conf = effectiveDecConfidence(dec, T, info.scaled_w, info.pad_px, net);
+            const sc = candidateQualityScore(sa, dec, eff_conf, opts.lexicon, net.norm_mode);
+
+            // Save cleaned candidate string in scratch arena for token-level consensus fusion!
+            const cand_clean = if (opts.clean_form_name)
+                try postprocess.cleanFormNameReading(sa, dec.text)
+            else
+                try postprocess.normalizeWhitespace(sa, dec.text);
+            if (cand_clean.len > 0) {
+                try alt_cleans.append(sa, cand_clean);
+                try alt_confs.append(sa, eff_conf);
+            }
+
+            if (best_dec == null or sc > best_score) {
+                if (best_dec) |old| old.deinit(allocator);
+                best_dec = dec;
+                best_score = sc;
+                best_seq_len = T;
+                best_scaled_w = info.scaled_w;
+                best_pad_px = info.pad_px;
+                best_codec_idx = mi;
+                // Same-family fast short-circuit (e.g. modern German `deu` skipping Fraktur `deu_latf`).
+                if (same_family and mi == 0 and models.len > 1 and dec.text.len > 0 and dec.confidence >= 91 and dec.entropy <= 0.10) {
+                    break;
+                }
+            } else {
+                dec.deinit(allocator);
+            }
+        }
+        if (same_family and mi == 0 and models.len > 1 and best_dec != null and best_dec.?.text.len > 0 and best_dec.?.confidence >= 91 and best_dec.?.entropy <= 0.10) {
+            break;
+        }
+    }
+
+    // Un-band-cropped fallback for compact handwritten crops where top-margin handwriting
+    // (e.g. `8-p590 Alscher`) or heavy dotted baselines (`1-p428 Abe`) were clipped by band isolation:
+    // only triggers when the primary reading is low-confidence (< 94%) or single-word!
+    if (unbanded_line_img) |ub_img| {
+        const need_ub = best_dec == null or best_dec.?.confidence < 94 or std.mem.indexOfScalar(u8, best_dec.?.text, ' ') == null;
+        if (need_ub) {
+            for (models, 0..) |net, mi| {
+                if (net.norm_mode != .kraken_invert) continue;
+                const info = try lineToInputTensorDetailed(sa, net, ub_img);
+                const fwd = try net.forwardWithOptions(sa, info.tensor, null, .{ .parallel_bidir = parallel_bidir });
+                const dec = try ctc.decode(allocator, fwd.logits.data, fwd.logits.shape.c, fwd.logits.shape.w, net.codec, .{
+                    .beam_width = opts.beam_width,
+                    .lexicon = opts.lexicon,
+                    .lexicon_weight = opts.lexicon_weight,
+                    .norm_form = opts.norm_form,
+                });
+                const sc = candidateQualityScore(sa, dec, dec.confidence, opts.lexicon, net.norm_mode);
+                const cand_clean = if (opts.clean_form_name)
+                    try postprocess.cleanFormNameReading(sa, dec.text)
+                else
+                    try postprocess.normalizeWhitespace(sa, dec.text);
+                if (cand_clean.len > 0) {
+                    try alt_cleans.append(sa, cand_clean);
+                    try alt_confs.append(sa, dec.confidence);
+                }
+                if (best_dec == null or sc > best_score) {
+                    if (best_dec) |old| old.deinit(allocator);
+                    best_dec = dec;
+                    best_score = sc;
+                    best_seq_len = fwd.logits.shape.w;
+                    best_scaled_w = info.scaled_w;
+                    best_pad_px = info.pad_px;
+                    best_codec_idx = mi;
+                } else {
+                    dec.deinit(allocator);
+                }
+            }
+        }
+    }
+
+    // Optional multi-view morphological TTA when primary reading is uncertain (< 95% conf or entropy > 0.06).
+    // Runs on the winning model (so handwritten crops run TTA on the Kraken model, not printed `deu`!).
+    if (opts.tta and best_dec != null and (best_dec.?.confidence < 95 or best_dec.?.entropy > 0.06)) {
+        const best_m = models[best_codec_idx];
+        const tta_views = [_]Image.GrayImage{
+            try makeThinnedView(sa, line_img),
+            try makeDarkenedView(sa, line_img, 1.55),
+        };
+        for (tta_views) |view_img| {
+            const info = try lineToInputTensorDetailed(sa, best_m, view_img);
+            const fwd = try best_m.forwardWithOptions(sa, info.tensor, null, .{ .parallel_bidir = parallel_bidir });
+            const dec = try ctc.decode(allocator, fwd.logits.data, fwd.logits.shape.c, fwd.logits.shape.w, best_m.codec, .{
+                .beam_width = opts.beam_width,
+                .lexicon = opts.lexicon,
+                .lexicon_weight = opts.lexicon_weight,
+                .norm_form = opts.norm_form,
+            });
+            const eff_conf = effectiveDecConfidence(dec, fwd.logits.shape.w, info.scaled_w, info.pad_px, best_m);
+            const sc = candidateQualityScore(sa, dec, eff_conf, opts.lexicon, best_m.norm_mode);
+            const cand_clean = if (opts.clean_form_name)
+                try postprocess.cleanFormNameReading(sa, dec.text)
+            else
+                try postprocess.normalizeWhitespace(sa, dec.text);
+            if (cand_clean.len > 0) {
+                try alt_cleans.append(sa, cand_clean);
+                try alt_confs.append(sa, dec.confidence);
+            }
             if (sc > best_score) {
                 best_dec.?.deinit(allocator);
                 best_dec = dec;
@@ -339,7 +592,6 @@ pub fn recognizeLine(
                 best_seq_len = fwd.logits.shape.w;
                 best_scaled_w = info.scaled_w;
                 best_pad_px = info.pad_px;
-                best_codec_idx = 0;
             } else {
                 dec.deinit(allocator);
             }
@@ -368,11 +620,16 @@ pub fn recognizeLine(
     else
         try postprocess.normalizeWhitespace(allocator, raw_text);
 
+    const fused_base = blk: {
+        defer allocator.free(cleaned_base);
+        break :blk try fuseCandidateTokens(allocator, sa, cleaned_base, dec.confidence, alt_cleans.items, alt_confs.items, opts.lexicon);
+    };
+
     // Apply OCR visual-confusion-weighted lexicon reranking when a lexicon is active!
     const clean_text = if (opts.lexicon) |lex| blk: {
-        defer allocator.free(cleaned_base);
-        break :blk try lex.correctText(allocator, cleaned_base);
-    } else cleaned_base;
+        defer allocator.free(fused_base);
+        break :blk try lex.correctText(allocator, fused_base);
+    } else fused_base;
     errdefer allocator.free(clean_text);
 
     // Recompute confidence over filtered spans.
@@ -513,6 +770,18 @@ pub fn recognizeImage(
 ) !PageReading {
     // 1. Optional preprocessing stage.
     var work: Image.GrayImage = undefined;
+    var soft_work: ?Image.GrayImage = null;
+    defer if (soft_work) |sw| sw.deinit(allocator);
+    var raw_fallback: ?Image.GrayImage = null;
+
+    var has_kraken_gray = false;
+    for (models) |m| {
+        if (m.norm_mode == .kraken_invert) {
+            has_kraken_gray = true;
+            break;
+        }
+    }
+
     switch (opts.preprocess) {
         .none => work = try src_img.clone(allocator),
         .card_strip => {
@@ -530,6 +799,18 @@ pub fn recognizeImage(
                 };
             }
             work = cleaned.image.?;
+            if (has_kraken_gray and opts.mode == .line) {
+                const soft = try card_strip.cleanCardStripSoft(allocator, src_img, .{ .target_height = opts.target_height });
+                if (soft.ok and soft.image != null) {
+                    soft_work = soft.image.?;
+                }
+                // For compact single-line strips (aspect >= 3:1), pass the raw un-cropped
+                // source image as a zero-copy fallback when band isolation produces a single-word
+                // or < 94% reading (recovers faint top-margin handwriting & heavy dotted baselines).
+                if (src_img.width >= src_img.height * 3) {
+                    raw_fallback = src_img;
+                }
+            }
         },
         .nlbin => work = try binarize.nlbin(allocator, src_img, .{}),
         .sauvola => work = try binarize.sauvola(allocator, src_img, .{}),
@@ -563,7 +844,9 @@ pub fn recognizeImage(
             else
                 try work.crop(allocator, line.bbox.x, line.bbox.y, line.bbox.w, line.bbox.h);
             defer cropped.deinit(allocator);
-            line_results[idx] = try recognizeLine(allocator, models, cropped, line.bbox, @intCast(idx), opts);
+            const soft_opt: ?Image.GrayImage = if (opts.mode == .line and idx == 0) soft_work else null;
+            const ub_opt: ?Image.GrayImage = if (opts.mode == .line and idx == 0) raw_fallback else null;
+            line_results[idx] = try recognizeLineWithSoft(allocator, models, cropped, soft_opt, ub_opt, line.bbox, @intCast(idx), opts);
         }
     } else {
         // Multi-threaded line-level parallel recognition!
