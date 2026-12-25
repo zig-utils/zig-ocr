@@ -222,8 +222,8 @@ fn capiModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lan
     });
 }
 
-/// Strip unwind tables except on Windows ARM64, where Zig's C runtime requires them.
+/// Strip unwind tables except on Windows, where mingw-w64 SEH / winpthreads requires them.
 fn unwindTables(target: std.Build.ResolvedTarget, strip: bool) ?std.builtin.UnwindTables {
-    const needed = target.result.os.tag == .windows and target.result.cpu.arch == .aarch64;
+    const needed = target.result.os.tag == .windows;
     return if (strip and !needed) .none else null;
 }
