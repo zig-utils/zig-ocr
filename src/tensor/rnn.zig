@@ -506,9 +506,12 @@ pub fn vgslLstmForwardWithOptions(
         },
         .bidirectional => {
             // Run forward & reverse passes concurrently on 2 cores for single-line OCR inference!
-            // Uses `std.heap.smp_allocator` inside the worker thread so non-thread-safe caller arenas are never touched.
+            // Uses thread-safe `c_allocator` (when linked with libc, e.g. dlopen'd shared libs)
+            // or `smp_allocator` inside the worker thread so non-thread-safe caller arenas are never touched.
+            const worker_alloc = if (@import("builtin").link_libc) std.heap.c_allocator else std.heap.smp_allocator;
             if (parallel_bidir and !need_cache and b_seq * seq_len * hid >= 4096) {
                 const BwdTask = struct {
+                    alloc: std.mem.Allocator,
                     x_seq: []const f32,
                     b_seq: usize,
                     seq_len: usize,
@@ -517,7 +520,7 @@ pub fn vgslLstmForwardWithOptions(
                     failed: bool = false,
 
                     fn run(self: *@This()) void {
-                        const res = lstm1dForward(std.heap.smp_allocator, self.x_seq, self.b_seq, self.seq_len, self.w, true, false) catch {
+                        const res = lstm1dForward(self.alloc, self.x_seq, self.b_seq, self.seq_len, self.w, true, false) catch {
                             self.failed = true;
                             return;
                         };
@@ -525,6 +528,7 @@ pub fn vgslLstmForwardWithOptions(
                     }
                 };
                 var task = BwdTask{
+                    .alloc = worker_alloc,
                     .x_seq = x_seq,
                     .b_seq = b_seq,
                     .seq_len = seq_len,
@@ -533,12 +537,12 @@ pub fn vgslLstmForwardWithOptions(
                 if (std.Thread.spawn(.{}, BwdTask.run, .{&task})) |th| {
                     const f_res = lstm1dForward(allocator, x_seq, b_seq, seq_len, fwd_w, false, false) catch |err| {
                         th.join();
-                        if (task.h_out) |ho| std.heap.smp_allocator.free(ho);
+                        if (task.h_out) |ho| worker_alloc.free(ho);
                         return err;
                     };
                     defer allocator.free(f_res.h_out);
                     th.join();
-                    defer if (task.h_out) |ho| std.heap.smp_allocator.free(ho);
+                    defer if (task.h_out) |ho| worker_alloc.free(ho);
                     if (task.failed or task.h_out == null) return error.OutOfMemory;
 
                     unpackSeqToNchw(f_res.h_out, b_seq, seq_len, hid, 0, N, other_dim, axis, summarize, false, &out);

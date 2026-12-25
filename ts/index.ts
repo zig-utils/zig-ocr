@@ -30,7 +30,10 @@ export function platformSlug(): string | null {
 
 export function candidatePaths(root = join(import.meta.dir, '..')): string[] {
   const slug = platformSlug()
-  const paths = [join(root, 'zig-out', 'lib', LIB_FILE), join(root, 'zig-out', 'bin', LIB_FILE)]
+  const paths: string[] = []
+  const envLib = typeof process !== 'undefined' ? process.env.ZIG_OCR_LIB : undefined
+  if (envLib) paths.push(envLib)
+  paths.push(join(root, 'zig-out', 'lib', LIB_FILE), join(root, 'zig-out', 'bin', LIB_FILE))
   if (slug) paths.push(join(root, 'prebuilt', slug, LIB_FILE))
   return paths
 }

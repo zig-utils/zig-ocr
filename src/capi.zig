@@ -1,6 +1,7 @@
 //! Versioned C ABI (`_v1` symbols) with thread-local error messages, zero panics,
 //! and explicit memory ownership for C, C++, Rust, Go, and Bun (`bun:ffi`) callers.
 const std = @import("std");
+const builtin = @import("builtin");
 const ocr = @import("ocr");
 
 pub const Status = enum(c_int) {
@@ -97,7 +98,7 @@ fn clearLastError() void {
 }
 
 fn capiAllocator() std.mem.Allocator {
-    return std.heap.smp_allocator;
+    return if (builtin.link_libc) std.heap.c_allocator else std.heap.smp_allocator;
 }
 
 fn initIo() std.Io.Threaded {

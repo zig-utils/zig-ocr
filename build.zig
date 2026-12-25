@@ -213,6 +213,7 @@ fn capiModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lan
         .root_source_file = b.path("src/capi.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
         .strip = strip,
         .unwind_tables = unwindTables(target, strip),
         .error_tracing = if (strip) false else null,
