@@ -191,7 +191,7 @@ fn suppressDottedBaseline(img: *Image.GrayImage, bg: f64) void {
             }
         }
         if (isolated_dots >= 6) {
-            const half_h: u32 = @max(3, (probe_dy * 2) / 3);
+            const half_h: u32 = @min(5, @max(2, probe_dy / 2));
             x = 0;
             while (x < w) {
                 if (srow[x] >= thresh) {
@@ -201,17 +201,20 @@ fn suppressDottedBaseline(img: *Image.GrayImage, bg: f64) void {
                 const start = x;
                 while (x < w and srow[x] < thresh) x += 1;
                 if (x - start <= max_dot_w) {
+                    // Check vertical + slight diagonal connectivity so faint letter feet (`Z`, `m`, `r`)
+                    // resting near the dotted baseline are NEVER clipped!
+                    const cx_lo: usize = if (start > 2) start - 2 else 0;
+                    const cx_hi: usize = @min(@as(usize, w), x + 2);
                     var connected = false;
-                    for (start..x) |cx| {
-                        if (img.at(@intCast(cx), y - probe_dy) < thresh or img.at(@intCast(cx), y + probe_dy) < thresh) {
+                    for (cx_lo..cx_hi) |cx| {
+                        if (img.at(@intCast(cx), y - probe_dy) < halo_thresh or img.at(@intCast(cx), y + probe_dy) < halo_thresh) {
                             connected = true;
                             break;
                         }
                     }
                     if (!connected) {
-                        // Erase both the dark dot core AND its gray anti-aliased halo ring!
-                        const x_lo: usize = if (start > 3) start - 3 else 0;
-                        const x_hi: usize = @min(@as(usize, w), x + 3);
+                        const x_lo: usize = if (start > 2) start - 2 else 0;
+                        const x_hi: usize = @min(@as(usize, w), x + 2);
                         const y_lo: usize = if (y > half_h) y - half_h else 0;
                         const y_hi: usize = @min(@as(usize, h), y + half_h + 1);
                         for (y_lo..y_hi) |ry| {
@@ -499,18 +502,18 @@ fn flattenAndNormalize(allocator: std.mem.Allocator, img: Image.GrayImage) !stru
             const denom = @max(18.0, local_bg - p_low);
             var t = std.math.clamp((raw_v - p_low) / denom, 0.0, 1.0);
             if (boost_faint) t = std.math.pow(f64, t, 1.25);
-            // Soft background whitening: pixels within top 14% of local background snap cleanly to 255,
-            // eliminating dot halo rings and microfilm grain without binarizing letter edges!
-            const v = if (t >= 0.86)
+            // Soft background whitening: pixels within top 9% of local background snap cleanly to 255,
+            // preserving faint typewriter strokes while eliminating gray paper noise!
+            const v = if (t >= 0.91)
                 255.0
             else
-                std.math.clamp((t / 0.86) * 245.0, 0.0, 255.0);
+                std.math.clamp((t / 0.91) * 245.0, 0.0, 255.0);
             drow[x] = @intFromFloat(@round(v));
         }
     }
 
-    // Mild 3x3 unsharp mask to re-open bled typewriter counters (`e`, `a`, `o`, `mm`).
-    const sharp = try sharpenUnsharp3x3(allocator, out, 0.55);
+    // Gentle 3x3 unsharp mask to re-open bled counters without distorting overtyped letters.
+    const sharp = try sharpenUnsharp3x3(allocator, out, 0.25);
     out.deinit(allocator);
     return .{ .image = sharp, .contrast = contrast };
 }

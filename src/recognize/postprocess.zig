@@ -162,6 +162,24 @@ fn stripInlineFormTokens(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
             i += 1;
             continue;
         }
+        // Split comma-joined `Surname,GivenName` tokens (e.g. `Zimmer,Franz` -> `Zimmer Franz`)
+        // while keeping honorifics like `Dr,` intact.
+        if (std.mem.indexOfScalar(u8, clean_tok, ',')) |comma_i| {
+            if (comma_i >= 3 and comma_i + 1 < clean_tok.len) {
+                const left = std.mem.trimEnd(u8, clean_tok[0..comma_i], ",.;:");
+                const right = std.mem.trimStart(u8, clean_tok[comma_i + 1 ..], ",.;: ");
+                if (left.len > 0 and hasAnyLetter(left)) {
+                    if (out.items.len > 0) try out.append(allocator, ' ');
+                    try out.appendSlice(allocator, left);
+                }
+                if (right.len > 0 and hasAnyLetter(right)) {
+                    if (out.items.len > 0) try out.append(allocator, ' ');
+                    try out.appendSlice(allocator, right);
+                }
+                i += 1;
+                continue;
+            }
+        }
         if (out.items.len > 0) try out.append(allocator, ' ');
         try out.appendSlice(allocator, clean_tok);
         i += 1;
@@ -172,6 +190,7 @@ fn stripInlineFormTokens(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
 fn stripTrailingColumnToken(s: []const u8) []const u8 {
     const trimmed = std.mem.trimEnd(u8, s, " ");
     const last_sp = std.mem.lastIndexOfScalar(u8, trimmed, ' ') orelse return trimmed;
+    const prefix = std.mem.trimEnd(u8, trimmed[0..last_sp], " ");
     const tail = std.mem.trimEnd(u8, trimmed[last_sp + 1 ..], ".:;,/-");
     const drop = std.ascii.eqlIgnoreCase(tail, "wohnung") or
         std.ascii.eqlIgnoreCase(tail, "wohnun") or
@@ -181,11 +200,16 @@ fn stripTrailingColumnToken(s: []const u8) []const u8 {
         std.ascii.eqlIgnoreCase(tail, "wohm") or
         std.ascii.eqlIgnoreCase(tail, "woh") or
         std.ascii.eqlIgnoreCase(tail, "wol") or
+        std.ascii.eqlIgnoreCase(tail, "wwol") or
+        std.ascii.eqlIgnoreCase(tail, "wom") or
         std.ascii.eqlIgnoreCase(tail, "qom") or
         std.ascii.eqlIgnoreCase(tail, "ortsgr") or
         std.ascii.eqlIgnoreCase(tail, "orts") or
-        std.ascii.eqlIgnoreCase(tail, "wo");
-    return if (drop) std.mem.trimEnd(u8, trimmed[0..last_sp], " ") else trimmed;
+        std.ascii.eqlIgnoreCase(tail, "wo") or
+        // Isolated trailing vertical-rule slash misread (`ı`, `i`, `l`, `I`) after at least 2 real words
+        (std.mem.indexOfScalar(u8, prefix, ' ') != null and
+            (std.mem.eql(u8, tail, "ı") or std.mem.eql(u8, tail, "i") or std.mem.eql(u8, tail, "l") or std.mem.eql(u8, tail, "I")));
+    return if (drop) prefix else trimmed;
 }
 
 test "cleanFormNameReading matches nsdap-registry test suite and archival edge cases" {
@@ -200,6 +224,9 @@ test "cleanFormNameReading matches nsdap-registry test suite and archival edge c
         .{ "Dr, Helmut Zimmer", "Dr, Helmut Zimmer" },
         .{ "=& Zimmer Henriette ‘—", "Zimmer Henriette" },
         .{ "Zimmer Erhard 2—— Woh", "Zimmer Erhard" },
+        .{ "Zimmer,Franz", "Zimmer Franz" },
+        .{ "Zimmer Erich wom", "Zimmer Erich" },
+        .{ "Zimmer Fritz ı", "Zimmer Fritz" },
     };
     for (cases) |tc| {
         const cleaned = try cleanFormNameReading(a, tc[0]);

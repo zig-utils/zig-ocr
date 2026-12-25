@@ -221,19 +221,41 @@ fn makeThinnedView(allocator: std.mem.Allocator, src: Image.GrayImage) !Image.Gr
     return dst;
 }
 
-/// Generate a stroke-darkened contrast view (gamma 1.5) to recover faded archival ribbon ink.
-fn makeDarkenedView(allocator: std.mem.Allocator, src: Image.GrayImage) !Image.GrayImage {
+/// Generate a stroke-darkened contrast view (gamma `gamma_val`) to recover faded archival ribbon ink.
+fn makeDarkenedView(allocator: std.mem.Allocator, src: Image.GrayImage, gamma_val: f64) !Image.GrayImage {
     var lut: [256]u8 = undefined;
     for (0..256) |v| {
-        if (v >= 235) {
+        if (v >= 238) {
             lut[v] = 255;
         } else {
             const t = @as(f64, @floatFromInt(v)) / 255.0;
-            lut[v] = @intFromFloat(std.math.clamp(@round(255.0 * std.math.pow(f64, t, 1.55)), 0.0, 255.0));
+            lut[v] = @intFromFloat(std.math.clamp(@round(255.0 * std.math.pow(f64, t, gamma_val)), 0.0, 255.0));
         }
     }
     var dst = try Image.GrayImage.init(allocator, src.width, src.height);
     for (src.pixels, 0..) |px, i| dst.pixels[i] = lut[px];
+    return dst;
+}
+
+/// Generate a mildly eroded (thickened-ink) view (3x3 min filter blended 50%) to reconnect
+/// broken faint typewriter strokes (e.g. faded `Z`, `F`, `H` bars on worn ribbons).
+fn makeThickenedView(allocator: std.mem.Allocator, src: Image.GrayImage) !Image.GrayImage {
+    if (src.width < 3 or src.height < 3) return src.clone(allocator);
+    var dst = try src.clone(allocator);
+    const w = src.width;
+    const h = src.height;
+    for (1..h - 1) |y_u| {
+        const y: u32 = @intCast(y_u);
+        const ru = src.row(y - 1);
+        const rm = src.row(y);
+        const rd = src.row(y + 1);
+        const drow = dst.rowMut(y);
+        for (1..w - 1) |x| {
+            const mn = @min(@min(ru[x], rd[x]), @min(rm[x - 1], rm[x + 1]));
+            if (mn >= 240) continue;
+            drow[x] = @intCast((@as(u32, rm[x]) * 45 + @as(u32, mn) * 55) / 100);
+        }
+    }
     return dst;
 }
 
@@ -308,7 +330,8 @@ pub fn recognizeLine(
         const net0 = models[0];
         const tta_views = [_]Image.GrayImage{
             try makeThinnedView(sa, line_img),
-            try makeDarkenedView(sa, line_img),
+            try makeDarkenedView(sa, line_img, 1.65),
+            try makeThickenedView(sa, line_img),
         };
         for (tta_views) |view_img| {
             const info = try lineToInputTensorDetailed(sa, net0, view_img);
