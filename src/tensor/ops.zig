@@ -463,34 +463,62 @@ pub fn groupNormForward(
             const count: f32 = @floatFromInt((c_end - c_start) * HW);
             _ = group_size;
 
+            const Vec = gemm.Vec;
+            const VL = gemm.VecLen;
+            var mean_v: Vec = @splat(0.0);
             var mean: f32 = 0.0;
             for (c_start..c_end) |c| {
                 const slice = x.data[(n * C + c) * HW ..][0..HW];
-                for (slice) |v| mean += v;
+                var p: usize = 0;
+                while (p + VL <= HW) : (p += VL) mean_v += slice[p..][0..VL].*;
+                while (p < HW) : (p += 1) mean += slice[p];
             }
-            mean /= count;
+            mean = (mean + @reduce(.Add, mean_v)) / count;
 
+            const mv: Vec = @splat(mean);
+            var var_v: Vec = @splat(0.0);
             var var_sum: f32 = 0.0;
             for (c_start..c_end) |c| {
                 const slice = x.data[(n * C + c) * HW ..][0..HW];
-                for (slice) |v| {
-                    const d = v - mean;
+                var p: usize = 0;
+                while (p + VL <= HW) : (p += VL) {
+                    const dv = @as(Vec, slice[p..][0..VL].*) - mv;
+                    var_v = @mulAdd(Vec, dv, dv, var_v);
+                }
+                while (p < HW) : (p += 1) {
+                    const d = slice[p] - mean;
                     var_sum += d * d;
                 }
             }
-            const inv_std = 1.0 / @sqrt(var_sum / count + eps);
+            const inv_std = 1.0 / @sqrt((var_sum + @reduce(.Add, var_v)) / count + eps);
             if (cache) |*ca| ca.inv_std[n * g + gi] = inv_std;
 
+            const isv: Vec = @splat(inv_std);
             for (c_start..c_end) |c| {
                 const off = (n * C + c) * HW;
                 const w = gamma[c];
                 const b = beta[c];
-                for (0..HW) |p| {
-                    const xh = (x.data[off + p] - mean) * inv_std;
-                    if (cache) |*ca| ca.x_hat[off + p] = xh;
-                    out.data[off + p] = xh * w + b;
+                if (cache) |*ca| {
+                    for (0..HW) |p| {
+                        const xh = (x.data[off + p] - mean) * inv_std;
+                        ca.x_hat[off + p] = xh;
+                        out.data[off + p] = xh * w + b;
+                    }
+                } else {
+                    const scale_v: Vec = @splat(inv_std * w);
+                    const shift_v: Vec = @splat(b - mean * inv_std * w);
+                    const src_s = x.data[off .. off + HW];
+                    const dst_s = out.data[off .. off + HW];
+                    var p: usize = 0;
+                    while (p + VL <= HW) : (p += VL) {
+                        dst_s[p..][0..VL].* = @mulAdd(Vec, src_s[p..][0..VL].*, scale_v, shift_v);
+                    }
+                    const sc = inv_std * w;
+                    const sh = b - mean * sc;
+                    while (p < HW) : (p += 1) dst_s[p] = src_s[p] * sc + sh;
                 }
             }
+            _ = isv;
         }
     }
     return .{ .out = out, .cache = cache };
@@ -572,6 +600,30 @@ pub fn maxPool2dForward(
     errdefer out.deinit(allocator);
 
     const indices: ?[]usize = if (save_indices) try allocator.alloc(usize, out.data.len) else null;
+
+    // Fast specialization for common 2x2 inference MaxPool (zero per-pixel 4D index math!).
+    if (!save_indices and kh == 2 and kw == 2 and x.shape.h >= 2 and x.shape.w >= 2) {
+        const ih = x.shape.h;
+        const iw = x.shape.w;
+        const in_hw = ih * iw;
+        const out_hw = oh * ow;
+        for (0..x.shape.n) |n| {
+            for (0..x.shape.c) |c| {
+                const src = x.data[(n * x.shape.c + c) * in_hw ..][0..in_hw];
+                const dst = out.data[(n * x.shape.c + c) * out_hw ..][0..out_hw];
+                for (0..oh) |oy| {
+                    const r0 = src[(oy * sy) * iw ..];
+                    const r1 = src[(oy * sy + 1) * iw ..];
+                    const drow = dst[oy * ow ..][0..ow];
+                    for (0..ow) |ox| {
+                        const ix = ox * sx;
+                        drow[ox] = @max(@max(r0[ix], r0[ix + 1]), @max(r1[ix], r1[ix + 1]));
+                    }
+                }
+            }
+        }
+        return .{ .out = out, .indices = null };
+    }
 
     for (0..x.shape.n) |n| {
         for (0..x.shape.c) |c| {

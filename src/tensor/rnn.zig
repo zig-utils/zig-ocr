@@ -113,20 +113,30 @@ pub fn lstm1dForward(
     const g4 = 4 * H;
     const total_steps = b_seq * seq_len;
 
-    // 1. Batched input projection for ALL timesteps at once: pre[B_seq*T, 4H] = x[B_seq*T, I] @ W_ih^T[I, 4H]
+    // Pre-sum combined biases `b_ih + b_hh` ONCE and fuse directly into `pre[t]`!
+    const bias_sum = try allocator.alloc(f32, g4);
+    defer allocator.free(bias_sum);
+    for (0..g4) |k| bias_sum[k] = w.b_ih[k] + w.b_hh[k];
+
+    // 1. Batched input projection for ALL timesteps at once: pre[B_seq*T, 4H] = x[B_seq*T, I] @ W_ih^T[I, 4H] + bias_sum
     const pre = try allocator.alloc(f32, total_steps * g4);
     defer allocator.free(pre);
     if (!need_cache and w.w_ih_q8 != null) {
         const q = w.w_ih_q8.?;
-        gemm.matmulInt8NT(total_steps, g4, I, x_seq, q.weights, q.scales, null, pre);
+        gemm.matmulInt8NT(total_steps, g4, I, x_seq, q.weights, q.scales, bias_sum, pre);
     } else {
         gemm.sgemm(false, true, total_steps, g4, I, 1.0, x_seq, I, w.w_ih, I, 0.0, pre, g4);
+        const Vec = gemm.Vec;
+        const VL = gemm.VecLen;
+        for (0..total_steps) |s_i| {
+            const prow = pre[s_i * g4 .. (s_i + 1) * g4];
+            var bi: usize = 0;
+            while (bi + VL <= g4) : (bi += VL) {
+                prow[bi..][0..VL].* = @as(Vec, prow[bi..][0..VL].*) + @as(Vec, bias_sum[bi..][0..VL].*);
+            }
+            while (bi < g4) : (bi += 1) prow[bi] += bias_sum[bi];
+        }
     }
-
-    // Add combined biases b_ih + b_hh.
-    const bias_sum = try allocator.alloc(f32, g4);
-    defer allocator.free(bias_sum);
-    for (0..g4) |k| bias_sum[k] = w.b_ih[k] + w.b_hh[k];
 
     const h_out = try allocator.alloc(f32, total_steps * H);
     errdefer allocator.free(h_out);
@@ -164,8 +174,10 @@ pub fn lstm1dForward(
             const t = if (reverse) (seq_len - 1 - step) else step;
             const flat_t = b * seq_len + t;
 
-            // rec[4H] = h_prev[1, H] @ W_hh^T[H, 4H]
-            if (use_q8_hh) {
+            // rec[4H] = h_prev[1, H] @ W_hh^T[H, 4H] (skip on step==0 since h_prev is zero!)
+            if (step == 0) {
+                @memset(rec, 0.0);
+            } else if (use_q8_hh) {
                 const q = w.w_hh_q8.?;
                 gemm.matmulInt8NT(1, g4, H, h_prev, q.weights, q.scales, null, rec);
             } else {
@@ -176,28 +188,13 @@ pub fn lstm1dForward(
             const h_dst = h_out[flat_t * H .. (flat_t + 1) * H];
 
             if (!need_cache) {
-                // Fast SIMD inference gate loop (VecLen hidden units per cycle!).
+                // Fast SIMD inference gate loop (`bias_sum` already fused into `x_proj`!).
                 var j: usize = 0;
                 while (j + VL <= H) : (j += VL) {
-                    const xi: Vec = x_proj[0 * H + j ..][0..VL].*;
-                    const ri: Vec = rec[0 * H + j ..][0..VL].*;
-                    const bi: Vec = bias_sum[0 * H + j ..][0..VL].*;
-                    const i_g = gemm.sigmoidVec(xi + ri + bi);
-
-                    const xf: Vec = x_proj[1 * H + j ..][0..VL].*;
-                    const rf: Vec = rec[1 * H + j ..][0..VL].*;
-                    const bf: Vec = bias_sum[1 * H + j ..][0..VL].*;
-                    const f_g = gemm.sigmoidVec(xf + rf + bf);
-
-                    const xg: Vec = x_proj[2 * H + j ..][0..VL].*;
-                    const rg: Vec = rec[2 * H + j ..][0..VL].*;
-                    const bg: Vec = bias_sum[2 * H + j ..][0..VL].*;
-                    const g_g = gemm.tanhVec(xg + rg + bg);
-
-                    const xo: Vec = x_proj[3 * H + j ..][0..VL].*;
-                    const ro: Vec = rec[3 * H + j ..][0..VL].*;
-                    const bo: Vec = bias_sum[3 * H + j ..][0..VL].*;
-                    const o_g = gemm.sigmoidVec(xo + ro + bo);
+                    const i_g = gemm.sigmoidVec(@as(Vec, x_proj[0 * H + j ..][0..VL].*) + @as(Vec, rec[0 * H + j ..][0..VL].*));
+                    const f_g = gemm.sigmoidVec(@as(Vec, x_proj[1 * H + j ..][0..VL].*) + @as(Vec, rec[1 * H + j ..][0..VL].*));
+                    const g_g = gemm.tanhVec(@as(Vec, x_proj[2 * H + j ..][0..VL].*) + @as(Vec, rec[2 * H + j ..][0..VL].*));
+                    const o_g = gemm.sigmoidVec(@as(Vec, x_proj[3 * H + j ..][0..VL].*) + @as(Vec, rec[3 * H + j ..][0..VL].*));
 
                     const cp: Vec = c_prev[j..][0..VL].*;
                     const c_t = @mulAdd(Vec, f_g, cp, i_g * g_g);
@@ -207,10 +204,10 @@ pub fn lstm1dForward(
                     h_dst[j..][0..VL].* = h_t;
                 }
                 while (j < H) : (j += 1) {
-                    const i_g = ops.sigmoidScalar(x_proj[0 * H + j] + rec[0 * H + j] + bias_sum[0 * H + j]);
-                    const f_g = ops.sigmoidScalar(x_proj[1 * H + j] + rec[1 * H + j] + bias_sum[1 * H + j]);
-                    const g_g = std.math.tanh(x_proj[2 * H + j] + rec[2 * H + j] + bias_sum[2 * H + j]);
-                    const o_g = ops.sigmoidScalar(x_proj[3 * H + j] + rec[3 * H + j] + bias_sum[3 * H + j]);
+                    const i_g = ops.sigmoidScalar(x_proj[0 * H + j] + rec[0 * H + j]);
+                    const f_g = ops.sigmoidScalar(x_proj[1 * H + j] + rec[1 * H + j]);
+                    const g_g = std.math.tanh(x_proj[2 * H + j] + rec[2 * H + j]);
+                    const o_g = ops.sigmoidScalar(x_proj[3 * H + j] + rec[3 * H + j]);
                     const c_t = f_g * c_prev[j] + i_g * g_g;
                     const h_t = o_g * std.math.tanh(c_t);
                     c_prev[j] = c_t;
@@ -220,10 +217,10 @@ pub fn lstm1dForward(
             } else {
                 const ca = &cache.?;
                 for (0..H) |j| {
-                    const i_g = ops.sigmoidScalar(x_proj[0 * H + j] + rec[0 * H + j] + bias_sum[0 * H + j]);
-                    const f_g = ops.sigmoidScalar(x_proj[1 * H + j] + rec[1 * H + j] + bias_sum[1 * H + j]);
-                    const g_g = std.math.tanh(x_proj[2 * H + j] + rec[2 * H + j] + bias_sum[2 * H + j]);
-                    const o_g = ops.sigmoidScalar(x_proj[3 * H + j] + rec[3 * H + j] + bias_sum[3 * H + j]);
+                    const i_g = ops.sigmoidScalar(x_proj[0 * H + j] + rec[0 * H + j]);
+                    const f_g = ops.sigmoidScalar(x_proj[1 * H + j] + rec[1 * H + j]);
+                    const g_g = std.math.tanh(x_proj[2 * H + j] + rec[2 * H + j]);
+                    const o_g = ops.sigmoidScalar(x_proj[3 * H + j] + rec[3 * H + j]);
 
                     const c_t = f_g * c_prev[j] + i_g * g_g;
                     const h_t = o_g * std.math.tanh(c_t);
