@@ -1,0 +1,152 @@
+/*
+ * zig-ocr C ABI (versioned `_v1` symbols).
+ *
+ * Rules:
+ * - Status codes (never exceptions/panics) cross the boundary.
+ * - Option structs start with `size = sizeof(...)` so future fields stay ABI-compatible.
+ * - Thread-local human-readable error strings are available via `ocr_last_error_v1()`.
+ * - Memory allocated by zig-ocr is always freed via the paired `ocr_*_free_v1` function.
+ */
+#ifndef ZIG_OCR_H
+#define ZIG_OCR_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum zig_ocr_status {
+  ZIG_OCR_OK = 0,
+  ZIG_OCR_INVALID_ARGUMENT = 1,
+  ZIG_OCR_IO_ERROR = 2,
+  ZIG_OCR_INVALID_IMAGE = 3,
+  ZIG_OCR_INVALID_MODEL = 4,
+  ZIG_OCR_SLIVER_REJECTED = 5,
+  ZIG_OCR_OUT_OF_MEMORY = 6,
+  ZIG_OCR_UNSUPPORTED = 7
+} zig_ocr_status;
+
+typedef struct zig_ocr_model zig_ocr_model;
+
+typedef struct zig_ocr_read_options {
+  /* Must be sizeof(zig_ocr_read_options). */
+  uint32_t size;
+  /* Page segmentation mode: 0=line, 1=column, 2=block, 3=sparse, 4=auto, 5=multi. */
+  uint8_t page_seg_mode;
+  /* Preprocess preset: 0=none, 1=card_strip, 2=nlbin, 3=sauvola. */
+  uint8_t preprocess_mode;
+  /* 1 = strip archival form furniture (Name:/Vorname:/Wohnung:). */
+  uint8_t clean_form_name;
+  /* 0=NFC, 1=NFD, 2=none. */
+  uint8_t unicode_norm;
+  /* Target line height when preprocessing (default 120). */
+  uint32_t target_height;
+  /* CTC decoder beam width: 1=greedy, >1=prefix beam search. */
+  uint32_t beam_width;
+} zig_ocr_read_options;
+
+typedef struct zig_ocr_word {
+  const char *text;
+  size_t text_len;
+  uint32_t left;
+  uint32_t top;
+  uint32_t width;
+  uint32_t height;
+  uint32_t line_idx;
+  uint8_t confidence;
+} zig_ocr_word;
+
+typedef struct zig_ocr_result {
+  const char *text;
+  size_t text_len;
+  const char *raw_text;
+  size_t raw_text_len;
+  const char *json;
+  size_t json_len;
+  uint32_t image_width;
+  uint32_t image_height;
+  uint8_t confidence;
+  float entropy;
+  uint8_t rejected_sliver;
+  const zig_ocr_word *words;
+  size_t word_count;
+} zig_ocr_result;
+
+typedef struct zig_ocr_preprocess_info {
+  uint32_t orig_w;
+  uint32_t orig_h;
+  uint32_t out_w;
+  uint32_t out_h;
+  uint32_t band_y0;
+  uint32_t band_y1;
+  uint8_t quality_score;
+} zig_ocr_preprocess_info;
+
+/* Library version encoded as major * 10000 + minor * 100 + patch. */
+uint32_t ocr_version_v1(void);
+
+/* Thread-local NUL-terminated error message from the last failed C ABI call. */
+const char *ocr_last_error_v1(void);
+
+/* Load a .safetensors, .mlmodel, or .traineddata model from disk or memory. */
+zig_ocr_status ocr_model_load_file_v1(const char *path, size_t path_len, zig_ocr_model **out_model);
+zig_ocr_status ocr_model_load_bytes_v1(const uint8_t *bytes, size_t len, const char *hint, size_t hint_len, zig_ocr_model **out_model);
+uint32_t ocr_model_classes_v1(const zig_ocr_model *model);
+void ocr_model_free_v1(zig_ocr_model *model);
+
+/* Recognize a single image using one or more loaded models (e.g. German + Fraktur). */
+zig_ocr_status ocr_recognize_file_v1(
+  const zig_ocr_model *const *models,
+  size_t model_count,
+  const char *img_path,
+  size_t img_path_len,
+  const zig_ocr_read_options *options,
+  zig_ocr_result **out_result
+);
+
+zig_ocr_status ocr_recognize_bytes_v1(
+  const zig_ocr_model *const *models,
+  size_t model_count,
+  const uint8_t *img_bytes,
+  size_t img_len,
+  const zig_ocr_read_options *options,
+  zig_ocr_result **out_result
+);
+
+void ocr_result_free_v1(zig_ocr_result *result);
+
+/* Preprocess an archival card strip PNG -> cleaned PNG. */
+zig_ocr_status ocr_preprocess_file_v1(
+  const char *src_path,
+  size_t src_len,
+  const char *dst_path,
+  size_t dst_len,
+  uint32_t target_height,
+  zig_ocr_preprocess_info *out_info
+);
+
+/* Trim dark microfilm edge band in-place on a PNG file. Writes 1 to *out_trimmed if trimmed. */
+zig_ocr_status ocr_trim_film_edge_file_v1(
+  const char *png_path,
+  size_t path_len,
+  uint8_t *out_trimmed,
+  uint32_t *out_width
+);
+
+/* Strip archival form furniture from a raw UTF-8 string. Free result with ocr_string_free_v1. */
+zig_ocr_status ocr_clean_form_name_v1(
+  const char *raw,
+  size_t raw_len,
+  char **out_text,
+  size_t *out_len
+);
+
+void ocr_string_free_v1(char *ptr, size_t len);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* ZIG_OCR_H */

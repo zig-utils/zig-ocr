@@ -1,0 +1,37 @@
+/* Links the static libzig-ocr library through include/zig_ocr.h and verifies the C ABI end to end. */
+#include <stdio.h>
+#include <string.h>
+
+#include "zig_ocr.h"
+
+int main(void) {
+  /* Version symbol links and returns valid encoded semver (0 for 0.0.0 is allowed pre-release). */
+  (void)ocr_version_v1();
+
+  /* Clean form name through C ABI. */
+  const char *raw = "me: Abbing Vorname: Elisabeth Wohnu";
+  char *cleaned = NULL;
+  size_t cleaned_len = 0;
+  if (ocr_clean_form_name_v1(raw, strlen(raw), &cleaned, &cleaned_len) != ZIG_OCR_OK) {
+    fprintf(stderr, "clean failed: %s\n", ocr_last_error_v1());
+    return 1;
+  }
+  if (cleaned_len != strlen("Abbing Elisabeth") || memcmp(cleaned, "Abbing Elisabeth", cleaned_len) != 0) {
+    fprintf(stderr, "unexpected cleaned output: %.*s\n", (int)cleaned_len, cleaned);
+    ocr_string_free_v1(cleaned, cleaned_len);
+    return 2;
+  }
+  ocr_string_free_v1(cleaned, cleaned_len);
+
+  /* Invalid arguments & corrupt model bytes must fail gracefully with status codes. */
+  zig_ocr_model *model = NULL;
+  const uint8_t bad[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+  if (ocr_model_load_bytes_v1(bad, sizeof bad, "bad.safetensors", 15, &model) == ZIG_OCR_OK) {
+    ocr_model_free_v1(model);
+    return 3;
+  }
+  if (ocr_model_load_file_v1(NULL, 0, &model) != ZIG_OCR_INVALID_ARGUMENT) {
+    return 4;
+  }
+  return 0;
+}
