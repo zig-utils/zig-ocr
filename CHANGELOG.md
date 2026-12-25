@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.4.1 - 2026-12-24
+
+- fix(accuracy): preserve faint ink strokes in baseline erasure/flattening, add thickened TTA view, and clean comma/wom/slash debris (74373bd)
+
 ## v0.4.0 - 2026-12-24
 
 - feat(api): expose tta flag in C ABI, Bun FFI, and ocr read/eval CLI (0de948c)
