@@ -30,12 +30,19 @@ pub const DecodedSequence = struct {
     }
 };
 
-/// Compact frequency-weighted prefix lexicon for beam-search shallow fusion
-/// (e.g., German surnames, given names, and place names in `nsdap-registry`).
+/// Compact frequency-weighted prefix + OCR-confusion-aware lexicon for CTC beam-search
+/// shallow fusion and confusion-bounded post-recognition word reranking.
 /// Supports plain `word` lines or `word\tcount` TSV frequency lines.
 pub const Lexicon = struct {
+    pub const Entry = struct {
+        word: []const u8,
+        cps: []u21,
+        weight: f32,
+    };
+
     words: std.StringHashMap(f32),
     prefixes: std.StringHashMap(void),
+    entries: []Entry,
     owned_keys: [][]u8,
 
     pub fn loadFromText(allocator: std.mem.Allocator, content: []const u8) !Lexicon {
@@ -43,6 +50,11 @@ pub const Lexicon = struct {
         errdefer words.deinit();
         var prefixes = std.StringHashMap(void).init(allocator);
         errdefer prefixes.deinit();
+        var entries: std.ArrayList(Entry) = .empty;
+        errdefer {
+            for (entries.items) |e| allocator.free(e.cps);
+            entries.deinit(allocator);
+        }
         var owned: std.ArrayList([]u8) = .empty;
         errdefer {
             for (owned.items) |k| allocator.free(k);
@@ -69,14 +81,27 @@ pub const Lexicon = struct {
             if (w_slice.len == 0) continue;
 
             // Store exact form + lowercase ASCII/German-umlaut folded form for case-insensitive recall.
-            try insertWord(allocator, &words, &prefixes, &owned, w_slice, freq_weight);
+            const canonical = try insertWord(allocator, &words, &prefixes, &owned, w_slice, freq_weight);
             const lower = try foldLowercase(allocator, w_slice);
             defer allocator.free(lower);
             if (!std.mem.eql(u8, lower, w_slice)) {
-                try insertWord(allocator, &words, &prefixes, &owned, lower, freq_weight * 0.85);
+                _ = try insertWord(allocator, &words, &prefixes, &owned, lower, freq_weight * 0.85);
+            }
+            if (canonical) |canon_word| {
+                const cps = try utf8ToCodepoints(allocator, lower);
+                if (cps.len >= 3 and cps.len <= 44) {
+                    try entries.append(allocator, .{ .word = canon_word, .cps = cps, .weight = freq_weight });
+                } else {
+                    allocator.free(cps);
+                }
             }
         }
-        return .{ .words = words, .prefixes = prefixes, .owned_keys = try owned.toOwnedSlice(allocator) };
+        return .{
+            .words = words,
+            .prefixes = prefixes,
+            .entries = try entries.toOwnedSlice(allocator),
+            .owned_keys = try owned.toOwnedSlice(allocator),
+        };
     }
 
     fn insertWord(
@@ -86,10 +111,10 @@ pub const Lexicon = struct {
         owned: *std.ArrayList([]u8),
         w: []const u8,
         weight: f32,
-    ) !void {
+    ) !?[]const u8 {
         if (words.getPtr(w)) |existing| {
             existing.* = @max(existing.*, weight);
-            return;
+            return null;
         }
         const dup = try allocator.dupe(u8, w);
         try owned.append(allocator, dup);
@@ -100,11 +125,14 @@ pub const Lexicon = struct {
             i += @min(step, dup.len - i);
             try prefixes.put(dup[0..i], {});
         }
+        return dup;
     }
 
     pub fn deinit(self: *Lexicon, allocator: std.mem.Allocator) void {
         self.words.deinit();
         self.prefixes.deinit();
+        for (self.entries) |e| allocator.free(e.cps);
+        allocator.free(self.entries);
         for (self.owned_keys) |k| allocator.free(k);
         allocator.free(self.owned_keys);
     }
@@ -126,7 +154,201 @@ pub const Lexicon = struct {
         if (self.prefixes.contains(low)) return 0.06;
         return 0.0;
     }
+
+    /// Count how many words in `text` match the lexicon (exact or case-folded).
+    pub fn countExactHits(self: *const Lexicon, allocator: std.mem.Allocator, text: []const u8) u32 {
+        var hits: u32 = 0;
+        var it = std.mem.tokenizeScalar(u8, text, ' ');
+        while (it.next()) |tok| {
+            const clean = std.mem.trim(u8, tok, " .,:;-/|()");
+            if (clean.len < 2) continue;
+            if (self.words.contains(clean)) {
+                hits += 1;
+            } else {
+                const low = foldLowercase(allocator, clean) catch continue;
+                defer allocator.free(low);
+                if (self.words.contains(low)) hits += 1;
+            }
+        }
+        return hits;
+    }
+
+    /// OCR visual-confusion-weighted fuzzy correction for a single decoded word.
+    /// Returns an owned canonical lexicon word only when the match is tight, unambiguous,
+    /// and visually plausible (never mangles numbers, short particles, or unrelated OOV words!).
+    pub fn correctWord(self: *const Lexicon, allocator: std.mem.Allocator, raw_word: []const u8) !?[]u8 {
+        if (self.entries.len == 0 or raw_word.len < 4) return null;
+        if (self.words.contains(raw_word)) return null;
+
+        const lower = try foldLowercase(allocator, raw_word);
+        defer allocator.free(lower);
+        if (self.words.contains(lower)) {
+            // Preserve canonical casing from lexicon entry if exact case-folded match exists.
+            for (self.entries) |e| {
+                const el = try foldLowercase(allocator, e.word);
+                defer allocator.free(el);
+                if (std.mem.eql(u8, el, lower)) return try allocator.dupe(u8, e.word);
+            }
+            return null;
+        }
+
+        const src_cps = try utf8ToCodepoints(allocator, lower);
+        defer allocator.free(src_cps);
+        if (src_cps.len < 4 or src_cps.len > 44) return null;
+
+        // Guardrail: at least 60% of codepoints must be alphabetic (never touch membership numbers/dates!).
+        var alpha_cnt: usize = 0;
+        for (src_cps) |cp| {
+            if ((cp >= 'a' and cp <= 'z') or (cp >= 0x00C0 and cp <= 0x024F)) alpha_cnt += 1;
+        }
+        if (alpha_cnt * 10 < src_cps.len * 6) return null;
+
+        var best_idx: ?usize = null;
+        var best_score: f32 = 1e9;
+        var best_norm: f32 = 1e9;
+        var second_score: f32 = 1e9;
+        var second_weight: f32 = 1.0;
+
+        for (self.entries, 0..) |entry, idx| {
+            const diff = if (src_cps.len >= entry.cps.len) src_cps.len - entry.cps.len else entry.cps.len - src_cps.len;
+            if (diff > 3) continue;
+            const d = ocrConfusionDistance(src_cps, entry.cps);
+            const max_l: f32 = @floatFromInt(@max(src_cps.len, entry.cps.len));
+            const norm = d / max_l;
+            if (norm > 0.42) continue;
+            const score = norm - 0.025 * (entry.weight - 1.0);
+            if (score < best_score) {
+                if (best_idx != null) {
+                    second_score = best_score;
+                    second_weight = self.entries[best_idx.?].weight;
+                }
+                best_score = score;
+                best_norm = norm;
+                best_idx = idx;
+            } else if (score < second_score) {
+                second_score = score;
+                second_weight = entry.weight;
+            }
+        }
+
+        const bi = best_idx orelse return null;
+        const winner = self.entries[bi];
+        if (best_norm > 0.36) return null;
+        // Require a clear margin over 2nd-best candidate OR stronger frequency prior.
+        const clear_margin = (second_score - best_score >= 0.03) or (winner.weight >= second_weight * 1.15);
+        if (!clear_margin) return null;
+        return try allocator.dupe(u8, winner.word);
+    }
+
+    /// Apply confusion-weighted lexicon correction to each whitespace-separated word of `text`.
+    pub fn correctText(self: *const Lexicon, allocator: std.mem.Allocator, text: []const u8) ![]u8 {
+        if (self.entries.len == 0 or text.len == 0) return allocator.dupe(u8, text);
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        var it = std.mem.tokenizeScalar(u8, text, ' ');
+        while (it.next()) |tok| {
+            if (out.items.len > 0) try out.append(allocator, ' ');
+            if (try self.correctWord(allocator, tok)) |fixed| {
+                defer allocator.free(fixed);
+                try out.appendSlice(allocator, fixed);
+            } else {
+                try out.appendSlice(allocator, tok);
+            }
+        }
+        return try out.toOwnedSlice(allocator);
+    }
 };
+
+fn utf8ToCodepoints(allocator: std.mem.Allocator, s: []const u8) ![]u21 {
+    var out: std.ArrayList(u21) = .empty;
+    errdefer out.deinit(allocator);
+    var i: usize = 0;
+    while (i < s.len) {
+        const step = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
+        const end = @min(s.len, i + step);
+        const cp = std.unicode.utf8Decode(s[i..end]) catch @as(u21, s[i]);
+        try out.append(allocator, cp);
+        i = end;
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
+fn isVisualConfusionPair(a: u21, b: u21) bool {
+    const x = @min(a, b);
+    const y = @max(a, b);
+    const pairs = [_][2]u21{
+        .{ 'a', 'e' }, .{ 'a', 'o' }, .{ 'a', 'z' }, .{ 'a', 0x00E4 }, // ä
+        .{ 'b', 'd' }, .{ 'b', 'h' },    .{ 'b', 0x00DF }, // ß
+        .{ 'c', 'e' }, .{ 'c', 'o' },    .{ 'd', 'o' },
+        .{ 'e', 'o' }, .{ 'e', 0x00E4 }, .{ 'f', 'p' },
+        .{ 'f', 't' }, .{ '7', 'f' },    .{ 'g', 'q' },
+        .{ 'h', 'k' }, .{ 'h', 'l' },    .{ 'h', 'm' },
+        .{ 'h', 'n' },
+        .{ '1', 'i' },    .{ 'i', 'l' }, .{ 'i', 't' }, .{ 'i', 0x0131 }, // dotless ı
+        .{ '1', 'l' },    .{ 'm', 'n' }, .{ 'm', 'p' }, .{ 'm', 'r' },
+        .{ 'm', 'u' },    .{ 'n', 'p' }, .{ 'n', 'r' }, .{ 'n', 'u' },
+        .{ 'n', 0x00E4 },
+        .{ 'o', 0x00F6 }, // ö
+        .{ 'r', 't' },
+        .{ 'r', 'v' },
+        .{ 'u', 0x00FC }, // ü
+        .{ '2', 'z' }, .{ 'z', 0x00AE }, // ®
+    };
+    for (pairs) |pr| {
+        if (pr[0] == x and pr[1] == y) return true;
+    }
+    return false;
+}
+
+fn isVisualStrokeSplit(c1: u21, c2: u21, single: u21) bool {
+    return switch (single) {
+        'm' => (c1 == 'r' and c2 == 'n') or (c1 == 'n' and c2 == 'm') or (c1 == 'm' and c2 == 'n') or
+            (c1 == 'i' and c2 == 'n') or (c1 == 'i' and c2 == 'm') or (c1 == 'n' and c2 == 'n') or
+            (c1 == 'r' and c2 == 'm') or (c1 == 'm' and c2 == 'a') or (c1 == 'i' and c2 == 'i'),
+        'h' => (c1 == 'l' and c2 == 'i') or (c1 == 'l' and c2 == 'l') or (c1 == 'i' and c2 == 'i'),
+        'n' => (c1 == 'i' and c2 == 'i') or (c1 == 'r' and c2 == 'i'),
+        'u' => (c1 == 'i' and c2 == 'i'),
+        'w' => (c1 == 'v' and c2 == 'v') or (c1 == 'u' and c2 == 'u'),
+        'd' => (c1 == 'c' and c2 == 'l'),
+        else => false,
+    };
+}
+
+/// Stack-allocated OCR visual-confusion weighted Damerau-Levenshtein + 2:1 stroke-merge distance.
+pub fn ocrConfusionDistance(src: []const u21, dst: []const u21) f32 {
+    const m = @min(src.len, 47);
+    const n = @min(dst.len, 47);
+    var dp: [48][48]f32 = undefined;
+    dp[0][0] = 0.0;
+    for (1..m + 1) |i| dp[i][0] = @as(f32, @floatFromInt(i)) * 0.85;
+    for (1..n + 1) |j| dp[0][j] = @as(f32, @floatFromInt(j)) * 0.85;
+
+    for (1..m + 1) |i| {
+        const a = src[i - 1];
+        for (1..n + 1) |j| {
+            const b = dst[j - 1];
+            const sub_cost: f32 = if (a == b) 0.0 else if (isVisualConfusionPair(a, b)) 0.32 else 1.0;
+            const del_cost: f32 = if (i >= 2 and src[i - 2] == a) 0.38 else 0.85;
+            const ins_cost: f32 = if (j >= 2 and dst[j - 2] == b) 0.38 else 0.85;
+
+            var best = @min(dp[i - 1][j - 1] + sub_cost, @min(dp[i - 1][j] + del_cost, dp[i][j - 1] + ins_cost));
+            // 2-to-1 stroke merge (e.g. "rn" / "ll" -> "m" / "h")
+            if (i >= 2 and isVisualStrokeSplit(src[i - 2], a, b)) {
+                best = @min(best, dp[i - 2][j - 1] + 0.35);
+            }
+            // 1-to-2 stroke split (e.g. "m" -> "mm" / "rn")
+            if (j >= 2 and isVisualStrokeSplit(dst[j - 2], b, a)) {
+                best = @min(best, dp[i - 1][j - 2] + 0.35);
+            }
+            // Adjacent transposition
+            if (i >= 2 and j >= 2 and src[i - 2] == b and dst[j - 2] == a) {
+                best = @min(best, dp[i - 2][j - 2] + 0.55);
+            }
+            dp[i][j] = best;
+        }
+    }
+    return dp[m][n];
+}
 
 fn foldLowercase(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
@@ -584,4 +806,27 @@ test "CTC greedy and lexicon prefix beam search decode with exact spans and fina
     try std.testing.expectEqual(@as(u32, 1), b.spans[0].end_t);
     try std.testing.expectEqual(@as(u32, 3), b.spans[1].start_t);
     try std.testing.expectEqual(@as(u32, 4), b.spans[1].end_t);
+}
+
+test "OCR confusion-weighted lexicon reranker corrects visual OCR confusions without mangling OOV or numbers" {
+    const a = std.testing.allocator;
+    var lex = try Lexicon.loadFromText(a, "Zimmer\t100\nHeinrich\t50\nHenriette\t30\nGünther\t30\nFriedrich\t40\nFritz\t40\nHedwig\t30\nFranz\t40\n");
+    defer lex.deinit(a);
+
+    const cases = [_][2][]const u8{
+        .{ "Zirmer Moinrich", "Zimmer Heinrich" },
+        .{ "Zimnmer lenriotte", "Zimmer Henriette" },
+        .{ "Zimmer Qüpfher", "Zimmer Günther" },
+        .{ "Aimzer 7riedrich", "Zimmer Friedrich" },
+        .{ "Zimer Frit®", "Zimmer Fritz" },
+        .{ "Zimmer Hodwig", "Zimmer Hedwig" },
+        .{ "Zimmer Fraäz", "Zimmer Franz" },
+        .{ "1234567", "1234567" }, // numbers never touched
+        .{ "AREEEBOSZST", "AREEEBOSZST" }, // unrelated garbage never hallucinated
+    };
+    for (cases) |tc| {
+        const fixed = try lex.correctText(a, tc[0]);
+        defer a.free(fixed);
+        try std.testing.expectEqualStrings(tc[1], fixed);
+    }
 }

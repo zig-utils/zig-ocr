@@ -39,6 +39,9 @@ pub const ReadOptions = struct {
     threads: u32 = 0,
     /// Automatically estimate and correct page skew in full-page segmentation modes.
     auto_deskew: bool = false,
+    /// Multi-view morphological test-time augmentation (stroke-thinned + stroke-darkened consensus
+    /// on lines below 95% confidence — improves accuracy on heavily bled or faded archival ink).
+    tta: bool = false,
 };
 
 pub const LineReading = struct {
@@ -194,6 +197,55 @@ fn filterEdgeArtifacts(
     return spans[start..end];
 }
 
+/// Generate a stroke-thinned morphological view (blended 3x3 grayscale dilation)
+/// to open filled-in `e`/`a`/`o` counters and separate bled `mm`/`rn` typewriter stems.
+fn makeThinnedView(allocator: std.mem.Allocator, src: Image.GrayImage) !Image.GrayImage {
+    if (src.width < 3 or src.height < 3) return src.clone(allocator);
+    var dst = try src.clone(allocator);
+    const w = src.width;
+    const h = src.height;
+    for (1..h - 1) |y_u| {
+        const y: u32 = @intCast(y_u);
+        const ru = src.row(y - 1);
+        const rm = src.row(y);
+        const rd = src.row(y + 1);
+        const drow = dst.rowMut(y);
+        for (1..w - 1) |x| {
+            const c = rm[x];
+            if (c >= 245) continue;
+            const mx = @max(@max(ru[x], rd[x]), @max(rm[x - 1], rm[x + 1]));
+            // 55% blend toward 4-neighbor bright dilation thins heavy ink strokes cleanly.
+            drow[x] = @intCast((@as(u32, c) * 45 + @as(u32, mx) * 55) / 100);
+        }
+    }
+    return dst;
+}
+
+/// Generate a stroke-darkened contrast view (gamma 1.5) to recover faded archival ribbon ink.
+fn makeDarkenedView(allocator: std.mem.Allocator, src: Image.GrayImage) !Image.GrayImage {
+    var lut: [256]u8 = undefined;
+    for (0..256) |v| {
+        if (v >= 235) {
+            lut[v] = 255;
+        } else {
+            const t = @as(f64, @floatFromInt(v)) / 255.0;
+            lut[v] = @intFromFloat(std.math.clamp(@round(255.0 * std.math.pow(f64, t, 1.55)), 0.0, 255.0));
+        }
+    }
+    var dst = try Image.GrayImage.init(allocator, src.width, src.height);
+    for (src.pixels, 0..) |px, i| dst.pixels[i] = lut[px];
+    return dst;
+}
+
+fn candidateQualityScore(allocator: std.mem.Allocator, dec: ctc.DecodedSequence, lex: ?*const ctc.Lexicon) f32 {
+    var score = @as(f32, @floatFromInt(dec.confidence)) - 35.0 * dec.entropy;
+    if (lex) |l| {
+        const hits = l.countExactHits(allocator, dec.text);
+        score += @as(f32, @floatFromInt(hits)) * 8.0;
+    }
+    return score;
+}
+
 /// Recognize one cropped text line with one or more models (picking the highest-confidence /
 /// lowest-entropy reading when multiple models such as German + Fraktur are supplied!).
 pub fn recognizeLine(
@@ -212,6 +264,7 @@ pub fn recognizeLine(
     const sa = scratch.allocator();
 
     var best_dec: ?ctc.DecodedSequence = null;
+    var best_score: f32 = -1e9;
     var best_seq_len: usize = 1;
     var best_scaled_w: u32 = line_img.width;
     var best_pad_px: u32 = 0;
@@ -230,12 +283,12 @@ pub fn recognizeLine(
             .lexicon_weight = opts.lexicon_weight,
             .norm_form = opts.norm_form,
         });
+        const sc = candidateQualityScore(sa, dec, opts.lexicon);
 
-        if (best_dec == null or dec.confidence > best_dec.?.confidence or
-            (dec.confidence == best_dec.?.confidence and dec.entropy < best_dec.?.entropy))
-        {
+        if (best_dec == null or sc > best_score) {
             if (best_dec) |old| old.deinit(allocator);
             best_dec = dec;
+            best_score = sc;
             best_seq_len = T;
             best_scaled_w = info.scaled_w;
             best_pad_px = info.pad_px;
@@ -247,6 +300,37 @@ pub fn recognizeLine(
             }
         } else {
             dec.deinit(allocator);
+        }
+    }
+
+    // Optional multi-view morphological TTA when primary reading is uncertain (< 95% conf or entropy > 0.06).
+    if (opts.tta and best_dec != null and (best_dec.?.confidence < 95 or best_dec.?.entropy > 0.06)) {
+        const net0 = models[0];
+        const tta_views = [_]Image.GrayImage{
+            try makeThinnedView(sa, line_img),
+            try makeDarkenedView(sa, line_img),
+        };
+        for (tta_views) |view_img| {
+            const info = try lineToInputTensorDetailed(sa, net0, view_img);
+            const fwd = try net0.forward(sa, info.tensor, null);
+            const dec = try ctc.decode(allocator, fwd.logits.data, fwd.logits.shape.c, fwd.logits.shape.w, net0.codec, .{
+                .beam_width = opts.beam_width,
+                .lexicon = opts.lexicon,
+                .lexicon_weight = opts.lexicon_weight,
+                .norm_form = opts.norm_form,
+            });
+            const sc = candidateQualityScore(sa, dec, opts.lexicon);
+            if (sc > best_score) {
+                best_dec.?.deinit(allocator);
+                best_dec = dec;
+                best_score = sc;
+                best_seq_len = fwd.logits.shape.w;
+                best_scaled_w = info.scaled_w;
+                best_pad_px = info.pad_px;
+                best_codec_idx = 0;
+            } else {
+                dec.deinit(allocator);
+            }
         }
     }
 
@@ -267,10 +351,16 @@ pub fn recognizeLine(
     } else try allocator.dupe(u8, dec.text);
     errdefer allocator.free(raw_text);
 
-    const clean_text = if (opts.clean_form_name)
+    const cleaned_base = if (opts.clean_form_name)
         try postprocess.cleanFormNameReading(allocator, raw_text)
     else
         try postprocess.normalizeWhitespace(allocator, raw_text);
+
+    // Apply OCR visual-confusion-weighted lexicon reranking when a lexicon is active!
+    const clean_text = if (opts.lexicon) |lex| blk: {
+        defer allocator.free(cleaned_base);
+        break :blk try lex.correctText(allocator, cleaned_base);
+    } else cleaned_base;
     errdefer allocator.free(clean_text);
 
     // Recompute confidence over filtered spans.
@@ -293,6 +383,14 @@ pub fn recognizeLine(
         bbox,
         line_idx,
     );
+    if (opts.lexicon) |lex| {
+        for (words) |*w| {
+            if (try lex.correctWord(allocator, w.text)) |fixed| {
+                allocator.free(w.text);
+                w.text = fixed;
+            }
+        }
+    }
 
     return .{
         .line_idx = line_idx,
