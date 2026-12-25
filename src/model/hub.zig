@@ -5,6 +5,7 @@ const Network = @import("Network.zig").Network;
 const safetensors = @import("safetensors.zig");
 const mlmodel = @import("mlmodel.zig");
 const traineddata = @import("traineddata.zig");
+const detect_img = @import("../image/detect.zig");
 
 pub const ModelFormat = enum {
     safetensors,
@@ -50,9 +51,7 @@ pub fn saveSafetensorsToFile(allocator: std.mem.Allocator, io: std.Io, path: []c
 }
 
 pub fn saveSafetensorsWithDtypeToFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, net: Network, dtype: safetensors.SaveDtype) !void {
-    if (std.fs.path.dirname(path)) |dir| {
-        if (dir.len > 0) try std.Io.Dir.cwd().createDirPath(io, dir);
-    }
+    try detect_img.ensureParentDir(io, path);
     const bytes = try safetensors.saveToBytesWithDtype(allocator, net, dtype);
     defer allocator.free(bytes);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes });
@@ -82,9 +81,9 @@ pub fn downloadModel(allocator: std.mem.Allocator, io: std.Io, spec: []const u8,
     defer allocator.free(resolved.url);
     defer allocator.free(resolved.filename);
 
-    try std.Io.Dir.cwd().createDirPath(io, dest_dir);
     const out_path = try std.fs.path.join(allocator, &.{ dest_dir, resolved.filename });
     errdefer allocator.free(out_path);
+    try detect_img.ensureParentDir(io, out_path);
 
     var client: std.http.Client = .{ .allocator = allocator, .io = io };
     defer client.deinit();

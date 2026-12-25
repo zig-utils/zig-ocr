@@ -42,10 +42,34 @@ pub fn loadGrayFromFile(allocator: std.mem.Allocator, io: std.Io, path: []const 
     return loadGrayFromBytes(allocator, bytes);
 }
 
-pub fn savePngToFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, img: Image.GrayImage) !void {
-    if (std.fs.path.dirname(path)) |dir| {
-        if (dir.len > 0) try std.Io.Dir.cwd().createDirPath(io, dir);
+/// Create parent directories for `path`, safely handling existing symlinked directories
+/// (e.g. macOS `/tmp -> private/tmp`, where `createDirPath("/tmp")` returns `error.NotDir`).
+pub fn ensureParentDir(io: std.Io, path: []const u8) !void {
+    const dir = std.fs.path.dirname(path) orelse return;
+    if (dir.len == 0) return;
+    if (std.Io.Dir.cwd().openDir(io, dir, .{})) |d| {
+        d.close(io);
+        return;
+    } else |_| {}
+
+    // Walk upwards to find the deepest existing ancestor (following symlinks via `openDir`),
+    // then create only the missing relative tail beneath it.
+    var cur: []const u8 = dir;
+    while (std.fs.path.dirname(cur)) |parent| {
+        if (parent.len == 0 or std.mem.eql(u8, parent, cur)) break;
+        if (std.Io.Dir.cwd().openDir(io, parent, .{})) |d| {
+            defer d.close(io);
+            const rel = std.mem.trimStart(u8, dir[parent.len..], "/\\");
+            if (rel.len > 0) try d.createDirPath(io, rel);
+            return;
+        } else |_| {}
+        cur = parent;
     }
+    try std.Io.Dir.cwd().createDirPath(io, dir);
+}
+
+pub fn savePngToFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, img: Image.GrayImage) !void {
+    try ensureParentDir(io, path);
     const encoded = try png.encodeGray(allocator, img);
     defer allocator.free(encoded);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = encoded });

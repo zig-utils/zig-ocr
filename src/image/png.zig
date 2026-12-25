@@ -257,30 +257,34 @@ fn paeth(a: u8, b: u8, c: u8) u8 {
 }
 
 fn unfilterRow(filter: u8, src: []const u8, prev: []const u8, dst: []u8, bpp: usize) !void {
+    const n = src.len;
+    const prefix = @min(bpp, n);
     switch (filter) {
         0 => @memcpy(dst, src),
         1 => {
-            for (0..src.len) |i| {
-                const left: u8 = if (i >= bpp) dst[i - bpp] else 0;
-                dst[i] = src[i] +% left;
-            }
+            @memcpy(dst[0..prefix], src[0..prefix]);
+            for (prefix..n) |i| dst[i] = src[i] +% dst[i - bpp];
         },
         2 => {
-            for (0..src.len) |i| dst[i] = src[i] +% prev[i];
+            var i: usize = 0;
+            while (i + 16 <= n) : (i += 16) {
+                const sv: @Vector(16, u8) = src[i..][0..16].*;
+                const pv: @Vector(16, u8) = prev[i..][0..16].*;
+                dst[i..][0..16].* = sv +% pv;
+            }
+            while (i < n) : (i += 1) dst[i] = src[i] +% prev[i];
         },
         3 => {
-            for (0..src.len) |i| {
-                const left: u16 = if (i >= bpp) dst[i - bpp] else 0;
-                const up: u16 = prev[i];
-                dst[i] = src[i] +% @as(u8, @intCast((left + up) >> 1));
+            for (0..prefix) |i| dst[i] = src[i] +% (prev[i] >> 1);
+            for (prefix..n) |i| {
+                const avg: u8 = @intCast((@as(u16, dst[i - bpp]) + @as(u16, prev[i])) >> 1);
+                dst[i] = src[i] +% avg;
             }
         },
         4 => {
-            for (0..src.len) |i| {
-                const left: u8 = if (i >= bpp) dst[i - bpp] else 0;
-                const up: u8 = prev[i];
-                const up_left: u8 = if (i >= bpp) prev[i - bpp] else 0;
-                dst[i] = src[i] +% paeth(left, up, up_left);
+            for (0..prefix) |i| dst[i] = src[i] +% prev[i];
+            for (prefix..n) |i| {
+                dst[i] = src[i] +% paeth(dst[i - bpp], prev[i], prev[i - bpp]);
             }
         },
         else => return error.InvalidImage,

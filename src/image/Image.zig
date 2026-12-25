@@ -294,16 +294,34 @@ fn resampleAxisHorizontal(allocator: std.mem.Allocator, src: []const u8, src_w: 
     const table = try TapTable.build(allocator, src_w, dst_w);
     defer table.deinit(allocator);
 
+    const frow = try allocator.alloc(f32, src_w);
+    defer allocator.free(frow);
+
     for (0..h) |y| {
         const srow = src[y * @as(usize, src_w) .. (y + 1) * @as(usize, src_w)];
+        for (srow, frow) |px, *fv| fv.* = @floatFromInt(px);
+
         const drow = dst[y * @as(usize, dst_w) .. (y + 1) * @as(usize, dst_w)];
         for (0..dst_w) |x| {
             const start = table.starts[x];
             const count = table.counts[x];
             const wbase = x * table.stride;
+            const s_slice = frow[start .. start + count];
+            const w_slice = table.weights[wbase .. wbase + count];
+
+            var t: usize = 0;
             var acc: f32 = 0.0;
-            for (0..count) |t| {
-                acc += @as(f32, @floatFromInt(srow[start + t])) * table.weights[wbase + t];
+            if (count >= 8) {
+                var vacc: @Vector(8, f32) = @splat(0.0);
+                while (t + 8 <= count) : (t += 8) {
+                    const sv: @Vector(8, f32) = s_slice[t..][0..8].*;
+                    const wv: @Vector(8, f32) = w_slice[t..][0..8].*;
+                    vacc = @mulAdd(@Vector(8, f32), sv, wv, vacc);
+                }
+                acc = @reduce(.Add, vacc);
+            }
+            while (t < count) : (t += 1) {
+                acc += s_slice[t] * w_slice[t];
             }
             drow[x] = acc;
         }
