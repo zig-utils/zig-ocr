@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.8.3 - 2026-12-25
+
+- perf(gemm,batch): add BLIS L1-packed 6x16 sgemmNN, 8-thread batching, soft early-skip, and Geborene/Verehelichte cleanup (1c9fccc)
+
 ## v0.8.2 - 2026-12-25
 
 - feat(recognize): add heterogeneous ensemble token fusion, hybrid consensus, and archival cleanup (6eb6efa)
