@@ -49,6 +49,8 @@ pub fn decodeGray(allocator: std.mem.Allocator, bytes: []const u8) !Image.GrayIm
 
     var idat: std.ArrayList(u8) = .empty;
     defer idat.deinit(allocator);
+    var first_idat: []const u8 = &.{};
+    var idat_count: usize = 0;
     var palette: []const u8 = &.{};
     var saw_iend = false;
 
@@ -65,14 +67,26 @@ pub fn decodeGray(allocator: std.mem.Allocator, bytes: []const u8) !Image.GrayIm
             if (len % 3 != 0 or len == 0 or len > 768) return error.InvalidImage;
             palette = data;
         } else if (std.mem.eql(u8, ctype, "IDAT")) {
-            if (idat.items.len + data.len > 128 * 1024 * 1024) return error.ImageTooLarge;
-            try idat.appendSlice(allocator, data);
+            if (idat_count == 0) {
+                if (data.len > 128 * 1024 * 1024) return error.ImageTooLarge;
+                first_idat = data;
+            } else {
+                if (idat_count == 1) {
+                    if (first_idat.len + data.len > 128 * 1024 * 1024) return error.ImageTooLarge;
+                    try idat.ensureTotalCapacity(allocator, first_idat.len + data.len);
+                    try idat.appendSlice(allocator, first_idat);
+                }
+                if (idat.items.len + data.len > 128 * 1024 * 1024) return error.ImageTooLarge;
+                try idat.appendSlice(allocator, data);
+            }
+            idat_count += 1;
         } else if (std.mem.eql(u8, ctype, "IEND")) {
             saw_iend = true;
             break;
         }
     }
-    if (!saw_iend or idat.items.len == 0) return error.InvalidImage;
+    const idat_slice = if (idat_count == 1) first_idat else idat.items;
+    if (!saw_iend or idat_slice.len == 0) return error.InvalidImage;
     if (hdr.color_type == 3 and palette.len == 0) return error.InvalidImage;
 
     const channels: usize = switch (hdr.color_type) {
@@ -84,51 +98,48 @@ pub fn decodeGray(allocator: std.mem.Allocator, bytes: []const u8) !Image.GrayIm
     };
     const bpp: usize = @max(1, (channels * hdr.bit_depth + 7) / 8);
 
-    // Compute exact expected decompressed byte length.
+    // Enforce max decompressed size before streaming inflate.
     const expected_raw = expectedRawSize(hdr, channels);
     if (expected_raw > 256 * 1024 * 1024) return error.ImageTooLarge;
 
-    const raw = try allocator.alloc(u8, expected_raw);
-    defer allocator.free(raw);
-    {
-        var input: std.Io.Reader = .fixed(idat.items);
-        var window: [std.compress.flate.max_window_len]u8 = undefined;
-        var decomp: std.compress.flate.Decompress = .init(&input, .zlib, &window);
-        decomp.reader.readSliceAll(raw) catch return error.InvalidImage;
-    }
+    // Stream zlib inflation scanline-by-scanline into an L1-hot row buffer (e.g. 12 KB
+    // instead of a 9.4 MB full-image buffer — zero mmap/page-fault/TLB-shootdown overhead!).
+    var input: std.Io.Reader = .fixed(idat_slice);
+    var window: [std.compress.flate.max_window_len]u8 = undefined;
+    var decomp: std.compress.flate.Decompress = .init(&input, .zlib, &window);
 
     var out = try Image.GrayImage.init(allocator, hdr.width, hdr.height);
     errdefer out.deinit(allocator);
 
     if (hdr.interlace == 0) {
         const stride = rowBytes(hdr.width, channels, hdr.bit_depth);
+        const scanline = try allocator.alloc(u8, 1 + stride);
+        defer allocator.free(scanline);
         var prev = try allocator.alloc(u8, stride);
         defer allocator.free(prev);
         @memset(prev, 0);
         var curr = try allocator.alloc(u8, stride);
         defer allocator.free(curr);
 
-        var offset: usize = 0;
         for (0..hdr.height) |y| {
-            const filter_type = raw[offset];
-            offset += 1;
-            try unfilterRow(filter_type, raw[offset .. offset + stride], prev, curr, bpp);
-            offset += stride;
+            decomp.reader.readSliceAll(scanline) catch return error.InvalidImage;
+            try unfilterRow(scanline[0], scanline[1..], prev, curr, bpp);
             decodeScanlineToGray(curr, hdr.width, hdr.color_type, hdr.bit_depth, palette, out.rowMut(@intCast(y)));
             std.mem.swap([]u8, &prev, &curr);
         }
     } else {
-        // Adam7 interlacing (7 passes).
+        // Adam7 interlacing (7 passes), also streamed scanline-by-scanline.
         const start_x = [7]u32{ 0, 4, 0, 2, 0, 1, 0 };
         const start_y = [7]u32{ 0, 0, 4, 0, 2, 0, 1 };
         const step_x = [7]u32{ 8, 8, 4, 4, 2, 2, 1 };
         const step_y = [7]u32{ 8, 8, 8, 4, 4, 2, 2 };
 
-        var offset: usize = 0;
         const max_stride = rowBytes(hdr.width, channels, hdr.bit_depth);
-        const prev = try allocator.alloc(u8, max_stride);
+        const scanline = try allocator.alloc(u8, 1 + max_stride);
+        defer allocator.free(scanline);
+        var prev = try allocator.alloc(u8, max_stride);
         defer allocator.free(prev);
-        const curr = try allocator.alloc(u8, max_stride);
+        var curr = try allocator.alloc(u8, max_stride);
         defer allocator.free(curr);
         const pass_gray = try allocator.alloc(u8, hdr.width);
         defer allocator.free(pass_gray);
@@ -140,17 +151,15 @@ pub fn decodeGray(allocator: std.mem.Allocator, bytes: []const u8) !Image.GrayIm
             const stride = rowBytes(pw, channels, hdr.bit_depth);
             @memset(prev[0..stride], 0);
             for (0..ph) |py| {
-                const filter_type = raw[offset];
-                offset += 1;
-                try unfilterRow(filter_type, raw[offset .. offset + stride], prev[0..stride], curr[0..stride], bpp);
-                offset += stride;
+                decomp.reader.readSliceAll(scanline[0 .. 1 + stride]) catch return error.InvalidImage;
+                try unfilterRow(scanline[0], scanline[1 .. 1 + stride], prev[0..stride], curr[0..stride], bpp);
                 decodeScanlineToGray(curr[0..stride], pw, hdr.color_type, hdr.bit_depth, palette, pass_gray[0..pw]);
                 const dst_y = start_y[p] + @as(u32, @intCast(py)) * step_y[p];
                 const drow = out.rowMut(dst_y);
                 for (0..pw) |px| {
                     drow[start_x[p] + @as(u32, @intCast(px)) * step_x[p]] = pass_gray[px];
                 }
-                @memcpy(prev[0..stride], curr[0..stride]);
+                std.mem.swap([]u8, &prev, &curr);
             }
         }
     }
