@@ -111,84 +111,192 @@ pub fn sgemm(
     }
 }
 
-/// Cache-blocked SIMD `C += alpha * A * B` (NoTrans, NoTrans).
-/// Uses a 4-row x VecLen-col register-blocked inner micro-kernel for L1 cache locality.
+/// BLIS-style L1-packed SIMD `C += alpha * A * B` (NoTrans, NoTrans).
+/// Packs each `BK x BN` B-panel (`32 KB`, L1d-resident) contiguously to eliminate
+/// strided TLB/cache thrashing on large `im2col` Conv2D matrices, then executes a
+/// `6 x 2*VecLen` (`6x16` AVX2 = 12 YMM accumulators, `6x8` NEON) register-blocked micro-kernel!
 fn sgemmNN(m: usize, n: usize, k: usize, alpha: f32, a: []const f32, lda: usize, b: []const f32, ldb: usize, c: []f32, ldc: usize) void {
-    const BM: usize = 64;
-    const BK: usize = 128;
-    const BN: usize = 128;
+    const BM: usize = 60; // multiple of 6 for 6-row micro-kernel
+    const BK: usize = 64;
+    const BN: usize = 128; // multiple of 2*VecLen (16) -> BK*BN*4 = 32 KB fits cleanly in L1d!
+    const V2: usize = VecLen * 2;
 
-    var row0: usize = 0;
-    while (row0 < m) : (row0 += BM) {
-        const i_end = @min(m, row0 + BM);
-        var p0: usize = 0;
-        while (p0 < k) : (p0 += BK) {
-            const p_end = @min(k, p0 + BK);
-            var j0: usize = 0;
-            while (j0 < n) : (j0 += BN) {
-                const j_end = @min(n, j0 + BN);
+    var b_pack: [BK * BN]f32 = undefined;
 
-                var i = row0;
-                while (i + 4 <= i_end) : (i += 4) {
-                    var j = j0;
-                    while (j + VecLen <= j_end) : (j += VecLen) {
-                        var c0: Vec = c[(i + 0) * ldc + j ..][0..VecLen].*;
-                        var c1: Vec = c[(i + 1) * ldc + j ..][0..VecLen].*;
-                        var c2: Vec = c[(i + 2) * ldc + j ..][0..VecLen].*;
-                        var c3: Vec = c[(i + 3) * ldc + j ..][0..VecLen].*;
+    var p0: usize = 0;
+    while (p0 < k) : (p0 += BK) {
+        const p_len = @min(BK, k - p0);
+        var j0: usize = 0;
+        while (j0 < n) : (j0 += BN) {
+            const j_len = @min(BN, n - j0);
 
-                        for (p0..p_end) |p| {
-                            const bv: Vec = b[p * ldb + j ..][0..VecLen].*;
-                            const a0: Vec = @splat(alpha * a[(i + 0) * lda + p]);
-                            const a1: Vec = @splat(alpha * a[(i + 1) * lda + p]);
-                            const a2: Vec = @splat(alpha * a[(i + 2) * lda + p]);
-                            const a3: Vec = @splat(alpha * a[(i + 3) * lda + p]);
-                            c0 = fma(Vec, a0, bv, c0);
-                            c1 = fma(Vec, a1, bv, c1);
-                            c2 = fma(Vec, a2, bv, c2);
-                            c3 = fma(Vec, a3, bv, c3);
-                        }
-
-                        c[(i + 0) * ldc + j ..][0..VecLen].* = c0;
-                        c[(i + 1) * ldc + j ..][0..VecLen].* = c1;
-                        c[(i + 2) * ldc + j ..][0..VecLen].* = c2;
-                        c[(i + 3) * ldc + j ..][0..VecLen].* = c3;
+            // Pack contiguous L1-resident B panel `[p_len, j_len]` with stride `BN` (pre-scaled by `alpha` if != 1).
+            if (alpha == 1.0) {
+                for (0..p_len) |pr| {
+                    const src = b[(p0 + pr) * ldb + j0 .. (p0 + pr) * ldb + j0 + j_len];
+                    @memcpy(b_pack[pr * BN .. pr * BN + j_len], src);
+                }
+            } else {
+                const av: Vec = @splat(alpha);
+                for (0..p_len) |pr| {
+                    const src = b[(p0 + pr) * ldb + j0 .. (p0 + pr) * ldb + j0 + j_len];
+                    const dst = b_pack[pr * BN .. pr * BN + j_len];
+                    var jj: usize = 0;
+                    while (jj + VecLen <= j_len) : (jj += VecLen) {
+                        dst[jj..][0..VecLen].* = @as(Vec, src[jj..][0..VecLen].*) * av;
                     }
-                    // Tail columns
-                    while (j < j_end) : (j += 1) {
-                        var s0 = c[(i + 0) * ldc + j];
-                        var s1 = c[(i + 1) * ldc + j];
-                        var s2 = c[(i + 2) * ldc + j];
-                        var s3 = c[(i + 3) * ldc + j];
-                        for (p0..p_end) |p| {
-                            const bv = alpha * b[p * ldb + j];
-                            s0 += a[(i + 0) * lda + p] * bv;
-                            s1 += a[(i + 1) * lda + p] * bv;
-                            s2 += a[(i + 2) * lda + p] * bv;
-                            s3 += a[(i + 3) * lda + p] * bv;
+                    while (jj < j_len) : (jj += 1) dst[jj] = src[jj] * alpha;
+                }
+            }
+
+            var row0: usize = 0;
+            while (row0 < m) : (row0 += BM) {
+                const i_end = @min(m, row0 + BM);
+                var i = row0;
+
+                // 6-row x 2*VecLen-col register-blocked AVX2/NEON micro-kernel (12 accumulators!)
+                while (i + 6 <= i_end) : (i += 6) {
+                    const a0_row = a[(i + 0) * lda + p0 ..];
+                    const a1_row = a[(i + 1) * lda + p0 ..];
+                    const a2_row = a[(i + 2) * lda + p0 ..];
+                    const a3_row = a[(i + 3) * lda + p0 ..];
+                    const a4_row = a[(i + 4) * lda + p0 ..];
+                    const a5_row = a[(i + 5) * lda + p0 ..];
+
+                    var j: usize = 0;
+                    while (j + V2 <= j_len) : (j += V2) {
+                        const cj = j0 + j;
+                        var c00: Vec = c[(i + 0) * ldc + cj ..][0..VecLen].*;
+                        var c01: Vec = c[(i + 0) * ldc + cj + VecLen ..][0..VecLen].*;
+                        var c10: Vec = c[(i + 1) * ldc + cj ..][0..VecLen].*;
+                        var c11: Vec = c[(i + 1) * ldc + cj + VecLen ..][0..VecLen].*;
+                        var c20: Vec = c[(i + 2) * ldc + cj ..][0..VecLen].*;
+                        var c21: Vec = c[(i + 2) * ldc + cj + VecLen ..][0..VecLen].*;
+                        var c30: Vec = c[(i + 3) * ldc + cj ..][0..VecLen].*;
+                        var c31: Vec = c[(i + 3) * ldc + cj + VecLen ..][0..VecLen].*;
+                        var c40: Vec = c[(i + 4) * ldc + cj ..][0..VecLen].*;
+                        var c41: Vec = c[(i + 4) * ldc + cj + VecLen ..][0..VecLen].*;
+                        var c50: Vec = c[(i + 5) * ldc + cj ..][0..VecLen].*;
+                        var c51: Vec = c[(i + 5) * ldc + cj + VecLen ..][0..VecLen].*;
+
+                        for (0..p_len) |pr| {
+                            const bp = pr * BN + j;
+                            const bv0: Vec = b_pack[bp..][0..VecLen].*;
+                            const bv1: Vec = b_pack[bp + VecLen ..][0..VecLen].*;
+
+                            const a0v: Vec = @splat(a0_row[pr]);
+                            const a1v: Vec = @splat(a1_row[pr]);
+                            const a2v: Vec = @splat(a2_row[pr]);
+                            c00 = fma(Vec, a0v, bv0, c00);
+                            c01 = fma(Vec, a0v, bv1, c01);
+                            c10 = fma(Vec, a1v, bv0, c10);
+                            c11 = fma(Vec, a1v, bv1, c11);
+                            c20 = fma(Vec, a2v, bv0, c20);
+                            c21 = fma(Vec, a2v, bv1, c21);
+
+                            const a3v: Vec = @splat(a3_row[pr]);
+                            const a4v: Vec = @splat(a4_row[pr]);
+                            const a5v: Vec = @splat(a5_row[pr]);
+                            c30 = fma(Vec, a3v, bv0, c30);
+                            c31 = fma(Vec, a3v, bv1, c31);
+                            c40 = fma(Vec, a4v, bv0, c40);
+                            c41 = fma(Vec, a4v, bv1, c41);
+                            c50 = fma(Vec, a5v, bv0, c50);
+                            c51 = fma(Vec, a5v, bv1, c51);
                         }
-                        c[(i + 0) * ldc + j] = s0;
-                        c[(i + 1) * ldc + j] = s1;
-                        c[(i + 2) * ldc + j] = s2;
-                        c[(i + 3) * ldc + j] = s3;
+
+                        c[(i + 0) * ldc + cj ..][0..VecLen].* = c00;
+                        c[(i + 0) * ldc + cj + VecLen ..][0..VecLen].* = c01;
+                        c[(i + 1) * ldc + cj ..][0..VecLen].* = c10;
+                        c[(i + 1) * ldc + cj + VecLen ..][0..VecLen].* = c11;
+                        c[(i + 2) * ldc + cj ..][0..VecLen].* = c20;
+                        c[(i + 2) * ldc + cj + VecLen ..][0..VecLen].* = c21;
+                        c[(i + 3) * ldc + cj ..][0..VecLen].* = c30;
+                        c[(i + 3) * ldc + cj + VecLen ..][0..VecLen].* = c31;
+                        c[(i + 4) * ldc + cj ..][0..VecLen].* = c40;
+                        c[(i + 4) * ldc + cj + VecLen ..][0..VecLen].* = c41;
+                        c[(i + 5) * ldc + cj ..][0..VecLen].* = c50;
+                        c[(i + 5) * ldc + cj + VecLen ..][0..VecLen].* = c51;
+                    }
+                    while (j + VecLen <= j_len) : (j += VecLen) {
+                        const cj = j0 + j;
+                        var c0: Vec = c[(i + 0) * ldc + cj ..][0..VecLen].*;
+                        var c1: Vec = c[(i + 1) * ldc + cj ..][0..VecLen].*;
+                        var c2: Vec = c[(i + 2) * ldc + cj ..][0..VecLen].*;
+                        var c3: Vec = c[(i + 3) * ldc + cj ..][0..VecLen].*;
+                        var c4: Vec = c[(i + 4) * ldc + cj ..][0..VecLen].*;
+                        var c5: Vec = c[(i + 5) * ldc + cj ..][0..VecLen].*;
+                        for (0..p_len) |pr| {
+                            const bv: Vec = b_pack[pr * BN + j ..][0..VecLen].*;
+                            c0 = fma(Vec, @as(Vec, @splat(a0_row[pr])), bv, c0);
+                            c1 = fma(Vec, @as(Vec, @splat(a1_row[pr])), bv, c1);
+                            c2 = fma(Vec, @as(Vec, @splat(a2_row[pr])), bv, c2);
+                            c3 = fma(Vec, @as(Vec, @splat(a3_row[pr])), bv, c3);
+                            c4 = fma(Vec, @as(Vec, @splat(a4_row[pr])), bv, c4);
+                            c5 = fma(Vec, @as(Vec, @splat(a5_row[pr])), bv, c5);
+                        }
+                        c[(i + 0) * ldc + cj ..][0..VecLen].* = c0;
+                        c[(i + 1) * ldc + cj ..][0..VecLen].* = c1;
+                        c[(i + 2) * ldc + cj ..][0..VecLen].* = c2;
+                        c[(i + 3) * ldc + cj ..][0..VecLen].* = c3;
+                        c[(i + 4) * ldc + cj ..][0..VecLen].* = c4;
+                        c[(i + 5) * ldc + cj ..][0..VecLen].* = c5;
+                    }
+                    while (j < j_len) : (j += 1) {
+                        const cj = j0 + j;
+                        var s0 = c[(i + 0) * ldc + cj];
+                        var s1 = c[(i + 1) * ldc + cj];
+                        var s2 = c[(i + 2) * ldc + cj];
+                        var s3 = c[(i + 3) * ldc + cj];
+                        var s4 = c[(i + 4) * ldc + cj];
+                        var s5 = c[(i + 5) * ldc + cj];
+                        for (0..p_len) |pr| {
+                            const bv = b_pack[pr * BN + j];
+                            s0 += a0_row[pr] * bv;
+                            s1 += a1_row[pr] * bv;
+                            s2 += a2_row[pr] * bv;
+                            s3 += a3_row[pr] * bv;
+                            s4 += a4_row[pr] * bv;
+                            s5 += a5_row[pr] * bv;
+                        }
+                        c[(i + 0) * ldc + cj] = s0;
+                        c[(i + 1) * ldc + cj] = s1;
+                        c[(i + 2) * ldc + cj] = s2;
+                        c[(i + 3) * ldc + cj] = s3;
+                        c[(i + 4) * ldc + cj] = s4;
+                        c[(i + 5) * ldc + cj] = s5;
                     }
                 }
-                // Tail rows
+                // Tail rows (1..5 remaining rows)
                 while (i < i_end) : (i += 1) {
-                    var j = j0;
-                    while (j + VecLen <= j_end) : (j += VecLen) {
-                        var cv: Vec = c[i * ldc + j ..][0..VecLen].*;
-                        for (p0..p_end) |p| {
-                            const av: Vec = @splat(alpha * a[i * lda + p]);
-                            const bv: Vec = b[p * ldb + j ..][0..VecLen].*;
-                            cv = fma(Vec, av, bv, cv);
+                    const a_row = a[i * lda + p0 ..];
+                    var j: usize = 0;
+                    while (j + V2 <= j_len) : (j += V2) {
+                        const cj = j0 + j;
+                        var cv0: Vec = c[i * ldc + cj ..][0..VecLen].*;
+                        var cv1: Vec = c[i * ldc + cj + VecLen ..][0..VecLen].*;
+                        for (0..p_len) |pr| {
+                            const av: Vec = @splat(a_row[pr]);
+                            const bp = pr * BN + j;
+                            cv0 = fma(Vec, av, @as(Vec, b_pack[bp..][0..VecLen].*), cv0);
+                            cv1 = fma(Vec, av, @as(Vec, b_pack[bp + VecLen ..][0..VecLen].*), cv1);
                         }
-                        c[i * ldc + j ..][0..VecLen].* = cv;
+                        c[i * ldc + cj ..][0..VecLen].* = cv0;
+                        c[i * ldc + cj + VecLen ..][0..VecLen].* = cv1;
                     }
-                    while (j < j_end) : (j += 1) {
-                        var acc = c[i * ldc + j];
-                        for (p0..p_end) |p| acc += alpha * a[i * lda + p] * b[p * ldb + j];
-                        c[i * ldc + j] = acc;
+                    while (j + VecLen <= j_len) : (j += VecLen) {
+                        const cj = j0 + j;
+                        var cv: Vec = c[i * ldc + cj ..][0..VecLen].*;
+                        for (0..p_len) |pr| {
+                            cv = fma(Vec, @as(Vec, @splat(a_row[pr])), @as(Vec, b_pack[pr * BN + j ..][0..VecLen].*), cv);
+                        }
+                        c[i * ldc + cj ..][0..VecLen].* = cv;
+                    }
+                    while (j < j_len) : (j += 1) {
+                        const cj = j0 + j;
+                        var acc = c[i * ldc + cj];
+                        for (0..p_len) |pr| acc += a_row[pr] * b_pack[pr * BN + j];
+                        c[i * ldc + cj] = acc;
                     }
                 }
             }

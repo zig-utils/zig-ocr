@@ -512,7 +512,7 @@ export fn ocr_recognize_batch_files_v1(
     const io = threaded.io();
 
     const cpu_n: usize = std.Thread.getCpuCount() catch 1;
-    const max_t: usize = if (opts.threads == 0) @min(4, cpu_n) else @as(usize, opts.threads);
+    const max_t: usize = if (opts.threads == 0) @min(8, cpu_n) else @as(usize, opts.threads);
     const num_workers = @min(paths.items.len, @max(1, max_t));
 
     var inner_opts = opts;

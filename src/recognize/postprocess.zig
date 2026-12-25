@@ -80,8 +80,8 @@ fn hasAnyLetter(tok: []const u8) bool {
 }
 
 fn stripLeadingLabelPrefix(s: []const u8) ?[]const u8 {
-    // Look for first `:` `;` `,` within first 10 bytes.
-    const max_scan = @min(s.len, 10);
+    // Look for first `:` `;` `,` within first 16 bytes.
+    const max_scan = @min(s.len, 16);
     var punct_idx: ?usize = null;
     for (0..max_scan) |i| {
         if (s[i] == ':' or s[i] == ';' or s[i] == ',') {
@@ -91,12 +91,26 @@ fn stripLeadingLabelPrefix(s: []const u8) ?[]const u8 {
     }
     const pi = punct_idx orelse return null;
     const punct = s[pi];
-    const head = std.mem.trim(u8, s[0..pi], " ");
+    const head = std.mem.trim(u8, s[0..pi], " .-");
     if (head.len == 0) return null;
 
     var match = std.ascii.eqlIgnoreCase(head, "name") or
         std.ascii.eqlIgnoreCase(head, "ame") or
-        std.ascii.eqlIgnoreCase(head, "me");
+        std.ascii.eqlIgnoreCase(head, "me") or
+        std.ascii.eqlIgnoreCase(head, "geborene") or
+        std.ascii.eqlIgnoreCase(head, "geboren") or
+        std.ascii.eqlIgnoreCase(head, "geb") or
+        std.ascii.eqlIgnoreCase(head, "verehelichte") or
+        std.ascii.eqlIgnoreCase(head, "verehlichte") or
+        std.ascii.eqlIgnoreCase(head, "verehl") or
+        std.ascii.eqlIgnoreCase(head, "geb.-ort") or
+        std.ascii.eqlIgnoreCase(head, "geb.ort") or
+        std.ascii.eqlIgnoreCase(head, "geb-ort") or
+        std.ascii.eqlIgnoreCase(head, "ort") or
+        std.ascii.eqlIgnoreCase(head, "chte") or
+        std.ascii.eqlIgnoreCase(head, "hte") or
+        std.ascii.eqlIgnoreCase(head, "te") or
+        std.ascii.eqlIgnoreCase(head, "ne");
     if (!match and (punct == ':' or punct == ';')) {
         // 1-2 UTF-8 letters followed by `:` or `;` (e.g. `e:`, `Ae:`, `ä:`), NEVER stripping `Dr,` / `v,`!
         var cp_count: usize = 0;
