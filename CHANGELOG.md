@@ -1,0 +1,14 @@
+# Changelog
+
+## v0.1.0 - 2026-12-24
+
+- fix(cpu): use Linux AT_HWCAP constant for aarch64 runtime detection (94c5ea7)
+- feat(cli): add ocr CLI, versioned C ABI, Bun FFI binding, fuzzer, and zig-bench suite (0e37747)
+- feat(train): add native analytical-backprop CRNN+CTC trainer with AdamW, EMA, and augmentation (ddb3134)
+- feat(recognize): add CTC greedy/prefix beam search, lexicon trie, form-name cleaner, and hOCR/ALTO/PageXML/TSV exporters (6959dd1)
+- feat(model): add VGSL compiler and triple .safetensors, .mlmodel, and .traineddata model loader (cffcba9)
+- feat(tensor): add cache-blocked SIMD SGEMM, Conv2d, GroupNorm, MaxPool2d, and fused BiLSTM with backprop (26d9f97)
+- feat(preprocess): add nlbin, Sauvola, deskew, dewarp, card-strip cleaner, and page/blla segmentation (6483b2e)
+- feat(image): add pure-Zig PNG, JPEG, TIFF, BMP, PNM codecs, Lanczos3, and Unicode NFC/NFD (b0473d8)
+- chore: scaffold zig-ocr package, Zig 0.17.1 build, and Pantry CI/release workflows (27648a6)
+
