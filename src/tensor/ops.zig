@@ -26,19 +26,38 @@ pub inline fn sigmoidScalar(x: f32) f32 {
 }
 
 pub fn applyActivationInPlace(data: []f32, act: Activation) void {
+    const Vec = gemm.Vec;
+    const VL = gemm.VecLen;
+    var i: usize = 0;
     switch (act) {
         .linear => {},
         .relu => {
-            for (data) |*v| v.* = @max(0.0, v.*);
+            const zero: Vec = @splat(0.0);
+            while (i + VL <= data.len) : (i += VL) {
+                data[i..][0..VL].* = @max(zero, @as(Vec, data[i..][0..VL].*));
+            }
+            while (i < data.len) : (i += 1) data[i] = @max(0.0, data[i]);
         },
         .leaky_relu => {
-            for (data) |*v| v.* = if (v.* > 0.0) v.* else 0.01 * v.*;
+            const zero: Vec = @splat(0.0);
+            const alpha: Vec = @splat(0.01);
+            while (i + VL <= data.len) : (i += VL) {
+                const v: Vec = data[i..][0..VL].*;
+                data[i..][0..VL].* = @select(f32, v > zero, v, v * alpha);
+            }
+            while (i < data.len) : (i += 1) data[i] = if (data[i] > 0.0) data[i] else 0.01 * data[i];
         },
         .sigmoid => {
-            for (data) |*v| v.* = sigmoidScalar(v.*);
+            while (i + VL <= data.len) : (i += VL) {
+                data[i..][0..VL].* = gemm.sigmoidVec(data[i..][0..VL].*);
+            }
+            while (i < data.len) : (i += 1) data[i] = sigmoidScalar(data[i]);
         },
         .tanh => {
-            for (data) |*v| v.* = std.math.tanh(v.*);
+            while (i + VL <= data.len) : (i += VL) {
+                data[i..][0..VL].* = gemm.tanhVec(data[i..][0..VL].*);
+            }
+            while (i < data.len) : (i += 1) data[i] = std.math.tanh(data[i]);
         },
         .softmax => {}, // handled channel-wise via softmaxChannel
     }
@@ -254,16 +273,46 @@ pub fn conv2dForward(
         const y_n = out.data[n * out_stride .. (n + 1) * out_stride];
         im2col(x_n, spec.in_c, x.shape.h, x.shape.w, spec, p.pt, p.pl, p.oh, p.ow, col);
         gemm.sgemm(false, false, spec.out_c, out_hw, k_dim, 1.0, weight, k_dim, col, out_hw, 0.0, y_n, out_hw);
+        const Vec = gemm.Vec;
+        const VL = gemm.VecLen;
+        const zero: Vec = @splat(0.0);
         for (0..spec.out_c) |oc| {
             const b = bias[oc];
+            const bv: Vec = @splat(b);
             const row = y_n[oc * out_hw .. (oc + 1) * out_hw];
-            for (row) |*v| v.* += b;
+            var i: usize = 0;
+            switch (spec.act) {
+                .relu => {
+                    while (i + VL <= out_hw) : (i += VL) {
+                        row[i..][0..VL].* = @max(zero, @as(Vec, row[i..][0..VL].*) + bv);
+                    }
+                    while (i < out_hw) : (i += 1) row[i] = @max(0.0, row[i] + b);
+                },
+                .tanh => {
+                    while (i + VL <= out_hw) : (i += VL) {
+                        row[i..][0..VL].* = gemm.tanhVec(@as(Vec, row[i..][0..VL].*) + bv);
+                    }
+                    while (i < out_hw) : (i += 1) row[i] = std.math.tanh(row[i] + b);
+                },
+                .sigmoid => {
+                    while (i + VL <= out_hw) : (i += VL) {
+                        row[i..][0..VL].* = gemm.sigmoidVec(@as(Vec, row[i..][0..VL].*) + bv);
+                    }
+                    while (i < out_hw) : (i += 1) row[i] = sigmoidScalar(row[i] + b);
+                },
+                else => {
+                    while (i + VL <= out_hw) : (i += VL) {
+                        row[i..][0..VL].* = @as(Vec, row[i..][0..VL].*) + bv;
+                    }
+                    while (i < out_hw) : (i += 1) row[i] += b;
+                },
+            }
         }
     }
 
     if (spec.act == .softmax) {
         softmaxChannel(out, &out);
-    } else {
+    } else if (spec.act == .leaky_relu) {
         applyActivationInPlace(out.data, spec.act);
     }
     return out;
