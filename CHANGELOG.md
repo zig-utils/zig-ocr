@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.6.0 - 2026-12-25
+
+- feat(api): add zero-disk batch-bytes recognition and in-memory strip preprocessing to C ABI and Bun FFI (9176a7a)
+- feat(cli): add Markdown/CSV exporters, stdin pipes, parallel batch read, and models list (9c1a367)
+- perf(image): vectorize horizontal Lanczos-3, PNG unfiltering, and fix symlinked parent dirs (e89dc19)
+- perf(model): lazily allocate gradients and drop redundant FP32 weights on INT8 models (c06246a)
+- perf(tensor): add ARMv8.2 SDOT INT8 kernels, SIMD fastExp, batched LSTM, parallel BiLSTM, and fast im2col (9cfb7f2)
+
 ## v0.5.0 - 2026-12-24
 
 - feat(api): add multi-threaded native ocr_recognize_batch_files_v1 C ABI and Bun FFI batch recognition (9880e1d)
