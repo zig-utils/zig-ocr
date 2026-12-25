@@ -623,7 +623,34 @@ pub fn maxPool2dForward(
 
     const indices: ?[]usize = if (save_indices) try allocator.alloc(usize, out.data.len) else null;
 
-    // Fast specialization for common 2x2 inference MaxPool (zero per-pixel 4D index math!).
+    // Fast specialization for common 2x2 and 3x3 inference MaxPool (Tesseract Mp3,3 & Kraken Mp2,2!).
+    if (!save_indices and kh == 3 and kw == 3 and x.shape.h >= 3 and x.shape.w >= 3) {
+        const ih = x.shape.h;
+        const iw = x.shape.w;
+        const in_hw = ih * iw;
+        const out_hw = oh * ow;
+        for (0..x.shape.n) |n| {
+            for (0..x.shape.c) |c| {
+                const src = x.data[(n * x.shape.c + c) * in_hw ..][0..in_hw];
+                const dst = out.data[(n * x.shape.c + c) * out_hw ..][0..out_hw];
+                for (0..oh) |oy| {
+                    const y0 = oy * sy;
+                    const r0 = src[y0 * iw ..];
+                    const r1 = src[(y0 + 1) * iw ..];
+                    const r2 = src[(y0 + 2) * iw ..];
+                    const drow = dst[oy * ow ..][0..ow];
+                    for (0..ow) |ox| {
+                        const ix = ox * sx;
+                        const m0 = @max(@max(r0[ix], r0[ix + 1]), r0[ix + 2]);
+                        const m1 = @max(@max(r1[ix], r1[ix + 1]), r1[ix + 2]);
+                        const m2 = @max(@max(r2[ix], r2[ix + 1]), r2[ix + 2]);
+                        drow[ox] = @max(@max(m0, m1), m2);
+                    }
+                }
+            }
+        }
+        return .{ .out = out, .indices = null };
+    }
     if (!save_indices and kh == 2 and kw == 2 and x.shape.h >= 2 and x.shape.w >= 2) {
         const ih = x.shape.h;
         const iw = x.shape.w;
@@ -730,12 +757,14 @@ pub fn linearChannelForwardInt8(
     for (0..N) |n| {
         const x_n = x.data[n * in_c * HW .. (n + 1) * in_c * HW];
         const y_n = out.data[n * out_c * HW .. (n + 1) * out_c * HW];
-        for (0..HW) |pos| {
-            for (0..in_c) |ic| x_t[pos * in_c + ic] = x_n[ic * HW + pos];
+        for (0..in_c) |ic| {
+            const x_row = x_n[ic * HW .. (ic + 1) * HW];
+            for (0..HW) |pos| x_t[pos * in_c + ic] = x_row[pos];
         }
         gemm.matmulInt8NT(HW, out_c, in_c, x_t, w_q8.weights, w_q8.scales, bias, y_t);
-        for (0..out_c) |oc| {
-            for (0..HW) |pos| y_n[oc * HW + pos] = y_t[pos * out_c + oc];
+        for (0..HW) |pos| {
+            const y_row = y_t[pos * out_c .. (pos + 1) * out_c];
+            for (0..out_c) |oc| y_n[oc * HW + pos] = y_row[oc];
         }
     }
     return out;
