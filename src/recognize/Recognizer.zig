@@ -98,8 +98,9 @@ pub fn lineToInputTensorDetailed(allocator: std.mem.Allocator, net: *const Netwo
     const legacy_1d = (net.input_height == 1 and net.input_channels > 3);
     const target_h: u32 = @intCast(if (legacy_1d) net.input_channels else if (net.input_height > 0) net.input_height else 48);
 
-    // Resize / CenterNormalizer
-    var scaled = if (net.seg_type == .bbox and net.norm_mode == .kraken_invert and work.height != target_h)
+    // Resize / CenterNormalizer (only for legacy binary `'1'` Kraken models; grayscale `'L'`
+    // Kraken 7 models such as McCATMuS v2 expect proportional height scaling without width crushing).
+    var scaled = if (net.seg_type == .bbox and net.norm_mode == .kraken_invert and net.one_channel_mode == '1' and work.height != target_h)
         try dewarp.centerNormalize(allocator, work, target_h)
     else blk: {
         const ratio = @as(f64, @floatFromInt(target_h)) / @as(f64, @floatFromInt(@max(1, work.height)));

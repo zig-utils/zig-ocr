@@ -133,7 +133,15 @@ fn stripInlineFormTokens(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
     while (i < tokens.items.len) {
         const t = tokens.items[i];
         const bare = std.mem.trimEnd(u8, t, ".:;,");
-        if (std.ascii.eqlIgnoreCase(bare, "vorname")) {
+        if (std.ascii.eqlIgnoreCase(bare, "vorname") or
+            std.ascii.eqlIgnoreCase(bare, "vormname") or
+            std.ascii.eqlIgnoreCase(bare, "vormame") or
+            std.ascii.eqlIgnoreCase(bare, "vorame") or
+            std.ascii.eqlIgnoreCase(bare, "vornam") or
+            std.ascii.eqlIgnoreCase(bare, "vornarne") or
+            std.ascii.eqlIgnoreCase(bare, "vornme") or
+            std.ascii.eqlIgnoreCase(bare, "vornmae"))
+        {
             i += 1;
             continue;
         }
@@ -149,14 +157,30 @@ fn stripInlineFormTokens(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
             i += 1;
             continue;
         }
-        // Strip leading stray comma/quote debris glued directly onto a name token (e.g. `,‚Fraäz` -> `Fraäz`)
+        // Strip leading stray comma/quote/slash debris glued directly onto a name token (e.g. `,‚Fraäz` -> `Fraäz`)
         var clean_tok = t;
         while (clean_tok.len > 0) {
-            if (clean_tok[0] == ',' or clean_tok[0] == '.' or clean_tok[0] == ';' or clean_tok[0] == '=' or clean_tok[0] == '\'') {
+            if (clean_tok[0] == ',' or clean_tok[0] == '.' or clean_tok[0] == ';' or clean_tok[0] == '=' or clean_tok[0] == '\'' or clean_tok[0] == '\\' or clean_tok[0] == '/' or clean_tok[0] == '|') {
                 clean_tok = clean_tok[1..];
             } else if (std.mem.startsWith(u8, clean_tok, "‚") or std.mem.startsWith(u8, clean_tok, "„") or std.mem.startsWith(u8, clean_tok, "‘")) {
                 clean_tok = clean_tok[3..];
             } else break;
+        }
+        // Strip stray registered-trademark / copyright symbol OCR noise inside words (`Augus®t` -> `August`)
+        var tok_buf: [128]u8 = undefined;
+        if (std.mem.indexOf(u8, clean_tok, "®") != null and clean_tok.len <= tok_buf.len) {
+            var n: usize = 0;
+            var p: usize = 0;
+            while (p < clean_tok.len) {
+                if (p + 2 <= clean_tok.len and clean_tok[p] == 0xC2 and clean_tok[p + 1] == 0xAE) {
+                    p += 2;
+                } else {
+                    tok_buf[n] = clean_tok[p];
+                    n += 1;
+                    p += 1;
+                }
+            }
+            clean_tok = tok_buf[0..n];
         }
         if (clean_tok.len == 0 or !hasAnyLetter(clean_tok)) {
             i += 1;
@@ -192,6 +216,27 @@ fn stripInlineFormTokens(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
                 continue;
             }
         }
+        // Split glued CamelCase `SurnameGivenName` tokens (e.g. `AbelAlbert` -> `Abel Albert`)
+        // when at least 3 chars precede an interior ASCII capital followed by >= 2 lowercase letters.
+        var camel_split: ?usize = null;
+        if (clean_tok.len >= 6 and !std.mem.startsWith(u8, clean_tok, "Mc") and !std.mem.startsWith(u8, clean_tok, "Mac")) {
+            for (3..clean_tok.len - 2) |ci| {
+                if (std.ascii.isUpper(clean_tok[ci]) and std.ascii.isLower(clean_tok[ci - 1]) and
+                    std.ascii.isLower(clean_tok[ci + 1]) and std.ascii.isLower(clean_tok[ci + 2]))
+                {
+                    camel_split = ci;
+                    break;
+                }
+            }
+        }
+        if (camel_split) |ci| {
+            if (out.items.len > 0) try out.append(allocator, ' ');
+            try out.appendSlice(allocator, clean_tok[0..ci]);
+            try out.append(allocator, ' ');
+            try out.appendSlice(allocator, clean_tok[ci..]);
+            i += 1;
+            continue;
+        }
         if (out.items.len > 0) try out.append(allocator, ' ');
         try out.appendSlice(allocator, clean_tok);
         i += 1;
@@ -206,6 +251,8 @@ fn stripTrailingColumnToken(s: []const u8) []const u8 {
     const tail = std.mem.trimEnd(u8, trimmed[last_sp + 1 ..], ".:;,/-");
     const drop = std.ascii.eqlIgnoreCase(tail, "wohnung") or
         std.ascii.eqlIgnoreCase(tail, "wohnun") or
+        std.ascii.eqlIgnoreCase(tail, "wohnur") or
+        std.ascii.eqlIgnoreCase(tail, "wohne") or
         std.ascii.eqlIgnoreCase(tail, "wohnu") or
         std.ascii.eqlIgnoreCase(tail, "wohn") or
         std.ascii.eqlIgnoreCase(tail, "wohr") or
@@ -220,9 +267,10 @@ fn stripTrailingColumnToken(s: []const u8) []const u8 {
         std.ascii.eqlIgnoreCase(tail, "ortzer") or
         std.ascii.eqlIgnoreCase(tail, "orts") or
         std.ascii.eqlIgnoreCase(tail, "wo") or
-        // Isolated trailing vertical-rule slash misread (`ı`, `i`, `l`, `I`) after at least 2 real words
+        // Isolated trailing vertical-rule slash or truncated `Woh` bleed (`ı`, `i`, `l`, `I`, `oh`, `ohn`) after >= 2 words
         (std.mem.indexOfScalar(u8, prefix, ' ') != null and
-            (std.mem.eql(u8, tail, "ı") or std.mem.eql(u8, tail, "i") or std.mem.eql(u8, tail, "l") or std.mem.eql(u8, tail, "I")));
+            (std.mem.eql(u8, tail, "ı") or std.mem.eql(u8, tail, "i") or std.mem.eql(u8, tail, "l") or std.mem.eql(u8, tail, "I") or
+                std.ascii.eqlIgnoreCase(tail, "oh") or std.ascii.eqlIgnoreCase(tail, "ohn")));
     return if (drop) prefix else trimmed;
 }
 
@@ -243,6 +291,11 @@ test "cleanFormNameReading matches nsdap-registry test suite and archival edge c
         .{ "Zimmer,Franz", "Zimmer Franz" },
         .{ "Zimmer Erich wom", "Zimmer Erich" },
         .{ "Zimmer Fritz ı", "Zimmer Fritz" },
+        .{ "AbelAlbert", "Abel Albert" },
+        .{ "Abel Augus®t Wohne", "Abel August" },
+        .{ "Abbing Vormname: Elisabeth", "Abbing Elisabeth" },
+        .{ "Adam Vormame Emma", "Adam Emma" },
+        .{ "Abel Elfriede oh", "Abel Elfriede" },
     };
     for (cases) |tc| {
         const cleaned = try cleanFormNameReading(a, tc[0]);
