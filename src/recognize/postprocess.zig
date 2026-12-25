@@ -162,6 +162,18 @@ fn stripInlineFormTokens(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
             i += 1;
             continue;
         }
+        // Split glued honorifics like `Dr.Helmut` / `Dr,Helmut` -> `Dr. Helmut` / `Dr, Helmut`
+        if (clean_tok.len >= 5 and
+            (std.ascii.startsWithIgnoreCase(clean_tok, "dr.") or std.ascii.startsWithIgnoreCase(clean_tok, "dr,")) and
+            isLetterOrUmlautByte(clean_tok[3]))
+        {
+            if (out.items.len > 0) try out.append(allocator, ' ');
+            try out.appendSlice(allocator, clean_tok[0..3]);
+            try out.append(allocator, ' ');
+            try out.appendSlice(allocator, clean_tok[3..]);
+            i += 1;
+            continue;
+        }
         // Split comma-joined `Surname,GivenName` tokens (e.g. `Zimmer,Franz` -> `Zimmer Franz`)
         // while keeping honorifics like `Dr,` intact.
         if (std.mem.indexOfScalar(u8, clean_tok, ',')) |comma_i| {
@@ -204,6 +216,8 @@ fn stripTrailingColumnToken(s: []const u8) []const u8 {
         std.ascii.eqlIgnoreCase(tail, "wom") or
         std.ascii.eqlIgnoreCase(tail, "qom") or
         std.ascii.eqlIgnoreCase(tail, "ortsgr") or
+        std.ascii.eqlIgnoreCase(tail, "ortser") or
+        std.ascii.eqlIgnoreCase(tail, "ortzer") or
         std.ascii.eqlIgnoreCase(tail, "orts") or
         std.ascii.eqlIgnoreCase(tail, "wo") or
         // Isolated trailing vertical-rule slash misread (`ı`, `i`, `l`, `I`) after at least 2 real words
@@ -222,6 +236,8 @@ test "cleanFormNameReading matches nsdap-registry test suite and archival edge c
         .{ "Abhöh Paul Wo", "Abhöh Paul" },
         .{ "Akerman Barbara von", "Akerman Barbara von" },
         .{ "Dr, Helmut Zimmer", "Dr, Helmut Zimmer" },
+        .{ "Dr.Helmut Zimmer", "Dr. Helmut Zimmer" },
+        .{ "Dr,Helmut Zimmer", "Dr, Helmut Zimmer" },
         .{ "=& Zimmer Henriette ‘—", "Zimmer Henriette" },
         .{ "Zimmer Erhard 2—— Woh", "Zimmer Erhard" },
         .{ "Zimmer,Franz", "Zimmer Franz" },

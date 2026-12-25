@@ -88,11 +88,12 @@ pub const LineTensorInfo = struct {
 /// Prepare a cropped line image as a `[1, C, H, W]` tensor matching the network's exact training transform,
 /// also returning `scaled_w` and `pad_px` so CTC word bounding boxes map back with pixel precision.
 pub fn lineToInputTensorDetailed(allocator: std.mem.Allocator, net: *const Network, line_img: Image.GrayImage) !LineTensorInfo {
-    var work = if (net.one_channel_mode == '1')
+    const bin_opt: ?Image.GrayImage = if (net.one_channel_mode == '1')
         try binarize.nlbin(allocator, line_img, .{})
     else
-        try line_img.clone(allocator);
-    defer work.deinit(allocator);
+        null;
+    defer if (bin_opt) |b| b.deinit(allocator);
+    const work = if (bin_opt) |b| b else line_img;
 
     const legacy_1d = (net.input_height == 1 and net.input_channels > 3);
     const target_h: u32 = @intCast(if (legacy_1d) net.input_channels else if (net.input_height > 0) net.input_height else 48);
@@ -109,11 +110,12 @@ pub fn lineToInputTensorDetailed(allocator: std.mem.Allocator, net: *const Netwo
 
     const scaled_w = scaled.width;
     const pad_px: u32 = @intCast(net.pad);
-    const padded = if (pad_px > 0)
+    const pad_opt: ?Image.GrayImage = if (pad_px > 0)
         try scaled.pad(allocator, pad_px, 0, pad_px, 0, 255)
     else
-        try scaled.clone(allocator);
-    defer padded.deinit(allocator);
+        null;
+    defer if (pad_opt) |p| p.deinit(allocator);
+    const padded = if (pad_opt) |p| p else scaled;
 
     const w: usize = padded.width;
     const h: usize = padded.height;
@@ -134,8 +136,16 @@ pub fn lineToInputTensorDetailed(allocator: std.mem.Allocator, net: *const Netwo
             @memcpy(t.data, norm);
         },
         .tesseract_signed => {
-            for (padded.pixels, 0..) |px, i| {
-                t.data[i] = (@as(f32, @floatFromInt(px)) / 127.5) - 1.0;
+            const scale_v: @Vector(8, f32) = @splat(1.0 / 127.5);
+            const off_v: @Vector(8, f32) = @splat(-1.0);
+            var i: usize = 0;
+            while (i + 8 <= padded.pixels.len) : (i += 8) {
+                const pv: @Vector(8, u8) = padded.pixels[i..][0..8].*;
+                const fv: @Vector(8, f32) = @floatFromInt(pv);
+                t.data[i..][0..8].* = @mulAdd(@Vector(8, f32), fv, scale_v, off_v);
+            }
+            while (i < padded.pixels.len) : (i += 1) {
+                t.data[i] = (@as(f32, @floatFromInt(padded.pixels[i])) * (1.0 / 127.5)) - 1.0;
             }
         },
     }

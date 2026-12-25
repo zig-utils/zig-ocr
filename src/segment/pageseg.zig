@@ -496,17 +496,39 @@ fn extractSparseComponentLines(
         }
     }
 
-    // Sort sparse boxes in natural reading order (row bands top-to-bottom, then left-to-right).
+    // Sort sparse boxes in deterministic reading order using strict weak orderings:
+    // 1) sort strictly by vertical center `y + h/2` (tie-break by `x`)
+    // 2) group adjacent vertically overlapping boxes into row bands and sort each band by `x`.
     std.mem.sort(types.BBox, found.items, {}, struct {
         fn lt(_: void, a: types.BBox, b: types.BBox) bool {
-            const a_mid = a.y + a.h / 2;
-            const b_mid = b.y + b.h / 2;
-            const tol = @min(a.h, b.h) / 2;
-            if (a_mid + tol < b_mid) return true;
-            if (b_mid + tol < a_mid) return false;
+            const am = a.y * 2 + a.h;
+            const bm = b.y * 2 + b.h;
+            if (am != bm) return am < bm;
             return a.x < b.x;
         }
     }.lt);
+
+    var band_start: usize = 0;
+    while (band_start < found.items.len) {
+        const anchor = found.items[band_start];
+        const anchor_mid = anchor.y + anchor.h / 2;
+        var band_end = band_start + 1;
+        while (band_end < found.items.len) : (band_end += 1) {
+            const cur = found.items[band_end];
+            const cur_mid = cur.y + cur.h / 2;
+            const tol = @max(anchor.h, cur.h) / 2;
+            if (cur_mid > anchor_mid + tol) break;
+        }
+        if (band_end - band_start > 1) {
+            std.mem.sort(types.BBox, found.items[band_start..band_end], {}, struct {
+                fn lt(_: void, a: types.BBox, b: types.BBox) bool {
+                    if (a.x != b.x) return a.x < b.x;
+                    return a.y < b.y;
+                }
+            }.lt);
+        }
+        band_start = band_end;
+    }
 
     for (found.items) |bbox| {
         var dup = false;
