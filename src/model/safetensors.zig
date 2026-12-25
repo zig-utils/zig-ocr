@@ -1,0 +1,496 @@
+//! Kraken 7 `.safetensors` reader & writer (with full `kraken_meta` UUID-prefixed
+//! JSON metadata & tensor key compatibility, plus FP32/FP16 tensor decoding).
+const std = @import("std");
+const Network = @import("Network.zig").Network;
+const SegType = @import("Network.zig").SegType;
+const Codec = @import("codec.zig").Codec;
+const unicode = @import("../unicode.zig");
+
+pub const max_model_bytes: usize = 512 * 1024 * 1024;
+pub const max_header_bytes: usize = 16 * 1024 * 1024;
+
+pub const TensorEntry = struct {
+    name: []const u8,
+    dtype: []const u8,
+    shape: []usize,
+    data_start: usize,
+    data_end: usize,
+};
+
+pub const ParsedHeader = struct {
+    header_len: usize,
+    data_base: usize,
+    kraken_meta_json: ?[]const u8,
+    vgsl: ?[]const u8,
+    codec_json: ?[]const u8,
+    entries: std.StringHashMap(TensorEntry),
+    parsed_doc: std.json.Parsed(std.json.Value),
+
+    pub fn deinit(self: *ParsedHeader, allocator: std.mem.Allocator) void {
+        var it = self.entries.valueIterator();
+        while (it.next()) |e| allocator.free(e.shape);
+        self.entries.deinit();
+        self.parsed_doc.deinit();
+    }
+};
+
+pub fn parseHeader(allocator: std.mem.Allocator, bytes: []const u8) !ParsedHeader {
+    if (bytes.len < 10 or bytes.len > max_model_bytes) return error.InvalidModel;
+    const hdr_len_u64 = std.mem.readInt(u64, bytes[0..8], .little);
+    if (hdr_len_u64 == 0 or hdr_len_u64 > max_header_bytes) return error.InvalidModel;
+    const hdr_len: usize = @intCast(hdr_len_u64);
+    if (8 + hdr_len > bytes.len) return error.InvalidModel;
+
+    const json_slice = bytes[8 .. 8 + hdr_len];
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, json_slice, .{}) catch return error.InvalidModel;
+    errdefer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidModel;
+
+    const data_base = 8 + hdr_len;
+    const payload_len = bytes.len - data_base;
+
+    var kraken_meta: ?[]const u8 = null;
+    var vgsl_str: ?[]const u8 = null;
+    var codec_str: ?[]const u8 = null;
+    var entries = std.StringHashMap(TensorEntry).init(allocator);
+    errdefer {
+        var vit = entries.valueIterator();
+        while (vit.next()) |e| allocator.free(e.shape);
+        entries.deinit();
+    }
+
+    var it = parsed.value.object.iterator();
+    while (it.next()) |kv| {
+        if (std.mem.eql(u8, kv.key_ptr.*, "__metadata__")) {
+            if (kv.value_ptr.* == .object) {
+                if (kv.value_ptr.object.get("kraken_meta")) |km| {
+                    if (km == .string) kraken_meta = km.string;
+                }
+                if (kv.value_ptr.object.get("vgsl")) |v| {
+                    if (v == .string) vgsl_str = v.string;
+                }
+                if (kv.value_ptr.object.get("codec")) |c| {
+                    if (c == .string) codec_str = c.string;
+                }
+            }
+            continue;
+        }
+        if (kv.value_ptr.* != .object) continue;
+        const obj = kv.value_ptr.object;
+        const dtype_v = obj.get("dtype") orelse continue;
+        const shape_v = obj.get("shape") orelse continue;
+        const off_v = obj.get("data_offsets") orelse continue;
+        if (dtype_v != .string or shape_v != .array or off_v != .array or off_v.array.items.len != 2) return error.InvalidModel;
+        if (off_v.array.items[0] != .integer or off_v.array.items[1] != .integer) return error.InvalidModel;
+        const s_off_i = off_v.array.items[0].integer;
+        const e_off_i = off_v.array.items[1].integer;
+        if (s_off_i < 0 or e_off_i < s_off_i) return error.InvalidModel;
+        const s_off: usize = @intCast(s_off_i);
+        const e_off: usize = @intCast(e_off_i);
+        if (e_off > payload_len) return error.InvalidModel;
+
+        const shape = try allocator.alloc(usize, shape_v.array.items.len);
+        errdefer allocator.free(shape);
+        for (shape_v.array.items, 0..) |dim, di| {
+            if (dim != .integer or dim.integer < 0) return error.InvalidModel;
+            shape[di] = @intCast(dim.integer);
+        }
+        try entries.put(kv.key_ptr.*, .{
+            .name = kv.key_ptr.*,
+            .dtype = dtype_v.string,
+            .shape = shape,
+            .data_start = data_base + s_off,
+            .data_end = data_base + e_off,
+        });
+    }
+
+    return .{
+        .header_len = hdr_len,
+        .data_base = data_base,
+        .kraken_meta_json = kraken_meta,
+        .vgsl = vgsl_str,
+        .codec_json = codec_str,
+        .entries = entries,
+        .parsed_doc = parsed,
+    };
+}
+
+/// Load a Kraken 7 / zig-ocr `.safetensors` model from memory bytes.
+pub fn loadFromBytes(allocator: std.mem.Allocator, bytes: []const u8) !Network {
+    var hdr = try parseHeader(allocator, bytes);
+    defer hdr.deinit(allocator);
+
+    var prefix: []const u8 = "";
+    var vgsl_spec: ?[]const u8 = hdr.vgsl;
+    var seg_type: SegType = .bbox;
+    var norm_mode: @import("Network.zig").InputNormMode = .kraken_invert;
+    var one_channel_mode: u8 = 'L';
+    var pad: usize = 16;
+    var codec: ?Codec = null;
+    errdefer if (codec) |c| c.deinit(allocator);
+
+    var km_parsed: ?std.json.Parsed(std.json.Value) = null;
+    defer if (km_parsed) |*p| p.deinit();
+
+    if (hdr.kraken_meta_json) |km_str| {
+        km_parsed = std.json.parseFromSlice(std.json.Value, allocator, km_str, .{}) catch return error.InvalidModel;
+        if (km_parsed.?.value != .object) return error.InvalidModel;
+        // Pick first model entry (preferring recognition task).
+        var it = km_parsed.?.value.object.iterator();
+        while (it.next()) |kv| {
+            if (kv.value_ptr.* != .object) continue;
+            const mobj = kv.value_ptr.object;
+            prefix = kv.key_ptr.*;
+            if (mobj.get("vgsl")) |v| if (v == .string) {
+                vgsl_spec = v.string;
+            };
+            if (mobj.get("seg_type")) |st| if (st == .string and std.mem.eql(u8, st.string, "baselines")) {
+                seg_type = .baselines;
+            };
+            if (mobj.get("norm_mode")) |nm| if (nm == .string and std.mem.eql(u8, nm.string, "tesseract_signed")) {
+                norm_mode = .tesseract_signed;
+            };
+            if (mobj.get("one_channel_mode")) |ocm| if (ocm == .string and ocm.string.len > 0) {
+                one_channel_mode = ocm.string[0];
+            };
+            if (mobj.get("hyper_params")) |hp| if (hp == .object) {
+                if (hp.object.get("pad")) |pv| if (pv == .integer and pv.integer >= 0) {
+                    pad = @intCast(pv.integer);
+                };
+            };
+            if (mobj.get("codec")) |cv| {
+                if (codec) |old| old.deinit(allocator);
+                codec = try Codec.parseKrakenJson(allocator, cv, .nfc);
+            }
+            break;
+        }
+    }
+
+    if (codec == null and hdr.codec_json != null) {
+        const cp = std.json.parseFromSlice(std.json.Value, allocator, hdr.codec_json.?, .{}) catch return error.InvalidModel;
+        defer cp.deinit();
+        codec = try Codec.parseKrakenJson(allocator, cp.value, .nfc);
+    }
+
+    const spec = vgsl_spec orelse return error.InvalidModel;
+    const final_codec = codec orelse try Codec.initFromAlphabet(allocator, &.{}, .nfc);
+    codec = null;
+
+    var net = Network.initFromVgsl(allocator, spec, final_codec, 1) catch |err| {
+        final_codec.deinit(allocator);
+        return err;
+    };
+    errdefer net.deinit(allocator);
+    net.seg_type = seg_type;
+    net.norm_mode = norm_mode;
+    net.one_channel_mode = one_channel_mode;
+    net.pad = pad;
+    if (norm_mode == .tesseract_signed and net.layers.len > 0 and net.layers[0] == .conv2d) {
+        net.layers[0].conv2d.spec.pad_value = 1.0;
+    }
+
+    // Populate tensor weights by matching Kraken `<prefix>.nn.<layer>.<param>` (or `nn.<layer>.<param>`).
+    for (net.layers) |*layer| {
+        switch (layer.*) {
+            .conv2d => |*c| {
+                try loadTensorMatch(bytes, &hdr.entries, prefix, c.name, "co.weight", c.weight);
+                try loadTensorMatch(bytes, &hdr.entries, prefix, c.name, "co.bias", c.bias);
+            },
+            .groupnorm => |*g| {
+                try loadTensorMatch(bytes, &hdr.entries, prefix, g.name, "layer.weight", g.gamma);
+                try loadTensorMatch(bytes, &hdr.entries, prefix, g.name, "layer.bias", g.beta);
+            },
+            .lstm => |*r| {
+                try loadTensorMatch(bytes, &hdr.entries, prefix, r.name, "layer.weight_ih_l0", r.fwd.w_ih);
+                try loadTensorMatch(bytes, &hdr.entries, prefix, r.name, "layer.weight_hh_l0", r.fwd.w_hh);
+                try loadTensorMatch(bytes, &hdr.entries, prefix, r.name, "layer.bias_ih_l0", r.fwd.b_ih);
+                try loadTensorMatch(bytes, &hdr.entries, prefix, r.name, "layer.bias_hh_l0", r.fwd.b_hh);
+                if (r.bwd) |*b| {
+                    try loadTensorMatch(bytes, &hdr.entries, prefix, r.name, "layer.weight_ih_l0_reverse", b.w_ih);
+                    try loadTensorMatch(bytes, &hdr.entries, prefix, r.name, "layer.weight_hh_l0_reverse", b.w_hh);
+                    try loadTensorMatch(bytes, &hdr.entries, prefix, r.name, "layer.bias_ih_l0_reverse", b.b_ih);
+                    try loadTensorMatch(bytes, &hdr.entries, prefix, r.name, "layer.bias_hh_l0_reverse", b.b_hh);
+                }
+            },
+            .linear => |*lin| {
+                try loadTensorMatch(bytes, &hdr.entries, prefix, lin.name, "lin.weight", lin.weight);
+                try loadTensorMatch(bytes, &hdr.entries, prefix, lin.name, "lin.bias", lin.bias);
+            },
+            else => {},
+        }
+    }
+
+    return net;
+}
+
+fn loadTensorMatch(
+    bytes: []const u8,
+    entries: *const std.StringHashMap(TensorEntry),
+    prefix: []const u8,
+    layer_name: []const u8,
+    param_suffix: []const u8,
+    dst: []f32,
+) !void {
+    // Try exact `<prefix>.nn.<layer>.<suffix>`, then fallback suffix search (handles nested MultiParamSequential).
+    var key_buf: [256]u8 = undefined;
+    const direct_key = if (prefix.len > 0)
+        std.fmt.bufPrint(&key_buf, "{s}.nn.{s}.{s}", .{ prefix, layer_name, param_suffix }) catch ""
+    else
+        std.fmt.bufPrint(&key_buf, "nn.{s}.{s}", .{ layer_name, param_suffix }) catch "";
+
+    const entry: ?TensorEntry = if (direct_key.len > 0) entries.get(direct_key) else null;
+    if (entry) |e| return copyTensorData(bytes, e, dst);
+
+    var tail_buf: [256]u8 = undefined;
+    const tail = std.fmt.bufPrint(&tail_buf, ".{s}.{s}", .{ layer_name, param_suffix }) catch return;
+    var it = entries.iterator();
+    while (it.next()) |kv| {
+        if (std.mem.endsWith(u8, kv.key_ptr.*, tail)) {
+            return copyTensorData(bytes, kv.value_ptr.*, dst);
+        }
+    }
+}
+
+fn copyTensorData(bytes: []const u8, entry: TensorEntry, dst: []f32) !void {
+    const raw = bytes[entry.data_start..entry.data_end];
+    if (std.mem.eql(u8, entry.dtype, "F32")) {
+        if (raw.len != dst.len * 4) return error.InvalidModel;
+        for (0..dst.len) |i| {
+            const bits = std.mem.readInt(u32, raw[i * 4 ..][0..4], .little);
+            dst[i] = @bitCast(bits);
+        }
+    } else if (std.mem.eql(u8, entry.dtype, "F16")) {
+        if (raw.len != dst.len * 2) return error.InvalidModel;
+        for (0..dst.len) |i| {
+            const bits = std.mem.readInt(u16, raw[i * 2 ..][0..2], .little);
+            const h: f16 = @bitCast(bits);
+            dst[i] = @floatCast(h);
+        }
+    } else if (std.mem.eql(u8, entry.dtype, "BF16")) {
+        if (raw.len != dst.len * 2) return error.InvalidModel;
+        for (0..dst.len) |i| {
+            const bits: u32 = @as(u32, std.mem.readInt(u16, raw[i * 2 ..][0..2], .little)) << 16;
+            dst[i] = @bitCast(bits);
+        }
+    } else if (std.mem.eql(u8, entry.dtype, "F64")) {
+        if (raw.len != dst.len * 8) return error.InvalidModel;
+        for (0..dst.len) |i| {
+            const bits = std.mem.readInt(u64, raw[i * 8 ..][0..8], .little);
+            const d: f64 = @bitCast(bits);
+            dst[i] = @floatCast(d);
+        }
+    } else return error.UnsupportedDtype;
+}
+
+/// Save a `Network` in Kraken 7-compatible `.safetensors` format (FP32 or FP16).
+pub fn saveToBytes(allocator: std.mem.Allocator, net: Network, fp16: bool) ![]u8 {
+    const SavedTensor = struct {
+        key: []u8,
+        shape: [4]usize,
+        ndims: usize,
+        data: []const f32,
+    };
+
+    const uuid = "00000000-0000-4000-8000-000000000001";
+    var tensors: std.ArrayList(SavedTensor) = .empty;
+    defer {
+        for (tensors.items) |t| allocator.free(t.key);
+        tensors.deinit(allocator);
+    }
+
+    for (net.layers) |layer| {
+        switch (layer) {
+            .conv2d => |c| {
+                try tensors.append(allocator, .{
+                    .key = try std.fmt.allocPrint(allocator, "{s}.nn.{s}.co.weight", .{ uuid, c.name }),
+                    .shape = .{ if (c.transposed) c.spec.in_c else c.spec.out_c, if (c.transposed) c.spec.out_c else c.spec.in_c, c.spec.kh, c.spec.kw },
+                    .ndims = 4,
+                    .data = c.weight,
+                });
+                try tensors.append(allocator, .{
+                    .key = try std.fmt.allocPrint(allocator, "{s}.nn.{s}.co.bias", .{ uuid, c.name }),
+                    .shape = .{ c.spec.out_c, 0, 0, 0 },
+                    .ndims = 1,
+                    .data = c.bias,
+                });
+            },
+            .groupnorm => |g| {
+                try tensors.append(allocator, .{
+                    .key = try std.fmt.allocPrint(allocator, "{s}.nn.{s}.layer.weight", .{ uuid, g.name }),
+                    .shape = .{ g.gamma.len, 0, 0, 0 },
+                    .ndims = 1,
+                    .data = g.gamma,
+                });
+                try tensors.append(allocator, .{
+                    .key = try std.fmt.allocPrint(allocator, "{s}.nn.{s}.layer.bias", .{ uuid, g.name }),
+                    .shape = .{ g.beta.len, 0, 0, 0 },
+                    .ndims = 1,
+                    .data = g.beta,
+                });
+            },
+            .lstm => |r| {
+                const g4 = 4 * r.fwd.hidden_size;
+                try tensors.append(allocator, .{
+                    .key = try std.fmt.allocPrint(allocator, "{s}.nn.{s}.layer.weight_ih_l0", .{ uuid, r.name }),
+                    .shape = .{ g4, r.fwd.input_size, 0, 0 },
+                    .ndims = 2,
+                    .data = r.fwd.w_ih,
+                });
+                try tensors.append(allocator, .{
+                    .key = try std.fmt.allocPrint(allocator, "{s}.nn.{s}.layer.weight_hh_l0", .{ uuid, r.name }),
+                    .shape = .{ g4, r.fwd.hidden_size, 0, 0 },
+                    .ndims = 2,
+                    .data = r.fwd.w_hh,
+                });
+                try tensors.append(allocator, .{
+                    .key = try std.fmt.allocPrint(allocator, "{s}.nn.{s}.layer.bias_ih_l0", .{ uuid, r.name }),
+                    .shape = .{ g4, 0, 0, 0 },
+                    .ndims = 1,
+                    .data = r.fwd.b_ih,
+                });
+                try tensors.append(allocator, .{
+                    .key = try std.fmt.allocPrint(allocator, "{s}.nn.{s}.layer.bias_hh_l0", .{ uuid, r.name }),
+                    .shape = .{ g4, 0, 0, 0 },
+                    .ndims = 1,
+                    .data = r.fwd.b_hh,
+                });
+                if (r.bwd) |b| {
+                    try tensors.append(allocator, .{
+                        .key = try std.fmt.allocPrint(allocator, "{s}.nn.{s}.layer.weight_ih_l0_reverse", .{ uuid, r.name }),
+                        .shape = .{ g4, b.input_size, 0, 0 },
+                        .ndims = 2,
+                        .data = b.w_ih,
+                    });
+                    try tensors.append(allocator, .{
+                        .key = try std.fmt.allocPrint(allocator, "{s}.nn.{s}.layer.weight_hh_l0_reverse", .{ uuid, r.name }),
+                        .shape = .{ g4, b.hidden_size, 0, 0 },
+                        .ndims = 2,
+                        .data = b.w_hh,
+                    });
+                    try tensors.append(allocator, .{
+                        .key = try std.fmt.allocPrint(allocator, "{s}.nn.{s}.layer.bias_ih_l0_reverse", .{ uuid, r.name }),
+                        .shape = .{ g4, 0, 0, 0 },
+                        .ndims = 1,
+                        .data = b.b_ih,
+                    });
+                    try tensors.append(allocator, .{
+                        .key = try std.fmt.allocPrint(allocator, "{s}.nn.{s}.layer.bias_hh_l0_reverse", .{ uuid, r.name }),
+                        .shape = .{ g4, 0, 0, 0 },
+                        .ndims = 1,
+                        .data = b.b_hh,
+                    });
+                }
+            },
+            .linear => |lin| {
+                try tensors.append(allocator, .{
+                    .key = try std.fmt.allocPrint(allocator, "{s}.nn.{s}.lin.weight", .{ uuid, lin.name }),
+                    .shape = .{ lin.out_c, lin.in_c, 0, 0 },
+                    .ndims = 2,
+                    .data = lin.weight,
+                });
+                try tensors.append(allocator, .{
+                    .key = try std.fmt.allocPrint(allocator, "{s}.nn.{s}.lin.bias", .{ uuid, lin.name }),
+                    .shape = .{ lin.out_c, 0, 0, 0 },
+                    .ndims = 1,
+                    .data = lin.bias,
+                });
+            },
+            else => {},
+        }
+    }
+
+    const codec_json = try net.codec.toKrakenJson(allocator);
+    defer allocator.free(codec_json);
+    const seg_str: []const u8 = if (net.seg_type == .baselines) "baselines" else "bbox";
+    const norm_str: []const u8 = if (net.norm_mode == .tesseract_signed) "tesseract_signed" else "kraken_invert";
+
+    const kraken_meta = try std.fmt.allocPrint(
+        allocator,
+        "{{\"{s}\":{{\"_kraken_min_version\":\"5.0.0\",\"_tasks\":[\"recognition\"],\"_model\":\"TorchVGSLModel\",\"vgsl\":\"{s}\",\"seg_type\":\"{s}\",\"norm_mode\":\"{s}\",\"one_channel_mode\":\"{c}\",\"hyper_params\":{{\"pad\":{d},\"normalization\":\"NFC\"}},\"codec\":{s}}}}}",
+        .{ uuid, net.vgsl_spec, seg_str, norm_str, net.one_channel_mode, net.pad, codec_json },
+    );
+    defer allocator.free(kraken_meta);
+
+    var hdr_buf: std.ArrayList(u8) = .empty;
+    defer hdr_buf.deinit(allocator);
+    try hdr_buf.appendSlice(allocator, "{\"__metadata__\":{\"kraken_meta\":");
+    try appendEscapedJsonString(allocator, &hdr_buf, kraken_meta);
+    try hdr_buf.appendSlice(allocator, "}");
+
+    const elem_bytes: usize = if (fp16) 2 else 4;
+    const dtype_str: []const u8 = if (fp16) "F16" else "F32";
+    var offset: usize = 0;
+
+    for (tensors.items) |t| {
+        const byte_len = t.data.len * elem_bytes;
+        try hdr_buf.appendSlice(allocator, ",\"");
+        try hdr_buf.appendSlice(allocator, t.key);
+        try hdr_buf.print(allocator, "\":{{\"dtype\":\"{s}\",\"shape\":[", .{dtype_str});
+        for (0..t.ndims) |d| {
+            if (d > 0) try hdr_buf.append(allocator, ',');
+            try hdr_buf.print(allocator, "{d}", .{t.shape[d]});
+        }
+        try hdr_buf.print(allocator, "],\"data_offsets\":[{d},{d}]}}", .{ offset, offset + byte_len });
+        offset += byte_len;
+    }
+    try hdr_buf.append(allocator, '}');
+
+    // Pad header JSON with spaces to 8-byte alignment per safetensors spec.
+    while ((hdr_buf.items.len % 8) != 0) try hdr_buf.append(allocator, ' ');
+
+    const total_len = 8 + hdr_buf.items.len + offset;
+    const out = try allocator.alloc(u8, total_len);
+    std.mem.writeInt(u64, out[0..8], hdr_buf.items.len, .little);
+    @memcpy(out[8 .. 8 + hdr_buf.items.len], hdr_buf.items);
+
+    var write_pos = 8 + hdr_buf.items.len;
+    for (tensors.items) |t| {
+        if (fp16) {
+            for (t.data) |v| {
+                const h: f16 = @floatCast(v);
+                std.mem.writeInt(u16, out[write_pos..][0..2], @bitCast(h), .little);
+                write_pos += 2;
+            }
+        } else {
+            for (t.data) |v| {
+                std.mem.writeInt(u32, out[write_pos..][0..4], @bitCast(v), .little);
+                write_pos += 4;
+            }
+        }
+    }
+    return out;
+}
+
+fn appendEscapedJsonString(allocator: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
+    try out.append(allocator, '"');
+    for (s) |c| {
+        switch (c) {
+            '"' => try out.appendSlice(allocator, "\\\""),
+            '\\' => try out.appendSlice(allocator, "\\\\"),
+            '\n' => try out.appendSlice(allocator, "\\n"),
+            '\r' => try out.appendSlice(allocator, "\\r"),
+            '\t' => try out.appendSlice(allocator, "\\t"),
+            else => try out.append(allocator, c),
+        }
+    }
+    try out.append(allocator, '"');
+}
+
+test "safetensors save and reload preserves weights, VGSL, and German codec" {
+    const a = std.testing.allocator;
+    const codec = try Codec.initFromCorpus(a, &.{"Müller ß"}, .nfc);
+    var net = try Network.initFromVgsl(a, "[1,16,0,1 Cr3,3,8 Mp2,2 S1(1x0)1,3 Lbx8 O1c9]", codec, 7);
+    defer net.deinit(a);
+
+    const bytes = try saveToBytes(a, net, false);
+    defer a.free(bytes);
+
+    var loaded = try loadFromBytes(a, bytes);
+    defer loaded.deinit(a);
+
+    try std.testing.expectEqual(net.layers.len, loaded.layers.len);
+    try std.testing.expectEqual(net.codec.numClasses(), loaded.codec.numClasses());
+    try std.testing.expectEqualSlices(f32, net.layers[0].conv2d.weight, loaded.layers[0].conv2d.weight);
+    try std.testing.expectEqualSlices(f32, net.layers[3].lstm.fwd.w_hh, loaded.layers[3].lstm.fwd.w_hh);
+    try std.testing.expectEqualSlices(f32, net.layers[4].linear.weight, loaded.layers[4].linear.weight);
+}

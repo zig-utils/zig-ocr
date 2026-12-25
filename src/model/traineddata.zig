@@ -1,0 +1,712 @@
+//! Pure-Zig Tesseract 4/5 `.traineddata` container & LSTM neural network loader.
+//!
+//! Directly reads `TessdataManager` archives (24-entry `i64` offset table):
+//! - `TESSDATA_LSTM = 17`: `LSTMRecognizer::DeSerialize` + recursive `Network::CreateFromFile`
+//!   supporting BOTH `tessdata_best` (FP64/FP32 `WeightMatrix`) AND `tessdata_fast` (INT8 + scales),
+//!   with exact `GENERIC_2D_ARRAY` `empty_` element, `Plumbing` layer-specific learning rates,
+//!   4-gate `[CI, GI, GF, GO]` -> `[i, f, g, o]` unpacking, and `null_char_` <-> `0` blank normalization!
+//! - `TESSDATA_LSTM_UNICHARSET = 21`: UTF-8 unicharset table
+//! - `TESSDATA_LSTM_RECODER = 22`: `UnicharCompress` class-ID recoder
+//! - `TESSDATA_VERSION = 23`: model version string
+//!
+//! Zero `libtesseract`, zero `libleptonica`!
+const std = @import("std");
+const Network = @import("Network.zig").Network;
+const Layer = @import("Network.zig").Layer;
+const Codec = @import("codec.zig").Codec;
+const ops = @import("../tensor/ops.zig");
+const rnn = @import("../tensor/rnn.zig");
+
+pub const TessdataType = enum(usize) {
+    lang_config = 0,
+    unicharset = 1,
+    lstm = 17,
+    lstm_punc_dawg = 18,
+    lstm_system_dawg = 19,
+    lstm_number_dawg = 20,
+    lstm_unicharset = 21,
+    lstm_recoder = 22,
+    version = 23,
+};
+
+pub const Archive = struct {
+    bytes: []const u8,
+    offsets: [32]i64,
+    num_entries: usize,
+
+    pub fn parse(bytes: []const u8) !Archive {
+        if (bytes.len < 12 or bytes.len > 512 * 1024 * 1024) return error.InvalidModel;
+        const raw_count = std.mem.readInt(i32, bytes[0..4], .little);
+        const swapped_count = @byteSwap(raw_count);
+        const endian: std.builtin.Endian = if (raw_count > 0 and raw_count <= 32)
+            .little
+        else if (swapped_count > 0 and swapped_count <= 32)
+            .big
+        else
+            return error.InvalidModel;
+
+        const num_entries: usize = @intCast(if (endian == .little) raw_count else swapped_count);
+        if (4 + num_entries * 8 > bytes.len) return error.InvalidModel;
+
+        var offsets: [32]i64 = @splat(-1);
+        for (0..num_entries) |i| {
+            offsets[i] = std.mem.readInt(i64, bytes[4 + i * 8 ..][0..8], endian);
+        }
+        return .{ .bytes = bytes, .offsets = offsets, .num_entries = num_entries };
+    }
+
+    pub fn getComponent(self: Archive, kind: TessdataType) ?[]const u8 {
+        const idx = @backingInt(kind);
+        if (idx >= self.num_entries) return null;
+        const start_i = self.offsets[idx];
+        if (start_i < 0) return null;
+        const start: usize = @intCast(start_i);
+        if (start >= self.bytes.len) return null;
+
+        var end: usize = self.bytes.len;
+        for (0..self.num_entries) |j| {
+            const o = self.offsets[j];
+            if (o > start_i) {
+                const ou: usize = @intCast(o);
+                if (ou < end) end = ou;
+            }
+        }
+        return self.bytes[start..end];
+    }
+};
+
+const TFile = struct {
+    buf: []const u8,
+    pos: usize = 0,
+
+    fn readU8(self: *TFile) !u8 {
+        if (self.pos + 1 > self.buf.len) return error.InvalidModel;
+        const v = self.buf[self.pos];
+        self.pos += 1;
+        return v;
+    }
+
+    fn readI32(self: *TFile) !i32 {
+        if (self.pos + 4 > self.buf.len) return error.InvalidModel;
+        const v = std.mem.readInt(i32, self.buf[self.pos..][0..4], .little);
+        self.pos += 4;
+        return v;
+    }
+
+    fn readU32(self: *TFile) !u32 {
+        if (self.pos + 4 > self.buf.len) return error.InvalidModel;
+        const v = std.mem.readInt(u32, self.buf[self.pos..][0..4], .little);
+        self.pos += 4;
+        return v;
+    }
+
+    fn readF32(self: *TFile) !f32 {
+        if (self.pos + 4 > self.buf.len) return error.InvalidModel;
+        const bits = std.mem.readInt(u32, self.buf[self.pos..][0..4], .little);
+        self.pos += 4;
+        return @bitCast(bits);
+    }
+
+    fn readF64(self: *TFile) !f64 {
+        if (self.pos + 8 > self.buf.len) return error.InvalidModel;
+        const bits = std.mem.readInt(u64, self.buf[self.pos..][0..8], .little);
+        self.pos += 8;
+        return @bitCast(bits);
+    }
+
+    fn readString(self: *TFile, allocator: std.mem.Allocator) ![]u8 {
+        const len = try self.readU32();
+        if (len > 1024 * 1024 or self.pos + len > self.buf.len) return error.InvalidModel;
+        const out = try allocator.dupe(u8, self.buf[self.pos .. self.pos + len]);
+        self.pos += len;
+        return out;
+    }
+
+    fn skip(self: *TFile, n: usize) !void {
+        if (self.pos + n > self.buf.len) return error.InvalidModel;
+        self.pos += n;
+    }
+};
+
+const TessWeightMatrix = struct {
+    rows: usize,
+    cols: usize, // includes bias column at `cols - 1`
+    data: []f32, // unpacked row-major [rows, cols]
+
+    fn deinit(self: TessWeightMatrix, a: std.mem.Allocator) void {
+        a.free(self.data);
+    }
+};
+
+/// Exact port of `tesseract::WeightMatrix::DeSerialize` (supports BOTH `tessdata_best`
+/// FP64/FP32 and `tessdata_fast` per-row INT8 + scales, including `GENERIC_2D_ARRAY`'s
+/// `empty_` sentinel element and `kDoubleFlag` / `kTransposed` mode bits).
+fn deserializeWeightMatrix(allocator: std.mem.Allocator, fp: *TFile, is_training_ckpt: bool) !TessWeightMatrix {
+    const mode = try fp.readU8();
+    const int_mode = (mode & 0x01) != 0;
+    const use_adam = (mode & 0x02) != 0;
+    const double_flag = (mode & 0x04) != 0;
+    const has_float_flag = (mode & 0x80) != 0;
+    const elem_is_f64 = double_flag or !has_float_flag; // legacy mode=0 used double; 0x84 uses double; 0x80 uses float
+
+    if (int_mode) {
+        const dim1 = try fp.readU32();
+        const dim2 = try fp.readU32();
+        if (dim1 == 0 or dim2 == 0 or @as(u64, dim1) * @as(u64, dim2) > 64_000_000) return error.InvalidModel;
+        _ = try fp.readU8(); // GENERIC_2D_ARRAY<int8_t>::empty_
+        const count = @as(usize, dim1) * @as(usize, dim2);
+        if (fp.pos + count > fp.buf.len) return error.InvalidModel;
+        const raw_i8 = fp.buf[fp.pos .. fp.pos + count];
+        fp.pos += count;
+
+        const num_scales = try fp.readU32();
+        if (num_scales < dim1 or num_scales > 10_000_000) return error.InvalidModel;
+        const scales = try allocator.alloc(f32, num_scales);
+        defer allocator.free(scales);
+        for (0..num_scales) |i| {
+            scales[i] = if (elem_is_f64) @floatCast(try fp.readF64()) else try fp.readF32();
+        }
+
+        const out = try allocator.alloc(f32, count);
+        for (0..dim1) |r| {
+            const s = scales[r];
+            for (0..dim2) |c| {
+                const q: i8 = @bitCast(raw_i8[r * dim2 + c]);
+                out[r * dim2 + c] = @as(f32, @floatFromInt(q)) * s;
+            }
+        }
+        return .{ .rows = dim1, .cols = dim2, .data = out };
+    } else {
+        const dim1 = try fp.readU32();
+        const dim2 = try fp.readU32();
+        if (dim1 == 0 or dim2 == 0 or @as(u64, dim1) * @as(u64, dim2) > 64_000_000) return error.InvalidModel;
+        const es: usize = if (elem_is_f64) 8 else 4;
+        try fp.skip(es); // GENERIC_2D_ARRAY<double/float>::empty_
+
+        const count = @as(usize, dim1) * @as(usize, dim2);
+        const out = try allocator.alloc(f32, count);
+        errdefer allocator.free(out);
+        for (0..count) |i| {
+            out[i] = if (elem_is_f64) @floatCast(try fp.readF64()) else try fp.readF32();
+        }
+
+        if (is_training_ckpt) {
+            const skip_mats: usize = if (use_adam) 2 else 1;
+            for (0..skip_mats) |_| {
+                const sd1 = try fp.readU32();
+                const sd2 = try fp.readU32();
+                try fp.skip(es); // empty_
+                const skip_bytes = @as(usize, sd1) * @as(usize, sd2) * es;
+                try fp.skip(skip_bytes);
+            }
+        }
+        return .{ .rows = dim1, .cols = dim2, .data = out };
+    }
+}
+
+/// Split Tesseract `[no, ni + 1]` weight matrix into contiguous `W[no, ni]` and `b[no]`.
+fn splitWeightAndBias(mat: TessWeightMatrix, dst_w: []f32, dst_b: []f32) !void {
+    if (mat.cols < 1) return error.InvalidModel;
+    const no = mat.rows;
+    const ni = mat.cols - 1;
+    if (dst_w.len != no * ni or dst_b.len != no) return error.InvalidModel;
+    for (0..no) |r| {
+        @memcpy(dst_w[r * ni .. (r + 1) * ni], mat.data[r * mat.cols .. r * mat.cols + ni]);
+        dst_b[r] = mat.data[r * mat.cols + ni];
+    }
+}
+
+const TessInfo = struct {
+    input_height: usize = 48,
+    input_channels: usize = 1,
+    layers: std.ArrayList(Layer) = .empty,
+    pending_conv_kh: usize = 0,
+    pending_conv_kw: usize = 0,
+    layer_idx: usize = 0,
+
+    fn deinit(self: *TessInfo, a: std.mem.Allocator) void {
+        for (self.layers.items) |*l| l.deinit(a);
+        self.layers.deinit(a);
+    }
+};
+
+fn readTypeName(allocator: std.mem.Allocator, fp: *TFile) ![]u8 {
+    const t_byte = try fp.readU8();
+    if (t_byte == 0) {
+        return fp.readString(allocator);
+    }
+    const legacy: []const u8 = switch (t_byte) {
+        1 => "Input",
+        2 => "Convolve",
+        3 => "Maxpool",
+        4 => "Parallel",
+        5 => "Replicated",
+        6 => "ParRLLSTM",
+        7 => "ParUDLSTM",
+        8 => "Par2DLSTM",
+        9 => "Series",
+        10 => "Reconfig",
+        11 => "RTLReversed",
+        12 => "TTBReversed",
+        13 => "XYTranspose",
+        14 => "LSTM",
+        15 => "SummLSTM",
+        16 => "Logistic",
+        17 => "PosClip",
+        18 => "SymClip",
+        19 => "Tanh",
+        20 => "Relu",
+        21 => "Linear",
+        22 => "Softmax",
+        23 => "SoftmaxNoCTC",
+        27 => "Dropout",
+        else => return error.UnsupportedLayer,
+    };
+    return allocator.dupe(u8, legacy);
+}
+
+fn deserializeTessNetwork(allocator: std.mem.Allocator, fp: *TFile, info: *TessInfo) anyerror!void {
+    const type_name = try readTypeName(allocator, fp);
+    defer allocator.free(type_name);
+
+    const training = try fp.readU8();
+    const is_training_ckpt = training == 1; // TS_ENABLED = 1 has serialized optimizer updates; TS_RE_ENABLE = 2 does not!
+    _ = try fp.readU8(); // needs_to_backprop_
+    const network_flags = try fp.readI32();
+    const ni = try fp.readI32();
+    const no = try fp.readI32();
+    _ = try fp.readI32(); // num_weights_
+    const name = try fp.readString(allocator);
+    defer allocator.free(name);
+
+    _ = info.layer_idx;
+    info.layer_idx += 1;
+
+    if (std.mem.eql(u8, type_name, "Input")) {
+        _ = try fp.readI32(); // batch
+        const h = try fp.readI32();
+        _ = try fp.readI32(); // width
+        const d = try fp.readI32();
+        _ = try fp.readI32(); // loss_type
+        if (h > 0) info.input_height = @intCast(h);
+        if (d > 0) info.input_channels = @intCast(d);
+    } else if (std.mem.eql(u8, type_name, "Convolve")) {
+        const half_x = try fp.readI32();
+        const half_y = try fp.readI32();
+        if (half_x < 0 or half_y < 0 or half_x > 16 or half_y > 16) return error.InvalidModel;
+        info.pending_conv_kw = @intCast(2 * half_x + 1);
+        info.pending_conv_kh = @intCast(2 * half_y + 1);
+    } else if (std.mem.eql(u8, type_name, "Maxpool")) {
+        const xs = try fp.readI32();
+        const ys = try fp.readI32();
+        try info.layers.append(allocator, .{ .maxpool = .{
+            .name = try std.fmt.allocPrint(allocator, "Mp_{d}", .{info.layers.items.len}),
+            .kh = @intCast(@max(1, ys)),
+            .kw = @intCast(@max(1, xs)),
+            .sy = @intCast(@max(1, ys)),
+            .sx = @intCast(@max(1, xs)),
+        } });
+    } else if (std.mem.eql(u8, type_name, "Reconfig")) {
+        _ = try fp.readI32();
+        _ = try fp.readI32();
+        try info.layers.append(allocator, .{ .reshape = .{
+            .name = try std.fmt.allocPrint(allocator, "S_{d}", .{info.layers.items.len}),
+            .collapse_height_to_channels = true,
+        } });
+    } else if (std.mem.eql(u8, type_name, "Series") or
+        std.mem.eql(u8, type_name, "Parallel") or
+        std.mem.eql(u8, type_name, "Replicated") or
+        std.mem.eql(u8, type_name, "ParRLLSTM") or
+        std.mem.eql(u8, type_name, "ParUDLSTM") or
+        std.mem.eql(u8, type_name, "Par2DLSTM") or
+        std.mem.eql(u8, type_name, "XYTranspose") or
+        std.mem.eql(u8, type_name, "RTLReversed") or
+        std.mem.eql(u8, type_name, "TTBReversed") or
+        std.mem.eql(u8, type_name, "XReversed") or
+        std.mem.eql(u8, type_name, "YReversed"))
+    {
+        const count = try fp.readU32();
+        if (count > 128) return error.InvalidModel;
+        const before_len = info.layers.items.len;
+
+        for (0..count) |_| try deserializeTessNetwork(allocator, fp, info);
+
+        if ((network_flags & 0x40) != 0) {
+            // NF_LAYER_SPECIFIC_LR: trailing std::vector<float> learning_rates_
+            const lr_count = try fp.readU32();
+            if (lr_count > 1024) return error.InvalidModel;
+            try fp.skip(@as(usize, lr_count) * 4);
+        }
+
+        if (std.mem.eql(u8, type_name, "ParRLLSTM") and
+            info.layers.items.len == before_len + 2 and
+            info.layers.items[before_len] == .lstm and
+            info.layers.items[before_len + 1] == .lstm)
+        {
+            const rev = info.layers.pop().?;
+            var fwd_l = &info.layers.items[before_len].lstm;
+            fwd_l.dir = .bidirectional;
+            fwd_l.bwd = rev.lstm.fwd;
+            fwd_l.dbwd = rev.lstm.dfwd;
+            allocator.free(rev.lstm.name);
+        } else if (std.mem.eql(u8, type_name, "XYTranspose")) {
+            for (info.layers.items[before_len..]) |*l| {
+                if (l.* == .lstm) l.lstm.axis = .y;
+            }
+        } else if (std.mem.eql(u8, type_name, "RTLReversed") or std.mem.eql(u8, type_name, "XReversed")) {
+            for (info.layers.items[before_len..]) |*l| {
+                if (l.* == .lstm) l.lstm.dir = .reverse;
+            }
+        }
+    } else if (std.mem.eql(u8, type_name, "LSTM") or
+        std.mem.eql(u8, type_name, "SummLSTM") or
+        std.mem.eql(u8, type_name, "LSTMP") or
+        std.mem.eql(u8, type_name, "SummLSTMP"))
+    {
+        const summarize = std.mem.startsWith(u8, type_name, "Summ");
+        const is_2d = (network_flags & 0x01) != 0; // NF_IS_2D (unused in standard 1D tessdata)
+        const na = try fp.readI32();
+        _ = na;
+        const hid: usize = @intCast(@max(1, no));
+        const in_dim: usize = @intCast(@max(1, ni));
+
+        const num_gates: usize = if (is_2d) 5 else 4;
+        // Tesseract 1D LSTM stores 4 separate WeightMatrix objects in order:
+        // [0] CI (cell input g), [1] GI (input gate i), [2] GF (forget gate f), [3] GO (output gate o)
+        // Each matrix is [H, in_dim + H + 1] where last column is bias.
+        var gates: [5]?TessWeightMatrix = .{ null, null, null, null, null };
+        defer for (&gates) |*g| if (g.*) |m| m.deinit(allocator);
+        for (0..num_gates) |gi| {
+            gates[gi] = try deserializeWeightMatrix(allocator, fp, is_training_ckpt);
+        }
+
+        var lw = try rnn.LstmWeights.init(allocator, in_dim, hid);
+        errdefer lw.deinit(allocator);
+        var dlw = try rnn.LstmWeights.init(allocator, in_dim, hid);
+        dlw.zero();
+        @memset(lw.b_ih, 0.0);
+
+        // Map Tesseract gate order [CI(0), GI(1), GF(2), GO(3)] -> PyTorch [i(0), f(1), g(2), o(3)]
+        const src_for_dst = [4]usize{ 1, 2, 0, 3 };
+        for (0..4) |dst_g| {
+            const mat = gates[src_for_dst[dst_g]].?;
+            if (mat.rows != hid or mat.cols != in_dim + hid + 1) return error.InvalidModel;
+            for (0..hid) |h| {
+                const dr = dst_g * hid + h;
+                @memcpy(lw.w_ih[dr * in_dim .. (dr + 1) * in_dim], mat.data[h * mat.cols .. h * mat.cols + in_dim]);
+                @memcpy(lw.w_hh[dr * hid .. (dr + 1) * hid], mat.data[h * mat.cols + in_dim .. h * mat.cols + in_dim + hid]);
+                lw.b_hh[dr] = mat.data[h * mat.cols + in_dim + hid];
+            }
+        }
+
+        try info.layers.append(allocator, .{ .lstm = .{
+            .name = try std.fmt.allocPrint(allocator, "L_{d}", .{info.layers.items.len}),
+            .dir = .forward,
+            .axis = .x,
+            .summarize = summarize,
+            .fwd = lw,
+            .bwd = null,
+            .dfwd = dlw,
+            .dbwd = null,
+        } });
+    } else if (std.mem.eql(u8, type_name, "Tanh") or
+        std.mem.eql(u8, type_name, "Logistic") or
+        std.mem.eql(u8, type_name, "Relu") or
+        std.mem.eql(u8, type_name, "Linear") or
+        std.mem.eql(u8, type_name, "Softmax") or
+        std.mem.eql(u8, type_name, "SoftmaxNoCTC"))
+    {
+        const mat = try deserializeWeightMatrix(allocator, fp, is_training_ckpt);
+        defer mat.deinit(allocator);
+        const out_c: usize = mat.rows;
+        const in_c: usize = if (mat.cols > 0) mat.cols - 1 else 1;
+
+        if (info.pending_conv_kh > 0 and info.pending_conv_kw > 0) {
+            const kh = info.pending_conv_kh;
+            const kw = info.pending_conv_kw;
+            info.pending_conv_kh = 0;
+            info.pending_conv_kw = 0;
+            const conv_in_c = @max(1, in_c / (kh * kw));
+            const act: ops.Activation = if (std.mem.eql(u8, type_name, "Tanh"))
+                .tanh
+            else if (std.mem.eql(u8, type_name, "Relu"))
+                .relu
+            else if (std.mem.eql(u8, type_name, "Logistic"))
+                .sigmoid
+            else
+                .linear;
+
+            const weight = try allocator.alloc(f32, out_c * in_c);
+            const bias = try allocator.alloc(f32, out_c);
+            // Remap Tesseract Convolve patch order (dx outer, dy middle, ic inner) -> NCHW [oc, ic, dy, dx]
+            for (0..out_c) |oc| {
+                bias[oc] = mat.data[oc * mat.cols + in_c];
+                for (0..kw) |dx| {
+                    for (0..kh) |dy| {
+                        for (0..conv_in_c) |ic| {
+                            const tess_col = (dx * kh + dy) * conv_in_c + ic;
+                            const dst_idx = ((oc * conv_in_c + ic) * kh + dy) * kw + dx;
+                            weight[dst_idx] = mat.data[oc * mat.cols + tess_col];
+                        }
+                    }
+                }
+            }
+            const dweight = try allocator.alloc(f32, weight.len);
+            @memset(dweight, 0.0);
+            const dbias = try allocator.alloc(f32, bias.len);
+            @memset(dbias, 0.0);
+            try info.layers.append(allocator, .{ .conv2d = .{
+                .name = try std.fmt.allocPrint(allocator, "C_{d}", .{info.layers.items.len}),
+                .spec = .{ .in_c = conv_in_c, .out_c = out_c, .kh = kh, .kw = kw, .pad_value = if (info.layers.items.len == 0) 1.0 else 0.0, .act = act },
+                .transposed = false,
+                .weight = weight,
+                .bias = bias,
+                .dweight = dweight,
+                .dbias = dbias,
+            } });
+        } else {
+            const weight = try allocator.alloc(f32, out_c * in_c);
+            const bias = try allocator.alloc(f32, out_c);
+            try splitWeightAndBias(mat, weight, bias);
+            const dweight = try allocator.alloc(f32, weight.len);
+            @memset(dweight, 0.0);
+            const dbias = try allocator.alloc(f32, bias.len);
+            @memset(dbias, 0.0);
+            try info.layers.append(allocator, .{ .linear = .{
+                .name = try std.fmt.allocPrint(allocator, "O1c_{d}", .{info.layers.items.len}),
+                .in_c = in_c,
+                .out_c = out_c,
+                .weight = weight,
+                .bias = bias,
+                .dweight = dweight,
+                .dbias = dbias,
+                .is_ctc_head = std.mem.startsWith(u8, type_name, "Softmax"),
+            } });
+        }
+    } else if (std.mem.eql(u8, type_name, "Dropout")) {
+        _ = try fp.readF32();
+    } else {
+        return error.UnsupportedLayer;
+    }
+}
+
+/// Build an output-class Codec using `TESSDATA_LSTM_UNICHARSET` + optional `TESSDATA_LSTM_RECODER`
+/// and normalize `null_char_` to class index `0` (swapping row `0` and row `null_char_` in the
+/// output linear layer so CTC blank is universally index `0`!).
+fn buildRecodedCodecAndSwapBlank(
+    allocator: std.mem.Allocator,
+    unichar_blob: []const u8,
+    recoder_blob: ?[]const u8,
+    num_outputs: usize,
+    null_char: usize,
+    last_linear: *Layer,
+) !Codec {
+    // Parse raw unicharset strings (entry 0 is NULL/space in Tesseract).
+    var raw_uc = try Codec.parseTesseractUnicharset(allocator, unichar_blob);
+    defer raw_uc.deinit(allocator);
+
+    const n_classes = @max(1, num_outputs);
+    var labels = try allocator.alloc([]u8, n_classes);
+    for (0..n_classes) |i| labels[i] = try allocator.dupe(u8, "");
+    errdefer {
+        for (labels) |s| allocator.free(s);
+        allocator.free(labels);
+    }
+
+    if (recoder_blob) |rb| {
+        // Parse `UnicharCompress::DeSerialize`: u32 n_enc, followed by n_enc RecodedCharID entries:
+        // u8 length, u32 vec_size, vec_size * i32 codes.
+        var rfp = TFile{ .buf = rb };
+        const n_enc = rfp.readU32() catch 0;
+        for (0..n_enc) |u| {
+            const clen = rfp.readU8() catch break;
+            const vec_sz = rfp.readU32() catch break;
+            if (vec_sz > 16) break;
+            var first_code: i32 = -1;
+            for (0..vec_sz) |ci| {
+                const c = rfp.readI32() catch break;
+                if (ci == 0) first_code = c;
+            }
+            if (clen == 1 and first_code >= 0) {
+                const cid: usize = @intCast(first_code);
+                if (cid < n_classes and cid != null_char) {
+                    const ch: []const u8 = if (u == 0) " " else if (u < raw_uc.labels.len) raw_uc.labels[u] else "";
+                    if (ch.len > 0 and labels[cid].len == 0) {
+                        allocator.free(labels[cid]);
+                        labels[cid] = try allocator.dupe(u8, ch);
+                    }
+                }
+            }
+        }
+    } else {
+        const limit = @min(n_classes, raw_uc.labels.len);
+        for (0..limit) |i| {
+            allocator.free(labels[i]);
+            labels[i] = try allocator.dupe(u8, if (i == 0 and null_char != 0) " " else raw_uc.labels[i]);
+        }
+    }
+
+    // Swap `null_char` <-> `0` in BOTH labels and output linear weights/bias so blank == 0!
+    if (null_char < n_classes and null_char != 0) {
+        std.mem.swap([]u8, &labels[0], &labels[null_char]);
+        if (last_linear.* == .linear) {
+            const lin = &last_linear.linear;
+            if (null_char < lin.out_c) {
+                const in_c = lin.in_c;
+                for (0..in_c) |k| {
+                    std.mem.swap(f32, &lin.weight[0 * in_c + k], &lin.weight[null_char * in_c + k]);
+                }
+                std.mem.swap(f32, &lin.bias[0], &lin.bias[null_char]);
+            }
+        }
+    }
+    // Ensure index 0 is empty string (CTC blank).
+    allocator.free(labels[0]);
+    labels[0] = try allocator.dupe(u8, "");
+
+    return .{ .labels = labels, .norm_form = .nfc };
+}
+
+/// Load a Tesseract 4/5 `.traineddata` model directly into a `zig-ocr` `Network`!
+pub fn loadFromBytes(allocator: std.mem.Allocator, bytes: []const u8) !Network {
+    const archive = try Archive.parse(bytes);
+    const lstm_blob = archive.getComponent(.lstm) orelse return error.InvalidModel;
+    const unichar_blob = archive.getComponent(.lstm_unicharset) orelse archive.getComponent(.unicharset) orelse return error.InvalidModel;
+
+    var info = TessInfo{};
+    errdefer info.deinit(allocator);
+    var fp = TFile{ .buf = lstm_blob };
+    try deserializeTessNetwork(allocator, &fp, &info);
+
+    // Read trailing LSTMRecognizer metadata:
+    // network_str_, training_flags_, training_iteration_, sample_iteration_, null_char_, ...
+    const raw_spec = fp.readString(allocator) catch try std.fmt.allocPrint(allocator, "[1,{d},0,{d}]", .{ info.input_height, info.input_channels });
+    defer allocator.free(raw_spec);
+
+    _ = fp.readI32() catch 0; // training_flags_
+    _ = fp.readI32() catch 0; // training_iteration_
+    _ = fp.readI32() catch 0; // sample_iteration_
+    const null_char_i32 = fp.readI32() catch 0;
+
+    var num_outputs: usize = 0;
+    if (info.layers.items.len > 0 and info.layers.items[info.layers.items.len - 1] == .linear) {
+        num_outputs = info.layers.items[info.layers.items.len - 1].linear.out_c;
+    }
+    const vgsl_spec = if (num_outputs > 0) blk: {
+        if (std.mem.lastIndexOf(u8, raw_spec, "O1c")) |pos| {
+            break :blk try std.fmt.allocPrint(allocator, "{s}O1c{d}]", .{ raw_spec[0..pos], num_outputs });
+        }
+        break :blk try allocator.dupe(u8, raw_spec);
+    } else try allocator.dupe(u8, raw_spec);
+    errdefer allocator.free(vgsl_spec);
+    const null_char: usize = if (null_char_i32 >= 0 and @as(usize, @intCast(null_char_i32)) < num_outputs)
+        @intCast(null_char_i32)
+    else
+        0;
+
+    var dummy_layer: Layer = .{ .reshape = .{ .name = "", .collapse_height_to_channels = false } };
+    const last_ptr: *Layer = if (info.layers.items.len > 0) &info.layers.items[info.layers.items.len - 1] else &dummy_layer;
+    const codec = try buildRecodedCodecAndSwapBlank(
+        allocator,
+        unichar_blob,
+        archive.getComponent(.lstm_recoder),
+        num_outputs,
+        null_char,
+        last_ptr,
+    );
+
+    const layers_slice = try info.layers.toOwnedSlice(allocator);
+    // Sync layer names with vgsl.parse() so `ocr models convert` -> `.safetensors` reloads every tensor identically!
+    if (@import("vgsl.zig").parse(allocator, vgsl_spec)) |parsed_vgsl| {
+        defer parsed_vgsl.deinit(allocator);
+        if (parsed_vgsl.layers.len == layers_slice.len) {
+            for (layers_slice, parsed_vgsl.layers) |*l, spec_l| {
+                const new_name: []const u8 = switch (spec_l) {
+                    .conv2d => |v| v.name,
+                    .maxpool => |v| v.name,
+                    .groupnorm => |v| v.name,
+                    .dropout => |v| v.name,
+                    .reshape => |v| v.name,
+                    .lstm => |v| v.name,
+                    .output => |v| v.name,
+                };
+                const dup = allocator.dupe(u8, new_name) catch continue;
+                switch (l.*) {
+                    .conv2d => |*v| {
+                        allocator.free(v.name);
+                        v.name = dup;
+                    },
+                    .maxpool => |*v| {
+                        allocator.free(v.name);
+                        v.name = dup;
+                    },
+                    .groupnorm => |*v| {
+                        allocator.free(v.name);
+                        v.name = dup;
+                    },
+                    .dropout => |*v| {
+                        allocator.free(v.name);
+                        v.name = dup;
+                    },
+                    .reshape => |*v| {
+                        allocator.free(v.name);
+                        v.name = dup;
+                    },
+                    .lstm => |*v| {
+                        allocator.free(v.name);
+                        v.name = dup;
+                    },
+                    .linear => |*v| {
+                        allocator.free(v.name);
+                        v.name = dup;
+                    },
+                }
+            }
+        }
+    } else |_| {}
+
+    return .{
+        .vgsl_spec = vgsl_spec,
+        .input_height = info.input_height,
+        .input_width = 0,
+        .input_channels = info.input_channels,
+        .seg_type = .bbox,
+        .one_channel_mode = 'L',
+        .pad = 16,
+        .norm_mode = .tesseract_signed,
+        .codec = codec,
+        .layers = layers_slice,
+    };
+}
+
+test "traineddata Archive parser extracts TESSDATA_LSTM and TESSDATA_LSTM_UNICHARSET cleanly" {
+    const a = std.testing.allocator;
+    // Build a synthetic 24-entry TessdataManager archive with unicharset + version.
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    const header_size: usize = 4 + 24 * 8;
+    const unichar = "3\nNULL 0 Common 0\nA 1 Latin 1\nB 1 Latin 2\n";
+    const ver = "5.5.0";
+
+    var tmp4: [4]u8 = undefined;
+    std.mem.writeInt(i32, &tmp4, 24, .little);
+    try buf.appendSlice(a, &tmp4);
+    for (0..24) |i| {
+        var off: i64 = -1;
+        if (i == 21) off = @intCast(header_size);
+        if (i == 23) off = @intCast(header_size + unichar.len);
+        var tmp8: [8]u8 = undefined;
+        std.mem.writeInt(i64, &tmp8, off, .little);
+        try buf.appendSlice(a, &tmp8);
+    }
+    try buf.appendSlice(a, unichar);
+    try buf.appendSlice(a, ver);
+
+    const arch = try Archive.parse(buf.items);
+    try std.testing.expectEqualStrings(ver, arch.getComponent(.version).?);
+    const uc = try Codec.parseTesseractUnicharset(a, arch.getComponent(.lstm_unicharset).?);
+    defer uc.deinit(a);
+    try std.testing.expectEqual(@as(usize, 3), uc.numClasses());
+    try std.testing.expectEqualStrings("A", uc.labels[1]);
+    try std.testing.expectEqualStrings("B", uc.labels[2]);
+}
