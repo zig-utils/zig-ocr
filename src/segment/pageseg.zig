@@ -459,7 +459,9 @@ fn splitMergedDoubleLines(
     std.mem.sort(u32, heights, {}, std.sort.asc(u32));
     const med_h = heights[heights.len / 2];
     if (med_h < 10) return;
-    const split_thresh = (med_h * 170) / 100;
+    // Only consider genuinely tall multi-line stacks (>= 2.15x median line height) so tall
+    // bold stamped membership numbers (65-80px vs 30px Fraktur labels) are NEVER sliced in half!
+    const split_thresh = (med_h * 215) / 100;
 
     var i: usize = 0;
     while (i < lines.items.len) {
@@ -496,8 +498,11 @@ fn splitMergedDoubleLines(
                 min_dy = @intCast(dy);
             }
         }
-        const is_huge = l.bbox.h >= (med_h * 260) / 100;
-        if (peak > 4 and (min_ink * 100 <= peak * 36 or (is_huge and min_ink * 100 <= peak * 65))) {
+        // Require a genuine inter-line valley (<= 28% of peak ink) so vertical stems of
+        // bold stamped digits (75-105px, ~2.2-2.8x med_h) are NEVER guillotined in half,
+        // while allowing <= 55% ONLY for giant >= 3.3x stacked double-lines (e.g. `p500` 162px)!
+        const is_stacked = l.bbox.h >= (med_h * 330) / 100;
+        if (peak > 4 and (min_ink * 100 <= peak * 28 or (is_stacked and min_ink * 100 <= peak * 55))) {
             const split_y = y0 + min_dy;
             const top_h = split_y - y0;
             const bot_h = y1 - split_y;
