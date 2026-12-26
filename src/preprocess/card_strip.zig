@@ -202,22 +202,23 @@ fn maskHorizontalBars(img: *Image.GrayImage, bg: f64) void {
 
 /// Suppress periodic pre-printed dotted baselines (e.g. `........`) without erasing
 /// vertical character strokes, periods, or i-dots/umlauts.
-/// Scale-aware for both 200-DPI and 600-DPI archival microfilm scans!
-fn suppressDottedBaseline(img: *Image.GrayImage, bg: f64) void {
+/// Scale-aware for both 200-DPI, 300-DPI, and 600-DPI archival microfilm scans!
+pub fn suppressDottedBaseline(img: *Image.GrayImage, bg: f64) void {
     const w = img.width;
     const h = img.height;
-    if (w < 64 or h < 24) return;
+    if (w < 64 or h < 18) return;
     const thresh: u8 = @intFromFloat(std.math.clamp(@max(40.0, bg - 24.0), 0.0, 255.0));
     const halo_thresh: u8 = @intFromFloat(std.math.clamp(@max(40.0, bg - 9.0), 0.0, 255.0));
     const bg_u8: u8 = @intFromFloat(std.math.clamp(@round(bg), 0.0, 255.0));
 
-    // Scale dot diameter & vertical isolation probe to strip height (600-DPI dots are 7..18px!).
-    const max_dot_w: u32 = std.math.clamp(h / 14, 6, 20);
-    const probe_dy: u32 = std.math.clamp(h / 14, 6, 20);
+    // Scale dot diameter & vertical isolation probe to strip height (300-DPI dots are 2..5px, 600-DPI 6..16px!).
+    // Keeping `max_dot_w <= 5` on 300-DPI strips ensures 6-8px printed digits (`6703343`, `13.7.96`) are NEVER clipped!
+    const max_dot_w: u32 = std.math.clamp(h / 18, 4, 16);
+    const probe_dy: u32 = std.math.clamp(h / 14, 5, 18);
     if (h <= 2 * probe_dy + 4) return;
 
-    // Identify horizontal rows belonging to a pre-printed dotted rule (>= 6 isolated dots
-    // whose ink does not connect to a letter stem probe_dy pixels above or below).
+    // Identify horizontal rows belonging to a pre-printed dotted rule (>= 8 isolated dots
+    // whose ink does not connect to a letter stem probe_dy pixels above OR below).
     for (probe_dy..h - probe_dy) |y_u| {
         const y: u32 = @intCast(y_u);
         const srow = img.row(y);
@@ -242,8 +243,8 @@ fn suppressDottedBaseline(img: *Image.GrayImage, bg: f64) void {
                 if (!connected) isolated_dots += 1;
             }
         }
-        if (isolated_dots >= 6) {
-            const half_h: u32 = @min(7, @max(2, probe_dy / 2));
+        if (isolated_dots >= 8) {
+            const half_h: u32 = @min(6, @max(2, probe_dy / 2));
             x = 0;
             while (x < w) {
                 if (srow[x] >= thresh) {
@@ -253,7 +254,7 @@ fn suppressDottedBaseline(img: *Image.GrayImage, bg: f64) void {
                 const start = x;
                 while (x < w and srow[x] < thresh) x += 1;
                 if (x - start <= max_dot_w) {
-                    // Check vertical + slight diagonal connectivity so faint letter feet (`Z`, `m`, `r`)
+                    // Check vertical + slight diagonal connectivity so faint letter feet (`Z`, `m`, `r`, `6`, `3`)
                     // resting near the dotted baseline are NEVER clipped!
                     const cx_lo: usize = if (start > 2) start - 2 else 0;
                     const cx_hi: usize = @min(@as(usize, w), x + 2);
@@ -265,8 +266,8 @@ fn suppressDottedBaseline(img: *Image.GrayImage, bg: f64) void {
                         }
                     }
                     if (!connected) {
-                        const x_lo: usize = if (start > 2) start - 2 else 0;
-                        const x_hi: usize = @min(@as(usize, w), x + 2);
+                        const x_lo: usize = if (start > 1) start - 1 else 0;
+                        const x_hi: usize = @min(@as(usize, w), x + 1);
                         const y_lo: usize = if (y > half_h) y - half_h else 0;
                         const y_hi: usize = @min(@as(usize, h), y + half_h + 1);
                         for (y_lo..y_hi) |ry| {
@@ -970,6 +971,174 @@ fn stripLeftEdgeStubSoftOpt(allocator: std.mem.Allocator, img: Image.GrayImage, 
         if (cut < w) return try img.crop(allocator, cut, 0, w - cut, h);
     }
     return null;
+}
+
+/// Erase ONLY true tiny 2D isolated dots (`<= 5x5` px floating specks with clean bright clearance
+/// on top AND bottom AND a neighboring dot within 6..30px horizontally) on periodic form-rule rows.
+/// Never touches any letter stroke, crossbar, serif, or stamped digit (`6703343`, `4753758`, `13.7.96`)!
+fn eraseIsolated2DDots(img: *Image.GrayImage, bg: f64) void {
+    const w = img.width;
+    const h = img.height;
+    if (w < 64 or h < 20) return;
+    const thresh: u8 = @intFromFloat(std.math.clamp(@max(40.0, bg - 26.0), 0.0, 255.0));
+    const halo_thresh: u8 = @intFromFloat(std.math.clamp(@max(40.0, bg - 10.0), 0.0, 255.0));
+    const bg_u8: u8 = @intFromFloat(std.math.clamp(@round(bg), 0.0, 255.0));
+    const max_dot_w: u32 = 5;
+    const v_clear: u32 = 4; // +/- 4px must be bright across [start-1..end+1] -> max height <= 7px!
+    if (h <= 2 * v_clear + 2) return;
+
+    const isTinyDot = struct {
+        fn check(im: *const Image.GrayImage, y: u32, start: u32, end: u32, thr: u8, vc: u32) bool {
+            const cx0: u32 = if (start > 1) start - 1 else 0;
+            const cx1: u32 = @min(im.width, end + 1);
+            for (cx0..cx1) |cx| {
+                if (im.at(@intCast(cx), y - vc) < thr or im.at(@intCast(cx), y + vc) < thr) return false;
+            }
+            return true;
+        }
+    }.check;
+
+    var dot_centers: [256]u32 = undefined;
+    for (v_clear..h - v_clear) |y_u| {
+        const y: u32 = @intCast(y_u);
+        const srow = img.row(y);
+        var n_dots: usize = 0;
+        var x: u32 = 0;
+        while (x < w) {
+            if (srow[x] >= thresh) {
+                x += 1;
+                continue;
+            }
+            const start = x;
+            while (x < w and srow[x] < thresh) x += 1;
+            if (x - start <= max_dot_w and isTinyDot(img, y, start, x, thresh, v_clear)) {
+                if (n_dots < dot_centers.len) {
+                    dot_centers[n_dots] = (start + x) / 2;
+                    n_dots += 1;
+                }
+            }
+        }
+        if (n_dots < 8) continue;
+
+        // Second pass: erase only dots that have a periodic neighbor dot within [6..34]px
+        // (preserves lone periods inside `13.7.96` or `D.L. 16`!).
+        x = 0;
+        var di: usize = 0;
+        while (x < w) {
+            if (srow[x] >= thresh) {
+                x += 1;
+                continue;
+            }
+            const start = x;
+            while (x < w and srow[x] < thresh) x += 1;
+            if (x - start <= max_dot_w and isTinyDot(img, y, start, x, thresh, v_clear)) {
+                const ctr = (start + x) / 2;
+                while (di < n_dots and dot_centers[di] < ctr) di += 1;
+                var has_neighbor = false;
+                if (di > 0) {
+                    const dl = ctr - dot_centers[di - 1];
+                    if (dl >= 6 and dl <= 34) has_neighbor = true;
+                }
+                if (!has_neighbor and di + 1 < n_dots) {
+                    const dr = dot_centers[di + 1] - ctr;
+                    if (dr >= 6 and dr <= 34) has_neighbor = true;
+                }
+                if (has_neighbor) {
+                    const ey0: u32 = y - (v_clear - 1);
+                    const ey1: u32 = y + v_clear;
+                    const ex0: u32 = if (start > 1) start - 1 else 0;
+                    const ex1: u32 = @min(w, x + 1);
+                    for (ey0..ey1) |ey| {
+                        const erow = img.rowMut(@intCast(ey));
+                        for (ex0..ex1) |ex| {
+                            if (erow[ex] < halo_thresh) erow[ex] = bg_u8;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Lightweight per-line cleaner for full-page segmented lines:
+/// erases ONLY true floating 2D dotted baselines (`..........`) without ever touching
+/// typewriter letters or stamped digits, stretches mottled gray microfilm paper cleanly
+/// to pure `255` white, tightly crops excess margin, and adds proportional ~22% white padding.
+/// Returns `null` if the line was purely a blank dotted baseline with no remaining text ink.
+pub fn cleanSegmentedPageLine(allocator: std.mem.Allocator, src: Image.GrayImage) !?Image.GrayImage {
+    if (src.width < 12 or src.height < 8) return try src.clone(allocator);
+
+    // Pad top/bottom with background so edge-adjacent dotted rules have full vertical probe room.
+    const bg = src.percentile(88.0);
+    const bg_u8: u8 = @intFromFloat(std.math.clamp(@round(bg), 0.0, 255.0));
+    var work = try src.pad(allocator, 0, 8, 0, 8, bg_u8);
+    errdefer work.deinit(allocator);
+
+    if (bg >= 110.0 and work.width >= 64 and work.height >= 20) {
+        eraseIsolated2DDots(&work, bg);
+    }
+
+    // Fast LUT contrast stretch with soft white-floor knee (mottled paper -> pure 255 white).
+    const p_low = work.percentile(1.5);
+    const p_high = work.percentile(88.0);
+    const contrast = p_high - p_low;
+    if (contrast < 16.0) {
+        work.deinit(allocator);
+        return null;
+    }
+
+    var lut: [256]u8 = undefined;
+    const inv = 1.0 / contrast;
+    for (0..256) |i| {
+        const t = std.math.clamp((@as(f64, @floatFromInt(i)) - p_low) * inv, 0.0, 1.0);
+        lut[i] = if (t >= 0.85) 255 else @intFromFloat(std.math.clamp(@round(t * (245.0 / 0.85)), 0.0, 255.0));
+    }
+    for (work.pixels) |*px| px.* = lut[px.*];
+
+    // Tight vertical & horizontal crop around real dark text ink (< 200).
+    var min_y: u32 = work.height;
+    var max_y: u32 = 0;
+    var min_x: u32 = work.width;
+    var max_x: u32 = 0;
+    var dark_total: u64 = 0;
+    for (0..work.height) |y_u| {
+        const y: u32 = @intCast(y_u);
+        const srow = work.row(y);
+        var row_dark: u32 = 0;
+        for (srow, 0..) |px, x_u| {
+            if (px < 200) {
+                row_dark += 1;
+                const x: u32 = @intCast(x_u);
+                if (x < min_x) min_x = x;
+                if (x > max_x) max_x = x;
+            }
+        }
+        if (row_dark >= 2) {
+            if (y < min_y) min_y = y;
+            if (y > max_y) max_y = y;
+            dark_total += row_dark;
+        }
+    }
+
+    // Reject empty/pure-dotted lines that have no real character height left after dot removal!
+    if (max_y < min_y or max_x < min_x or dark_total < 16) {
+        work.deinit(allocator);
+        return null;
+    }
+    const ink_h = max_y - min_y + 1;
+    const ink_w = max_x - min_x + 1;
+    if (ink_h < 7 or ink_w < 8) {
+        work.deinit(allocator);
+        return null;
+    }
+
+    const cropped = try work.crop(allocator, min_x, min_y, ink_w, ink_h);
+    work.deinit(allocator);
+    defer cropped.deinit(allocator);
+
+    const pad_y: u32 = @max(6, (ink_h * 22) / 100);
+    const pad_x: u32 = @max(10, (ink_h * 20) / 100);
+    return try cropped.pad(allocator, pad_x, pad_y, pad_x, pad_y, 255);
 }
 
 /// Full archival card-strip preprocessing pipeline.

@@ -490,6 +490,8 @@ fn recognizeLineWithSoft(
     const parallel_bidir = opts.threads != 1;
     var lazy_soft_img: ?Image.GrayImage = null;
     var lazy_soft_computed = false;
+    var primary_alnum_len: usize = 0;
+    var primary_conf: u8 = 0;
 
     for (models, 0..) |net, mi| {
         const view_count: usize = if (net.norm_mode == .kraken_invert and soft_src_img != null) 2 else 1;
@@ -516,7 +518,7 @@ fn recognizeLineWithSoft(
                 .norm_form = opts.norm_form,
             });
             const eff_conf = effectiveDecConfidence(dec, T, info.scaled_w, info.pad_px, net);
-            const sc = candidateQualityScore(sa, dec, eff_conf, opts.lexicon, net.norm_mode);
+            var sc = candidateQualityScore(sa, dec, eff_conf, opts.lexicon, net.norm_mode);
 
             // Save cleaned candidate string in scratch arena for token-level consensus fusion!
             const cand_clean = if (opts.clean_form_name)
@@ -526,6 +528,22 @@ fn recognizeLineWithSoft(
             if (cand_clean.len > 0) {
                 try alt_cleans.append(sa, cand_clean);
                 try alt_confs.append(sa, eff_conf);
+            }
+
+            // On full-page same-family ensembles (e.g. `deu` + Fraktur `deu_latf`), prevent a
+            // Fraktur fallback from winning by skipping modern typewriter words (e.g. reading
+            // only `Name: Herma` and dropping `Alscher`!) when primary `deu` read them cleanly.
+            if (same_family and opts.mode != .line) {
+                var alnum_n: usize = 0;
+                for (cand_clean) |ch| {
+                    if (std.ascii.isAlphanumeric(ch) or ch >= 0x80) alnum_n += 1;
+                }
+                if (mi == 0 and vi == 0) {
+                    primary_alnum_len = alnum_n;
+                    primary_conf = eff_conf;
+                } else if (mi > 0 and primary_alnum_len >= 8 and primary_conf >= 55 and alnum_n * 10 < primary_alnum_len * 7) {
+                    sc -= 25.0;
+                }
             }
 
             if (best_dec == null or sc > best_score) {
@@ -897,7 +915,15 @@ pub fn recognizeImage(
             defer cropped.deinit(allocator);
             const soft_opt: ?Image.GrayImage = if (opts.mode == .line and idx == 0) soft_src else null;
             const ub_opt: ?Image.GrayImage = if (opts.mode == .line and idx == 0) raw_fallback else null;
-            line_results[idx] = try recognizeLineWithSoft(allocator, models, cropped, soft_opt, ub_opt, line.bbox, @intCast(idx), opts);
+            if (opts.mode != .line and opts.preprocess == .none) {
+                const cleaned_opt = try card_strip.cleanSegmentedPageLine(allocator, cropped);
+                if (cleaned_opt) |cl| {
+                    defer cl.deinit(allocator);
+                    line_results[idx] = try recognizeLineWithSoft(allocator, models, cl, null, null, line.bbox, @intCast(idx), opts);
+                }
+            } else {
+                line_results[idx] = try recognizeLineWithSoft(allocator, models, cropped, soft_opt, ub_opt, line.bbox, @intCast(idx), opts);
+            }
         }
     } else {
         // Multi-threaded line-level parallel recognition!
@@ -931,10 +957,24 @@ pub fn recognizeImage(
                             return;
                         };
                     defer cropped.deinit(ctx.allocator);
-                    ctx.out[idx] = recognizeLine(ctx.allocator, ctx.models, cropped, line.bbox, @intCast(idx), ctx.opts) catch {
-                        ctx.failed.store(true, .release);
-                        return;
-                    };
+                    if (ctx.opts.mode != .line and ctx.opts.preprocess == .none) {
+                        const cleaned_opt = card_strip.cleanSegmentedPageLine(ctx.allocator, cropped) catch {
+                            ctx.failed.store(true, .release);
+                            return;
+                        };
+                        if (cleaned_opt) |cl| {
+                            defer cl.deinit(ctx.allocator);
+                            ctx.out[idx] = recognizeLine(ctx.allocator, ctx.models, cl, line.bbox, @intCast(idx), ctx.opts) catch {
+                                ctx.failed.store(true, .release);
+                                return;
+                            };
+                        }
+                    } else {
+                        ctx.out[idx] = recognizeLine(ctx.allocator, ctx.models, cropped, line.bbox, @intCast(idx), ctx.opts) catch {
+                            ctx.failed.store(true, .release);
+                            return;
+                        };
+                    }
                 }
             }
         };

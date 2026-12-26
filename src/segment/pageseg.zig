@@ -48,9 +48,17 @@ pub fn segment(allocator: std.mem.Allocator, img: Image.GrayImage, opts: Segment
         break :blk img;
     } else img;
 
-    // Fast O(1) integral-image Sauvola binarization for foreground projection & components.
-    var bin = try binarize.sauvola(allocator, seg_src, .{ .window_radius = 15, .k = 0.25 });
+    // Fast O(1) integral-image Sauvola binarization (scale window to page resolution
+    // so thick 300-DPI stamped digits like `6703343` never hollow out).
+    const sauvola_rad: u32 = if (seg_src.width >= 1800) 24 else 15;
+    var bin = try binarize.sauvola(allocator, seg_src, .{ .window_radius = sauvola_rad, .k = 0.25 });
     defer bin.deinit(allocator);
+
+    // Remove solid dark microfilm/scanner borders and border-connected black frames
+    // (including embedded frame-counter margins like `0500`/`0900`) before layout analysis!
+    if (bin.width >= 160 and bin.height >= 160) {
+        try maskDarkPageBorders(allocator, seg_src, &bin);
+    }
 
     // Erase solid horizontal & vertical form rules on the segmentation mask so table
     // dividers and card borders never glue columns or lines together!
@@ -80,9 +88,16 @@ pub fn segment(allocator: std.mem.Allocator, img: Image.GrayImage, opts: Segment
         .line => unreachable,
     }
 
-    // Split any abnormally tall merged double-lines at their horizontal projection valley.
+    // Split any abnormally tall merged double-lines at their horizontal projection valley
+    // BEFORE padding so `med_h` reflects true unpadded character height!
     if (lines.items.len >= 3) {
         try splitMergedDoubleLines(allocator, bin, opts, &lines);
+    }
+
+    // Tighten each final line box to its ink bounds and apply proportional white padding
+    // so split halves never clip tall stamped digits (`6703343`) or German umlauts.
+    if (opts.mode != .sparse) {
+        padDetectedLines(bin, opts, lines.items);
     }
 
     for (lines.items, 0..) |*l, i| l.id = @intCast(i);
@@ -93,6 +108,176 @@ pub fn segment(allocator: std.mem.Allocator, img: Image.GrayImage, opts: Segment
         .direction = opts.direction,
         .lines = try lines.toOwnedSlice(allocator),
     };
+}
+
+/// Detect and erase solid dark scanner / microfilm borders surrounding a bright page
+/// (including white film-counter digits embedded inside dark top/bottom borders and
+/// tilted dark corner wedges touching the paper edge). Safe no-op on white-margin pages!
+fn maskDarkPageBorders(allocator: std.mem.Allocator, gray: Image.GrayImage, bin: *Image.GrayImage) !void {
+    const w = gray.width;
+    const h = gray.height;
+    const bg = gray.percentile(85.0);
+    if (bg < 140.0) return;
+
+    const bright_thresh: u8 = @intFromFloat(std.math.clamp(@min(145.0, bg - 55.0), 40.0, 200.0));
+    const min_bright_cols: u32 = (w * 45) / 100;
+    const min_bright_rows: u32 = (h * 45) / 100;
+
+    // 1. Scan inward from top & bottom while rows lack a full bright paper span
+    //    (skips both solid black microfilm margins AND embedded LED counters like `0900`).
+    var top_y: u32 = 0;
+    const max_v_trim = (h * 35) / 100;
+    while (top_y < max_v_trim) : (top_y += 1) {
+        const srow = gray.row(top_y);
+        var bright: u32 = 0;
+        for (srow) |px| {
+            if (px >= bright_thresh) bright += 1;
+        }
+        if (bright >= min_bright_cols) break;
+    }
+
+    var bot_y: u32 = h;
+    while (bot_y > h - max_v_trim) : (bot_y -= 1) {
+        const srow = gray.row(bot_y - 1);
+        var bright: u32 = 0;
+        for (srow) |px| {
+            if (px >= bright_thresh) bright += 1;
+        }
+        if (bright >= min_bright_cols) break;
+    }
+
+    // 2. Scan inward from left & right over [top_y .. bot_y) using a single row-major pass.
+    const col_bright = try allocator.alloc(u32, w);
+    defer allocator.free(col_bright);
+    @memset(col_bright, 0);
+    for (top_y..bot_y) |y_u| {
+        const srow = gray.row(@intCast(y_u));
+        for (srow, col_bright) |px, *cnt| {
+            if (px >= bright_thresh) cnt.* += 1;
+        }
+    }
+    const eff_h = if (bot_y > top_y) bot_y - top_y else 1;
+    const min_col_bright: u32 = @min(min_bright_rows, (eff_h * 45) / 100);
+    const max_h_trim = (w * 35) / 100;
+
+    var left_x: u32 = 0;
+    while (left_x < max_h_trim and col_bright[left_x] < min_col_bright) : (left_x += 1) {}
+
+    var right_x: u32 = w;
+    while (right_x > w - max_h_trim and col_bright[right_x - 1] < min_col_bright) : (right_x -= 1) {}
+
+    const trimmed_any = (top_y > 0 or bot_y < h or left_x > 0 or right_x < w);
+    if (!trimmed_any) return;
+
+    // Inset slightly (10px) past anti-aliased paper edge shadows when a dark border was present.
+    const inset: u32 = 10;
+    const bx0: u32 = if (left_x > 0) @min(w - 1, left_x + inset) else 0;
+    const bx1: u32 = if (right_x < w) (if (right_x > inset) right_x - inset else 0) else w;
+    const by0: u32 = if (top_y > 0) @min(h - 1, top_y + inset) else 0;
+    const by1: u32 = if (bot_y < h) (if (bot_y > inset) bot_y - inset else 0) else h;
+    if (bx1 <= bx0 + 64 or by1 <= by0 + 64) return;
+
+    // Whiten everything outside the bright page bounding box.
+    for (0..by0) |y| @memset(bin.rowMut(@intCast(y)), 255);
+    for (by1..h) |y| @memset(bin.rowMut(@intCast(y)), 255);
+    for (by0..by1) |y| {
+        const drow = bin.rowMut(@intCast(y));
+        if (bx0 > 0) @memset(drow[0..bx0], 255);
+        if (bx1 < w) @memset(drow[bx1..w], 255);
+    }
+
+    // 3. Downsampled (4x4 cell) border-connected dark flood-fill inside [bx0..bx1, by0..by1)
+    //    to erase tilted black corner wedges & edge shadows without touching interior text!
+    const cell: u32 = 4;
+    const cw = (bx1 - bx0 + cell - 1) / cell;
+    const ch = (by1 - by0 + cell - 1) / cell;
+    const dark_cell = try allocator.alloc(u8, @as(usize, cw) * @as(usize, ch));
+    defer allocator.free(dark_cell);
+    @memset(dark_cell, 0);
+
+    for (0..ch) |gy| {
+        const sy0 = by0 + @as(u32, @intCast(gy)) * cell;
+        const sy1 = @min(by1, sy0 + cell);
+        for (0..cw) |gx| {
+            const sx0 = bx0 + @as(u32, @intCast(gx)) * cell;
+            const sx1 = @min(bx1, sx0 + cell);
+            var sum: u32 = 0;
+            var cnt: u32 = 0;
+            for (sy0..sy1) |sy| {
+                const srow = gray.row(@intCast(sy));
+                for (sx0..sx1) |sx| {
+                    sum += srow[sx];
+                    cnt += 1;
+                }
+            }
+            if (cnt > 0 and sum < @as(u32, bright_thresh) * cnt) {
+                dark_cell[gy * cw + gx] = 1;
+            }
+        }
+    }
+
+    const visited = try allocator.alloc(bool, dark_cell.len);
+    defer allocator.free(visited);
+    @memset(visited, false);
+    var queue: std.ArrayList(usize) = .empty;
+    defer queue.deinit(allocator);
+
+    // Seed flood-fill from dark cells on the 4 perimeter edges of the trimmed card box.
+    for (0..cw) |gx| {
+        const top_i = gx;
+        const bot_i = (ch - 1) * cw + gx;
+        if (dark_cell[top_i] != 0 and !visited[top_i]) {
+            visited[top_i] = true;
+            try queue.append(allocator, top_i);
+        }
+        if (dark_cell[bot_i] != 0 and !visited[bot_i]) {
+            visited[bot_i] = true;
+            try queue.append(allocator, bot_i);
+        }
+    }
+    for (0..ch) |gy| {
+        const l_i = gy * cw;
+        const r_i = gy * cw + (cw - 1);
+        if (dark_cell[l_i] != 0 and !visited[l_i]) {
+            visited[l_i] = true;
+            try queue.append(allocator, l_i);
+        }
+        if (dark_cell[r_i] != 0 and !visited[r_i]) {
+            visited[r_i] = true;
+            try queue.append(allocator, r_i);
+        }
+    }
+
+    var head: usize = 0;
+    while (head < queue.items.len) : (head += 1) {
+        const cur = queue.items[head];
+        const cy = cur / cw;
+        const cx = cur % cw;
+        const dirs = [_][2]isize{ .{ -1, 0 }, .{ 1, 0 }, .{ 0, -1 }, .{ 0, 1 } };
+        for (dirs) |d| {
+            const nx_s = @as(isize, @intCast(cx)) + d[0];
+            const ny_s = @as(isize, @intCast(cy)) + d[1];
+            if (nx_s < 0 or ny_s < 0 or nx_s >= @as(isize, @intCast(cw)) or ny_s >= @as(isize, @intCast(ch))) continue;
+            const ni = @as(usize, @intCast(ny_s)) * cw + @as(usize, @intCast(nx_s));
+            if (dark_cell[ni] != 0 and !visited[ni]) {
+                visited[ni] = true;
+                try queue.append(allocator, ni);
+            }
+        }
+    }
+
+    // Clear every border-connected dark cell + 1-cell halo on `bin`.
+    for (queue.items) |ci| {
+        const cy = ci / cw;
+        const cx = ci % cw;
+        const ry0 = if (cy > 0) by0 + @as(u32, @intCast(cy - 1)) * cell else by0;
+        const ry1 = @min(by1, by0 + @as(u32, @intCast(cy + 2)) * cell);
+        const rx0 = if (cx > 0) bx0 + @as(u32, @intCast(cx - 1)) * cell else bx0;
+        const rx1 = @min(bx1, bx0 + @as(u32, @intCast(cx + 2)) * cell);
+        for (ry0..ry1) |ry| {
+            @memset(bin.rowMut(@intCast(ry))[rx0..rx1], 255);
+        }
+    }
 }
 
 /// Remove long thin solid horizontal & vertical ruling lines (thickness <= 6px) from the
@@ -217,12 +402,15 @@ fn splitMergedDoubleLines(
     std.mem.sort(u32, heights, {}, std.sort.asc(u32));
     const med_h = heights[heights.len / 2];
     if (med_h < 10) return;
-    const split_thresh = (med_h * 215) / 100;
+    const split_thresh = (med_h * 170) / 100;
 
     var i: usize = 0;
-    while (i < lines.items.len) : (i += 1) {
+    while (i < lines.items.len) {
         const l = lines.items[i];
-        if (l.bbox.h < split_thresh or l.bbox.h < 24) continue;
+        if (l.bbox.h < split_thresh or l.bbox.h < 24) {
+            i += 1;
+            continue;
+        }
 
         const y0 = l.bbox.y;
         const y1 = @min(bin.height, l.bbox.y + l.bbox.h);
@@ -231,7 +419,10 @@ fn splitMergedDoubleLines(
         const h = y1 - y0;
         const mid_lo = h / 4;
         const mid_hi = (h * 3) / 4;
-        if (mid_hi <= mid_lo) continue;
+        if (mid_hi <= mid_lo) {
+            i += 1;
+            continue;
+        }
 
         var peak: u32 = 0;
         var min_ink: u32 = std.math.maxInt(u32);
@@ -248,7 +439,8 @@ fn splitMergedDoubleLines(
                 min_dy = @intCast(dy);
             }
         }
-        if (peak > 4 and min_ink * 100 <= peak * 18) {
+        const is_huge = l.bbox.h >= (med_h * 260) / 100;
+        if (peak > 4 and (min_ink * 100 <= peak * 36 or (is_huge and min_ink * 100 <= peak * 65))) {
             const split_y = y0 + min_dy;
             const top_h = split_y - y0;
             const bot_h = y1 - split_y;
@@ -259,9 +451,11 @@ fn splitMergedDoubleLines(
                     .bbox = .{ .x = x0, .y = split_y, .w = l.bbox.w, .h = bot_h },
                     .direction = l.direction,
                 });
-                i += 1;
+                // Re-inspect `i` in case top half itself still contains >= 2 lines (incl. i == 0!).
+                if (top_h >= split_thresh) continue;
             }
         }
+        i += 1;
     }
 }
 
@@ -278,46 +472,111 @@ fn xyCutRecursive(
 ) anyerror!void {
     if (x1 <= x0 + opts.min_line_width or y1 <= y0 + opts.min_line_height) return;
 
-    if (depth < 2 and (x1 - x0) >= 240) {
-        const min_gutter: u32 = @max(24, (x1 - x0) / 28);
+    if (depth < 1 and (x1 - x0) >= 240) {
+        // Compute active horizontal & vertical ink bounds [ax0..ax1, ay0..ay1) inside [x0..x1, y0..y1)
+        // so empty page margins never skew column gutter width or balance thresholds.
+        var ay0: u32 = y1;
+        var ay1: u32 = y0;
         const col_ink = try allocator.alloc(u32, x1 - x0);
         defer allocator.free(col_ink);
         @memset(col_ink, 0);
+        var total_ink: u64 = 0;
         for (y0..y1) |y| {
             const srow = bin.row(@intCast(y));
+            var row_any = false;
             for (x0..x1) |x| {
-                if (srow[x] == 0) col_ink[x - x0] += 1;
-            }
-        }
-        const lo = (x1 - x0) * 15 / 100;
-        const hi = (x1 - x0) * 85 / 100;
-        var best_mid: ?u32 = null;
-        var best_len: u32 = 0;
-        var cur_start: u32 = lo;
-        var in_gap = false;
-        for (lo..hi) |rx| {
-            const empty = col_ink[rx] <= 2;
-            if (empty and !in_gap) {
-                in_gap = true;
-                cur_start = @intCast(rx);
-            } else if (!empty and in_gap) {
-                in_gap = false;
-                const gl = @as(u32, @intCast(rx)) - cur_start;
-                if (gl >= min_gutter and gl > best_len) {
-                    best_len = gl;
-                    best_mid = x0 + cur_start + gl / 2;
+                if (srow[x] == 0) {
+                    col_ink[x - x0] += 1;
+                    total_ink += 1;
+                    row_any = true;
                 }
             }
-        }
-        if (best_mid) |split_x| {
-            if (opts.direction == .horizontal_rl) {
-                try xyCutRecursive(allocator, bin, split_x, x1, y0, y1, depth + 1, opts, out);
-                try xyCutRecursive(allocator, bin, x0, split_x, y0, y1, depth + 1, opts, out);
-            } else {
-                try xyCutRecursive(allocator, bin, x0, split_x, y0, y1, depth + 1, opts, out);
-                try xyCutRecursive(allocator, bin, split_x, x1, y0, y1, depth + 1, opts, out);
+            if (row_any) {
+                const yu: u32 = @intCast(y);
+                if (yu < ay0) ay0 = yu;
+                if (yu + 1 > ay1) ay1 = yu + 1;
             }
-            return;
+        }
+        if (ay1 <= ay0 + opts.min_line_height or total_ink == 0) return;
+
+        var rx_lo: u32 = 0;
+        while (rx_lo < x1 - x0 and col_ink[rx_lo] == 0) : (rx_lo += 1) {}
+        var rx_hi: u32 = x1 - x0;
+        while (rx_hi > rx_lo and col_ink[rx_hi - 1] == 0) : (rx_hi -= 1) {}
+        const active_w = rx_hi - rx_lo;
+        const active_h = ay1 - ay0;
+
+        // Prefix sum of column ink for O(1) left/right balance checks on candidate gutters.
+        const pref = try allocator.alloc(u64, x1 - x0 + 1);
+        defer allocator.free(pref);
+        pref[0] = 0;
+        for (0..x1 - x0) |i| pref[i + 1] = pref[i] + col_ink[i];
+
+        // On 300-DPI pages, never split a single narrow column (< 420px active width) into sub-fields
+        // (e.g. `Ortsgr.:` vs `Gau:`). Require BOTH halves to hold >= 22% of the region's ink so
+        // wide blank right-side voids never steal the split from the true center 2-column gutter!
+        const min_split_w: u32 = if (bin.width >= 1800) 420 else 240;
+        if (active_w >= min_split_w) {
+            const min_gutter: u32 = @max(24, active_w / 32);
+            const lo = rx_lo + (active_w * 20) / 100;
+            const hi = rx_lo + (active_w * 80) / 100;
+            const max_speck: u32 = @max(2, active_h / 65);
+            const center_rx: i64 = @intCast(rx_lo + active_w / 2);
+            var best_mid: ?u32 = null;
+            var best_score: i64 = -1;
+            var cur_start: u32 = lo;
+            var in_gap = false;
+
+            const evalGap = struct {
+                fn score(start_rx: u32, end_rx: u32, min_g: u32, p: []const u64, tot: u64, ctr: i64, act_w: u32) ?struct { mid: u32, sc: i64 } {
+                    const gl = end_rx - start_rx;
+                    if (gl < min_g) return null;
+                    const mid_rx = start_rx + gl / 2;
+                    const left_ink = p[mid_rx];
+                    const right_ink = tot - left_ink;
+                    if (left_ink * 100 < tot * 22 or right_ink * 100 < tot * 22) return null;
+                    const dist: i64 = @intCast(@abs(@as(i64, @intCast(mid_rx)) - ctr));
+                    // Prefer wide gutters near the horizontal center of the active text block.
+                    const sc = @as(i64, @intCast(gl)) * 4 - @divTrunc(dist * 3, @max(1, @as(i64, @intCast(act_w / 100))));
+                    return .{ .mid = mid_rx, .sc = sc };
+                }
+            }.score;
+
+            for (lo..hi) |rx| {
+                const empty = col_ink[rx] <= max_speck;
+                if (empty and !in_gap) {
+                    in_gap = true;
+                    cur_start = @intCast(rx);
+                } else if (!empty and in_gap) {
+                    in_gap = false;
+                    if (evalGap(cur_start, @intCast(rx), min_gutter, pref, total_ink, center_rx, active_w)) |cand| {
+                        if (best_mid == null or cand.sc > best_score) {
+                            best_score = cand.sc;
+                            best_mid = x0 + cand.mid;
+                        }
+                    }
+                }
+            }
+            if (in_gap) {
+                if (evalGap(cur_start, hi, min_gutter, pref, total_ink, center_rx, active_w)) |cand| {
+                    if (best_mid == null or cand.sc > best_score) {
+                        best_score = cand.sc;
+                        best_mid = x0 + cand.mid;
+                    }
+                }
+            }
+            if (best_mid) |split_x| {
+                const ax0 = x0 + rx_lo;
+                const ax1 = x0 + rx_hi;
+                if (opts.direction == .horizontal_rl) {
+                    try xyCutRecursive(allocator, bin, split_x, ax1, ay0, ay1, depth + 1, opts, out);
+                    try xyCutRecursive(allocator, bin, ax0, split_x, ay0, ay1, depth + 1, opts, out);
+                } else {
+                    try xyCutRecursive(allocator, bin, ax0, split_x, ay0, ay1, depth + 1, opts, out);
+                    try xyCutRecursive(allocator, bin, split_x, ax1, ay0, ay1, depth + 1, opts, out);
+                }
+                return;
+            }
         }
     }
 
@@ -346,7 +605,7 @@ fn extractHorizontalProjectionLines(
         row_ink[dy] = cnt;
     }
 
-    const min_ink: u32 = @max(2, (x1 - x0) / 300);
+    const min_ink: u32 = @max(2, (x1 - x0) / 110);
     var in_line = false;
     var ly0: u32 = 0;
     for (0..h) |dy| {
@@ -395,17 +654,54 @@ fn appendTightLine(
     const lh = ly1 - ly0;
     if (lw < opts.min_line_width) return;
     if (lw > lh * 20 and total_ink * 100 > @as(u64, lw) * @as(u64, lh) * 85) return;
+    // Skip ultra-thin isolated dotted-baseline fragments (no real character height) on 300-DPI pages.
+    if (bin.height >= 1200 and lh <= 9 and lw > lh * 12) return;
 
-    const px0 = if (min_x > opts.pad_px) min_x - opts.pad_px else 0;
-    const py0 = if (ly0 > opts.pad_px) ly0 - opts.pad_px else 0;
-    const px1 = @min(bin.width, max_x + 1 + opts.pad_px);
-    const py1 = @min(bin.height, ly1 + opts.pad_px);
-
+    // Store tight unpadded ink bounds here; `padDetectedLines` runs AFTER
+    // `splitMergedDoubleLines` so median line height is never inflated by padding!
     try out.append(allocator, .{
         .id = 0,
-        .bbox = .{ .x = px0, .y = py0, .w = px1 - px0, .h = py1 - py0 },
+        .bbox = .{ .x = min_x, .y = ly0, .w = lw, .h = lh },
         .direction = opts.direction,
     });
+}
+
+fn padDetectedLines(bin: Image.GrayImage, opts: SegmentOptions, lines: []types.TextLine) void {
+    for (lines) |*l| {
+        const bx0 = l.bbox.x;
+        const by0 = l.bbox.y;
+        const bx1 = @min(bin.width, l.bbox.x + l.bbox.w);
+        const by1 = @min(bin.height, l.bbox.y + l.bbox.h);
+        var min_x: u32 = bx1;
+        var max_x: u32 = bx0;
+        var min_y: u32 = by1;
+        var max_y: u32 = by0;
+        for (by0..by1) |y_u| {
+            const y: u32 = @intCast(y_u);
+            const srow = bin.row(y);
+            for (bx0..bx1) |x_u| {
+                if (srow[x_u] == 0) {
+                    const x: u32 = @intCast(x_u);
+                    if (x < min_x) min_x = x;
+                    if (x > max_x) max_x = x;
+                    if (y < min_y) min_y = y;
+                    if (y > max_y) max_y = y;
+                }
+            }
+        }
+        const tx0 = if (max_x >= min_x) min_x else bx0;
+        const tx1 = if (max_x >= min_x) max_x + 1 else bx1;
+        const ty0 = if (max_y >= min_y) min_y else by0;
+        const ty1 = if (max_y >= min_y) max_y + 1 else by1;
+        const lh = @max(1, ty1 - ty0);
+        const eff_pad_x: u32 = @max(opts.pad_px, @min(16, lh / 3));
+        const eff_pad_y: u32 = @max(opts.pad_px, @min(12, lh / 4));
+        const px0 = if (tx0 > eff_pad_x) tx0 - eff_pad_x else 0;
+        const py0 = if (ty0 > eff_pad_y) ty0 - eff_pad_y else 0;
+        const px1 = @min(bin.width, tx1 + eff_pad_x);
+        const py1 = @min(bin.height, ty1 + eff_pad_y);
+        l.bbox = .{ .x = px0, .y = py0, .w = px1 - px0, .h = py1 - py0 };
+    }
 }
 
 /// Sparse text detector (Tesseract `--psm 11` equivalent): groups dilated ink clusters
@@ -490,8 +786,15 @@ fn extractSparseComponentLines(
             const by = @as(u32, @intCast(min_gy)) * cell;
             const bw = @min(bin.width - bx, (@as(u32, @intCast(max_gx - min_gx + 1))) * cell);
             const bh = @min(bin.height - by, (@as(u32, @intCast(max_gy - min_gy + 1))) * cell);
-            if (bw >= opts.min_line_width and bh >= opts.min_line_height and bh <= bin.height / 2) {
-                try found.append(allocator, .{ .x = bx, .y = by, .w = bw, .h = bh });
+            const min_sparse_w: u32 = if (bin.width >= 1200) @max(opts.min_line_width, 20) else opts.min_line_width;
+            const min_sparse_h: u32 = if (bin.height >= 1200) @max(opts.min_line_height, 14) else opts.min_line_height;
+            if (bw >= min_sparse_w and bh >= min_sparse_h and bh <= bin.height / 3) {
+                const eff_pad = @min(10, bh / 4);
+                const px0 = if (bx > eff_pad) bx - eff_pad else 0;
+                const py0 = if (by > eff_pad) by - eff_pad else 0;
+                const px1 = @min(bin.width, bx + bw + eff_pad);
+                const py1 = @min(bin.height, by + bh + eff_pad);
+                try found.append(allocator, .{ .x = px0, .y = py0, .w = px1 - px0, .h = py1 - py0 });
             }
         }
     }
@@ -583,4 +886,37 @@ test "pageseg discovers multi-line layout, suppresses form rules, and splits two
     // Left column comes before right column in reading order!
     try std.testing.expect(seg.lines[0].bbox.x < 100);
     try std.testing.expect(seg.lines[2].bbox.x > 250);
+}
+
+test "pageseg masks solid dark microfilm borders and embedded frame counters" {
+    const a = std.testing.allocator;
+    // Outer 40px dark microfilm border (px=20) with bright LED frame counter in top border,
+    // surrounding a bright interior card (px=235) containing 2 left lines + 2 right lines.
+    var page = try Image.GrayImage.initFill(a, 580, 260, 20);
+    defer page.deinit(a);
+    // White frame-counter blocks inside top black border (should be ignored!)
+    for (10..28) |y| {
+        for (240..320) |x| page.set(@intCast(x), @intCast(y), 245);
+    }
+    // Bright paper card interior
+    for (42..220) |y| {
+        for (44..536) |x| page.set(@intCast(x), @intCast(y), 235);
+    }
+    // Left column lines
+    for (70..230) |x| {
+        for (80..94) |y| page.set(@intCast(x), @intCast(y), 25);
+        for (130..144) |y| page.set(@intCast(x), @intCast(y), 25);
+    }
+    // Right column lines
+    for (320..490) |x| {
+        for (80..94) |y| page.set(@intCast(x), @intCast(y), 25);
+        for (130..144) |y| page.set(@intCast(x), @intCast(y), 25);
+    }
+
+    const seg = try segment(a, page, .{ .mode = .auto });
+    defer seg.deinit(a);
+    try std.testing.expectEqual(@as(usize, 4), seg.lines.len);
+    for (seg.lines) |l| {
+        try std.testing.expect(l.bbox.x >= 44 and l.bbox.y >= 42);
+    }
 }
