@@ -80,7 +80,7 @@ pub fn segment(allocator: std.mem.Allocator, img: Image.GrayImage, opts: Segment
             try extractSparseComponentLines(allocator, bin, opts, &lines);
         },
         .auto, .multi => {
-            try xyCutRecursive(allocator, bin, 0, bin.width, 0, bin.height, 0, opts, &lines);
+            try xyCutRecursive(allocator, &bin, 0, bin.width, 0, bin.height, 0, opts, &lines);
             if (opts.mode == .multi) {
                 try extractSparseComponentLines(allocator, bin, opts, &lines);
             }
@@ -337,19 +337,25 @@ fn maskDarkPageBorders(allocator: std.mem.Allocator, gray: Image.GrayImage, bin:
     }
 }
 
-/// Remove long thin solid horizontal & vertical ruling lines (thickness <= 6px) from the
-/// binary mask using an immutable reference snapshot so erasure never cascades into text!
+/// Remove long thin solid horizontal & vertical ruling lines (including double vertical
+/// dividers on 2-up forms) from the binary mask using an immutable reference snapshot so
+/// erasure never cascades into text!
 fn suppressFormRules(allocator: std.mem.Allocator, bin: *Image.GrayImage) !void {
     const w = bin.width;
     const h = bin.height;
     const min_h_run: u32 = @max(80, w / 4);
-    const min_v_run: u32 = @max(60, h / 3);
-    const max_thickness: u32 = 6;
+    // Erase only full-page vertical border rules (>= h/3) here; card-level center dividers
+    // (`|`, `||`, `|||`, ~950-1150px tall on 3780px 1-up/2-up frames) stay 100% intact for
+    // the exact 15-slope Hough detector & eraser in `xyCutRecursive()` so partial erasure
+    // never drops them into a gap between straight-rule removal and tilted-divider detection.
+    const min_v_run: u32 = @max(80, h / 3);
+    const max_h_thickness: u32 = 6;
+    const max_v_thickness: u32 = 12;
 
     const orig = try bin.clone(allocator);
     defer orig.deinit(allocator);
 
-    // 1. Horizontal rules: contiguous dark runs >= min_h_run whose local vertical thickness <= max_thickness.
+    // 1. Horizontal rules: contiguous dark runs >= min_h_run whose local vertical thickness <= max_h_thickness.
     for (0..h) |y_u| {
         const y: u32 = @intCast(y_u);
         const orow = orig.row(y);
@@ -375,10 +381,10 @@ fn suppressFormRules(allocator: std.mem.Allocator, bin: *Image.GrayImage) !void 
             if (end > start and (end - start) >= min_h_run) {
                 for (start..end) |cx| {
                     var up: u32 = 0;
-                    while (up <= max_thickness and y >= up and orig.at(@intCast(cx), y - up) == 0) up += 1;
+                    while (up <= max_h_thickness and y >= up and orig.at(@intCast(cx), y - up) == 0) up += 1;
                     var down: u32 = 1;
-                    while (down <= max_thickness and y + down < h and orig.at(@intCast(cx), y + down) == 0) down += 1;
-                    if (up + down - 1 <= max_thickness) drow[cx] = 255;
+                    while (down <= max_h_thickness and y + down < h and orig.at(@intCast(cx), y + down) == 0) down += 1;
+                    if (up + down - 1 <= max_h_thickness) drow[cx] = 255;
                 }
             }
         }
@@ -386,6 +392,7 @@ fn suppressFormRules(allocator: std.mem.Allocator, bin: *Image.GrayImage) !void 
 
     // 2. Vertical rules: cache-friendly single row-major scan tracking contiguous vertical
     //    dark runs per column (replaces cache-thrashing column-major scan -> 5-10x faster on 300-DPI pages!).
+    //    Also bridges up to 3px microfilm scan dropouts so tall column dividers on 2-up cards erase cleanly!
     const run_start = try allocator.alloc(u32, w);
     defer allocator.free(run_start);
     const run_gap = try allocator.alloc(u8, w);
@@ -423,12 +430,12 @@ fn suppressFormRules(allocator: std.mem.Allocator, bin: *Image.GrayImage) !void 
                 }
             } else if (is_dark) {
                 run_gap[x_u] = 0;
-            } else if (run_gap[x_u] < 2) {
+            } else if (run_gap[x_u] < 4) {
                 run_gap[x_u] += 1;
             } else {
                 const end_y = y - run_gap[x_u];
                 if (end_y > run_start[x_u] and (end_y - run_start[x_u]) >= min_v_run) {
-                    eraseVerticalSpan(orig, bin, @intCast(x_u), run_start[x_u], end_y, max_thickness, w);
+                    eraseVerticalSpan(orig, bin, @intCast(x_u), run_start[x_u], end_y, max_v_thickness, w);
                 }
                 in_run[x_u] = false;
                 run_gap[x_u] = 0;
@@ -439,7 +446,67 @@ fn suppressFormRules(allocator: std.mem.Allocator, bin: *Image.GrayImage) !void 
         if (in_run[x_u]) {
             const end_y = h - run_gap[x_u];
             if (end_y > run_start[x_u] and (end_y - run_start[x_u]) >= min_v_run) {
-                eraseVerticalSpan(orig, bin, @intCast(x_u), run_start[x_u], end_y, max_thickness, w);
+                eraseVerticalSpan(orig, bin, @intCast(x_u), run_start[x_u], end_y, max_v_thickness, w);
+            }
+        }
+    }
+
+    // 3. Also erase periodic tiny isolated dotted form baselines (`..........`) directly on `bin`
+    //    so dotted rules never bridge left/right columns during X-Y cut or merge stacked lines!
+    if (w >= 160 and h >= 80) {
+        const max_dot: u32 = 6;
+        const v_clr: u32 = 4;
+        var y: u32 = v_clr;
+        while (y + v_clr < h) : (y += 1) {
+            const srow = bin.row(y);
+            var n_dots: u32 = 0;
+            var x: u32 = 0;
+            while (x < w) {
+                if (srow[x] != 0) {
+                    x += 1;
+                    continue;
+                }
+                const sx = x;
+                while (x < w and srow[x] == 0) x += 1;
+                if (x - sx <= max_dot) {
+                    const cx0 = if (sx > 1) sx - 1 else 0;
+                    const cx1 = @min(w, x + 1);
+                    var clear = true;
+                    for (cx0..cx1) |cx| {
+                        if (bin.at(@intCast(cx), y - v_clr) == 0 or bin.at(@intCast(cx), y + v_clr) == 0) {
+                            clear = false;
+                            break;
+                        }
+                    }
+                    if (clear) n_dots += 1;
+                }
+            }
+            if (n_dots >= 8) {
+                x = 0;
+                while (x < w) {
+                    if (srow[x] != 0) {
+                        x += 1;
+                        continue;
+                    }
+                    const sx = x;
+                    while (x < w and srow[x] == 0) x += 1;
+                    if (x - sx <= max_dot) {
+                        const cx0 = if (sx > 1) sx - 1 else 0;
+                        const cx1 = @min(w, x + 1);
+                        var clear = true;
+                        for (cx0..cx1) |cx| {
+                            if (bin.at(@intCast(cx), y - v_clr) == 0 or bin.at(@intCast(cx), y + v_clr) == 0) {
+                                clear = false;
+                                break;
+                            }
+                        }
+                        if (clear) {
+                            for (y - (v_clr - 1)..y + v_clr) |ey| {
+                                @memset(bin.rowMut(@intCast(ey))[cx0..cx1], 255);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -459,8 +526,9 @@ fn splitMergedDoubleLines(
     std.mem.sort(u32, heights, {}, std.sort.asc(u32));
     const med_h = heights[heights.len / 2];
     if (med_h < 10) return;
-    // Only consider genuinely tall multi-line stacks (>= 2.15x median line height) so tall
-    // bold stamped membership numbers (65-80px vs 30px Fraktur labels) are NEVER sliced in half!
+    // Only consider genuinely tall multi-line stacks (>= 2.15x median line height) so
+    // tall bold stamped membership numbers (65-80px vs 30px Fraktur labels) are NEVER
+    // sliced in half!
     const split_thresh = (med_h * 215) / 100;
 
     var i: usize = 0;
@@ -498,11 +566,12 @@ fn splitMergedDoubleLines(
                 min_dy = @intCast(dy);
             }
         }
-        // Require a genuine inter-line valley (<= 28% of peak ink) so vertical stems of
-        // bold stamped digits (75-105px, ~2.2-2.8x med_h) are NEVER guillotined in half,
-        // while allowing <= 55% ONLY for giant >= 3.3x stacked double-lines (e.g. `p500` 162px)!
+        // Require a genuine inter-line valley (<= 28% of peak ink, or <= 55% for >= 3.3x tall
+        // stacked multi-line blocks) so vertical stems of bold stamped digits are NEVER
+        // guillotined in half, while stacked double-lines split cleanly!
         const is_stacked = l.bbox.h >= (med_h * 330) / 100;
-        if (peak > 4 and (min_ink * 100 <= peak * 28 or (is_stacked and min_ink * 100 <= peak * 55))) {
+        const should_split = peak > 4 and (min_ink * 100 <= peak * 28 or (is_stacked and min_ink * 100 <= peak * 55));
+        if (should_split) {
             const split_y = y0 + min_dy;
             const top_h = split_y - y0;
             const bot_h = y1 - split_y;
@@ -523,7 +592,7 @@ fn splitMergedDoubleLines(
 
 fn xyCutRecursive(
     allocator: std.mem.Allocator,
-    bin: Image.GrayImage,
+    bin: *Image.GrayImage,
     x0: u32,
     x1: u32,
     y0: u32,
@@ -544,6 +613,7 @@ fn xyCutRecursive(
         var ry_lo: u32 = h_span;
         var ry_hi: u32 = 0;
         var tot_h_ink: u64 = 0;
+        const min_row_active: u32 = @max(4, (x1 - x0) / 220);
         for (0..h_span) |dy| {
             const srow = bin.row(y0 + @as(u32, @intCast(dy)));
             var cnt: u32 = 0;
@@ -551,12 +621,12 @@ fn xyCutRecursive(
                 if (srow[x] == 0) cnt += 1;
             }
             row_ink[dy] = cnt;
-            if (cnt > 0) {
+            if (cnt >= min_row_active) {
                 const dyu: u32 = @intCast(dy);
                 if (dyu < ry_lo) ry_lo = dyu;
                 if (dyu + 1 > ry_hi) ry_hi = dyu + 1;
-                tot_h_ink += cnt;
             }
+            tot_h_ink += cnt;
         }
         if (ry_hi > ry_lo + 1000 and tot_h_ink > 0) {
             const act_h = ry_hi - ry_lo;
@@ -601,24 +671,25 @@ fn xyCutRecursive(
 
     if (depth < 2 and (x1 - x0) >= 240) {
         // Compute active horizontal & vertical ink bounds [ax0..ax1, ay0..ay1) inside [x0..x1, y0..y1)
-        // so empty page margins never skew column gutter width or balance thresholds.
+        // ignoring isolated dust specks in blank margins so empty margins never inflate active_h/active_w.
         var ay0: u32 = y1;
         var ay1: u32 = y0;
         const col_ink = try allocator.alloc(u32, x1 - x0);
         defer allocator.free(col_ink);
         @memset(col_ink, 0);
         var total_ink: u64 = 0;
+        const min_active_row: u32 = @max(3, (x1 - x0) / 220);
         for (y0..y1) |y| {
             const srow = bin.row(@intCast(y));
-            var row_any = false;
+            var row_cnt: u32 = 0;
             for (x0..x1) |x| {
                 if (srow[x] == 0) {
                     col_ink[x - x0] += 1;
                     total_ink += 1;
-                    row_any = true;
+                    row_cnt += 1;
                 }
             }
-            if (row_any) {
+            if (row_cnt >= min_active_row) {
                 const yu: u32 = @intCast(y);
                 if (yu < ay0) ay0 = yu;
                 if (yu + 1 > ay1) ay1 = yu + 1;
@@ -626,12 +697,14 @@ fn xyCutRecursive(
         }
         if (ay1 <= ay0 + opts.min_line_height or total_ink == 0) return;
 
-        var rx_lo: u32 = 0;
-        while (rx_lo < x1 - x0 and col_ink[rx_lo] == 0) : (rx_lo += 1) {}
-        var rx_hi: u32 = x1 - x0;
-        while (rx_hi > rx_lo and col_ink[rx_hi - 1] == 0) : (rx_hi -= 1) {}
-        const active_w = rx_hi - rx_lo;
         const active_h = ay1 - ay0;
+        const min_active_col: u32 = @max(2, active_h / 220);
+        var rx_lo: u32 = 0;
+        while (rx_lo < x1 - x0 and col_ink[rx_lo] < min_active_col) : (rx_lo += 1) {}
+        var rx_hi: u32 = x1 - x0;
+        while (rx_hi > rx_lo and col_ink[rx_hi - 1] < min_active_col) : (rx_hi -= 1) {}
+        if (rx_hi <= rx_lo + opts.min_line_width) return;
+        const active_w = rx_hi - rx_lo;
 
         // Prefix sum of column ink for O(1) left/right balance checks on candidate gutters.
         const pref = try allocator.alloc(u64, x1 - x0 + 1);
@@ -647,8 +720,202 @@ fn xyCutRecursive(
             const min_gutter: u32 = @max(24, active_w / 32);
             const lo = rx_lo + (active_w * 20) / 100;
             const hi = rx_lo + (active_w * 80) / 100;
-            const max_speck: u32 = @max(2, active_h / 65);
+            // Strict dust-speck tolerance for pure-white gutters so a single line of text
+            // (`Hann.-Linden`, `1. 5. 37`, ~15px tall) is NEVER mistaken for empty whitespace!
+            const max_speck: u32 = @min(5, @max(1, active_h / 250));
             const center_rx: i64 = @intCast(rx_lo + active_w / 2);
+
+            // 1. Exact tilted vertical-divider detection & erasure (15-slope Hough/Radon scan
+            //    covering +/- 2.5 deg): detects single `|` and double `||` column dividers on
+            //    tilted 2-up microfilm index cards even when a stray word crosses the rule,
+            //    erases ONLY thin vertical rule strokes along the exact tilted path `x(y)`,
+            //    and splits Left and Right columns cleanly around the divider!
+            if (opts.suppress_rules and active_h >= 100 and hi > lo + 16) {
+                const span: usize = hi - lo;
+                const n_s: usize = @min(@as(usize, active_h), 200);
+                const thin_dil = try allocator.alloc(u8, n_s * span);
+                defer allocator.free(thin_dil);
+                @memset(thin_dil, 0);
+
+                // Precompute thin-vertical-stroke mask (horizontal run width <= 22px to tolerate
+                // Sauvola-merged double/triple `||`/`|||` dividers, +/-1px dilation) across `n_s` rows.
+                const max_rule_t: u32 = 22;
+                for (0..n_s) |s| {
+                    const dy: u32 = if (n_s > 1)
+                        @intCast((@as(u64, s) * @as(u64, active_h - 1)) / @as(u64, n_s - 1))
+                    else
+                        0;
+                    const srow = bin.row(ay0 + dy);
+                    const dst = thin_dil[s * span .. (s + 1) * span];
+                    var off: usize = 0;
+                    while (off < span) {
+                        const gx = x0 + lo + @as(u32, @intCast(off));
+                        if (srow[gx] != 0) {
+                            off += 1;
+                            continue;
+                        }
+                        const run_s = off;
+                        while (off < span and srow[x0 + lo + @as(u32, @intCast(off))] == 0) off += 1;
+                        // Check full horizontal run width extending slightly past [lo..hi).
+                        var full_w: u32 = @intCast(off - run_s);
+                        var lx: u32 = x0 + lo + @as(u32, @intCast(run_s));
+                        while (full_w <= max_rule_t and lx > x0 and srow[lx - 1] == 0) {
+                            lx -= 1;
+                            full_w += 1;
+                        }
+                        var rx_e: u32 = x0 + lo + @as(u32, @intCast(off));
+                        while (full_w <= max_rule_t and rx_e < x1 and srow[rx_e] == 0) {
+                            rx_e += 1;
+                            full_w += 1;
+                        }
+                        if (full_w <= max_rule_t) {
+                            const d0 = if (run_s > 0) run_s - 1 else 0;
+                            const d1 = @min(span, off + 1);
+                            @memset(dst[d0..d1], 1);
+                        }
+                    }
+                }
+
+                const votes = try allocator.alloc(u16, span);
+                defer allocator.free(votes);
+                const max_tilt: i32 = @intCast(@min(@as(u32, 28), active_w / 24));
+                const denom: i32 = @intCast(@max(@as(usize, 1), n_s - 1));
+
+                var best_votes: u16 = 0;
+                var best_x_off: usize = 0;
+                var best_slope: i32 = 0;
+                var best_bar_lo: usize = 0;
+                var best_bar_hi: usize = 0;
+                var best_div_sc: i64 = -1;
+                var found_div = false;
+
+                var slope: i32 = -max_tilt;
+                while (slope <= max_tilt) : (slope += 4) {
+                    @memset(votes, 0);
+                    for (0..n_s) |s| {
+                        const shift: i32 = @divTrunc(slope * @as(i32, @intCast(s)), denom);
+                        const src = thin_dil[s * span .. (s + 1) * span];
+                        const start_x: usize = if (shift < 0) @intCast(-shift) else 0;
+                        const end_x: usize = if (shift > 0) (if (span > @as(usize, @intCast(shift))) span - @as(usize, @intCast(shift)) else 0) else span;
+                        for (start_x..end_x) |xt| {
+                            const xi: usize = @intCast(@as(i32, @intCast(xt)) + shift);
+                            votes[xt] += src[xi];
+                        }
+                    }
+
+                    // Find peak column for this slope.
+                    var pk_v: u16 = 0;
+                    var pk_x: usize = 0;
+                    for (0..span) |xt| {
+                        if (votes[xt] > pk_v) {
+                            pk_v = votes[xt];
+                            pk_x = xt;
+                        }
+                    }
+                    if (@as(usize, pk_v) * 100 < n_s * 45) continue;
+
+                    // Expand [bar_lo..bar_hi] to cover both/all parallel bars of `||` / `|||` dividers.
+                    const bar_thresh: u16 = @intCast((@as(u32, pk_v) * 40) / 100);
+                    var bar_lo = pk_x;
+                    var bar_hi = pk_x;
+                    const search_lo = if (pk_x > 20) pk_x - 20 else 0;
+                    const search_hi = @min(span - 1, pk_x + 20);
+                    var k = pk_x;
+                    while (k > search_lo) {
+                        k -= 1;
+                        if (votes[k] >= bar_thresh) bar_lo = k;
+                    }
+                    k = pk_x;
+                    while (k < search_hi) {
+                        k += 1;
+                        if (votes[k] >= bar_thresh) bar_hi = k;
+                    }
+                    if (bar_hi - bar_lo > 32) continue;
+
+                    // Flanking contrast check: real vertical dividers stand out cleanly against
+                    // quieter flanking space just outside [bar_lo..bar_hi], unlike dense text!
+                    var min_lf: u16 = pk_v;
+                    const lf_lo = if (bar_lo > 26) bar_lo - 26 else 0;
+                    const lf_hi = if (bar_lo > 3) bar_lo - 3 else 0;
+                    for (lf_lo..lf_hi) |fx| {
+                        if (votes[fx] < min_lf) min_lf = votes[fx];
+                    }
+                    var min_rf: u16 = pk_v;
+                    const rf_lo = @min(span, bar_hi + 4);
+                    const rf_hi = @min(span, bar_hi + 27);
+                    for (rf_lo..rf_hi) |fx| {
+                        if (votes[fx] < min_rf) min_rf = votes[fx];
+                    }
+                    if (@as(u32, min_lf) * 100 > @as(u32, pk_v) * 45 or @as(u32, min_rf) * 100 > @as(u32, pk_v) * 45) continue;
+
+                    // Ink balance check around midpoint of the tilted divider.
+                    const mid_top = (bar_lo + bar_hi) / 2;
+                    const mid_rx_i: i32 = @as(i32, @intCast(lo + mid_top)) + @divTrunc(slope, 2);
+                    if (mid_rx_i <= @as(i32, @intCast(rx_lo)) or mid_rx_i >= @as(i32, @intCast(rx_hi))) continue;
+                    const mid_rx: u32 = @intCast(mid_rx_i);
+                    const left_ink = pref[mid_rx];
+                    const right_ink = total_ink - left_ink;
+                    if (left_ink * 100 < total_ink * 18 or right_ink * 100 < total_ink * 18) continue;
+
+                    const dist: i64 = @intCast(@abs(@as(i64, @intCast(mid_rx)) - center_rx));
+                    const sc = @as(i64, @intCast(pk_v)) * 8 - @divTrunc(dist * 2, @max(1, @as(i64, @intCast(active_w / 100))));
+                    if (!found_div or sc > best_div_sc) {
+                        found_div = true;
+                        best_div_sc = sc;
+                        best_votes = pk_v;
+                        best_x_off = mid_top;
+                        best_slope = slope;
+                        best_bar_lo = bar_lo;
+                        best_bar_hi = bar_hi;
+                    }
+                }
+
+                if (found_div) {
+                    // Erase thin vertical rule strokes along the exact tilted corridor [bar_lo-4 .. bar_hi+4]
+                    // on `bin` so NEITHER child column ever includes residual `|` / `||` bars!
+                    const ah_denom: i32 = @intCast(@max(@as(u32, 1), active_h - 1));
+                    for (ay0..ay1) |y_u| {
+                        const y: u32 = @intCast(y_u);
+                        const dy: i32 = @intCast(y - ay0);
+                        const shift: i32 = @divTrunc(best_slope * dy, ah_denom);
+                        const c_lo_i: i32 = @as(i32, @intCast(x0 + lo + best_bar_lo)) + shift - 4;
+                        const c_hi_i: i32 = @as(i32, @intCast(x0 + lo + best_bar_hi)) + shift + 5;
+                        const c_lo: u32 = @intCast(@max(@as(i32, @intCast(x0)), c_lo_i));
+                        const c_hi: u32 = @intCast(@min(@as(i32, @intCast(x1)), c_hi_i));
+                        const mrow = bin.rowMut(y);
+                        var cx = c_lo;
+                        while (cx < c_hi) {
+                            if (mrow[cx] != 0) {
+                                cx += 1;
+                                continue;
+                            }
+                            var rs = cx;
+                            while (rs > x0 and (cx - rs) <= max_rule_t and mrow[rs - 1] == 0) rs -= 1;
+                            var re = cx + 1;
+                            while (re < x1 and (re - rs) <= max_rule_t and mrow[re] == 0) re += 1;
+                            if (re - rs <= max_rule_t) {
+                                @memset(mrow[rs..re], 255);
+                            }
+                            cx = re;
+                        }
+                    }
+
+                    const ax0 = x0 + rx_lo;
+                    const ax1 = x0 + rx_hi;
+                    const split_rx: u32 = @intCast(@as(i32, @intCast(lo + best_x_off)) + @divTrunc(best_slope, 2));
+                    const split_x = x0 + split_rx;
+                    if (opts.direction == .horizontal_rl) {
+                        try xyCutRecursive(allocator, bin, split_x, ax1, ay0, ay1, 2, opts, out);
+                        try xyCutRecursive(allocator, bin, ax0, split_x, ay0, ay1, 2, opts, out);
+                    } else {
+                        try xyCutRecursive(allocator, bin, ax0, split_x, ay0, ay1, 2, opts, out);
+                        try xyCutRecursive(allocator, bin, split_x, ax1, ay0, ay1, 2, opts, out);
+                    }
+                    return;
+                }
+            }
+
+            // 2. Pure-white vertical gutter split.
             var best_mid: ?u32 = null;
             var best_score: i64 = -1;
             var cur_start: u32 = lo;
@@ -707,7 +974,7 @@ fn xyCutRecursive(
         }
     }
 
-    try extractHorizontalProjectionLines(allocator, bin, x0, x1, y0, y1, opts, out);
+    try extractHorizontalProjectionLines(allocator, bin.*, x0, x1, y0, y1, opts, out);
 }
 
 fn extractHorizontalProjectionLines(
@@ -1075,4 +1342,41 @@ test "pageseg isolates main card when adjacent microfilm frames peek past dark f
     for (seg.lines) |l| {
         try std.testing.expect(l.bbox.x >= 90 and l.bbox.x + l.bbox.w <= 550);
     }
+}
+
+test "pageseg splits two columns separated by a tilted double vertical divider" {
+    const a = std.testing.allocator;
+    var page = try Image.GrayImage.initFill(a, 600, 260, 245);
+    defer page.deinit(a);
+
+    // Draw a ~2 deg tilted double vertical divider (`||`, 6px apart) down the center [295..315]
+    for (20..240) |y| {
+        const dx: u32 = @intCast((y - 20) / 28);
+        const x1: u32 = 296 + dx;
+        const x2: u32 = x1 + 6;
+        page.set(x1, @intCast(y), 15);
+        page.set(x1 + 1, @intCast(y), 15);
+        page.set(x2, @intCast(y), 15);
+        page.set(x2 + 1, @intCast(y), 15);
+    }
+
+    // Left column: 2 lines ending at x=255 (clear quiet margin before tilted divider)
+    for (40..255) |x| {
+        for (50..64) |y| page.set(@intCast(x), @intCast(y), 20);
+        for (140..154) |y| page.set(@intCast(x), @intCast(y), 20);
+    }
+    // Right column: 2 lines starting at x=345
+    for (345..560) |x| {
+        for (50..64) |y| page.set(@intCast(x), @intCast(y), 20);
+        for (140..154) |y| page.set(@intCast(x), @intCast(y), 20);
+    }
+
+    const seg = try segment(a, page, .{ .mode = .auto });
+    defer seg.deinit(a);
+    try std.testing.expectEqual(@as(usize, 4), seg.lines.len);
+    // Left column boxes end strictly before the tilted divider; right column starts strictly after!
+    try std.testing.expect(seg.lines[0].bbox.x + seg.lines[0].bbox.w <= 296);
+    try std.testing.expect(seg.lines[1].bbox.x + seg.lines[1].bbox.w <= 296);
+    try std.testing.expect(seg.lines[2].bbox.x >= 312);
+    try std.testing.expect(seg.lines[3].bbox.x >= 312);
 }
