@@ -326,6 +326,80 @@ fn containsGermanUmlaut(w: []const u8) bool {
     return false;
 }
 
+fn countAsciiDigits(s: []const u8) usize {
+    var n: usize = 0;
+    for (s) |c| {
+        if (c >= '0' and c <= '9') n += 1;
+    }
+    return n;
+}
+
+fn isMixedCaseGarbage(s: []const u8) bool {
+    var upper_after_lower = false;
+    var saw_lower = false;
+    for (s) |c| {
+        if (c >= 'a' and c <= 'z') {
+            saw_lower = true;
+        } else if (c >= 'A' and c <= 'Z') {
+            if (saw_lower) upper_after_lower = true;
+        }
+    }
+    return upper_after_lower;
+}
+
+/// True spatial per-word CTC confidence fusion for full-page multi-model OCR (e.g. modern
+/// German `deu` + Fraktur `deu_latf` on mixed-script forms). Keeps each word's exact pixel
+/// bounding box and picks the higher-confidence specialist per word without ever letting
+/// Fraktur drop modern typewriter numbers/dates or inject misaligned garbage tokens!
+fn fusePageWordsByOverlap(
+    allocator: std.mem.Allocator,
+    base_words: []seg_types.WordBox,
+    alt_words: []const seg_types.WordBox,
+) !void {
+    if (base_words.len == 0 or alt_words.len == 0) return;
+
+    for (base_words) |*bw| {
+        const bx0 = bw.bbox.x;
+        const bx1 = bw.bbox.x + bw.bbox.w;
+        var best_alt: ?seg_types.WordBox = null;
+        var best_overlap: u32 = 0;
+
+        for (alt_words) |aw| {
+            const ax0 = aw.bbox.x;
+            const ax1 = aw.bbox.x + aw.bbox.w;
+            const ox0 = @max(bx0, ax0);
+            const ox1 = @min(bx1, ax1);
+            if (ox1 <= ox0) continue;
+            const ov = ox1 - ox0;
+            const min_w = @max(1, @min(bw.bbox.w, aw.bbox.w));
+            const max_w = @max(1, @max(bw.bbox.w, aw.bbox.w));
+            if (ov * 100 >= min_w * 55 and ov * 100 >= max_w * 42 and ov > best_overlap) {
+                best_overlap = ov;
+                best_alt = aw;
+            }
+        }
+
+        if (best_alt) |aw| {
+            if (aw.text.len < 2 or std.mem.eql(u8, aw.text, bw.text)) continue;
+            if (isMixedCaseGarbage(aw.text)) continue;
+            const b_digs = countAsciiDigits(bw.text);
+            const a_digs = countAsciiDigits(aw.text);
+            // Never let a non-digit Fraktur word overwrite a multi-digit number or date!
+            if (b_digs >= 2 and a_digs < b_digs) continue;
+            // Adopt `aw` when strictly more confident (+7 pts) OR when `aw` recovers
+            // clean multi-digit numbers/dates that `bw` dropped!
+            const conf_win = aw.conf >= @min(@as(u8, 100), bw.conf +| 7);
+            const digit_win = a_digs >= 4 and b_digs < a_digs and aw.conf + 5 >= bw.conf;
+            if (conf_win or digit_win) {
+                const duped = try allocator.dupe(u8, aw.text);
+                allocator.free(bw.text);
+                bw.text = duped;
+                bw.conf = aw.conf;
+            }
+        }
+    }
+}
+
 /// Token-level multi-model / multi-view consensus fusion.
 /// When multiple models/views decode the same line (e.g. printed `deu` + handwritten `McCATMuS`),
 /// picks the strongest token per position using exact lexicon hits, token cleanliness, confidence,
@@ -493,6 +567,14 @@ fn recognizeLineWithSoft(
     var primary_alnum_len: usize = 0;
     var primary_conf: u8 = 0;
 
+    // For full-page same-family multi-model ensembles (`deu` + `deu_latf`), record every
+    // model's projected WordBox slice in scratch arena for true spatial per-word CTC fusion!
+    const SavedWordView = struct {
+        words: []seg_types.WordBox,
+        conf: u8,
+    };
+    var page_word_views: std.ArrayList(SavedWordView) = .empty;
+
     for (models, 0..) |net, mi| {
         const view_count: usize = if (net.norm_mode == .kraken_invert and soft_src_img != null) 2 else 1;
         for (0..view_count) |vi| {
@@ -520,20 +602,27 @@ fn recognizeLineWithSoft(
             const eff_conf = effectiveDecConfidence(dec, T, info.scaled_w, info.pad_px, net);
             var sc = candidateQualityScore(sa, dec, eff_conf, opts.lexicon, net.norm_mode);
 
-            // Save cleaned candidate string in scratch arena for token-level consensus fusion!
+            // Save cleaned candidate string in scratch arena for token-level consensus fusion (line HTR mode)!
             const cand_clean = if (opts.clean_form_name)
                 try postprocess.cleanFormNameReading(sa, dec.text)
             else
                 try postprocess.normalizeWhitespace(sa, dec.text);
-            if (cand_clean.len > 0) {
+            if (cand_clean.len > 0 and opts.mode == .line) {
                 try alt_cleans.append(sa, cand_clean);
                 try alt_confs.append(sa, eff_conf);
             }
 
-            // On full-page same-family ensembles (e.g. `deu` + Fraktur `deu_latf`), prevent a
-            // Fraktur fallback from winning by skipping modern typewriter words (e.g. reading
-            // only `Name: Herma` and dropping `Alscher`!) when primary `deu` read them cleanly.
+            // On full-page same-family ensembles (e.g. `deu` + Fraktur `deu_latf`), record spatial
+            // per-word boxes for every model AND prevent Fraktur fallback from winning the whole
+            // line by dropping modern typewriter words or digits!
             if (same_family and opts.mode != .line) {
+                const c_spans = if (net.norm_mode == .tesseract_signed)
+                    filterEdgeArtifacts(dec.spans, T, info.scaled_w, info.pad_px, net.codec)
+                else
+                    dec.spans;
+                const vw = try projectWordBoxes(sa, c_spans, T, info.scaled_w, info.pad_px, net.codec, bbox, line_idx);
+                if (vw.len > 0) try page_word_views.append(sa, .{ .words = vw, .conf = eff_conf });
+
                 var alnum_n: usize = 0;
                 for (cand_clean) |ch| {
                     if (std.ascii.isAlphanumeric(ch) or ch >= 0x80) alnum_n += 1;
@@ -541,8 +630,14 @@ fn recognizeLineWithSoft(
                 if (mi == 0 and vi == 0) {
                     primary_alnum_len = alnum_n;
                     primary_conf = eff_conf;
-                } else if (mi > 0 and primary_alnum_len >= 8 and primary_conf >= 55 and alnum_n * 10 < primary_alnum_len * 7) {
-                    sc -= 25.0;
+                } else if (mi > 0) {
+                    // Prefer keeping `deu` (models[0]) as the line base on mixed-script lines
+                    // unless Fraktur beats `deu` dramatically (+12 pts) without dropping content;
+                    // individual Fraktur labels (`Name:`, `Wohnung:`, `Ortsgr.:`) are fused per-word below!
+                    sc -= 8.0;
+                    if (primary_alnum_len >= 6 and primary_conf >= 50 and alnum_n * 10 < primary_alnum_len * 7) {
+                        sc -= 25.0;
+                    }
                 }
             }
 
@@ -555,7 +650,7 @@ fn recognizeLineWithSoft(
                 best_pad_px = info.pad_px;
                 best_codec_idx = mi;
                 // Same-family fast short-circuit (e.g. modern German `deu` skipping Fraktur `deu_latf`).
-                if (same_family and mi == 0 and models.len > 1 and dec.text.len > 0 and dec.confidence >= 91 and dec.entropy <= 0.10) {
+                if (same_family and mi == 0 and models.len > 1 and dec.text.len > 0 and dec.confidence >= 92 and dec.entropy <= 0.09) {
                     break;
                 }
             } else {
@@ -584,8 +679,45 @@ fn recognizeLineWithSoft(
                 if (all_ok and tok_cnt >= 2) break;
             }
         }
-        if (same_family and mi == 0 and models.len > 1 and best_dec != null and best_dec.?.text.len > 0 and best_dec.?.confidence >= 91 and best_dec.?.entropy <= 0.10) {
+        if (same_family and mi == 0 and models.len > 1 and best_dec != null and best_dec.?.text.len > 0 and best_dec.?.confidence >= 92 and best_dec.?.entropy <= 0.09) {
             break;
+        }
+    }
+
+    // Automatic full-page low-confidence darkened-view recovery:
+    // when primary printed OCR reads a faint typewriter/rubber-stamp line at < 76% confidence
+    // (e.g. faded `7299941` next to dark `Nr.:`), evaluate a gamma-darkened view on `models[0]`
+    // and adopt higher-confidence digits/words cleanly!
+    if (opts.mode != .line and same_family and best_dec != null and primary_conf < 76) {
+        const pri_net = models[0];
+        const dark_img = try makeDarkenedView(sa, line_img, 1.65);
+        const info = try lineToInputTensorDetailed(sa, pri_net, dark_img);
+        const fwd = try pri_net.forwardWithOptions(sa, info.tensor, null, .{ .parallel_bidir = parallel_bidir });
+        const T = fwd.logits.shape.w;
+        const dec = try ctc.decode(allocator, fwd.logits.data, fwd.logits.shape.c, T, pri_net.codec, .{
+            .beam_width = opts.beam_width,
+            .lexicon = opts.lexicon,
+            .lexicon_weight = opts.lexicon_weight,
+            .norm_form = opts.norm_form,
+        });
+        const eff_conf = effectiveDecConfidence(dec, T, info.scaled_w, info.pad_px, pri_net);
+        const c_spans = if (pri_net.norm_mode == .tesseract_signed)
+            filterEdgeArtifacts(dec.spans, T, info.scaled_w, info.pad_px, pri_net.codec)
+        else
+            dec.spans;
+        const vw = try projectWordBoxes(sa, c_spans, T, info.scaled_w, info.pad_px, pri_net.codec, bbox, line_idx);
+        if (vw.len > 0) try page_word_views.append(sa, .{ .words = vw, .conf = eff_conf });
+        const sc = candidateQualityScore(sa, dec, eff_conf, opts.lexicon, pri_net.norm_mode);
+        if (sc > best_score + 2.0) {
+            best_dec.?.deinit(allocator);
+            best_dec = dec;
+            best_score = sc;
+            best_seq_len = T;
+            best_scaled_w = info.scaled_w;
+            best_pad_px = info.pad_px;
+            best_codec_idx = 0;
+        } else {
+            dec.deinit(allocator);
         }
     }
 
@@ -678,39 +810,6 @@ fn recognizeLineWithSoft(
     else
         dec.spans;
 
-    // Re-decode filtered spans if edge artifact was stripped.
-    const raw_text = if (clean_spans.len != dec.spans.len) blk: {
-        const ids = try sa.alloc(u32, clean_spans.len);
-        for (clean_spans, 0..) |sp, i| ids[i] = sp.label;
-        break :blk try best_net.codec.decode(allocator, ids, opts.norm_form);
-    } else try allocator.dupe(u8, dec.text);
-    errdefer allocator.free(raw_text);
-
-    const cleaned_base = if (opts.clean_form_name)
-        try postprocess.cleanFormNameReading(allocator, raw_text)
-    else
-        try postprocess.normalizeWhitespace(allocator, raw_text);
-
-    const fused_base = blk: {
-        defer allocator.free(cleaned_base);
-        break :blk try fuseCandidateTokens(allocator, sa, cleaned_base, dec.confidence, alt_cleans.items, alt_confs.items, opts.lexicon);
-    };
-
-    // Apply OCR visual-confusion-weighted lexicon reranking when a lexicon is active!
-    const clean_text = if (opts.lexicon) |lex| blk: {
-        defer allocator.free(fused_base);
-        break :blk try lex.correctText(allocator, fused_base);
-    } else fused_base;
-    errdefer allocator.free(clean_text);
-
-    // Recompute confidence over filtered spans.
-    var conf_sum: f64 = 0.0;
-    for (clean_spans) |sp| conf_sum += sp.prob;
-    const line_conf: u8 = if (clean_spans.len > 0)
-        @intFromFloat(std.math.clamp(@round((conf_sum / @as(f64, @floatFromInt(clean_spans.len))) * 100.0), 0.0, 100.0))
-    else
-        dec.confidence;
-
     // Project CTC character cut spans back into exact page WordBox pixel rectangles
     // subtracting the horizontal `pad_px` added by `lineToInputTensorDetailed`!
     const words = try projectWordBoxes(
@@ -723,6 +822,21 @@ fn recognizeLineWithSoft(
         bbox,
         line_idx,
     );
+    errdefer {
+        for (words) |w| w.deinit(allocator);
+        allocator.free(words);
+    }
+
+    // Spatial per-word CTC confidence fusion for full-page multi-model OCR (`deu` + `deu_latf` + darkened view):
+    // fuses crisp Fraktur labels with crisp Antiqua typewriter values & stamped digits on the SAME line!
+    var did_spatial_fuse = false;
+    if (opts.mode != .line and same_family and page_word_views.items.len >= 2 and words.len > 0) {
+        for (page_word_views.items) |vw| {
+            try fusePageWordsByOverlap(allocator, words, vw.words);
+        }
+        did_spatial_fuse = true;
+    }
+
     if (opts.lexicon) |lex| {
         for (words) |*w| {
             if (try lex.correctWord(allocator, w.text)) |fixed| {
@@ -730,6 +844,51 @@ fn recognizeLineWithSoft(
                 w.text = fixed;
             }
         }
+    }
+
+    // Re-decode filtered spans (or join spatially-fused words so `line.text` matches `line.words`!).
+    const raw_text = if (did_spatial_fuse) blk: {
+        var joined: std.ArrayList(u8) = .empty;
+        errdefer joined.deinit(allocator);
+        for (words, 0..) |w, wi| {
+            if (wi > 0) try joined.append(allocator, ' ');
+            try joined.appendSlice(allocator, w.text);
+        }
+        break :blk try joined.toOwnedSlice(allocator);
+    } else if (clean_spans.len != dec.spans.len) blk: {
+        const ids = try sa.alloc(u32, clean_spans.len);
+        for (clean_spans, 0..) |sp, i| ids[i] = sp.label;
+        break :blk try best_net.codec.decode(allocator, ids, opts.norm_form);
+    } else try allocator.dupe(u8, dec.text);
+    errdefer allocator.free(raw_text);
+
+    const cleaned_base = if (opts.clean_form_name)
+        try postprocess.cleanFormNameReading(allocator, raw_text)
+    else
+        try postprocess.normalizeWhitespace(allocator, raw_text);
+
+    const fused_base = if (opts.mode == .line) blk: {
+        defer allocator.free(cleaned_base);
+        break :blk try fuseCandidateTokens(allocator, sa, cleaned_base, dec.confidence, alt_cleans.items, alt_confs.items, opts.lexicon);
+    } else cleaned_base;
+
+    // Apply OCR visual-confusion-weighted lexicon reranking when a lexicon is active!
+    const clean_text = if (opts.lexicon) |lex| blk: {
+        defer allocator.free(fused_base);
+        break :blk try lex.correctText(allocator, fused_base);
+    } else fused_base;
+    errdefer allocator.free(clean_text);
+
+    // Recompute confidence over fused words / filtered spans.
+    var line_conf: u8 = dec.confidence;
+    if (did_spatial_fuse and words.len > 0) {
+        var wsum: u64 = 0;
+        for (words) |w| wsum += w.conf;
+        line_conf = @intCast(std.math.clamp(wsum / words.len, 0, 100));
+    } else if (clean_spans.len > 0) {
+        var conf_sum: f64 = 0.0;
+        for (clean_spans) |sp| conf_sum += sp.prob;
+        line_conf = @intFromFloat(std.math.clamp(@round((conf_sum / @as(f64, @floatFromInt(clean_spans.len))) * 100.0), 0.0, 100.0));
     }
 
     return .{
@@ -1005,11 +1164,10 @@ pub fn recognizeImage(
         if (failed.load(.acquire)) return error.OutOfMemory;
     }
 
-    var final_lines = try allocator.alloc(LineReading, n_lines);
-    var moved: usize = 0;
+    var final_lines_list: std.ArrayList(LineReading) = .empty;
     errdefer {
-        for (0..moved) |k| final_lines[k].deinit(allocator);
-        allocator.free(final_lines);
+        for (final_lines_list.items) |lr| lr.deinit(allocator);
+        final_lines_list.deinit(allocator);
     }
 
     var full_text: std.ArrayList(u8) = .empty;
@@ -1022,10 +1180,9 @@ pub fn recognizeImage(
     var non_empty: usize = 0;
 
     for (0..n_lines) |idx| {
-        const lr = line_results[idx].?;
+        const lr = line_results[idx] orelse continue;
         line_results[idx] = null; // transfer ownership
-        final_lines[idx] = lr;
-        moved += 1;
+        try final_lines_list.append(allocator, lr);
         if (lr.text.len > 0) {
             if (full_text.items.len > 0) try full_text.append(allocator, '\n');
             try full_text.appendSlice(allocator, lr.text);
@@ -1050,7 +1207,7 @@ pub fn recognizeImage(
         .raw_text = try full_raw.toOwnedSlice(allocator),
         .confidence = avg_conf,
         .entropy = avg_ent,
-        .lines = final_lines,
+        .lines = try final_lines_list.toOwnedSlice(allocator),
     };
 }
 
@@ -1071,4 +1228,23 @@ test "Recognizer runs end-to-end inference and pad-exact word-box projection" {
     defer page.deinit(a);
     try std.testing.expectEqual(@as(usize, 1), page.lines.len);
     try std.testing.expect(page.entropy >= 0.0 and page.entropy <= 1.0);
+}
+
+test "fusePageWordsByOverlap adopts higher-confidence Fraktur labels while preserving digits" {
+    const a = std.testing.allocator;
+    var base = [_]seg_types.WordBox{
+        .{ .text = try a.dupe(u8, "MNMame:"), .conf = 64, .bbox = .{ .x = 10, .y = 10, .w = 90, .h = 30 }, .line_idx = 0 },
+        .{ .text = try a.dupe(u8, "5290594"), .conf = 72, .bbox = .{ .x = 120, .y = 10, .w = 110, .h = 30 }, .line_idx = 0 },
+    };
+    defer for (base) |w| w.deinit(a);
+
+    const alt = [_]seg_types.WordBox{
+        .{ .text = try a.dupe(u8, "Name:"), .conf = 95, .bbox = .{ .x = 12, .y = 10, .w = 88, .h = 30 }, .line_idx = 0 },
+        .{ .text = try a.dupe(u8, "Szeosga"), .conf = 88, .bbox = .{ .x = 118, .y = 10, .w = 112, .h = 30 }, .line_idx = 0 },
+    };
+    defer for (alt) |w| w.deinit(a);
+
+    try fusePageWordsByOverlap(a, &base, &alt);
+    try std.testing.expectEqualStrings("Name:", base[0].text);
+    try std.testing.expectEqualStrings("5290594", base[1].text);
 }
