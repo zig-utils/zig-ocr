@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.8.12 (2026-12-26)
+
+[Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.11...v0.8.12)
+
+### Features
+
+- **pageseg**: add 15-slope (±2.5°) thin-stroke Hough tilted vertical-divider detector & eraser for single/double/triple column dividers (`|`, `||`, `|||`), trim margin dust specks from active ink bounds, and tighten pure-white gutter speck tolerance so single-line words are never sliced by [@chrisbbreuer](https://github.com/chrisbbreuer)
+- **recognize**: add spatial per-word CTC-confidence fusion (`fusePageWordsByOverlap`) for full-page multi-model OCR (`deu`+`deu_latf`) preserving stamped digits while adopting crisp Fraktur labels, plus automatic gamma-darkened fallback for faint lines by [@chrisbbreuer](https://github.com/chrisbbreuer)
+
+### Bug Fixes
+
+- **preprocess**: upgrade `eraseIsolated2DDots` to tilt-tolerant 2D dot-chain erasure and strip residual edge vertical divider bars in `cleanSegmentedPageLine` by [@chrisbbreuer](https://github.com/chrisbbreuer)
+
+### Contributors
+
+- [@chrisbbreuer](https://github.com/chrisbbreuer)
+
 ## v0.8.11 (2026-12-26)
 
 [Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.10...v0.8.11)
