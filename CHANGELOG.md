@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.8.10 (2026-12-26)
+
+[Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.9...v0.8.10)
+
+### Bug Fixes
+
+- **pageseg**: isolate main bright microfilm frame past peeking adjacent frames and dark film divider bars, bridge thin vertical/horizontal form rules cleanly, and add horizontal-first 2-up stacked-card X-Y splitting by [@chrisbbreuer](https://github.com/chrisbbreuer)
+
+### Contributors
+
+- [@chrisbbreuer](https://github.com/chrisbbreuer)
+
 ## v0.8.9 (2026-12-26)
 
 [Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.8...v0.8.9)

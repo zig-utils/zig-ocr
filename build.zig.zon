@@ -1,6 +1,6 @@
 .{
     .name = .zig_ocr,
-    .version = "0.8.9",
+    .version = "0.8.10",
     .fingerprint = 0xf1a31e4976d886cb,
     .minimum_zig_version = "0.17.1",
 
