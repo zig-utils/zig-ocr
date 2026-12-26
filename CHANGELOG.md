@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.8.9 (2026-12-26)
+
+[Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.8...v0.8.9)
+
+### Bug Fixes
+
+- **pageseg,preprocess,recognize**: mask dark microfilm borders and embedded frame counters, add balanced 2-column X-Y cut, split merged double lines before proportional re-padding, add 2D isolated-dot baseline cleaning for full-page lines, and guard full-page same-family ensembles against Fraktur fallback dropping typewriter words ([`2f3dfef`](https://github.com/zig-utils/zig-ocr/commit/2f3dfef)) by [@chrisbbreuer](https://github.com/chrisbbreuer)
+
+### Contributors
+
+- [@chrisbbreuer](https://github.com/chrisbbreuer)
+
 ## v0.8.8 (2026-12-25)
 
 [Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.7...v0.8.8)
