@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.8.11 (2026-12-26)
+
+[Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.10...v0.8.11)
+
+### Bug Fixes
+
+- **pageseg**: tighten `splitMergedDoubleLines` thresholds (`2.15×` median height with `<= 28%` valley, `3.3×` stacked threshold) so tall bold stamped membership numbers are never sliced horizontally in half by [@chrisbbreuer](https://github.com/chrisbbreuer)
+
+### Contributors
+
+- [@chrisbbreuer](https://github.com/chrisbbreuer)
+
 ## v0.8.10 (2026-12-26)
 
 [Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.9...v0.8.10)
