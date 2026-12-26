@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.8.8 (2026-12-25)
+
+[Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.7...v0.8.8)
+
+### Performance Improvements
+
+- **gemm,ops**: add AVX2 `vpmaddwd` 16-wide INT8 matmul (`1.45×` faster `deu`, `1.91×` faster INT8 BiLSTM), fused tile Conv2D bias/activation, SIMD-8 MaxPool2d, in-place inference GroupNorm, zero-copy SIMD tensor normalization, and in-place soft LUT stretch ([`339fe50`](https://github.com/zig-utils/zig-ocr/commit/339fe5073d8330e29317b8794d6b6bb767ef1334)) by [@chrisbbreuer](https://github.com/chrisbbreuer)
+
+### Contributors
+
+- [@chrisbbreuer](https://github.com/chrisbbreuer)
+
 ## v0.8.7 (2026-12-25)
 
 [Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.6...v0.8.7)
