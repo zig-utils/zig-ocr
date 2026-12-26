@@ -973,17 +973,18 @@ fn stripLeftEdgeStubSoftOpt(allocator: std.mem.Allocator, img: Image.GrayImage, 
     return null;
 }
 
-/// Erase ONLY true tiny 2D isolated dots (`<= 5x5` px floating specks with clean bright clearance
-/// on top AND bottom AND a neighboring dot within 6..30px horizontally) on periodic form-rule rows.
-/// Never touches any letter stroke, crossbar, serif, or stamped digit (`6703343`, `4753758`, `13.7.96`)!
+/// Erase ONLY true tiny 2D isolated dots (`<= 6x6` px floating specks with clean bright clearance
+/// on top AND bottom) that form a periodic horizontal/tilted chain (`>= 6` dots with neighbor
+/// spacing `5..36px` and vertical drift `|dy| <= 2` per step — handles 1-3° tilted microfilm frames!).
+/// Never touches any letter stroke, crossbar, serif, period in a date, or stamped digit!
 fn eraseIsolated2DDots(img: *Image.GrayImage, bg: f64) void {
     const w = img.width;
     const h = img.height;
     if (w < 64 or h < 20) return;
-    const thresh: u8 = @intFromFloat(std.math.clamp(@max(40.0, bg - 26.0), 0.0, 255.0));
-    const halo_thresh: u8 = @intFromFloat(std.math.clamp(@max(40.0, bg - 10.0), 0.0, 255.0));
+    const thresh: u8 = @intFromFloat(std.math.clamp(@max(40.0, bg - 24.0), 0.0, 255.0));
+    const halo_thresh: u8 = @intFromFloat(std.math.clamp(@max(40.0, bg - 9.0), 0.0, 255.0));
     const bg_u8: u8 = @intFromFloat(std.math.clamp(@round(bg), 0.0, 255.0));
-    const max_dot_w: u32 = 5;
+    const max_dot_w: u32 = 6;
     const v_clear: u32 = 4; // +/- 4px must be bright across [start-1..end+1] -> max height <= 7px!
     if (h <= 2 * v_clear + 2) return;
 
@@ -998,11 +999,14 @@ fn eraseIsolated2DDots(img: *Image.GrayImage, bg: f64) void {
         }
     }.check;
 
-    var dot_centers: [256]u32 = undefined;
+    const DotRec = struct { x0: u32, x1: u32, cx: u32, cy: u32, keep_erase: bool };
+    var dots: [512]DotRec = undefined;
+    var n_dots: usize = 0;
+
+    // Collect candidate isolated 2D dot spans across the strip (deduplicating vertically adjacent rows of the same dot).
     for (v_clear..h - v_clear) |y_u| {
         const y: u32 = @intCast(y_u);
         const srow = img.row(y);
-        var n_dots: usize = 0;
         var x: u32 = 0;
         while (x < w) {
             if (srow[x] >= thresh) {
@@ -1012,67 +1016,156 @@ fn eraseIsolated2DDots(img: *Image.GrayImage, bg: f64) void {
             const start = x;
             while (x < w and srow[x] < thresh) x += 1;
             if (x - start <= max_dot_w and isTinyDot(img, y, start, x, thresh, v_clear)) {
-                if (n_dots < dot_centers.len) {
-                    dot_centers[n_dots] = (start + x) / 2;
+                const ctr = (start + x) / 2;
+                // Merge into existing dot record if directly below within ±2px in x and <= 4px in y.
+                var merged = false;
+                var k = n_dots;
+                while (k > 0) {
+                    k -= 1;
+                    if (y > dots[k].cy + 4) break;
+                    const dx = if (ctr >= dots[k].cx) ctr - dots[k].cx else dots[k].cx - ctr;
+                    if (dx <= 2) {
+                        if (start < dots[k].x0) dots[k].x0 = start;
+                        if (x > dots[k].x1) dots[k].x1 = x;
+                        dots[k].cx = (dots[k].x0 + dots[k].x1) / 2;
+                        merged = true;
+                        break;
+                    }
+                }
+                if (!merged and n_dots < dots.len) {
+                    dots[n_dots] = .{ .x0 = start, .x1 = x, .cx = ctr, .cy = y, .keep_erase = false };
                     n_dots += 1;
                 }
             }
         }
-        if (n_dots < 8) continue;
+    }
+    if (n_dots < 6) return;
 
-        // Second pass: erase only dots that have a periodic neighbor dot within [6..34]px
-        // (preserves lone periods inside `13.7.96` or `D.L. 16`!).
-        x = 0;
-        var di: usize = 0;
-        while (x < w) {
-            if (srow[x] >= thresh) {
-                x += 1;
-                continue;
+    // Sort collected dots left-to-right by x so tilt-tolerant chain linking is O(n) local!
+    std.mem.sort(DotRec, dots[0..n_dots], {}, struct {
+        fn lt(_: void, a: DotRec, b: DotRec) bool {
+            if (a.cx != b.cx) return a.cx < b.cx;
+            return a.cy < b.cy;
+        }
+    }.lt);
+
+    // Group dots into collinear horizontal/tilted chains (dx in [5..36], |dy| <= 3) and erase chains of >= 6 dots.
+    var visited: [512]bool = @splat(false);
+    var chain: [512]usize = undefined;
+    for (0..n_dots) |start_i| {
+        if (visited[start_i]) continue;
+        visited[start_i] = true;
+        var clen: usize = 0;
+        chain[clen] = start_i;
+        clen += 1;
+        var cur = start_i;
+        while (true) {
+            var best_next: ?usize = null;
+            var best_dx: u32 = 9999;
+            var j = cur + 1;
+            while (j < n_dots) : (j += 1) {
+                if (visited[j]) continue;
+                const dx = dots[j].cx - dots[cur].cx;
+                if (dx > 36) break;
+                if (dx < 5) continue;
+                const dy = if (dots[j].cy >= dots[cur].cy) dots[j].cy - dots[cur].cy else dots[cur].cy - dots[j].cy;
+                if (dy <= 3 and dx < best_dx) {
+                    best_dx = dx;
+                    best_next = j;
+                }
             }
-            const start = x;
-            while (x < w and srow[x] < thresh) x += 1;
-            if (x - start <= max_dot_w and isTinyDot(img, y, start, x, thresh, v_clear)) {
-                const ctr = (start + x) / 2;
-                while (di < n_dots and dot_centers[di] < ctr) di += 1;
-                var has_neighbor = false;
-                if (di > 0) {
-                    const dl = ctr - dot_centers[di - 1];
-                    if (dl >= 6 and dl <= 34) has_neighbor = true;
-                }
-                if (!has_neighbor and di + 1 < n_dots) {
-                    const dr = dot_centers[di + 1] - ctr;
-                    if (dr >= 6 and dr <= 34) has_neighbor = true;
-                }
-                if (has_neighbor) {
-                    const ey0: u32 = y - (v_clear - 1);
-                    const ey1: u32 = y + v_clear;
-                    const ex0: u32 = if (start > 1) start - 1 else 0;
-                    const ex1: u32 = @min(w, x + 1);
-                    for (ey0..ey1) |ey| {
-                        const erow = img.rowMut(@intCast(ey));
-                        for (ex0..ex1) |ex| {
-                            if (erow[ex] < halo_thresh) erow[ex] = bg_u8;
-                        }
-                    }
-                }
+            if (best_next) |nj| {
+                visited[nj] = true;
+                chain[clen] = nj;
+                clen += 1;
+                cur = nj;
+            } else break;
+        }
+        if (clen >= 6) {
+            for (chain[0..clen]) |idx| dots[idx].keep_erase = true;
+        }
+    }
+
+    for (dots[0..n_dots]) |d| {
+        if (!d.keep_erase) continue;
+        const ey0: u32 = if (d.cy >= v_clear - 1) d.cy - (v_clear - 1) else 0;
+        const ey1: u32 = @min(h, d.cy + v_clear + 1);
+        const ex0: u32 = if (d.x0 > 1) d.x0 - 1 else 0;
+        const ex1: u32 = @min(w, d.x1 + 1);
+        for (ey0..ey1) |ey| {
+            const erow = img.rowMut(@intCast(ey));
+            for (ex0..ex1) |ex| {
+                if (erow[ex] < halo_thresh) erow[ex] = bg_u8;
+            }
+        }
+    }
+}
+
+/// Strip residual vertical column divider bars (`|`, `||`) sitting flush against the
+/// extreme left or right edge of a segmented full-page line so the LSTM never reads
+/// column borders as leading `|`, `[`, `f`, or `]` characters!
+fn eraseEdgeVerticalDividers(img: *Image.GrayImage, bg: f64) void {
+    const w = img.width;
+    const h = img.height;
+    if (w < 48 or h < 16) return;
+    const thresh: u8 = @intFromFloat(std.math.clamp(@max(40.0, bg - 26.0), 0.0, 255.0));
+    const bg_u8: u8 = @intFromFloat(std.math.clamp(@round(bg), 0.0, 255.0));
+    const min_dark_rows: u32 = (h * 76) / 100;
+    const edge_zone: u32 = @min(28, w / 10);
+
+    // Left edge zone [0..edge_zone)
+    var x: u32 = 0;
+    while (x < edge_zone) : (x += 1) {
+        var dark: u32 = 0;
+        for (0..h) |y| {
+            if (img.at(x, @intCast(y)) < thresh) dark += 1;
+        }
+        if (dark >= min_dark_rows) {
+            const ex0: u32 = if (x > 1) x - 1 else 0;
+            const ex1: u32 = @min(w, x + 2);
+            for (0..h) |y| {
+                const mrow = img.rowMut(@intCast(y));
+                for (ex0..ex1) |ex| mrow[ex] = bg_u8;
+            }
+        }
+    }
+    // Right edge zone [w - edge_zone .. w)
+    x = w - edge_zone;
+    while (x < w) : (x += 1) {
+        var dark: u32 = 0;
+        for (0..h) |y| {
+            if (img.at(x, @intCast(y)) < thresh) dark += 1;
+        }
+        if (dark >= min_dark_rows) {
+            const ex0: u32 = if (x > 1) x - 1 else 0;
+            const ex1: u32 = @min(w, x + 2);
+            for (0..h) |y| {
+                const mrow = img.rowMut(@intCast(y));
+                for (ex0..ex1) |ex| mrow[ex] = bg_u8;
             }
         }
     }
 }
 
 /// Lightweight per-line cleaner for full-page segmented lines:
-/// erases ONLY true floating 2D dotted baselines (`..........`) without ever touching
-/// typewriter letters or stamped digits, stretches mottled gray microfilm paper cleanly
-/// to pure `255` white, tightly crops excess margin, and adds proportional ~22% white padding.
+/// strips residual edge vertical column dividers (`|`, `||`), erases true floating 2D
+/// dotted baselines (`..........`) even on 1-3° tilted scans, stretches mottled gray microfilm
+/// paper cleanly to pure `255` white, tightly crops excess margin, and adds proportional white padding.
 /// Returns `null` if the line was purely a blank dotted baseline with no remaining text ink.
 pub fn cleanSegmentedPageLine(allocator: std.mem.Allocator, src: Image.GrayImage) !?Image.GrayImage {
     if (src.width < 12 or src.height < 8) return try src.clone(allocator);
 
-    // Pad top/bottom with background so edge-adjacent dotted rules have full vertical probe room.
+    // Strip any edge-flush vertical column divider (`|`, `||`) before padding/contrast stretch.
     const bg = src.percentile(88.0);
     const bg_u8: u8 = @intFromFloat(std.math.clamp(@round(bg), 0.0, 255.0));
-    var work = try src.pad(allocator, 0, 8, 0, 8, bg_u8);
+    var work = try src.clone(allocator);
     errdefer work.deinit(allocator);
+    if (bg >= 110.0) eraseEdgeVerticalDividers(&work, bg);
+
+    // Pad top/bottom with background so edge-adjacent dotted rules have full vertical probe room.
+    const padded_work = try work.pad(allocator, 0, 8, 0, 8, bg_u8);
+    work.deinit(allocator);
+    work = padded_work;
 
     if (bg >= 110.0 and work.width >= 64 and work.height >= 20) {
         eraseIsolated2DDots(&work, bg);
@@ -1448,4 +1541,34 @@ test "card_strip rejects slivers and removes right column rules and film borders
     try std.testing.expect(res.ok);
     try std.testing.expect(res.out_h <= 120);
     try std.testing.expect(res.out_w < 540);
+}
+
+test "cleanSegmentedPageLine strips edge vertical dividers and tilted periodic dotted baselines" {
+    const a = std.testing.allocator;
+    var strip = try Image.GrayImage.initFill(a, 320, 48, 240);
+    defer strip.deinit(a);
+    // Double vertical column divider at x=6..8 and x=12..14 spanning full height
+    for (0..48) |y| {
+        for (6..9) |x| strip.set(@intCast(x), @intCast(y), 20);
+        for (12..15) |x| strip.set(@intCast(x), @intCast(y), 20);
+    }
+    // Real text block at x=40..110, y=12..34
+    for (12..34) |y| {
+        for (40..110) |x| strip.set(@intCast(x), @intCast(y), 30);
+    }
+    // Tilted periodic dotted baseline (10 dots drifting down 1px every 2 dots!)
+    for (0..10) |di| {
+        const dx: u32 = 130 + @as(u32, @intCast(di)) * 16;
+        const dy: u32 = 24 + @as(u32, @intCast(di / 2));
+        for (dy..dy + 3) |y| {
+            for (dx..dx + 3) |x| strip.set(@intCast(x), @intCast(y), 35);
+        }
+    }
+
+    const cleaned_opt = try cleanSegmentedPageLine(a, strip);
+    try std.testing.expect(cleaned_opt != null);
+    const cleaned = cleaned_opt.?;
+    defer cleaned.deinit(a);
+    // Vertical dividers & tilted dotted baseline were both stripped, so output crops tightly around x=40..110!
+    try std.testing.expect(cleaned.width < 130);
 }
