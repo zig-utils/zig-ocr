@@ -120,33 +120,59 @@ fn maskDarkPageBorders(allocator: std.mem.Allocator, gray: Image.GrayImage, bin:
     if (bg < 140.0) return;
 
     const bright_thresh: u8 = @intFromFloat(std.math.clamp(@min(145.0, bg - 55.0), 40.0, 200.0));
-    const min_bright_cols: u32 = (w * 45) / 100;
-    const min_bright_rows: u32 = (h * 45) / 100;
+    // Real black microfilm borders & film divider bars have < 15% bright pixels (even with
+    // white LED frame counters like `0922`), whereas paper rows with dense text stay >= 25% bright.
+    const min_bright_cols: u32 = (w * 22) / 100;
 
-    // 1. Scan inward from top & bottom while rows lack a full bright paper span
-    //    (skips both solid black microfilm margins AND embedded LED counters like `0900`).
-    var top_y: u32 = 0;
-    const max_v_trim = (h * 35) / 100;
-    while (top_y < max_v_trim) : (top_y += 1) {
-        const srow = gray.row(top_y);
+    // 1. Find the largest contiguous vertical bright-paper span [top_y .. bot_y),
+    //    bridging thin horizontal form rules (< min_bar_h) while breaking on genuine
+    //    dark microfilm borders / LED frame counters (>= min_bar_h).
+    const min_bar_h: u32 = @max(12, h / 45);
+    var best_y0: u32 = 0;
+    var best_y1: u32 = 0;
+    var cur_y0: u32 = 0;
+    var in_y = false;
+    var dark_y_run: u32 = 0;
+    for (0..h) |y_u| {
+        const srow = gray.row(@intCast(y_u));
         var bright: u32 = 0;
         for (srow) |px| {
             if (px >= bright_thresh) bright += 1;
         }
-        if (bright >= min_bright_cols) break;
-    }
-
-    var bot_y: u32 = h;
-    while (bot_y > h - max_v_trim) : (bot_y -= 1) {
-        const srow = gray.row(bot_y - 1);
-        var bright: u32 = 0;
-        for (srow) |px| {
-            if (px >= bright_thresh) bright += 1;
+        const is_bright = bright >= min_bright_cols;
+        if (is_bright) {
+            if (!in_y) {
+                in_y = true;
+                cur_y0 = @intCast(y_u);
+            }
+            dark_y_run = 0;
+        } else if (in_y) {
+            dark_y_run += 1;
+            if (dark_y_run >= min_bar_h) {
+                in_y = false;
+                const y1_c: u32 = @as(u32, @intCast(y_u)) + 1 - dark_y_run;
+                if (y1_c > cur_y0 and y1_c - cur_y0 > best_y1 - best_y0) {
+                    best_y0 = cur_y0;
+                    best_y1 = y1_c;
+                }
+                dark_y_run = 0;
+            }
         }
-        if (bright >= min_bright_cols) break;
     }
+    if (in_y) {
+        const y1_c = h - dark_y_run;
+        if (y1_c > cur_y0 and y1_c - cur_y0 > best_y1 - best_y0) {
+            best_y0 = cur_y0;
+            best_y1 = y1_c;
+        }
+    }
+    if (best_y1 <= best_y0 + (h * 35) / 100) return;
+    const top_y = best_y0;
+    const bot_y = best_y1;
 
-    // 2. Scan inward from left & right over [top_y .. bot_y) using a single row-major pass.
+    // 2. Find the largest contiguous horizontal bright-paper span [left_x .. right_x)
+    //    over [top_y .. bot_y), bridging thin vertical form dividers (< min_bar_w) while
+    //    breaking on wide black microfilm divider bars separating adjacent frames!
     const col_bright = try allocator.alloc(u32, w);
     defer allocator.free(col_bright);
     @memset(col_bright, 0);
@@ -156,21 +182,52 @@ fn maskDarkPageBorders(allocator: std.mem.Allocator, gray: Image.GrayImage, bin:
             if (px >= bright_thresh) cnt.* += 1;
         }
     }
-    const eff_h = if (bot_y > top_y) bot_y - top_y else 1;
-    const min_col_bright: u32 = @min(min_bright_rows, (eff_h * 45) / 100);
-    const max_h_trim = (w * 35) / 100;
+    const eff_h = bot_y - top_y;
+    const min_col_bright: u32 = (eff_h * 22) / 100;
+    const min_bar_w: u32 = @max(12, w / 45);
 
-    var left_x: u32 = 0;
-    while (left_x < max_h_trim and col_bright[left_x] < min_col_bright) : (left_x += 1) {}
-
-    var right_x: u32 = w;
-    while (right_x > w - max_h_trim and col_bright[right_x - 1] < min_col_bright) : (right_x -= 1) {}
+    var best_x0: u32 = 0;
+    var best_x1: u32 = 0;
+    var cur_x0: u32 = 0;
+    var in_x = false;
+    var dark_x_run: u32 = 0;
+    for (0..w) |x_u| {
+        const is_bright = col_bright[x_u] >= min_col_bright;
+        if (is_bright) {
+            if (!in_x) {
+                in_x = true;
+                cur_x0 = @intCast(x_u);
+            }
+            dark_x_run = 0;
+        } else if (in_x) {
+            dark_x_run += 1;
+            if (dark_x_run >= min_bar_w) {
+                in_x = false;
+                const x1_c: u32 = @as(u32, @intCast(x_u)) + 1 - dark_x_run;
+                if (x1_c > cur_x0 and x1_c - cur_x0 > best_x1 - best_x0) {
+                    best_x0 = cur_x0;
+                    best_x1 = x1_c;
+                }
+                dark_x_run = 0;
+            }
+        }
+    }
+    if (in_x) {
+        const x1_c = w - dark_x_run;
+        if (x1_c > cur_x0 and x1_c - cur_x0 > best_x1 - best_x0) {
+            best_x0 = cur_x0;
+            best_x1 = x1_c;
+        }
+    }
+    if (best_x1 <= best_x0 + (w * 35) / 100) return;
+    const left_x = best_x0;
+    const right_x = best_x1;
 
     const trimmed_any = (top_y > 0 or bot_y < h or left_x > 0 or right_x < w);
     if (!trimmed_any) return;
 
-    // Inset slightly (10px) past anti-aliased paper edge shadows when a dark border was present.
-    const inset: u32 = 10;
+    // Inset slightly (12px) past anti-aliased paper edge shadows when a dark border was present.
+    const inset: u32 = 12;
     const bx0: u32 = if (left_x > 0) @min(w - 1, left_x + inset) else 0;
     const bx1: u32 = if (right_x < w) (if (right_x > inset) right_x - inset else 0) else w;
     const by0: u32 = if (top_y > 0) @min(h - 1, top_y + inset) else 0;
@@ -472,7 +529,72 @@ fn xyCutRecursive(
 ) anyerror!void {
     if (x1 <= x0 + opts.min_line_width or y1 <= y0 + opts.min_line_height) return;
 
-    if (depth < 1 and (x1 - x0) >= 240) {
+    // 0. Horizontal 2-up split first on tall multi-card frames (e.g. 2 index cards stacked
+    //    vertically on one microfilm exposure): keeps top card's Left+Right columns together
+    //    before moving to the bottom card!
+    if (depth == 0 and (y1 - y0) >= 1200) {
+        const h_span = y1 - y0;
+        const row_ink = try allocator.alloc(u32, h_span);
+        defer allocator.free(row_ink);
+        var ry_lo: u32 = h_span;
+        var ry_hi: u32 = 0;
+        var tot_h_ink: u64 = 0;
+        for (0..h_span) |dy| {
+            const srow = bin.row(y0 + @as(u32, @intCast(dy)));
+            var cnt: u32 = 0;
+            for (x0..x1) |x| {
+                if (srow[x] == 0) cnt += 1;
+            }
+            row_ink[dy] = cnt;
+            if (cnt > 0) {
+                const dyu: u32 = @intCast(dy);
+                if (dyu < ry_lo) ry_lo = dyu;
+                if (dyu + 1 > ry_hi) ry_hi = dyu + 1;
+                tot_h_ink += cnt;
+            }
+        }
+        if (ry_hi > ry_lo + 1000 and tot_h_ink > 0) {
+            const act_h = ry_hi - ry_lo;
+            const min_h_gap: u32 = @max(110, act_h / 16);
+            const max_h_speck: u32 = @max(2, (x1 - x0) / 140);
+            const h_lo = ry_lo + (act_h * 22) / 100;
+            const h_hi = ry_lo + (act_h * 78) / 100;
+
+            var pref_h: u64 = 0;
+            for (0..h_lo) |dy| pref_h += row_ink[dy];
+
+            var best_hy: ?u32 = null;
+            var best_hlen: u32 = 0;
+            var in_hgap = false;
+            var hs: u32 = h_lo;
+            var pref_at_start: u64 = pref_h;
+            for (h_lo..h_hi) |dy| {
+                const empty = row_ink[dy] <= max_h_speck;
+                if (empty and !in_hgap) {
+                    in_hgap = true;
+                    hs = @intCast(dy);
+                    pref_at_start = pref_h;
+                } else if (!empty and in_hgap) {
+                    in_hgap = false;
+                    const gl = @as(u32, @intCast(dy)) - hs;
+                    const top_i = pref_at_start;
+                    const bot_i = tot_h_ink - pref_h;
+                    if (gl >= min_h_gap and gl > best_hlen and top_i * 100 >= tot_h_ink * 20 and bot_i * 100 >= tot_h_ink * 20) {
+                        best_hlen = gl;
+                        best_hy = y0 + hs + gl / 2;
+                    }
+                }
+                pref_h += row_ink[dy];
+            }
+            if (best_hy) |split_y| {
+                try xyCutRecursive(allocator, bin, x0, x1, y0 + ry_lo, split_y, 1, opts, out);
+                try xyCutRecursive(allocator, bin, x0, x1, split_y, y0 + ry_hi, 1, opts, out);
+                return;
+            }
+        }
+    }
+
+    if (depth < 2 and (x1 - x0) >= 240) {
         // Compute active horizontal & vertical ink bounds [ax0..ax1, ay0..ay1) inside [x0..x1, y0..y1)
         // so empty page margins never skew column gutter width or balance thresholds.
         var ay0: u32 = y1;
@@ -569,11 +691,11 @@ fn xyCutRecursive(
                 const ax0 = x0 + rx_lo;
                 const ax1 = x0 + rx_hi;
                 if (opts.direction == .horizontal_rl) {
-                    try xyCutRecursive(allocator, bin, split_x, ax1, ay0, ay1, depth + 1, opts, out);
-                    try xyCutRecursive(allocator, bin, ax0, split_x, ay0, ay1, depth + 1, opts, out);
+                    try xyCutRecursive(allocator, bin, split_x, ax1, ay0, ay1, 2, opts, out);
+                    try xyCutRecursive(allocator, bin, ax0, split_x, ay0, ay1, 2, opts, out);
                 } else {
-                    try xyCutRecursive(allocator, bin, ax0, split_x, ay0, ay1, depth + 1, opts, out);
-                    try xyCutRecursive(allocator, bin, split_x, ax1, ay0, ay1, depth + 1, opts, out);
+                    try xyCutRecursive(allocator, bin, ax0, split_x, ay0, ay1, 2, opts, out);
+                    try xyCutRecursive(allocator, bin, split_x, ax1, ay0, ay1, 2, opts, out);
                 }
                 return;
             }
@@ -918,5 +1040,34 @@ test "pageseg masks solid dark microfilm borders and embedded frame counters" {
     try std.testing.expectEqual(@as(usize, 4), seg.lines.len);
     for (seg.lines) |l| {
         try std.testing.expect(l.bbox.x >= 44 and l.bbox.y >= 42);
+    }
+}
+
+test "pageseg isolates main card when adjacent microfilm frames peek past dark film bars" {
+    const a = std.testing.allocator;
+    // 640x240 strip: [0..40) peeking bright left neighbor, [40..90) black bar,
+    // [90..550) main bright card with 2 lines, [550..600) black bar, [600..640) peeking right neighbor!
+    var page = try Image.GrayImage.initFill(a, 640, 240, 20);
+    defer page.deinit(a);
+    for (20..220) |y| {
+        for (0..40) |x| page.set(@intCast(x), @intCast(y), 235);
+        for (90..550) |x| page.set(@intCast(x), @intCast(y), 235);
+        for (600..640) |x| page.set(@intCast(x), @intCast(y), 235);
+    }
+    // Stray text in peeking right neighbor (must be ignored!)
+    for (605..635) |x| {
+        for (70..86) |y| page.set(@intCast(x), @intCast(y), 20);
+    }
+    // Real lines on main card (realistic text-line aspect ratio, not a solid 23:1 horizontal rule!)
+    for (130..330) |x| {
+        for (70..84) |y| page.set(@intCast(x), @intCast(y), 20);
+        for (130..144) |y| page.set(@intCast(x), @intCast(y), 20);
+    }
+
+    const seg = try segment(a, page, .{ .mode = .auto });
+    defer seg.deinit(a);
+    try std.testing.expectEqual(@as(usize, 2), seg.lines.len);
+    for (seg.lines) |l| {
+        try std.testing.expect(l.bbox.x >= 90 and l.bbox.x + l.bbox.w <= 550);
     }
 }
