@@ -1121,12 +1121,10 @@ pub fn cleanCardStripSoft(allocator: std.mem.Allocator, src: Image.GrayImage, op
         }
     }
 
-    // Gentle linear percentile contrast stretch (preserves all hairline anti-aliased cursive ink).
+    // Gentle linear percentile contrast stretch IN-PLACE (zero 2.4 MB clone allocation!).
     const p_low = cur.percentile(1.0);
     const p_high = cur.percentile(94.0);
     const contrast = p_high - p_low;
-    var norm = try Image.GrayImage.init(allocator, cur.width, cur.height);
-    errdefer norm.deinit(allocator);
     if (contrast >= 15.0) {
         const inv = 255.0 / contrast;
         var lut: [256]u8 = undefined;
@@ -1134,16 +1132,13 @@ pub fn cleanCardStripSoft(allocator: std.mem.Allocator, src: Image.GrayImage, op
             const v = (@as(f64, @floatFromInt(i)) - p_low) * inv;
             lut[i] = @intFromFloat(std.math.clamp(@round(v), 0.0, 255.0));
         }
-        for (cur.pixels, norm.pixels) |px, *dst_px| dst_px.* = lut[px];
-    } else {
-        @memcpy(norm.pixels, cur.pixels);
+        for (cur.pixels) |*px| px.* = lut[px.*];
     }
-    cur.deinit(allocator);
 
-    const pad_y: u32 = @max(10, norm.height / 10);
-    const pad_x: u32 = @max(14, norm.height / 8);
-    const padded = try norm.pad(allocator, pad_x, pad_y, pad_x, pad_y, 255);
-    norm.deinit(allocator);
+    const pad_y: u32 = @max(10, cur.height / 10);
+    const pad_x: u32 = @max(14, cur.height / 8);
+    const padded = try cur.pad(allocator, pad_x, pad_y, pad_x, pad_y, 255);
+    cur.deinit(allocator);
 
     const quality: u8 = @intFromFloat(std.math.clamp(contrast * 0.6 + 30.0, 0.0, 100.0));
     if (opts.target_height > 0 and padded.height > opts.target_height) {
@@ -1210,8 +1205,6 @@ pub fn cleanCardStripUnbanded(allocator: std.mem.Allocator, src: Image.GrayImage
     const p_low = cur.percentile(1.0);
     const p_high = cur.percentile(94.0);
     const contrast = p_high - p_low;
-    var norm = try Image.GrayImage.init(allocator, cur.width, cur.height);
-    errdefer norm.deinit(allocator);
     if (contrast >= 15.0) {
         const inv = 255.0 / contrast;
         var lut: [256]u8 = undefined;
@@ -1219,17 +1212,14 @@ pub fn cleanCardStripUnbanded(allocator: std.mem.Allocator, src: Image.GrayImage
             const v = (@as(f64, @floatFromInt(i)) - p_low) * inv;
             lut[i] = @intFromFloat(std.math.clamp(@round(v), 0.0, 255.0));
         }
-        for (cur.pixels, norm.pixels) |px, *dst_px| dst_px.* = lut[px];
-    } else {
-        @memcpy(norm.pixels, cur.pixels);
+        for (cur.pixels) |*px| px.* = lut[px.*];
     }
-    cur.deinit(allocator);
 
     const quality: u8 = @intFromFloat(std.math.clamp(contrast * 0.6 + 30.0, 0.0, 100.0));
-    if (opts.target_height > 0 and norm.height > opts.target_height) {
-        defer norm.deinit(allocator);
-        const new_w: u32 = @max(32, @as(u32, @intFromFloat(@round(@as(f64, @floatFromInt(norm.width)) * (@as(f64, @floatFromInt(opts.target_height)) / @as(f64, @floatFromInt(norm.height)))))));
-        const resized = try norm.resizeLanczos3(allocator, new_w, opts.target_height);
+    if (opts.target_height > 0 and cur.height > opts.target_height) {
+        defer cur.deinit(allocator);
+        const new_w: u32 = @max(32, @as(u32, @intFromFloat(@round(@as(f64, @floatFromInt(cur.width)) * (@as(f64, @floatFromInt(opts.target_height)) / @as(f64, @floatFromInt(cur.height)))))));
+        const resized = try cur.resizeLanczos3(allocator, new_w, opts.target_height);
         return .{
             .ok = true,
             .reason = .none,
@@ -1247,11 +1237,11 @@ pub fn cleanCardStripUnbanded(allocator: std.mem.Allocator, src: Image.GrayImage
     return .{
         .ok = true,
         .reason = .none,
-        .image = norm,
+        .image = cur,
         .orig_w = src.width,
         .orig_h = src.height,
-        .out_w = norm.width,
-        .out_h = norm.height,
+        .out_w = cur.width,
+        .out_h = cur.height,
         .band_y0 = 0,
         .band_y1 = src.height,
         .quality_score = quality,

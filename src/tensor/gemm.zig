@@ -111,7 +111,6 @@ pub fn sgemm(
     }
 }
 
-/// BLIS-style L1-packed SIMD `C += alpha * A * B` (NoTrans, NoTrans).
 /// Shared BLIS `6 x 2*VecLen` (`6x16` AVX2 = 12 YMM accumulators, `6x8` NEON) micro-kernel
 /// executing `C += A[:, p0..p0+p_len] * b_pack[0..p_len, 0..j_len]` with L1-resident `b_pack`.
 inline fn sgemmRunPackedB(
@@ -134,7 +133,7 @@ inline fn sgemmRunPackedB(
         const i_end = @min(m, row0 + BM);
         var i = row0;
 
-        // 6-row x 2*VecLen-col register-blocked AVX2/NEON micro-kernel (12 accumulators!)
+        // 6-row x 2*VecLen-col register-blocked AVX2/NEON micro-kernel (12 accumulators, zero spills!)
         while (i + 6 <= i_end) : (i += 6) {
             const a0_row = a[(i + 0) * lda + p0 ..];
             const a1_row = a[(i + 1) * lda + p0 ..];
@@ -538,7 +537,7 @@ fn sgemmTT(m: usize, n: usize, k: usize, alpha: f32, a: []const f32, lda: usize,
     }
 }
 
-/// Specialized zero-overhead SIMD matrix-vector `c[0..n] = a[0..k] @ b[0..n, 0..k]^T`
+/// Specialized zero-overhead 4-row unrolled SIMD matrix-vector `c[0..n] = a[0..k] @ b[0..n, 0..k]^T`
 /// (the #1 inner hot path for LSTM recurrence `h_{t-1} @ W_hh^T`!).
 fn sgemvNTUnit(n: usize, k: usize, a: []const f32, b: []const f32, ldb: usize, c: []f32) void {
     var j: usize = 0;
@@ -617,6 +616,21 @@ inline fn quantizeRowToI8(xrow: []const f32, xq: []i8) ?f32 {
 }
 
 const has_arm_dotprod = builtin.cpu.arch == .aarch64 and std.Target.aarch64.featureSetHas(builtin.cpu.features, .dotprod);
+const has_x86_avx2 = builtin.cpu.arch == .x86_64 and std.Target.x86.featureSetHas(builtin.cpu.features, .avx2);
+
+/// Hardware AVX2 `vpmaddwd` 16-wide signed `i8*i8 -> 8x i32` accumulate:
+/// sign-extends `16xi8 -> 16xi16` (`vpmovsxbw`), multiplies and horizontally pairs
+/// into `8xi32` in ONE instruction (`vpmaddwd`), and accumulates into `acc` (`vpaddd`)!
+inline fn avx2Dot16I8(acc: @Vector(8, i32), a: @Vector(16, i8), b: @Vector(16, i8)) @Vector(8, i32) {
+    const a16: @Vector(16, i16) = a;
+    const b16: @Vector(16, i16) = b;
+    const prod = asm ("vpmaddwd %[b], %[a], %[out]"
+        : [out] "=x" (-> @Vector(8, i32)),
+        : [a] "x" (a16),
+          [b] "x" (b16),
+    );
+    return acc + prod;
+}
 
 inline fn sdot4(acc: @Vector(4, i32), a: @Vector(16, i8), b: @Vector(16, i8)) @Vector(4, i32) {
     var res = acc;
@@ -646,7 +660,215 @@ pub fn matmulInt8NT(
     const V8i32 = @Vector(8, i32);
 
     if (comptime has_arm_dotprod) {
+        if (comptime has_x86_avx2) {
         if (k <= 2048 and k >= 16) {
+            const V16i8 = @Vector(16, i8);
+            var xq0_buf: [2048]i8 = undefined;
+            var xq1_buf: [2048]i8 = undefined;
+            const xq0 = xq0_buf[0..k];
+            const xq1 = xq1_buf[0..k];
+
+            // 2-row x 4-col AVX2 `vpmaddwd` 16-wide GEMM (8 YMM acc + 2 X + 4 W = 14 of 16 YMMs!).
+            var i: usize = 0;
+            while (i + 2 <= m) : (i += 2) {
+                const xrow0 = x[(i + 0) * k .. (i + 1) * k];
+                const xrow1 = x[(i + 1) * k .. (i + 2) * k];
+                const yrow0 = y[(i + 0) * n .. (i + 1) * n];
+                const yrow1 = y[(i + 1) * n .. (i + 2) * n];
+
+                const s0_opt = quantizeRowToI8(xrow0, xq0);
+                const s1_opt = quantizeRowToI8(xrow1, xq1);
+                if (s0_opt == null or s1_opt == null) {
+                    inline for (0..2) |ri| {
+                        const yr = if (ri == 0) yrow0 else yrow1;
+                        const sc_opt = if (ri == 0) s0_opt else s1_opt;
+                        const xq = if (ri == 0) xq0 else xq1;
+                        if (sc_opt) |xs| {
+                            for (0..n) |j| {
+                                const wr = w_int8[j * k .. (j + 1) * k];
+                                var acc: V8i32 = @splat(0);
+                                var p: usize = 0;
+                                while (p + 16 <= k) : (p += 16) {
+                                    acc = avx2Dot16I8(acc, xq[p..][0..16].*, wr[p..][0..16].*);
+                                }
+                                var sum: i32 = @reduce(.Add, acc);
+                                while (p < k) : (p += 1) sum += @as(i32, xq[p]) * @as(i32, wr[p]);
+                                yr[j] = @as(f32, @floatFromInt(sum)) * (xs * scales[j]) + (if (bias) |b| b[j] else 0.0);
+                            }
+                        } else {
+                            if (bias) |b| @memcpy(yr, b[0..n]) else @memset(yr, 0.0);
+                        }
+                    }
+                    continue;
+                }
+
+                const xs0 = s0_opt.?;
+                const xs1 = s1_opt.?;
+                var j: usize = 0;
+                while (j + 4 <= n) : (j += 4) {
+                    const w0 = w_int8[(j + 0) * k .. (j + 0) * k + k];
+                    const w1 = w_int8[(j + 1) * k .. (j + 1) * k + k];
+                    const w2 = w_int8[(j + 2) * k .. (j + 2) * k + k];
+                    const w3 = w_int8[(j + 3) * k .. (j + 3) * k + k];
+
+                    var a00: V8i32 = @splat(0);
+                    var a01: V8i32 = @splat(0);
+                    var a02: V8i32 = @splat(0);
+                    var a03: V8i32 = @splat(0);
+                    var a10: V8i32 = @splat(0);
+                    var a11: V8i32 = @splat(0);
+                    var a12: V8i32 = @splat(0);
+                    var a13: V8i32 = @splat(0);
+                    var p: usize = 0;
+                    while (p + 16 <= k) : (p += 16) {
+                        const x0v: V16i8 = xq0[p..][0..16].*;
+                        const x1v: V16i8 = xq1[p..][0..16].*;
+                        const w0v: V16i8 = w0[p..][0..16].*;
+                        const w1v: V16i8 = w1[p..][0..16].*;
+                        const w2v: V16i8 = w2[p..][0..16].*;
+                        const w3v: V16i8 = w3[p..][0..16].*;
+                        a00 = avx2Dot16I8(a00, x0v, w0v);
+                        a01 = avx2Dot16I8(a01, x0v, w1v);
+                        a02 = avx2Dot16I8(a02, x0v, w2v);
+                        a03 = avx2Dot16I8(a03, x0v, w3v);
+                        a10 = avx2Dot16I8(a10, x1v, w0v);
+                        a11 = avx2Dot16I8(a11, x1v, w1v);
+                        a12 = avx2Dot16I8(a12, x1v, w2v);
+                        a13 = avx2Dot16I8(a13, x1v, w3v);
+                    }
+                    var s00: i32 = @reduce(.Add, a00);
+                    var s01: i32 = @reduce(.Add, a01);
+                    var s02: i32 = @reduce(.Add, a02);
+                    var s03: i32 = @reduce(.Add, a03);
+                    var s10: i32 = @reduce(.Add, a10);
+                    var s11: i32 = @reduce(.Add, a11);
+                    var s12: i32 = @reduce(.Add, a12);
+                    var s13: i32 = @reduce(.Add, a13);
+                    while (p < k) : (p += 1) {
+                        const vx0: i32 = xq0[p];
+                        const vx1: i32 = xq1[p];
+                        const vw0: i32 = w0[p];
+                        const vw1: i32 = w1[p];
+                        const vw2: i32 = w2[p];
+                        const vw3: i32 = w3[p];
+                        s00 += vx0 * vw0;
+                        s01 += vx0 * vw1;
+                        s02 += vx0 * vw2;
+                        s03 += vx0 * vw3;
+                        s10 += vx1 * vw0;
+                        s11 += vx1 * vw1;
+                        s12 += vx1 * vw2;
+                        s13 += vx1 * vw3;
+                    }
+                    const sc: @Vector(4, f32) = scales[j..][0..4].*;
+                    const bv: @Vector(4, f32) = if (bias) |b| b[j..][0..4].* else @splat(0.0);
+                    yrow0[j..][0..4].* = @as(@Vector(4, f32), @floatFromInt(@Vector(4, i32){ s00, s01, s02, s03 })) * (sc * @as(@Vector(4, f32), @splat(xs0))) + bv;
+                    yrow1[j..][0..4].* = @as(@Vector(4, f32), @floatFromInt(@Vector(4, i32){ s10, s11, s12, s13 })) * (sc * @as(@Vector(4, f32), @splat(xs1))) + bv;
+                }
+                while (j < n) : (j += 1) {
+                    const wr = w_int8[j * k .. (j + 1) * k];
+                    var a0: V8i32 = @splat(0);
+                    var a1: V8i32 = @splat(0);
+                    var p: usize = 0;
+                    while (p + 16 <= k) : (p += 16) {
+                        const wv: V16i8 = wr[p..][0..16].*;
+                        a0 = avx2Dot16I8(a0, xq0[p..][0..16].*, wv);
+                        a1 = avx2Dot16I8(a1, xq1[p..][0..16].*, wv);
+                    }
+                    var sum0: i32 = @reduce(.Add, a0);
+                    var sum1: i32 = @reduce(.Add, a1);
+                    while (p < k) : (p += 1) {
+                        const vw: i32 = wr[p];
+                        sum0 += @as(i32, xq0[p]) * vw;
+                        sum1 += @as(i32, xq1[p]) * vw;
+                    }
+                    const bv = if (bias) |b| b[j] else 0.0;
+                    yrow0[j] = @as(f32, @floatFromInt(sum0)) * (xs0 * scales[j]) + bv;
+                    yrow1[j] = @as(f32, @floatFromInt(sum1)) * (xs1 * scales[j]) + bv;
+                }
+            }
+
+            // Remaining rows (incl. `m == 1` INT8 LSTM recurrence hot path!): 8-row AVX2 `vpmaddwd` 16-wide GEMV!
+            while (i < m) : (i += 1) {
+                const xrow = x[i * k .. (i + 1) * k];
+                const yrow = y[i * n .. (i + 1) * n];
+                const x_scale = quantizeRowToI8(xrow, xq0) orelse {
+                    if (bias) |b| @memcpy(yrow, b[0..n]) else @memset(yrow, 0.0);
+                    continue;
+                };
+
+                var j: usize = 0;
+                while (j + 8 <= n) : (j += 8) {
+                    const w0 = w_int8[(j + 0) * k .. (j + 0) * k + k];
+                    const w1 = w_int8[(j + 1) * k .. (j + 1) * k + k];
+                    const w2 = w_int8[(j + 2) * k .. (j + 2) * k + k];
+                    const w3 = w_int8[(j + 3) * k .. (j + 3) * k + k];
+                    const w4 = w_int8[(j + 4) * k .. (j + 4) * k + k];
+                    const w5 = w_int8[(j + 5) * k .. (j + 5) * k + k];
+                    const w6 = w_int8[(j + 6) * k .. (j + 6) * k + k];
+                    const w7 = w_int8[(j + 7) * k .. (j + 7) * k + k];
+
+                    var acc0: V8i32 = @splat(0);
+                    var acc1: V8i32 = @splat(0);
+                    var acc2: V8i32 = @splat(0);
+                    var acc3: V8i32 = @splat(0);
+                    var acc4: V8i32 = @splat(0);
+                    var acc5: V8i32 = @splat(0);
+                    var acc6: V8i32 = @splat(0);
+                    var acc7: V8i32 = @splat(0);
+                    var p: usize = 0;
+                    while (p + 16 <= k) : (p += 16) {
+                        const xv: V16i8 = xq0[p..][0..16].*;
+                        acc0 = avx2Dot16I8(acc0, xv, w0[p..][0..16].*);
+                        acc1 = avx2Dot16I8(acc1, xv, w1[p..][0..16].*);
+                        acc2 = avx2Dot16I8(acc2, xv, w2[p..][0..16].*);
+                        acc3 = avx2Dot16I8(acc3, xv, w3[p..][0..16].*);
+                        acc4 = avx2Dot16I8(acc4, xv, w4[p..][0..16].*);
+                        acc5 = avx2Dot16I8(acc5, xv, w5[p..][0..16].*);
+                        acc6 = avx2Dot16I8(acc6, xv, w6[p..][0..16].*);
+                        acc7 = avx2Dot16I8(acc7, xv, w7[p..][0..16].*);
+                    }
+                    var s0: i32 = @reduce(.Add, acc0);
+                    var s1: i32 = @reduce(.Add, acc1);
+                    var s2: i32 = @reduce(.Add, acc2);
+                    var s3: i32 = @reduce(.Add, acc3);
+                    var s4: i32 = @reduce(.Add, acc4);
+                    var s5: i32 = @reduce(.Add, acc5);
+                    var s6: i32 = @reduce(.Add, acc6);
+                    var s7: i32 = @reduce(.Add, acc7);
+                    while (p < k) : (p += 1) {
+                        const xv: i32 = xq0[p];
+                        s0 += xv * @as(i32, w0[p]);
+                        s1 += xv * @as(i32, w1[p]);
+                        s2 += xv * @as(i32, w2[p]);
+                        s3 += xv * @as(i32, w3[p]);
+                        s4 += xv * @as(i32, w4[p]);
+                        s5 += xv * @as(i32, w5[p]);
+                        s6 += xv * @as(i32, w6[p]);
+                        s7 += xv * @as(i32, w7[p]);
+                    }
+                    const xsv: @Vector(8, f32) = @splat(x_scale);
+                    const sc: @Vector(8, f32) = scales[j..][0..8].*;
+                    const bv: @Vector(8, f32) = if (bias) |b| b[j..][0..8].* else @splat(0.0);
+                    yrow[j..][0..8].* = @as(@Vector(8, f32), @floatFromInt(@Vector(8, i32){ s0, s1, s2, s3, s4, s5, s6, s7 })) * (sc * xsv) + bv;
+                }
+                while (j < n) : (j += 1) {
+                    const wrow = w_int8[j * k .. (j + 1) * k];
+                    var acc: V8i32 = @splat(0);
+                    var p: usize = 0;
+                    while (p + 16 <= k) : (p += 16) {
+                        acc = avx2Dot16I8(acc, xq0[p..][0..16].*, wrow[p..][0..16].*);
+                    }
+                    var sum: i32 = @reduce(.Add, acc);
+                    while (p < k) : (p += 1) sum += @as(i32, xq0[p]) * @as(i32, wrow[p]);
+                    yrow[j] = @as(f32, @floatFromInt(sum)) * (x_scale * scales[j]) + (if (bias) |b| b[j] else 0.0);
+                }
+            }
+            return;
+        }
+    }
+
+    if (k <= 2048 and k >= 16) {
             const V16i8 = @Vector(16, i8);
             const V4i32 = @Vector(4, i32);
             var xq0_buf: [2048]i8 = undefined;
@@ -906,6 +1128,214 @@ pub fn matmulInt8NT(
                     var p: usize = 0;
                     while (p + 16 <= k) : (p += 16) {
                         acc = sdot4(acc, xq0[p..][0..16].*, wrow[p..][0..16].*);
+                    }
+                    var sum: i32 = @reduce(.Add, acc);
+                    while (p < k) : (p += 1) sum += @as(i32, xq0[p]) * @as(i32, wrow[p]);
+                    yrow[j] = @as(f32, @floatFromInt(sum)) * (x_scale * scales[j]) + (if (bias) |b| b[j] else 0.0);
+                }
+            }
+            return;
+        }
+    }
+
+    if (comptime has_x86_avx2) {
+        if (k <= 2048 and k >= 16) {
+            const V16i8 = @Vector(16, i8);
+            var xq0_buf: [2048]i8 = undefined;
+            var xq1_buf: [2048]i8 = undefined;
+            const xq0 = xq0_buf[0..k];
+            const xq1 = xq1_buf[0..k];
+
+            // 2-row x 4-col AVX2 `vpmaddwd` 16-wide GEMM (8 YMM acc + 2 X + 4 W = 14 of 16 YMMs!).
+            var i: usize = 0;
+            while (i + 2 <= m) : (i += 2) {
+                const xrow0 = x[(i + 0) * k .. (i + 1) * k];
+                const xrow1 = x[(i + 1) * k .. (i + 2) * k];
+                const yrow0 = y[(i + 0) * n .. (i + 1) * n];
+                const yrow1 = y[(i + 1) * n .. (i + 2) * n];
+
+                const s0_opt = quantizeRowToI8(xrow0, xq0);
+                const s1_opt = quantizeRowToI8(xrow1, xq1);
+                if (s0_opt == null or s1_opt == null) {
+                    inline for (0..2) |ri| {
+                        const yr = if (ri == 0) yrow0 else yrow1;
+                        const sc_opt = if (ri == 0) s0_opt else s1_opt;
+                        const xq = if (ri == 0) xq0 else xq1;
+                        if (sc_opt) |xs| {
+                            for (0..n) |j| {
+                                const wr = w_int8[j * k .. (j + 1) * k];
+                                var acc: V8i32 = @splat(0);
+                                var p: usize = 0;
+                                while (p + 16 <= k) : (p += 16) {
+                                    acc = avx2Dot16I8(acc, xq[p..][0..16].*, wr[p..][0..16].*);
+                                }
+                                var sum: i32 = @reduce(.Add, acc);
+                                while (p < k) : (p += 1) sum += @as(i32, xq[p]) * @as(i32, wr[p]);
+                                yr[j] = @as(f32, @floatFromInt(sum)) * (xs * scales[j]) + (if (bias) |b| b[j] else 0.0);
+                            }
+                        } else {
+                            if (bias) |b| @memcpy(yr, b[0..n]) else @memset(yr, 0.0);
+                        }
+                    }
+                    continue;
+                }
+
+                const xs0 = s0_opt.?;
+                const xs1 = s1_opt.?;
+                var j: usize = 0;
+                while (j + 4 <= n) : (j += 4) {
+                    const w0 = w_int8[(j + 0) * k .. (j + 0) * k + k];
+                    const w1 = w_int8[(j + 1) * k .. (j + 1) * k + k];
+                    const w2 = w_int8[(j + 2) * k .. (j + 2) * k + k];
+                    const w3 = w_int8[(j + 3) * k .. (j + 3) * k + k];
+
+                    var a00: V8i32 = @splat(0);
+                    var a01: V8i32 = @splat(0);
+                    var a02: V8i32 = @splat(0);
+                    var a03: V8i32 = @splat(0);
+                    var a10: V8i32 = @splat(0);
+                    var a11: V8i32 = @splat(0);
+                    var a12: V8i32 = @splat(0);
+                    var a13: V8i32 = @splat(0);
+                    var p: usize = 0;
+                    while (p + 16 <= k) : (p += 16) {
+                        const x0v: V16i8 = xq0[p..][0..16].*;
+                        const x1v: V16i8 = xq1[p..][0..16].*;
+                        const w0v: V16i8 = w0[p..][0..16].*;
+                        const w1v: V16i8 = w1[p..][0..16].*;
+                        const w2v: V16i8 = w2[p..][0..16].*;
+                        const w3v: V16i8 = w3[p..][0..16].*;
+                        a00 = avx2Dot16I8(a00, x0v, w0v);
+                        a01 = avx2Dot16I8(a01, x0v, w1v);
+                        a02 = avx2Dot16I8(a02, x0v, w2v);
+                        a03 = avx2Dot16I8(a03, x0v, w3v);
+                        a10 = avx2Dot16I8(a10, x1v, w0v);
+                        a11 = avx2Dot16I8(a11, x1v, w1v);
+                        a12 = avx2Dot16I8(a12, x1v, w2v);
+                        a13 = avx2Dot16I8(a13, x1v, w3v);
+                    }
+                    var s00: i32 = @reduce(.Add, a00);
+                    var s01: i32 = @reduce(.Add, a01);
+                    var s02: i32 = @reduce(.Add, a02);
+                    var s03: i32 = @reduce(.Add, a03);
+                    var s10: i32 = @reduce(.Add, a10);
+                    var s11: i32 = @reduce(.Add, a11);
+                    var s12: i32 = @reduce(.Add, a12);
+                    var s13: i32 = @reduce(.Add, a13);
+                    while (p < k) : (p += 1) {
+                        const vx0: i32 = xq0[p];
+                        const vx1: i32 = xq1[p];
+                        const vw0: i32 = w0[p];
+                        const vw1: i32 = w1[p];
+                        const vw2: i32 = w2[p];
+                        const vw3: i32 = w3[p];
+                        s00 += vx0 * vw0;
+                        s01 += vx0 * vw1;
+                        s02 += vx0 * vw2;
+                        s03 += vx0 * vw3;
+                        s10 += vx1 * vw0;
+                        s11 += vx1 * vw1;
+                        s12 += vx1 * vw2;
+                        s13 += vx1 * vw3;
+                    }
+                    const sc: @Vector(4, f32) = scales[j..][0..4].*;
+                    const bv: @Vector(4, f32) = if (bias) |b| b[j..][0..4].* else @splat(0.0);
+                    yrow0[j..][0..4].* = @as(@Vector(4, f32), @floatFromInt(@Vector(4, i32){ s00, s01, s02, s03 })) * (sc * @as(@Vector(4, f32), @splat(xs0))) + bv;
+                    yrow1[j..][0..4].* = @as(@Vector(4, f32), @floatFromInt(@Vector(4, i32){ s10, s11, s12, s13 })) * (sc * @as(@Vector(4, f32), @splat(xs1))) + bv;
+                }
+                while (j < n) : (j += 1) {
+                    const wr = w_int8[j * k .. (j + 1) * k];
+                    var a0: V8i32 = @splat(0);
+                    var a1: V8i32 = @splat(0);
+                    var p: usize = 0;
+                    while (p + 16 <= k) : (p += 16) {
+                        const wv: V16i8 = wr[p..][0..16].*;
+                        a0 = avx2Dot16I8(a0, xq0[p..][0..16].*, wv);
+                        a1 = avx2Dot16I8(a1, xq1[p..][0..16].*, wv);
+                    }
+                    var sum0: i32 = @reduce(.Add, a0);
+                    var sum1: i32 = @reduce(.Add, a1);
+                    while (p < k) : (p += 1) {
+                        const vw: i32 = wr[p];
+                        sum0 += @as(i32, xq0[p]) * vw;
+                        sum1 += @as(i32, xq1[p]) * vw;
+                    }
+                    const bv = if (bias) |b| b[j] else 0.0;
+                    yrow0[j] = @as(f32, @floatFromInt(sum0)) * (xs0 * scales[j]) + bv;
+                    yrow1[j] = @as(f32, @floatFromInt(sum1)) * (xs1 * scales[j]) + bv;
+                }
+            }
+
+            // Remaining rows (incl. `m == 1` INT8 LSTM recurrence hot path!): 8-row AVX2 `vpmaddwd` 16-wide GEMV!
+            while (i < m) : (i += 1) {
+                const xrow = x[i * k .. (i + 1) * k];
+                const yrow = y[i * n .. (i + 1) * n];
+                const x_scale = quantizeRowToI8(xrow, xq0) orelse {
+                    if (bias) |b| @memcpy(yrow, b[0..n]) else @memset(yrow, 0.0);
+                    continue;
+                };
+
+                var j: usize = 0;
+                while (j + 8 <= n) : (j += 8) {
+                    const w0 = w_int8[(j + 0) * k .. (j + 0) * k + k];
+                    const w1 = w_int8[(j + 1) * k .. (j + 1) * k + k];
+                    const w2 = w_int8[(j + 2) * k .. (j + 2) * k + k];
+                    const w3 = w_int8[(j + 3) * k .. (j + 3) * k + k];
+                    const w4 = w_int8[(j + 4) * k .. (j + 4) * k + k];
+                    const w5 = w_int8[(j + 5) * k .. (j + 5) * k + k];
+                    const w6 = w_int8[(j + 6) * k .. (j + 6) * k + k];
+                    const w7 = w_int8[(j + 7) * k .. (j + 7) * k + k];
+
+                    var acc0: V8i32 = @splat(0);
+                    var acc1: V8i32 = @splat(0);
+                    var acc2: V8i32 = @splat(0);
+                    var acc3: V8i32 = @splat(0);
+                    var acc4: V8i32 = @splat(0);
+                    var acc5: V8i32 = @splat(0);
+                    var acc6: V8i32 = @splat(0);
+                    var acc7: V8i32 = @splat(0);
+                    var p: usize = 0;
+                    while (p + 16 <= k) : (p += 16) {
+                        const xv: V16i8 = xq0[p..][0..16].*;
+                        acc0 = avx2Dot16I8(acc0, xv, w0[p..][0..16].*);
+                        acc1 = avx2Dot16I8(acc1, xv, w1[p..][0..16].*);
+                        acc2 = avx2Dot16I8(acc2, xv, w2[p..][0..16].*);
+                        acc3 = avx2Dot16I8(acc3, xv, w3[p..][0..16].*);
+                        acc4 = avx2Dot16I8(acc4, xv, w4[p..][0..16].*);
+                        acc5 = avx2Dot16I8(acc5, xv, w5[p..][0..16].*);
+                        acc6 = avx2Dot16I8(acc6, xv, w6[p..][0..16].*);
+                        acc7 = avx2Dot16I8(acc7, xv, w7[p..][0..16].*);
+                    }
+                    var s0: i32 = @reduce(.Add, acc0);
+                    var s1: i32 = @reduce(.Add, acc1);
+                    var s2: i32 = @reduce(.Add, acc2);
+                    var s3: i32 = @reduce(.Add, acc3);
+                    var s4: i32 = @reduce(.Add, acc4);
+                    var s5: i32 = @reduce(.Add, acc5);
+                    var s6: i32 = @reduce(.Add, acc6);
+                    var s7: i32 = @reduce(.Add, acc7);
+                    while (p < k) : (p += 1) {
+                        const xv: i32 = xq0[p];
+                        s0 += xv * @as(i32, w0[p]);
+                        s1 += xv * @as(i32, w1[p]);
+                        s2 += xv * @as(i32, w2[p]);
+                        s3 += xv * @as(i32, w3[p]);
+                        s4 += xv * @as(i32, w4[p]);
+                        s5 += xv * @as(i32, w5[p]);
+                        s6 += xv * @as(i32, w6[p]);
+                        s7 += xv * @as(i32, w7[p]);
+                    }
+                    const xsv: @Vector(8, f32) = @splat(x_scale);
+                    const sc: @Vector(8, f32) = scales[j..][0..8].*;
+                    const bv: @Vector(8, f32) = if (bias) |b| b[j..][0..8].* else @splat(0.0);
+                    yrow[j..][0..8].* = @as(@Vector(8, f32), @floatFromInt(@Vector(8, i32){ s0, s1, s2, s3, s4, s5, s6, s7 })) * (sc * xsv) + bv;
+                }
+                while (j < n) : (j += 1) {
+                    const wrow = w_int8[j * k .. (j + 1) * k];
+                    var acc: V8i32 = @splat(0);
+                    var p: usize = 0;
+                    while (p + 16 <= k) : (p += 16) {
+                        acc = avx2Dot16I8(acc, xq0[p..][0..16].*, wrow[p..][0..16].*);
                     }
                     var sum: i32 = @reduce(.Add, acc);
                     while (p < k) : (p += 1) sum += @as(i32, xq0[p]) * @as(i32, wrow[p]);

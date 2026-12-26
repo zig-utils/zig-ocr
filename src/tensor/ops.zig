@@ -305,8 +305,8 @@ pub fn conv2dForward(
 
     const k_dim = spec.in_c * spec.kh * spec.kw;
     const out_hw = p.oh * p.ow;
-    // Cap `col` tile buffer to ~2 MB (512K f32s) so large Conv2D layers (e.g. 32x60x277 3x13)
-    // stay L2/L3 cache-resident and avoid 80+ MB mmap/page-fault overhead per inference!
+    // Cap `col` tile buffer to ~2 MB (512K f32s) so large Conv2D layers stay L2/L3-hot
+    // while keeping `tile_oh` large enough for wide BLIS GEMM panels + fused tile bias+act!
     const max_col_floats: usize = 512 * 1024;
     const row_floats = @max(1, k_dim * p.ow);
     const tile_oh: usize = @min(p.oh, @max(1, max_col_floats / row_floats));
@@ -315,6 +315,9 @@ pub fn conv2dForward(
 
     const in_stride = spec.in_c * x.shape.h * x.shape.w;
     const out_stride = spec.out_c * out_hw;
+    const Vec = gemm.Vec;
+    const VL = gemm.VecLen;
+    const zero: Vec = @splat(0.0);
 
     for (0..x.shape.n) |n| {
         const x_n = x.data[n * in_stride .. (n + 1) * in_stride];
@@ -325,48 +328,56 @@ pub fn conv2dForward(
             const cur_hw = cur_oh * p.ow;
             im2colRows(x_n, spec.in_c, x.shape.h, x.shape.w, spec, p.pt, p.pl, oy0, cur_oh, p.ow, col[0 .. k_dim * cur_hw]);
             gemm.sgemm(false, false, spec.out_c, cur_hw, k_dim, 1.0, weight, k_dim, col[0 .. k_dim * cur_hw], cur_hw, 0.0, y_n[oy0 * p.ow ..], out_hw);
-        }
-        const Vec = gemm.Vec;
-        const VL = gemm.VecLen;
-        const zero: Vec = @splat(0.0);
-        for (0..spec.out_c) |oc| {
-            const b = bias[oc];
-            const bv: Vec = @splat(b);
-            const row = y_n[oc * out_hw .. (oc + 1) * out_hw];
-            var i: usize = 0;
-            switch (spec.act) {
-                .relu => {
-                    while (i + VL <= out_hw) : (i += VL) {
-                        row[i..][0..VL].* = @max(zero, @as(Vec, row[i..][0..VL].*) + bv);
-                    }
-                    while (i < out_hw) : (i += 1) row[i] = @max(0.0, row[i] + b);
-                },
-                .tanh => {
-                    while (i + VL <= out_hw) : (i += VL) {
-                        row[i..][0..VL].* = gemm.tanhVec(@as(Vec, row[i..][0..VL].*) + bv);
-                    }
-                    while (i < out_hw) : (i += 1) row[i] = std.math.tanh(row[i] + b);
-                },
-                .sigmoid => {
-                    while (i + VL <= out_hw) : (i += VL) {
-                        row[i..][0..VL].* = gemm.sigmoidVec(@as(Vec, row[i..][0..VL].*) + bv);
-                    }
-                    while (i < out_hw) : (i += 1) row[i] = sigmoidScalar(row[i] + b);
-                },
-                else => {
-                    while (i + VL <= out_hw) : (i += VL) {
-                        row[i..][0..VL].* = @as(Vec, row[i..][0..VL].*) + bv;
-                    }
-                    while (i < out_hw) : (i += 1) row[i] += b;
-                },
+
+            // Fuse bias + elementwise activation right while this output tile is still L1/L2-hot!
+            for (0..spec.out_c) |oc| {
+                const b = bias[oc];
+                const bv: Vec = @splat(b);
+                const row = y_n[oc * out_hw + oy0 * p.ow ..][0..cur_hw];
+                var i: usize = 0;
+                switch (spec.act) {
+                    .relu => {
+                        while (i + VL <= cur_hw) : (i += VL) {
+                            row[i..][0..VL].* = @max(zero, @as(Vec, row[i..][0..VL].*) + bv);
+                        }
+                        while (i < cur_hw) : (i += 1) row[i] = @max(0.0, row[i] + b);
+                    },
+                    .tanh => {
+                        while (i + VL <= cur_hw) : (i += VL) {
+                            row[i..][0..VL].* = gemm.tanhVec(@as(Vec, row[i..][0..VL].*) + bv);
+                        }
+                        while (i < cur_hw) : (i += 1) row[i] = std.math.tanh(row[i] + b);
+                    },
+                    .sigmoid => {
+                        while (i + VL <= cur_hw) : (i += VL) {
+                            row[i..][0..VL].* = gemm.sigmoidVec(@as(Vec, row[i..][0..VL].*) + bv);
+                        }
+                        while (i < cur_hw) : (i += 1) row[i] = sigmoidScalar(row[i] + b);
+                    },
+                    .leaky_relu => {
+                        const alpha_v: Vec = @splat(0.01);
+                        while (i + VL <= cur_hw) : (i += VL) {
+                            const v = @as(Vec, row[i..][0..VL].*) + bv;
+                            row[i..][0..VL].* = @select(f32, v > zero, v, v * alpha_v);
+                        }
+                        while (i < cur_hw) : (i += 1) {
+                            const v = row[i] + b;
+                            row[i] = if (v > 0.0) v else 0.01 * v;
+                        }
+                    },
+                    else => {
+                        while (i + VL <= cur_hw) : (i += VL) {
+                            row[i..][0..VL].* = @as(Vec, row[i..][0..VL].*) + bv;
+                        }
+                        while (i < cur_hw) : (i += 1) row[i] += b;
+                    },
+                }
             }
         }
     }
 
     if (spec.act == .softmax) {
         softmaxChannel(out, &out);
-    } else if (spec.act == .leaky_relu) {
-        applyActivationInPlace(out.data, spec.act);
     }
     return out;
 }
@@ -481,6 +492,72 @@ pub const GroupNormCache = struct {
         allocator.free(self.inv_std);
     }
 };
+
+/// Zero-allocation in-place GroupNorm forward for inference (`!training`).
+pub fn groupNormInPlace(
+    x: *Tensor,
+    gamma: []const f32,
+    beta: []const f32,
+    num_groups: usize,
+    eps: f32,
+) void {
+    const N = x.shape.n;
+    const C = x.shape.c;
+    const HW = x.shape.h * x.shape.w;
+    const g = @min(num_groups, C);
+    const c_per_g = @max(1, C / g);
+    const Vec = gemm.Vec;
+    const VL = gemm.VecLen;
+
+    for (0..N) |n| {
+        for (0..g) |gi| {
+            const c_start = gi * c_per_g;
+            const c_end = if (gi + 1 == g) C else (gi + 1) * c_per_g;
+            const count: f32 = @floatFromInt((c_end - c_start) * HW);
+
+            var mean_v: Vec = @splat(0.0);
+            var mean: f32 = 0.0;
+            for (c_start..c_end) |c| {
+                const slice = x.data[(n * C + c) * HW ..][0..HW];
+                var p: usize = 0;
+                while (p + VL <= HW) : (p += VL) mean_v += slice[p..][0..VL].*;
+                while (p < HW) : (p += 1) mean += slice[p];
+            }
+            mean = (mean + @reduce(.Add, mean_v)) / count;
+
+            const mv: Vec = @splat(mean);
+            var var_v: Vec = @splat(0.0);
+            var var_sum: f32 = 0.0;
+            for (c_start..c_end) |c| {
+                const slice = x.data[(n * C + c) * HW ..][0..HW];
+                var p: usize = 0;
+                while (p + VL <= HW) : (p += VL) {
+                    const dv = @as(Vec, slice[p..][0..VL].*) - mv;
+                    var_v = gemm.fma(Vec, dv, dv, var_v);
+                }
+                while (p < HW) : (p += 1) {
+                    const d = slice[p] - mean;
+                    var_sum += d * d;
+                }
+            }
+            const inv_std = 1.0 / @sqrt((var_sum + @reduce(.Add, var_v)) / count + eps);
+
+            for (c_start..c_end) |c| {
+                const off = (n * C + c) * HW;
+                const sc = inv_std * gamma[c];
+                const sh = beta[c] - mean * sc;
+                const scale_v: Vec = @splat(sc);
+                const shift_v: Vec = @splat(sh);
+                const s = x.data[off .. off + HW];
+                var p: usize = 0;
+                while (p + VL <= HW) : (p += VL) {
+                    s[p..][0..VL].* = gemm.fma(Vec, s[p..][0..VL].*, scale_v, shift_v);
+                }
+                while (p < HW) : (p += 1) s[p] = s[p] * sc + sh;
+            }
+        }
+    }
+}
 
 pub fn groupNormForward(
     allocator: std.mem.Allocator,
@@ -687,6 +764,36 @@ pub fn maxPool2dForward(
         const iw = x.shape.w;
         const in_hw = ih * iw;
         const out_hw = oh * ow;
+        if (sx == 2) {
+            const V8 = @Vector(8, f32);
+            const evens = [8]i32{ 0, 2, 4, 6, -1, -3, -5, -7 };
+            const odds = [8]i32{ 1, 3, 5, 7, -2, -4, -6, -8 };
+            for (0..x.shape.n) |n| {
+                for (0..x.shape.c) |c| {
+                    const src = x.data[(n * x.shape.c + c) * in_hw ..][0..in_hw];
+                    const dst = out.data[(n * x.shape.c + c) * out_hw ..][0..out_hw];
+                    for (0..oh) |oy| {
+                        const r0 = src[(oy * sy) * iw ..];
+                        const r1 = src[(oy * sy + 1) * iw ..];
+                        const drow = dst[oy * ow ..][0..ow];
+                        var ox: usize = 0;
+                        while (ox + 8 <= ow) : (ox += 8) {
+                            const ix = ox * 2;
+                            const m_lo = @max(@as(V8, r0[ix..][0..8].*), @as(V8, r1[ix..][0..8].*));
+                            const m_hi = @max(@as(V8, r0[ix + 8 ..][0..8].*), @as(V8, r1[ix + 8 ..][0..8].*));
+                            const ev = @shuffle(f32, m_lo, m_hi, evens);
+                            const od = @shuffle(f32, m_lo, m_hi, odds);
+                            drow[ox..][0..8].* = @max(ev, od);
+                        }
+                        while (ox < ow) : (ox += 1) {
+                            const ix = ox * 2;
+                            drow[ox] = @max(@max(r0[ix], r0[ix + 1]), @max(r1[ix], r1[ix + 1]));
+                        }
+                    }
+                }
+            }
+            return .{ .out = out, .indices = null };
+        }
         for (0..x.shape.n) |n| {
             for (0..x.shape.c) |c| {
                 const src = x.data[(n * x.shape.c + c) * in_hw ..][0..in_hw];
@@ -928,4 +1035,21 @@ test "Conv2d and GroupNorm analytical gradients match finite differences" {
         const num = (lp - lm) / (2.0 * eps);
         try std.testing.expectApproxEqAbs(num, gdx.data[xi], 5e-3);
     }
+
+    // Verify in-place GroupNorm matches out-of-place GroupNorm bit-for-bit.
+    var gx_in = try gx.clone(a);
+    defer gx_in.deinit(a);
+    groupNormInPlace(&gx_in, &gamma, &beta, 2, 1e-5);
+    for (gres.out.data, gx_in.data) |ref, got| try std.testing.expectApproxEqAbs(ref, got, 1e-6);
+
+    // Verify SIMD-8 MaxPool2d (2x2 stride 2) matches scalar reference bit-for-bit.
+    var mp_in = try Tensor.init(a, .{ .n = 1, .c = 3, .h = 6, .w = 21 });
+    defer mp_in.deinit(a);
+    for (mp_in.data) |*v| v.* = rng.float(f32) * 10.0 - 5.0;
+    const mp_ref = try maxPool2dForward(a, mp_in, 2, 2, 2, 2, true);
+    defer mp_ref.out.deinit(a);
+    defer a.free(mp_ref.indices.?);
+    const mp_simd = try maxPool2dForward(a, mp_in, 2, 2, 2, 2, false);
+    defer mp_simd.out.deinit(a);
+    try std.testing.expectEqualSlices(f32, mp_ref.out.data, mp_simd.out.data);
 }

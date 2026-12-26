@@ -741,12 +741,14 @@ pub const Network = struct {
                     cur = res.out;
                 },
                 .groupnorm => |g| {
-                    const res = try ops.groupNormForward(allocator, cur, g.gamma, g.beta, g.num_groups, 1e-5, training);
-                    cur.deinit(allocator);
                     if (training) {
+                        const res = try ops.groupNormForward(allocator, cur, g.gamma, g.beta, g.num_groups, 1e-5, true);
+                        cur.deinit(allocator);
                         caches.?[li] = .{ .groupnorm = res.cache.? };
+                        cur = res.out;
+                    } else {
+                        ops.groupNormInPlace(&cur, g.gamma, g.beta, g.num_groups, 1e-5);
                     }
-                    cur = res.out;
                 },
                 .dropout => |d| {
                     if (training and d.p > 0.0 and d.p < 1.0) {

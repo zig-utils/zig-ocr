@@ -132,9 +132,28 @@ pub fn lineToInputTensorDetailed(allocator: std.mem.Allocator, net: *const Netwo
     var t = try Tensor.init(allocator, .{ .n = 1, .c = 1, .h = h, .w = w });
     switch (net.norm_mode) {
         .kraken_invert => {
-            const norm = try padded.toFloatNormalized(allocator, true);
-            defer allocator.free(norm);
-            @memcpy(t.data, norm);
+            var max_u8: u8 = 0;
+            var i: usize = 0;
+            var vmax: @Vector(16, u8) = @splat(0);
+            while (i + 16 <= padded.pixels.len) : (i += 16) {
+                vmax = @max(vmax, @as(@Vector(16, u8), padded.pixels[i..][0..16].*));
+            }
+            max_u8 = @reduce(.Max, vmax);
+            while (i < padded.pixels.len) : (i += 1) {
+                if (padded.pixels[i] > max_u8) max_u8 = padded.pixels[i];
+            }
+            const max_f: f32 = @as(f32, @floatFromInt(max_u8)) * (1.0 / 255.0);
+            const max_v: @Vector(8, f32) = @splat(max_f);
+            const scale_v: @Vector(8, f32) = @splat(1.0 / 255.0);
+            i = 0;
+            while (i + 8 <= padded.pixels.len) : (i += 8) {
+                const pv: @Vector(8, u8) = padded.pixels[i..][0..8].*;
+                const fv: @Vector(8, f32) = @floatFromInt(pv);
+                t.data[i..][0..8].* = max_v - fv * scale_v;
+            }
+            while (i < padded.pixels.len) : (i += 1) {
+                t.data[i] = max_f - @as(f32, @floatFromInt(padded.pixels[i])) * (1.0 / 255.0);
+            }
         },
         .tesseract_signed => {
             const scale_v: @Vector(8, f32) = @splat(1.0 / 127.5);
