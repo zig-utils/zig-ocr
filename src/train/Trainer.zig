@@ -577,3 +577,24 @@ test "training rejects invalid configuration before loading a model" {
     try std.testing.expectError(error.InvalidTrainingConfig, (TrainConfig{ .ema_decay = 1 }).validate(null));
     try std.testing.expectError(error.InvalidTrainingConfig, (TrainConfig{ .grad_accum = 2, .batch_size = std.math.maxInt(usize) }).validate(null));
 }
+
+test "validation-only symbols cannot resize the head and returned weights match the first best EMA" {
+    const a = std.testing.allocator;
+    const img = try Image.GrayImage.initFill(a, 16, 4, 100);
+    defer img.deinit(a);
+    var label = [_]u8{'a'};
+    var unknown = [_]u8{'z'};
+    const samples = [_]Sample{.{ .image = img, .text = &label }};
+    const validation = [_]Sample{.{ .image = img, .text = &unknown }};
+    var cfg = TrainConfig{ .vgsl_spec = "[1,1,0,1 O1c2]", .threads = 1, .epochs = 1, .quiet = true, .ema_decay = 0.8, .schedule = .constant, .lag = 0 };
+    var first = try train(a, null, &samples, &validation, cfg);
+    defer first.deinit(a);
+    cfg.epochs = 10;
+    var run = try train(a, null, &samples, &validation, cfg);
+    defer run.deinit(a);
+    try std.testing.expectEqual(2, run.model.codec.numClasses());
+    try std.testing.expectEqual(10, run.epochs_ran);
+    try std.testing.expectEqual(1, run.best_epoch);
+    try std.testing.expectEqualSlices(f32, first.model.layers[0].linear.weight, run.model.layers[0].linear.weight);
+    try std.testing.expectEqualSlices(f32, first.model.layers[0].linear.bias, run.model.layers[0].linear.bias);
+}
