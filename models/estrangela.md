@@ -18,47 +18,67 @@ in three typefaces. The scan and its transcription were used only for evaluation
 
 ## Training
 
-Follow the [data preparation instructions](training/README.md) for Syriac,
-then run these commands in the same shell. Each stage selects the lowest
-validation character error rate (CER). Stage one used 1,792 training lines
-and 120 validation lines, selecting epoch 6. Stage two balanced the typefaces
-on 1,890 additional training lines and 138 validation lines, selecting epoch 1.
+The first two stages trained on synthetic lines with random words, then
+balanced the typefaces. Their [training recipe and results](https://github.com/zig-utils/zig-ocr/blob/c7639f7a181dacc9c0b191587b0f75c6753a4e3c/models/estrangela.md)
+use the older line resampler. The current checkpoint starts from the published
+FP16 weights from stage two. Further training uses area averaging when shrinking
+lines, so even a small period between sample positions contributes to the input.
+
+Each font now has examples of every letter alone, doubled and tripled, in
+initial, medial and final word positions. The training set also includes all
+169 ordered pairs of adjacent single-letter words per font. Mixing these
+examples with the earlier training sets keeps longer words and punctuation
+represented. All 10,234 training labels are distinct from the 1,116
+validation labels and all evaluation labels.
+
+Follow the [data preparation instructions](training/README.md) including the
+renderer comparison. From the same shell, retrieve the exact starting weights
+from the repository history. The trainer uses an exponential moving average.
+The best validation character error rate on the original renderings came
+from epoch two. A final epoch trains on both renderings of each line,
+keeping each transcription in its original split.
 
 ```sh
-"$ocr" train --spec '[1,40,0,1 Cr3,3,16,2,2 Gn4 Cr3,3,32,2,2 Gn8 S1(1x0)1,3 Lbx64 O1c16]' \
-  -t train.lst -e val.lst -o full --epochs 9 --warmup 25 --lrate 0.002 --threads 2
-"$ocr" train --base full_best.safetensors -t faces-train.lst -e faces-val.lst \
-  -o faces --epochs 5 --warmup 15 --lrate 0.00045 --threads 2
-"$ocr" models convert faces_best.safetensors estrangela.safetensors --fp16
-"$ocr" eval -m estrangela.safetensors -e book-test.lst --threads 2
-"$ocr" eval -m estrangela.safetensors -e clusters-test.lst --threads 2
-"$ocr" eval -m estrangela.safetensors -e faces-words-test.lst --threads 2
-"$ocr" eval -m estrangela.safetensors -e faces-short-test.lst --threads 2
+git -C "$source_dir" show c7639f7a181dacc9c0b191587b0f75c6753a4e3c:models/estrangela.safetensors > stage-two.safetensors
+echo '8ce77994064bdb5649034f0b517df8f4ca43f118a16f17ad5deba0d390619a77  stage-two.safetensors' | shasum -a 256 -c -
+"$ocr" train --base stage-two.safetensors -t original-train.lst -e original-val.lst \
+  -o integrated --epochs 3 --warmup 25 --lrate 0.00032 --ema 0.995 --threads 2
+for split in train val; do
+  cat "syriac-$split.lst" "original-$split.lst" > "both-$split.lst"
+done
+"$ocr" train --base integrated_best.safetensors -t both-train.lst -e both-val.lst \
+  -o both --epochs 1 --warmup 25 --lrate 0.00017 --ema 0.995 --threads 2
+"$ocr" models convert both_best.safetensors estrangela.safetensors --fp16
+for split in book clusters faces-words faces-short contexts; do
+  sed 's,^,original/,' "$split-test.lst" > "original-$split-test.lst"
+  "$ocr" eval -m estrangela.safetensors -e "original-$split-test.lst" --threads 2
+  "$ocr" eval -m estrangela.safetensors -e "$split-test.lst" --threads 2
+done
 ```
 
 ## Evaluation
 
-Greedy decoding on 90 held-out synthetic lines gave the following results.
-These are random strings rendered with the same font family mix as training.
-One additional scan cannot establish accuracy across other books or scripts.
+The first four synthetic sets guided development. The `contexts` evaluation
+revealed a rendering problem and prompted a second evaluation on the same
+labels with antialiased stroke thinning. All use the same three
+typefaces as training. These scores and one real scan do not establish
+accuracy on other books, fonts or scripts.
 
-| Checkpoint | Exact lines | CER | Word error rate | Characters correct on 000236 |
-| --- | ---: | ---: | ---: | ---: |
-| overfit.mlmodel | 0/90 | 80.20% | 109.63% | 34/39 |
-| estrangela.safetensors | 90/90 | 0.00% | 0.00% | 39/39 |
+Both greedy decoding and beam width 5 produced these exact line counts.
+The two columns use identical ground truth. The real scan matched all
+39 characters. On the separate 2,232 validation images, character error
+rate was 0.08% and exact line accuracy was 99.19%.
 
-An earlier model trained on the 700 random lines alone omitted two letters
-in the 90-line set. Training on single, doubled and tripled letters resolved
-these omissions. Four of five errors on the 156-line stress set were in
-Estrangelo Talada, which comprised only 15% of the font sampling distribution.
-Balancing the typefaces in stage two improved both sets of short sequences.
+| Test set | Original rendering | Antialiased outlines |
+| --- | ---: | ---: |
+| Random words | 90/90 | 90/90 |
+| Short and repeated letters | 156/156 | 156/156 |
+| Random words, balanced fonts | 120/120 | 120/120 |
+| Short sequences, balanced fonts | 156/156 | 156/156 |
+| Letter runs in varied positions | 350/351 | 351/351 |
+| Total | 872/873 | 873/873 |
 
-| Synthetic test set | Stage one exact | Final exact | Final CER |
-| --- | ---: | ---: | ---: |
-| Short and repeated letters | 151/156 | 156/156 | 0.00% |
-| New random words, balanced fonts | 119/120 | 120/120 | 0.00% |
-| New short sequences, balanced fonts | 152/156 | 153/156 | 0.32% |
-
-The first two evaluation sets (90 and 156 lines) informed the training design.
-The two balanced-font test sets were held out for the final comparison.
-All splits have distinct transcriptions.
+On the original `contexts-test-24` the thinning operation erased the final
+period. Four ink pixels survive at the same position in the antialiased
+rendering. The original image still counts as a miss. No punctuation is
+inferred from the reference text.
