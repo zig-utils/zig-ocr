@@ -106,7 +106,7 @@ fn removeRightColumnRuleOpt(allocator: std.mem.Allocator, img: Image.GrayImage, 
     defer allocator.free(dark_counts);
     @memset(dark_counts, 0);
     for (0..h) |y| {
-        const srow = img.row(@intCast(y))[start_x..w];
+        const srow = img.pixels[y * img.width ..][start_x..w];
         for (srow, dark_counts) |px, *cnt| {
             if (px < thresh) cnt.* += 1;
         }
@@ -1153,13 +1153,26 @@ fn eraseEdgeVerticalDividers(img: *Image.GrayImage, bg: f64) void {
 /// paper cleanly to pure `255` white, tightly crops excess margin, and adds proportional white padding.
 /// Returns `null` if the line was purely a blank dotted baseline with no remaining text ink.
 pub fn cleanSegmentedPageLine(allocator: std.mem.Allocator, src: Image.GrayImage) !?Image.GrayImage {
-    if (src.width < 12 or src.height < 8) return try src.clone(allocator);
+    const crop = try cleanSegmentedPageLineDetailed(allocator, src) orelse return null;
+    return crop.image;
+}
+
+pub const CleanedLine = struct {
+    image: Image.GrayImage,
+    origin_x: u32 = 0,
+    origin_y: u32 = 0,
+    pad_x: u32 = 0,
+    pad_y: u32 = 0,
+};
+
+pub fn cleanSegmentedPageLineDetailed(allocator: std.mem.Allocator, src: Image.GrayImage) !?CleanedLine {
+    if (src.width < 12 or src.height < 8) return .{ .image = try src.clone(allocator) };
 
     // Strip any edge-flush vertical column divider (`|`, `||`) before padding/contrast stretch.
     const bg = src.percentile(88.0);
     const bg_u8: u8 = @intFromFloat(std.math.clamp(@round(bg), 0.0, 255.0));
     var work = try src.clone(allocator);
-    errdefer work.deinit(allocator);
+    defer work.deinit(allocator);
     if (bg >= 110.0) eraseEdgeVerticalDividers(&work, bg);
 
     // Pad top/bottom with background so edge-adjacent dotted rules have full vertical probe room.
@@ -1176,7 +1189,6 @@ pub fn cleanSegmentedPageLine(allocator: std.mem.Allocator, src: Image.GrayImage
     const p_high = work.percentile(88.0);
     const contrast = p_high - p_low;
     if (contrast < 16.0) {
-        work.deinit(allocator);
         return null;
     }
 
@@ -1215,23 +1227,20 @@ pub fn cleanSegmentedPageLine(allocator: std.mem.Allocator, src: Image.GrayImage
 
     // Reject empty/pure-dotted lines that have no real character height left after dot removal!
     if (max_y < min_y or max_x < min_x or dark_total < 16) {
-        work.deinit(allocator);
         return null;
     }
     const ink_h = max_y - min_y + 1;
     const ink_w = max_x - min_x + 1;
     if (ink_h < 7 or ink_w < 8) {
-        work.deinit(allocator);
         return null;
     }
 
     const cropped = try work.crop(allocator, min_x, min_y, ink_w, ink_h);
-    work.deinit(allocator);
     defer cropped.deinit(allocator);
 
     const pad_y: u32 = @max(6, (ink_h * 22) / 100);
     const pad_x: u32 = @max(10, (ink_h * 20) / 100);
-    return try cropped.pad(allocator, pad_x, pad_y, pad_x, pad_y, 255);
+    return .{ .image = try cropped.pad(allocator, pad_x, pad_y, pad_x, pad_y, 255), .origin_x = min_x, .origin_y = min_y -| 8, .pad_x = pad_x, .pad_y = pad_y };
 }
 
 /// Full archival card-strip preprocessing pipeline.
@@ -1571,4 +1580,16 @@ test "cleanSegmentedPageLine strips edge vertical dividers and tilted periodic d
     defer cleaned.deinit(a);
     // Vertical dividers & tilted dotted baseline were both stripped, so output crops tightly around x=40..110!
     try std.testing.expect(cleaned.width < 130);
+}
+
+test "segmented line tracks asymmetric trim and replacement padding" {
+    const a = std.testing.allocator;
+    var img = try Image.GrayImage.initFill(a, 140, 32, 255);
+    defer img.deinit(a);
+    for (7..23) |y| @memset(img.pixels[y * img.width ..][37..87], 0);
+    const line = (try cleanSegmentedPageLineDetailed(a, img)).?;
+    defer line.image.deinit(a);
+    try std.testing.expectEqual(37, line.origin_x);
+    try std.testing.expectEqual(7, line.origin_y);
+    try std.testing.expectEqual(50, line.image.width - 2 * line.pad_x);
 }

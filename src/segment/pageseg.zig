@@ -24,6 +24,52 @@ pub const SegmentOptions = struct {
     auto_deskew: bool = false,
 };
 
+pub const AlignedPage = struct {
+    image: Image.GrayImage,
+    degrees: f32 = 0,
+
+    pub fn deinit(self: AlignedPage, a: std.mem.Allocator) void {
+        if (self.degrees != 0) self.image.deinit(a);
+    }
+
+    /// Inverse of the center rotation. Enclose all four corners, rounding outward.
+    pub fn sourceBox(self: AlignedPage, box: types.BBox) types.BBox {
+        if (self.degrees == 0) return box;
+        const r = self.degrees * (std.math.pi / 180.0);
+        const c = @cos(r);
+        const s = @sin(r);
+        const w: f32 = @floatFromInt(self.image.width);
+        const h: f32 = @floatFromInt(self.image.height);
+        var x0 = w;
+        var x1: f32 = 0;
+        var y0 = h;
+        var y1: f32 = 0;
+        for ([_]u32{ box.x, box.x + box.w }) |x| {
+            for ([_]u32{ box.y, box.y + box.h }) |y| {
+                const dx = @as(f32, @floatFromInt(x)) - w / 2;
+                const dy = @as(f32, @floatFromInt(y)) - h / 2;
+                const px = c * dx - s * dy + w / 2;
+                const py = s * dx + c * dy + h / 2;
+                x0 = @min(x0, px);
+                x1 = @max(x1, px);
+                y0 = @min(y0, py);
+                y1 = @max(y1, py);
+            }
+        }
+        const left: u32 = @intFromFloat(@floor(std.math.clamp(x0, 0, w - 1)));
+        const top: u32 = @intFromFloat(@floor(std.math.clamp(y0, 0, h - 1)));
+        return .{ .x = left, .y = top, .w = @max(1, @as(u32, @intFromFloat(@ceil(@min(x1, w)))) -| left), .h = @max(1, @as(u32, @intFromFloat(@ceil(@min(y1, h)))) -| top) };
+    }
+};
+
+pub fn prepareDeskew(a: std.mem.Allocator, img: Image.GrayImage, enabled: bool) !AlignedPage {
+    if (enabled and img.width >= 120 and img.height >= 120) {
+        const angle = try deskew.estimateSkewDegrees(a, img, 5);
+        if (@abs(angle) > 0.35) return .{ .image = try deskew.rotateDegrees(a, img, -angle, 255), .degrees = angle };
+    }
+    return .{ .image = img };
+}
+
 /// Segment a page or strip into ordered `TextLine` bounding boxes.
 pub fn segment(allocator: std.mem.Allocator, img: Image.GrayImage, opts: SegmentOptions) !types.Segmentation {
     if (opts.mode == .line) {
@@ -36,18 +82,15 @@ pub fn segment(allocator: std.mem.Allocator, img: Image.GrayImage, opts: Segment
         return .{ .width = img.width, .height = img.height, .direction = opts.direction, .lines = lines };
     }
 
-    // Optional automatic deskew for tilted microfilm frames (when |angle| > 0.35°).
-    var deskewed_opt: ?Image.GrayImage = null;
-    defer if (deskewed_opt) |im| im.deinit(allocator);
-    const seg_src = if (opts.auto_deskew and img.width >= 120 and img.height >= 120) blk: {
-        const angle = try deskew.estimateSkewDegrees(allocator, img, 5.0);
-        if (@abs(angle) > 0.35) {
-            deskewed_opt = try deskew.rotateDegrees(allocator, img, -angle, 255);
-            break :blk deskewed_opt.?;
-        }
-        break :blk img;
-    } else img;
+    const aligned = try prepareDeskew(allocator, img, opts.auto_deskew);
+    defer aligned.deinit(allocator);
+    const result = try segmentAligned(allocator, aligned.image, opts);
+    for (result.lines) |*line| line.bbox = aligned.sourceBox(line.bbox);
+    return result;
+}
 
+fn segmentAligned(allocator: std.mem.Allocator, img: Image.GrayImage, opts: SegmentOptions) !types.Segmentation {
+    const seg_src = img;
     // Fast O(1) integral-image Sauvola binarization (scale window to page resolution
     // so thick 300-DPI stamped digits like `6703343` never hollow out).
     const sauvola_rad: u32 = if (seg_src.width >= 1800) 24 else 15;

@@ -70,6 +70,7 @@ pub const PageReading = struct {
     entropy: f32,
     lines: []LineReading,
     rejected_sliver: bool = false,
+    segmentation_fallback: bool = false,
 
     pub fn deinit(self: PageReading, allocator: std.mem.Allocator) void {
         allocator.free(self.text);
@@ -1017,6 +1018,36 @@ fn projectWordBoxes(
     return try words.toOwnedSlice(allocator);
 }
 
+fn processLine(a: std.mem.Allocator, models: []const *const Network, work: Image.GrayImage, line: seg_types.TextLine, idx: usize, opts: ReadOptions, soft: ?Image.GrayImage, raw: ?Image.GrayImage) !?LineReading {
+    const b = line.bbox;
+    const whole = line.baseline == null and b.x == 0 and b.y == 0 and b.w == work.width and b.h == work.height;
+    const cropped = if (line.baseline) |bl|
+        try dewarp.dewarpBaseline(a, work, bl, @as(f32, @floatFromInt(b.h)) * 0.72, @as(f32, @floatFromInt(b.h)) * 0.28, opts.target_height)
+    else if (whole) work else try work.crop(a, b.x, b.y, b.w, b.h);
+    defer if (!whole) cropped.deinit(a);
+    if (opts.mode == .line or opts.preprocess != .none)
+        return try recognizeLineWithSoft(a, models, cropped, if (idx == 0) soft else null, if (idx == 0) raw else null, b, @intCast(idx), opts);
+    const clean = try card_strip.cleanSegmentedPageLineDetailed(a, cropped) orelse return null;
+    defer clean.image.deinit(a);
+    const local = seg_types.BBox{ .x = 0, .w = clean.image.width, .y = b.y, .h = b.h };
+    var reading = try recognizeLine(a, models, clean.image, local, @intCast(idx), opts);
+    reading.bbox = b;
+    for (reading.words) |*word| {
+        const x0 = word.bbox.x;
+        const x1 = x0 + word.bbox.w;
+        const start = originalX(x0, clean, cropped.width, b);
+        const stop = originalX(x1, clean, cropped.width, b);
+        word.bbox.x = @min(b.x + b.w - 1, start);
+        word.bbox.w = @max(1, stop -| word.bbox.x);
+    }
+    return reading;
+}
+
+fn originalX(x: u32, clean: card_strip.CleanedLine, width: u32, b: seg_types.BBox) u32 {
+    const pixel = @min(width, (clean.origin_x + x) -| clean.pad_x);
+    return b.x + @as(u32, @intCast((@as(u64, pixel) * b.w + width / 2) / width));
+}
+
 /// Full end-to-end recognition of a single strip or full page image (parallelized across lines!).
 pub fn recognizeImage(
     allocator: std.mem.Allocator,
@@ -1038,7 +1069,7 @@ pub fn recognizeImage(
     }
 
     switch (opts.preprocess) {
-        .none => work = try src_img.clone(allocator),
+        .none => work = src_img,
         .card_strip => {
             const cleaned = try card_strip.cleanCardStrip(allocator, src_img, .{ .target_height = opts.target_height });
             if (!cleaned.ok or cleaned.image == null) {
@@ -1069,13 +1100,17 @@ pub fn recognizeImage(
         .nlbin => work = try binarize.nlbin(allocator, src_img, .{}),
         .sauvola => work = try binarize.sauvola(allocator, src_img, .{}),
     }
-    defer work.deinit(allocator);
+    const preprocessed = work;
+    defer if (opts.preprocess != .none) preprocessed.deinit(allocator);
+    const aligned = try pageseg.prepareDeskew(allocator, work, opts.auto_deskew and opts.mode != .line);
+    defer aligned.deinit(allocator);
+    work = aligned.image;
 
     // 2. Segment page into ordered text lines (or single-line direct pass).
     const seg = if (opts.seg_model) |smod|
         try blla.segmentWithModel(allocator, smod, work, 0.3)
     else
-        try pageseg.segment(allocator, work, .{ .mode = opts.mode, .auto_deskew = opts.auto_deskew });
+        try pageseg.segment(allocator, work, .{ .mode = opts.mode });
     defer seg.deinit(allocator);
 
     const n_lines = seg.lines.len;
@@ -1093,22 +1128,7 @@ pub fn recognizeImage(
 
     if (num_workers <= 1) {
         for (seg.lines, 0..) |line, idx| {
-            var cropped = if (line.baseline) |bl|
-                try dewarp.dewarpBaseline(allocator, work, bl, @as(f32, @floatFromInt(line.bbox.h)) * 0.72, @as(f32, @floatFromInt(line.bbox.h)) * 0.28, opts.target_height)
-            else
-                try work.crop(allocator, line.bbox.x, line.bbox.y, line.bbox.w, line.bbox.h);
-            defer cropped.deinit(allocator);
-            const soft_opt: ?Image.GrayImage = if (opts.mode == .line and idx == 0) soft_src else null;
-            const ub_opt: ?Image.GrayImage = if (opts.mode == .line and idx == 0) raw_fallback else null;
-            if (opts.mode != .line and opts.preprocess == .none) {
-                const cleaned_opt = try card_strip.cleanSegmentedPageLine(allocator, cropped);
-                if (cleaned_opt) |cl| {
-                    defer cl.deinit(allocator);
-                    line_results[idx] = try recognizeLineWithSoft(allocator, models, cl, null, null, line.bbox, @intCast(idx), opts);
-                }
-            } else {
-                line_results[idx] = try recognizeLineWithSoft(allocator, models, cropped, soft_opt, ub_opt, line.bbox, @intCast(idx), opts);
-            }
+            line_results[idx] = try processLine(allocator, models, work, line, idx, opts, soft_src, raw_fallback);
         }
     } else {
         // Multi-threaded line-level parallel recognition!
@@ -1130,36 +1150,10 @@ pub fn recognizeImage(
                     if (ctx.failed.stopped()) return;
                     const idx = ctx.next_idx.fetchAdd(1, .monotonic);
                     if (idx >= ctx.lines.len) return;
-                    const line = ctx.lines[idx];
-                    const cropped = if (line.baseline) |bl|
-                        dewarp.dewarpBaseline(ctx.allocator, ctx.work, bl, @as(f32, @floatFromInt(line.bbox.h)) * 0.72, @as(f32, @floatFromInt(line.bbox.h)) * 0.28, ctx.opts.target_height) catch |err| {
-                            ctx.failed.record(idx, err);
-                            return;
-                        }
-                    else
-                        ctx.work.crop(ctx.allocator, line.bbox.x, line.bbox.y, line.bbox.w, line.bbox.h) catch |err| {
-                            ctx.failed.record(idx, err);
-                            return;
-                        };
-                    defer cropped.deinit(ctx.allocator);
-                    if (ctx.opts.mode != .line and ctx.opts.preprocess == .none) {
-                        const cleaned_opt = card_strip.cleanSegmentedPageLine(ctx.allocator, cropped) catch |err| {
-                            ctx.failed.record(idx, err);
-                            return;
-                        };
-                        if (cleaned_opt) |cl| {
-                            defer cl.deinit(ctx.allocator);
-                            ctx.out[idx] = recognizeLine(ctx.allocator, ctx.models, cl, line.bbox, @intCast(idx), ctx.opts) catch |err| {
-                                ctx.failed.record(idx, err);
-                                return;
-                            };
-                        }
-                    } else {
-                        ctx.out[idx] = recognizeLine(ctx.allocator, ctx.models, cropped, line.bbox, @intCast(idx), ctx.opts) catch |err| {
-                            ctx.failed.record(idx, err);
-                            return;
-                        };
-                    }
+                    ctx.out[idx] = processLine(ctx.allocator, ctx.models, ctx.work, ctx.lines[idx], idx, ctx.opts, null, null) catch |err| {
+                        ctx.failed.record(idx, err);
+                        return;
+                    };
                 }
             }
         };
@@ -1206,7 +1200,9 @@ pub fn recognizeImage(
     var non_empty: usize = 0;
 
     for (0..n_lines) |idx| {
-        const lr = line_results[idx] orelse continue;
+        var lr = line_results[idx] orelse continue;
+        lr.bbox = aligned.sourceBox(lr.bbox);
+        for (lr.words) |*word| word.bbox = aligned.sourceBox(word.bbox);
         try final_lines_list.append(allocator, lr);
         line_results[idx] = null;
         if (lr.raw_text.len > 0) {
@@ -1233,6 +1229,7 @@ pub fn recognizeImage(
     const raw = try full_raw.toOwnedSlice(allocator);
     errdefer allocator.free(raw);
     return .{
+        .segmentation_fallback = seg.neural_fallback,
         .width = work.width,
         .height = work.height,
         .text = text,
@@ -1322,4 +1319,29 @@ test "winning decode and partial page have one owner on allocation failure" {
             page.deinit(alloc);
         }
     }.run, .{ &net, img });
+}
+
+test "deskew preserves both ends of long text in source space across worker counts" {
+    const a = std.testing.allocator;
+    const codec = try @import("../model/codec.zig").Codec.initFromAlphabet(a, &.{"a"}, .nfc);
+    var net = try Network.initFromVgsl(a, "[1,1,0,1 O1c2]", codec, 1);
+    defer net.deinit(a);
+    var img = try Image.GrayImage.initFill(a, 480, 180, 255);
+    defer img.deinit(a);
+    for ([_]usize{ 40, 115 }) |top| for (top..top + 14) |y| {
+        for (0..36) |i| @memset(img.pixels[y * img.width ..][24 + i * 12 ..][0..7], 10);
+    };
+    for ([_]f32{ -4, 4 }) |angle| {
+        const tilted = try @import("../preprocess/deskew.zig").rotateDegrees(a, img, angle, 255);
+        defer tilted.deinit(a);
+        const aligned = try pageseg.prepareDeskew(a, tilted, true);
+        defer aligned.deinit(a);
+        try std.testing.expectApproxEqAbs(angle, aligned.degrees, 0.4);
+        for ([_]u32{ 1, 2 }) |workers| {
+            const page = try recognizeImage(a, &.{&net}, tilted, .{ .mode = .block, .auto_deskew = true, .threads = workers });
+            defer page.deinit(a);
+            try std.testing.expectEqual(2, page.lines.len);
+            for (page.lines) |line| try std.testing.expect(line.bbox.x < 30 and line.bbox.x + line.bbox.w >= 445 and line.bbox.h > 36);
+        }
+    }
 }
