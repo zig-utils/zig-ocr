@@ -133,10 +133,40 @@ fn signedPixels(image: Image.GrayImage, dest: []f32, int_mode: bool) void {
     for (image.pixels, dest) |px, *v| v.* = lut[px];
 }
 
+fn isBitonal(image: Image.GrayImage) bool {
+    for (image.pixels) |px| if (px != 0 and px != 255) return false;
+    return true;
+}
+
+fn scaleLine(a: std.mem.Allocator, net: *const Network, work: Image.GrayImage, legacy_1d: bool) !Image.GrayImage {
+    const h = if (legacy_1d) net.input_channels else net.input_height;
+    const w = net.input_width;
+    if (h > Image.max_image_dim or w > Image.max_image_dim or work.width == 0 or work.height == 0) return error.InvalidDimensions;
+    if (h == 0 and w == 0) return work.clone(a);
+    if (net.norm_mode == .tesseract_signed) {
+        if (h == 0) return error.InvalidDimensions;
+        const target_h: u32 = @intCast(h);
+        const new_w: u32 = @max(1, @as(u32, @intCast((work.width * h + work.height / 2) / work.height)));
+        // Lanczos ringing creates extra extrema in the contrast scanline.
+        // Use area coverage for reductions and linear interpolation near
+        // native size and above, following the pixScale filter selection.
+        if (10 * h < 7 * work.height) return work.reduceArea(a, new_w, target_h);
+        if (h == work.height) return work.clone(a);
+        return work.resizeBilinear(a, new_w, target_h);
+    }
+
+    if (w == 0 and h > 1 and net.seg_type == .bbox and net.one_channel_mode == '1')
+        return dewarp.centerNormalize(a, work, @intCast(h));
+    // A zero dimension is proportional. Kraken truncates fractional pixels.
+    const target_h: u32 = @intCast(if (h == 0) @max(1, work.height * w / work.width) else h);
+    const target_w: u32 = @intCast(if (w == 0) @max(1, work.width * h / work.height) else w);
+    return work.resizeLanczos3(a, target_w, target_h);
+}
+
 /// Prepare a cropped line image as a `[1, C, H, W]` tensor matching the network's exact training transform,
 /// also returning `scaled_w` and `pad_px` so CTC word bounding boxes map back with pixel precision.
 pub fn lineToInputTensorDetailed(allocator: std.mem.Allocator, net: *const Network, line_img: Image.GrayImage) !LineTensorInfo {
-    const bin_opt: ?Image.GrayImage = if (net.one_channel_mode == '1')
+    const bin_opt: ?Image.GrayImage = if (net.one_channel_mode == '1' and !isBitonal(line_img))
         try binarize.nlbin(allocator, line_img, .{})
     else
         null;
@@ -144,29 +174,14 @@ pub fn lineToInputTensorDetailed(allocator: std.mem.Allocator, net: *const Netwo
     const work = if (bin_opt) |b| b else line_img;
 
     const legacy_1d = (net.input_height == 1 and net.input_channels > 3);
-    const target_h: u32 = @intCast(if (legacy_1d) net.input_channels else if (net.input_height > 0) net.input_height else 48);
-
-    // Resize / CenterNormalizer (only for legacy binary `'1'` Kraken models; grayscale `'L'`
-    // Kraken 7 models such as McCATMuS v2 expect proportional height scaling without width crushing).
-    var scaled = if (net.seg_type == .bbox and net.norm_mode == .kraken_invert and net.one_channel_mode == '1' and work.height != target_h)
-        try dewarp.centerNormalize(allocator, work, target_h)
-    else blk: {
-        const ratio = @as(f64, @floatFromInt(target_h)) / @as(f64, @floatFromInt(@max(1, work.height)));
-        const new_w: u32 = @max(1, @as(u32, @intFromFloat(@round(@as(f64, @floatFromInt(work.width)) * ratio))));
-        if (net.norm_mode == .tesseract_signed) {
-            // Lanczos ringing creates extra extrema in the contrast scanline.
-            // Use area coverage for reductions and linear interpolation near
-            // native size and above, following the pixScale filter selection.
-            if (ratio < 0.7) break :blk try work.reduceArea(allocator, new_w, target_h);
-            if (ratio == 1) break :blk try work.clone(allocator);
-            break :blk try work.resizeBilinear(allocator, new_w, target_h);
-        }
-        break :blk try work.resizeLanczos3(allocator, new_w, target_h);
-    };
+    const scaled = try scaleLine(allocator, net, work, legacy_1d);
     defer scaled.deinit(allocator);
 
     const scaled_w = scaled.width;
-    const pad_px: u32 = @intCast(net.pad);
+    // Fixed-size and fully dynamic Kraken inputs disable padding.
+    const proportional = (net.input_height == 0) != (net.input_width == 0);
+    const pad_px: u32 = if (proportional) std.math.cast(u32, net.pad) orelse return error.InvalidDimensions else 0;
+    if (pad_px > Image.max_image_dim) return error.InvalidDimensions;
     const pad_opt: ?Image.GrayImage = if (pad_px > 0)
         try scaled.pad(allocator, pad_px, 0, pad_px, 0, 255)
     else
@@ -1448,5 +1463,30 @@ test "a confident inverted line with dark margins is scored in both polarities" 
         const decoded = try ctc.decode(tmp, fwd.logits.data, 3, 9, net.codec, .{});
         try std.testing.expectEqualStrings("a", decoded.text);
         for (image.pixels) |*px| px.* = 255 - px.*;
+    }
+}
+
+test "Kraken input dimensions determine scaling and horizontal padding" {
+    const a = std.testing.allocator;
+    const image = try Image.GrayImage.initFill(a, 11, 6, 255);
+    defer image.deinit(a);
+    const Case = struct { spec: []const u8, height: usize, width: usize, pad: usize };
+    for ([_]Case{
+        .{ .spec = "[1,3,0,1 Cr1,1,1]", .height = 3, .width = 5, .pad = 2 },
+        .{ .spec = "[1,0,6,1 Cr1,1,1]", .height = 3, .width = 6, .pad = 2 },
+        .{ .spec = "[1,4,7,1 Cr1,1,1]", .height = 4, .width = 7, .pad = 0 },
+        .{ .spec = "[1,0,0,1 Cr1,1,1]", .height = 6, .width = 11, .pad = 0 },
+    }) |case| {
+        const codec = try @import("../model/codec.zig").Codec.initFromAlphabet(a, &.{}, .nfc);
+        var net = try Network.initFromVgsl(a, case.spec, codec, 1);
+        defer net.deinit(a);
+        net.pad = 2;
+        net.seg_type = .baselines;
+        const info = try lineToInputTensorDetailed(a, &net, image);
+        defer info.tensor.deinit(a);
+        try std.testing.expectEqual(case.height, info.tensor.shape.h);
+        try std.testing.expectEqual(case.width, info.scaled_w);
+        try std.testing.expectEqual(case.pad, info.pad_px);
+        try std.testing.expectEqual(case.width + 2 * case.pad, info.tensor.shape.w);
     }
 }
