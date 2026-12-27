@@ -51,9 +51,22 @@ pub fn cleanFormNameReading(allocator: std.mem.Allocator, raw: []const u8) ![]u8
         s = stripTrailingColumnToken(s);
     }
 
-    // 4. Trim edge punctuation & normalize spaces one final time.
-    s = std.mem.trim(u8, s, " .,:;-/|=&_~'\"");
+    // 4. Keep one printed period on a final initial, title or abbreviated name.
+    const debris = " .,:;-/|=&_~'\"";
+    s = std.mem.trimStart(u8, s, debris);
+    const trimmed = std.mem.trimEnd(u8, s, debris);
+    const tail = if (std.mem.lastIndexOfScalar(u8, trimmed, ' ')) |i| trimmed[i + 1 ..] else trimmed;
+    const keep_dot = trimmed.len < s.len and s[trimmed.len] == '.' and isNameAbbreviation(tail);
+    s = if (keep_dot) s[0 .. trimmed.len + 1] else trimmed;
     return normalizeWhitespace(allocator, s);
+}
+
+fn isNameAbbreviation(word: []const u8) bool {
+    if (isSingleLetterToken(word) and (std.ascii.isUpper(word[0]) or word[0] >= 0xC0)) return true;
+    for ([_][]const u8{ "v", "j", "jun", "jr", "sen", "sr", "Dr", "Prof", "jur", "med", "phil", "Fr", "Heinr" }) |abbr| {
+        if (std.mem.eql(u8, word, abbr)) return true;
+    }
+    return false;
 }
 
 fn isLetterOrUmlautByte(c: u8) bool {
@@ -150,6 +163,7 @@ fn stripInlineFormTokens(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
         // Strip leading left-margin form-label stub tokens (`e`, `me`, `ne`, `ae`, `ai`, `ei`, `aei`, `aer`)
         // or short occupation abbreviations (`Kfm.`, `Ang.`, `Arb.`, `Ing.`) when >= 2 full name tokens follow.
         if (out.items.len == 0 and i + 2 < tokens.items.len and
+            !(t.len == 2 and std.ascii.isUpper(t[0]) and t[1] == '.') and
             tokens.items[i + 1].len >= 3 and tokens.items[i + 2].len >= 3 and
             (std.ascii.eqlIgnoreCase(bare, "kfm") or std.ascii.eqlIgnoreCase(bare, "ang") or
                 std.ascii.eqlIgnoreCase(bare, "arb") or std.ascii.eqlIgnoreCase(bare, "ing") or
@@ -345,9 +359,9 @@ fn stripTrailingColumnToken(s: []const u8) []const u8 {
         std.ascii.eqlIgnoreCase(tail, "orts") or
         std.ascii.eqlIgnoreCase(tail, "first") or
         std.ascii.eqlIgnoreCase(tail, "wo") or
-        // Isolated trailing vertical-rule slash or truncated `Woh` bleed (`ı`, `i`, `l`, `I`, `oh`, `ohn`) after >= 2 words
+        // Keep capital I (a generation suffix), drop common vertical-rule artifacts.
         (std.mem.indexOfScalar(u8, prefix, ' ') != null and
-            (std.mem.eql(u8, tail, "ı") or std.mem.eql(u8, tail, "i") or std.mem.eql(u8, tail, "l") or std.mem.eql(u8, tail, "I") or
+            (std.mem.eql(u8, tail, "ı") or std.mem.eql(u8, tail, "i") or std.mem.eql(u8, tail, "l") or
                 std.ascii.eqlIgnoreCase(tail, "oh") or std.ascii.eqlIgnoreCase(tail, "ohn")));
     return if (drop) prefix else trimmed;
 }
@@ -382,6 +396,18 @@ test "cleanFormNameReading matches nsdap-registry test suite and archival edge c
         .{ "Albert Aame Walter", "Albert Aame Walter" },
         .{ "Kfm. Abel Edmund", "Abel Edmund" },
         .{ "Abe First", "Abe" },
+        .{ "Name: Zimmer Vorname: Fritz Dr. Wohnung:", "Zimmer Fritz Dr." },
+        .{ "Zimmer R.", "Zimmer R." },
+        .{ "M. Walter Zimmer", "M. Walter Zimmer" },
+        .{ "Zimmer, Paul I.", "Zimmer, Paul I." },
+        .{ "Zimmer Max I", "Zimmer Max I" },
+        .{ "Zimmer Franz v.", "Zimmer Franz v." },
+        .{ "Zimmer Hans jun.", "Zimmer Hans jun." },
+        .{ "Zimmer Hans Dr. jur.", "Zimmer Hans Dr. jur." },
+        .{ "Zimmer Johann..", "Zimmer Johann" },
+        .{ "Zimmer Hans l", "Zimmer Hans" },
+        .{ "Zimmer Hans i", "Zimmer Hans" },
+        .{ "Zimmer Hans Dr", "Zimmer Hans Dr" },
     };
     for (cases) |tc| {
         const cleaned = try cleanFormNameReading(a, tc[0]);
