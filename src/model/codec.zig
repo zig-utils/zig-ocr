@@ -30,7 +30,8 @@ pub const Codec = struct {
             for (list.items) |s| allocator.free(s);
             list.deinit(allocator);
         }
-        try list.append(allocator, try allocator.dupe(u8, "")); // label 0 = blank
+        try list.ensureTotalCapacity(allocator, alphabet.len + 1);
+        list.appendAssumeCapacity(&.{}); // label 0 = blank
 
         for (alphabet) |g| {
             if (g.len == 0) continue;
@@ -41,7 +42,7 @@ pub const Codec = struct {
                     break;
                 }
             }
-            if (!exists) try list.append(allocator, try allocator.dupe(u8, g));
+            if (!exists) list.appendAssumeCapacity(try allocator.dupe(u8, g));
         }
         return .{ .labels = try list.toOwnedSlice(allocator), .norm_form = norm_form };
     }
@@ -142,26 +143,15 @@ pub const Codec = struct {
             list.deinit(allocator);
         }
 
+        try list.ensureTotalCapacity(allocator, count);
         while (lines.next()) |raw| {
             if (list.items.len >= count) break;
             const line = std.mem.trimEnd(u8, raw, "\r");
             if (line.len == 0) continue;
-            // First token is the character (or "NULL" for label 0, or a literal space if line starts with "  ").
-            if (list.items.len == 0) {
-                try list.append(allocator, try allocator.dupe(u8, ""));
-                continue;
-            }
-            if (line[0] == ' ') {
-                try list.append(allocator, try allocator.dupe(u8, " "));
-                continue;
-            }
-            const sp = std.mem.indexOfScalar(u8, line, ' ') orelse line.len;
-            const tok = line[0..sp];
-            if (std.mem.eql(u8, tok, "NULL")) {
-                try list.append(allocator, try allocator.dupe(u8, ""));
-            } else {
-                try list.append(allocator, try allocator.dupe(u8, tok));
-            }
+            const end = std.mem.indexOfScalar(u8, line, ' ') orelse line.len;
+            const token = line[0..end];
+            const label = if (list.items.len == 0 or std.mem.eql(u8, token, "NULL")) "" else if (end == 0) " " else token;
+            list.appendAssumeCapacity(try allocator.dupe(u8, label));
         }
         if (list.items.len != count) return error.InvalidCodec;
         return .{ .labels = try list.toOwnedSlice(allocator), .norm_form = .nfc };
@@ -177,7 +167,12 @@ pub const Codec = struct {
         if (self.book) |b| return initFromMappings(allocator, b.entries, self.labels.len, self.norm_form, b.kind);
         const out = try allocator.alloc([]u8, self.labels.len);
         errdefer allocator.free(out);
-        for (self.labels, 0..) |s, i| out[i] = try allocator.dupe(u8, s);
+        var filled: usize = 0;
+        errdefer for (out[0..filled]) |label| allocator.free(label);
+        for (self.labels, 0..) |label, i| {
+            out[i] = try allocator.dupe(u8, label);
+            filled += 1;
+        }
         return .{ .labels = out, .norm_form = self.norm_form };
     }
 
@@ -448,4 +443,50 @@ test "transfer preserves multi-ID tokens, compacts shared components and initial
     const reset = try fresh.codec.encode(a, "chx");
     defer a.free(reset);
     try std.testing.expectEqualSlices(u32, &.{ 5, 2, 5, 3, 3 }, reset);
+}
+
+test "Tesseract aliases, overlaps and unused trailing classes survive export" {
+    const a = std.testing.allocator;
+    const c = try Codec.initFromMappings(a, &.{
+        .{ .text = "é", .ids = &.{1} },
+        .{ .text = "a", .ids = &.{ 1, 2 } },
+        .{ .text = "b", .ids = &.{ 1, 2 } },
+    }, 5, .nfc, .tesseract);
+    defer c.deinit(a);
+    const bytes = try c.toKrakenJson(a);
+    defer a.free(bytes);
+    const json = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
+    defer json.deinit();
+    const copy = try Codec.parseKrakenJson(a, json.value, .nfc);
+    defer copy.deinit(a);
+    try std.testing.expectEqual(5, copy.numClasses());
+    const ids = try copy.encode(a, "éab");
+    defer a.free(ids);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 1, 2, 1, 2 }, ids);
+    const text = try copy.decode(a, ids, .nfd);
+    defer a.free(text);
+    try std.testing.expectEqualStrings("e\u{301}bb", text);
+}
+
+test "multi-ID allocation failures release codebooks, clones and remaps" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn exercise(a: std.mem.Allocator) !void {
+            const base = try Codec.initFromMappings(a, &.{
+                .{ .text = "a", .ids = &.{ 1, 2 } },
+                .{ .text = "é", .ids = &.{ 1, 3 } },
+            }, 4, .nfc, .kraken);
+            defer base.deinit(a);
+            const copy = try base.clone(a);
+            defer copy.deinit(a);
+            const target = try Codec.initTransferCorpus(a, &.{"éax"}, .nfc, copy);
+            defer target.deinit(a);
+            const res = try copy.resize(a, target, .both);
+            defer res.codec.deinit(a);
+            defer a.free(res.old_for_new);
+            const ids = try res.codec.encode(a, "éax");
+            defer a.free(ids);
+            const text = try res.codec.decode(a, ids, .nfc);
+            defer a.free(text);
+        }
+    }.exercise, .{});
 }
