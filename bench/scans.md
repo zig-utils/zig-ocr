@@ -73,46 +73,67 @@ benchmark.
 
 ## Results
 
-Compare [bf73959](https://github.com/zig-utils/zig-ocr/tree/bf73959) with
-[137e531](https://github.com/zig-utils/zig-ocr/tree/137e531). Kraken uses
-the [modern print model](../models/modern-print.md) from each revision.
-Tesseract uses the same English weights in both runs. All results use greedy
-decoding. These are regression measurements on known corpora.
+Compare [0e345f8](https://github.com/zig-utils/zig-ocr/tree/0e345f8) with
+[cd0e102](https://github.com/zig-utils/zig-ocr/tree/cd0e102). Kraken uses the
+[modern print model](../models/modern-print.md) from each revision. Tesseract
+uses the same English weights in both runs. Both use greedy decoding.
+These are regression measurements on known corpora. Scanner contrast,
+monospaced training data and table borders were investigated using these
+corpora. No real benchmark crops or transcriptions were used to train
+the new weights.
 
 | Set | Pages | Regions | Kraken CER before → after | Tesseract CER before → after |
 | --- | ---: | ---: | ---: | ---: |
-| FUNSD development | 149 | 22,512 | 25.15% → 18.46% | 11.95% → 10.09% |
-| FUNSD test | 50 | 8,973 | 26.06% → 19.94% | 14.37% → 11.82% |
-| SROIE test | 361 | 19,385 | 45.97% → 42.78% | 40.13% → 37.48% |
-| GT4HistComment | 76 | 3,364 | 33.67% → 33.35% | 33.99% → 32.71% |
-| Excluding development | 487 | 31,722 | 39.35% → 36.84% | 35.01% → 32.86% |
-| All | 636 | 54,234 | 36.17% → 32.72% | 29.85% → 27.76% |
+| FUNSD development | 149 | 22,512 | 18.46% → 16.90% | 10.09% → 10.03% |
+| FUNSD test | 50 | 8,973 | 19.94% → 18.55% | 11.82% → 11.84% |
+| SROIE test | 361 | 19,385 | 42.78% → 40.60% | 37.48% → 37.21% |
+| GT4HistComment | 76 | 3,364 | 33.35% → 33.35% | 32.71% → 32.71% |
+| Excluding development | 487 | 31,722 | 36.84% → 35.52% | 32.86% → 32.72% |
+| All | 636 | 54,234 | 32.72% → 31.35% | 27.76% → 27.64% |
 
-Across 496,768 reference characters, Kraken's edits fell from
-179,660 to 162,548 and Tesseract's fell from 148,281 to 137,902.
-The table counts pages by the change in raw edits and regions by exact
-agreement with the complete transcription.
+Across 496,768 reference characters, Kraken's edits fell from 162,548 to
+155,718 and Tesseract's fell from 137,902 to 137,302. Page counts compare
+the total edits on each page. Exact matches count individual regions.
 
 | Model | Fewer edits | Same | More edits | Exact regions before → after |
 | --- | ---: | ---: | ---: | ---: |
-| Kraken | 579 | 8 | 49 | 20,861 → 25,009 |
-| Tesseract | 559 | 19 | 58 | 28,676 → 31,098 |
+| Kraken | 474 | 22 | 140 | 25,009 → 26,350 |
+| Tesseract | 237 | 258 | 141 | 31,098 → 31,300 |
 
 Outside development (385,524 reference characters), exact matches rose
-from 10,729 to 12,292 for Kraken and from 12,797 to 14,394 for Tesseract.
+from 12,292 to 12,976 for Kraken and from 14,394 to 14,598 for Tesseract.
+
+### Tracking the original regressions
+
+Build a CLI for each of [bf73959](https://github.com/zig-utils/zig-ocr/tree/bf73959),
+`0e345f8` and `cd0e102`. Run the current benchmark script with `--by-page`
+and `--ocr` pointing at each binary in turn. For Kraken, set `--model` to
+the corresponding revision's checkpoint. Match pages by corpus and page ID.
+The original regressions had more edits at `0e345f8` than at `bf73959`.
+A recovered page now has at most as many edits as at `bf73959`. The last
+column includes all pages that currently exceed that older baseline.
+
+| Model | Original regressions | Recovered | Still above baseline | Newly above baseline | Total above baseline |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Kraken | 49 | 36 | 13 | 10 | 23 |
+| Tesseract | 58 | 19 | 39 | 7 | 46 |
+
+On Kraken's original 49 pages, edits fell from 21,801 to 20,827. Six
+unrecovered pages improved, two were unchanged and five worsened. On
+Tesseract's original 58 pages, edits fell from 10,282 to 10,087. Seven
+unrecovered pages improved, 22 were unchanged and ten worsened.
 
 ### Where errors remain
 
-On the FUNSD test split, Kraken matched 66 of 105 references containing
-one of the seven new symbols, up from zero. Exact matches for single
-characters rose from 146 to 208 out of 380. On the 679 decimal digit
-strings, exact matches fell from 433 to 430 even as edits fell from 715
-to 712. The new alphabet still lacks at least one character in three test
-form references and 1,959 historical lines, counting Unicode code points
-without normalization.
+On the 679 digit-only FUNSD test references, Kraken exact matches fell
+from 430 to 426 with the same 712 edits. The model still lacks at least
+one character in three test form references and 1,959 historical lines.
+Historical edits stayed at 45,438 for Kraken while exact matches fell
+from 601 to 572. Tesseract added 11 edits on the test forms and two on
+the historical set. Rounding hides the latter change in the table.
 
-On receipts, lowercase CER fell from 23.61% to 20.42% for Kraken and
-from 16.70% to 13.93% for Tesseract. The primary score retains case.
+On receipts, lowercase CER fell from 20.42% to 17.97% for Kraken and
+from 13.93% to 13.67% for Tesseract. The primary score retains case.
 Some boxes and labels disagree even after case conversion. A one-pixel
 receipt box on `X51005741929` labeled `5.50` remains in the scores.
 
@@ -126,17 +147,16 @@ weights, repeat the model argument. The Greek file used here had SHA-256
 python3 bench/scans.py --model "$data/eng.traineddata" --model "$data/grc.traineddata" hist "$data/ajax.zip"
 ```
 
-With both models enabled for every historical line, CER fell from 17.82%
-to 15.84% (21,577 edits and 819 exact matches across 3,364 lines).
-The English-only result in the main table uses the same model selection
-as the other three sets.
+With both models enabled for every historical line, there were 21,575
+edits and 820 exact matches (15.84% CER), compared with 21,577 edits and
+819 exact matches at `0e345f8`. The main table uses English alone.
 
 The table splits the historical lines by whether the reference contains
 at least one character in Greek and Coptic or Greek Extended. This grouping
-only affects reporting. Adding Greek weights increased edits by 59 on lines
+only affects reporting. Adding Greek weights increased edits by 55 on lines
 without Greek and removed 23,041 edits on lines with Greek.
 
 | Historical lines | Regions | Kraken edits | Tesseract English edits | Tesseract English + Greek edits |
 | --- | ---: | ---: | ---: | ---: |
-| With Greek | 1,800 | 39,330 | 39,047 | 16,006 |
-| Without Greek | 1,564 | 6,108 | 5,512 | 5,571 |
+| With Greek | 1,800 | 39,262 | 39,047 | 16,006 |
+| Without Greek | 1,564 | 6,176 | 5,514 | 5,569 |
