@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.8.15 (2026-12-27)
+
+[Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.14...v0.8.15)
+
+- Locate fixed-pitch stamp runs on scanned forms from Zig, C and Bun. Return normalized cells and neighboring ink for classification.
+- Preserve fine marks during Kraken line reduction, improve Syriac training coverage and update the Estrangela model.
+
 ## v0.8.14 (2026-12-27)
 
 [Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.13...v0.8.14)
