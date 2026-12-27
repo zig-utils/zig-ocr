@@ -626,3 +626,27 @@ test "require a complete unambiguous model with matching tensor axes" {
     try std.testing.expectError(error.AmbiguousTensor, requireTensor(&map, "", "head", "w", &shape));
     _ = try requireTensor(&map, "y", "head", "w", &shape);
 }
+
+test "resized named heads and mutable quantized models reload" {
+    const a = std.testing.allocator;
+    const alphabet = try Codec.initFromCorpus(a, &.{"abcdefgh"}, .nfc);
+    defer alphabet.deinit(a);
+    for ([_][]const u8{ "O{head}1c3", "O1c{head}3", "O1c3" }) |token| {
+        const spec = try std.fmt.allocPrint(a, "[1,1,0,1 Lfx4 {s}]", .{token});
+        defer a.free(spec);
+        var net = try Network.initFromVgsl(a, spec, try Codec.initFromCorpus(a, &.{"ab"}, .nfc), 1);
+        defer net.deinit(a);
+        try net.quantizeInt8(a);
+        net.dropRedundantFp32Weights(a);
+        try net.resizeOutputHead(a, alphabet, .@"union", 1);
+        try net.ensureGradBuffers(a);
+        @memset(net.layers[0].lstm.fwd.w_ih, 0);
+        const bytes = try saveToBytes(a, net, false);
+        defer a.free(bytes);
+        var reloaded = try loadFromBytes(a, bytes);
+        defer reloaded.deinit(a);
+        try std.testing.expectEqual(@as(usize, 9), reloaded.layers[1].linear.out_c);
+        try std.testing.expectEqualStrings(net.layers[1].linear.name, reloaded.layers[1].linear.name);
+        try std.testing.expect(!net.isQuantized());
+    }
+}

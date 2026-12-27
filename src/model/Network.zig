@@ -337,6 +337,12 @@ pub const Network = struct {
         allocator.free(self.layers);
     }
 
+    pub fn validateRecognition(self: *const Network, logits: Tensor) !void {
+        if (self.layers.len == 0 or logits.shape.n != 1 or logits.shape.h != 1 or logits.shape.w == 0 or logits.shape.c != self.codec.numClasses()) return error.InvalidModel;
+        const last = &self.layers[self.layers.len - 1];
+        if (last.* != .linear or !last.linear.is_ctc_head) return error.InvalidModel;
+    }
+
     /// Total number of trainable float parameters (works even for compact INT8-only models).
     pub fn paramCount(self: Network) usize {
         var total: usize = 0;
@@ -436,6 +442,18 @@ pub const Network = struct {
     /// Lazily allocate gradient buffers (skipped for inference-only models, cutting RAM by ~50%!).
     pub fn ensureGradBuffers(self: *Network, allocator: std.mem.Allocator) !void {
         try self.ensureFp32Weights(allocator);
+        // Mutable parameters and EMA swaps invalidate all inference replicas.
+        for (self.layers) |*layer| switch (layer.*) {
+            .lstm => |*r| {
+                r.fwd.discardInt8(allocator);
+                if (r.bwd) |*b| b.discardInt8(allocator);
+            },
+            .linear => |*l| if (l.weight_q8) |q| {
+                q.deinit(allocator);
+                l.weight_q8 = null;
+            },
+            else => {},
+        };
         for (self.layers) |*l| {
             switch (l.*) {
                 .conv2d => |*c| {
@@ -557,17 +575,22 @@ pub const Network = struct {
         const res = try self.codec.resize(allocator, target_codec, mode);
         defer allocator.free(res.old_for_new);
 
-        self.codec.deinit(allocator);
-        self.codec = res.codec;
-
-        const new_classes = self.codec.numClasses();
-        if (self.layers.len == 0) return;
+        errdefer res.codec.deinit(allocator);
+        const new_classes = res.codec.numClasses();
+        if (new_classes < 2 or new_classes > 65536 or self.layers.len == 0) return error.InvalidCodec;
         const last = &self.layers[self.layers.len - 1];
-        if (last.* != .linear) return;
+        if (last.* != .linear or !last.linear.is_ctc_head) return error.InvalidModel;
+        // Only the terminal decimal count changes. Both O{name}1cN and O1c{name}N retain their names.
+        const end = std.mem.trimEnd(u8, self.vgsl_spec, " \t\r\n]").len;
+        const start = std.mem.trimEnd(u8, self.vgsl_spec[0..end], "0123456789").len;
+        if (start == end) return error.InvalidVgsl;
+        const updated = try std.fmt.allocPrint(allocator, "{s}{d}{s}", .{ self.vgsl_spec[0..start], new_classes, self.vgsl_spec[end..] });
+        errdefer allocator.free(updated);
 
         const lin = &last.linear;
         const in_c = lin.in_c;
         const new_w = try allocator.alloc(f32, new_classes * in_c);
+        errdefer allocator.free(new_w);
         const new_b = try allocator.alloc(f32, new_classes);
 
         var prng = std.Random.DefaultPrng.init(seed);
@@ -597,12 +620,10 @@ pub const Network = struct {
         lin.dbias = &.{};
         lin.out_c = new_classes;
 
-        // Update trailing `O1c<N>` in vgsl_spec string so saved checkpoints stay self-consistent.
-        if (std.mem.lastIndexOf(u8, self.vgsl_spec, "O1c")) |pos| {
-            const updated = try std.fmt.allocPrint(allocator, "{s}O1c{d}]", .{ self.vgsl_spec[0..pos], new_classes });
-            allocator.free(self.vgsl_spec);
-            self.vgsl_spec = updated;
-        }
+        self.codec.deinit(allocator);
+        self.codec = res.codec;
+        allocator.free(self.vgsl_spec);
+        self.vgsl_spec = updated;
     }
 
     /// Post-training per-row symmetric INT8 quantization of all LSTM and Linear layers
@@ -989,5 +1010,7 @@ test "Network lazy gradients, compact INT8 drop/reconstruct, and parallel BiLSTM
 
     // Lazy reconstruction restores FP32 weights + gradients on demand!
     try net.ensureGradBuffers(a);
+    try std.testing.expect(!net.isQuantized());
+    try std.testing.expect(net.layers[3].lstm.bwd.?.w_ih_q8 == null);
     try std.testing.expect(net.layers[0].conv2d.dweight.len > 0);
 }

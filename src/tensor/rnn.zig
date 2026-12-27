@@ -50,12 +50,21 @@ pub const LstmWeights = struct {
         };
     }
 
-    pub fn quantizeInt8(self: *LstmWeights, allocator: std.mem.Allocator) !void {
+    pub fn discardInt8(self: *LstmWeights, allocator: std.mem.Allocator) void {
         if (self.w_ih_q8) |q| q.deinit(allocator);
         if (self.w_hh_q8) |q| q.deinit(allocator);
+        self.w_ih_q8 = null;
+        self.w_hh_q8 = null;
+    }
+
+    pub fn quantizeInt8(self: *LstmWeights, allocator: std.mem.Allocator) !void {
         const g4 = 4 * self.hidden_size;
-        self.w_ih_q8 = try QuantInt8Matrix.quantizeFromF32(allocator, self.w_ih, g4, self.input_size);
-        self.w_hh_q8 = try QuantInt8Matrix.quantizeFromF32(allocator, self.w_hh, g4, self.hidden_size);
+        const ih = try QuantInt8Matrix.quantizeFromF32(allocator, self.w_ih, g4, self.input_size);
+        errdefer ih.deinit(allocator);
+        const hh = try QuantInt8Matrix.quantizeFromF32(allocator, self.w_hh, g4, self.hidden_size);
+        self.discardInt8(allocator);
+        self.w_ih_q8 = ih;
+        self.w_hh_q8 = hh;
     }
 
     pub fn deinit(self: LstmWeights, allocator: std.mem.Allocator) void {
