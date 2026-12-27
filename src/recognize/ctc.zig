@@ -709,7 +709,7 @@ fn decodePrefixBeam(
     });
 
     const book = if (codec.book != null and codec.book.?.multi) codec.book else null;
-    const top_buf = try allocator.alloc(TopEntry, top_k);
+    const top_buf = try allocator.alloc(TopEntry, top_k - 1);
     defer allocator.free(top_buf);
     const row = try allocator.alloc(f32, num_classes);
     defer allocator.free(row);
@@ -757,17 +757,8 @@ fn decodePrefixBeam(
         }
         const t_u32: u32 = @intCast(t);
 
-        // Fast blank-frame skip: when blank probability > 98.5% (empty margins / word gaps),
-        // advance all beams with blank-only in O(B) instead of expanding low-prob punctuation noise!
-        if (book == null and row[0] > -0.015) {
-            for (beams.items) |*beam| {
-                const p_total = logAddExp(beam.p_blank, beam.p_non_blank);
-                beam.p_blank = p_total + row[0];
-                beam.p_non_blank = -std.math.inf(f32);
-            }
-            continue;
-        }
-
+        // Even mostly blank frames can change the winning collapsed path.
+        // Prune by relative rank, keeping blank and repeats separately.
         const remaining = seq_len - t - 1;
         const common = if (book == null) topClasses(row, top_buf, null, &.{}, remaining, 0, true) else &.{};
         _ = arena.reset(.retain_capacity);
@@ -783,7 +774,7 @@ fn decodePrefixBeam(
             // Repeating a frame does not advance the code, even when the
             // next component of the token has the same class.
             if (last_id != 0 and beam.p_non_blank > -std.math.inf(f32) and
-                (if (book) |b| b.canFinish(beam.states, remaining, false) else row[last_id] >= -5.5))
+                (book == null or book.?.canFinish(beam.states, remaining, false)))
             {
                 const same = try sa.dupe(CharSpan, beam.spans);
                 const last = &same[same.len - 1];
@@ -941,21 +932,25 @@ const Book = @import("../model/codebook.zig").Book;
 const TopEntry = struct { c: u32, lp: f32 };
 
 fn topClasses(row: []const f32, buf: []TopEntry, book: ?*const Book, states: []const u32, remaining: usize, last_id: u32, can_repeat: bool) []const TopEntry {
+    if (buf.len == 0) return buf;
     var n: usize = 0;
+    var weakest: usize = 0;
     for (row[1..], 1..) |lp, c| {
-        if (book == null and lp < -5.5) continue;
         if (c == last_id and !can_repeat) continue;
-        var slot = n;
-        if (n == buf.len - 1) {
-            slot = 0;
-            for (1..n) |j| {
-                if (buf[j].lp < buf[slot].lp) slot = j;
-            }
-            if (lp <= buf[slot].lp) continue;
-        }
+        if (n == buf.len and lp <= buf[weakest].lp) continue;
         if (book) |b| if (!b.canExtend(states, @intCast(c), remaining)) continue;
-        buf[slot] = .{ .c = @intCast(c), .lp = lp };
-        if (slot == n) n += 1;
+        const entry = TopEntry{ .c = @intCast(c), .lp = lp };
+        if (n < buf.len) {
+            buf[n] = entry;
+            if (lp < buf[weakest].lp) weakest = n;
+            n += 1;
+        } else {
+            buf[weakest] = entry;
+            weakest = 0;
+            for (1..n) |j| {
+                if (buf[j].lp < buf[weakest].lp) weakest = j;
+            }
+        }
     }
     return buf[0..n];
 }
@@ -1279,4 +1274,27 @@ test "multi-ID beam matches exhaustive CTC probability over complete sequences" 
         defer result.deinit(a);
         try std.testing.expectEqualStrings(readings[std.mem.indexOfMax(f64, &mass)], result.text);
     }
+}
+
+test "beam ranks a diffuse large alphabet by relative evidence" {
+    const a = std.testing.allocator;
+    var labels: [512][]u8 = @splat(@constCast("x"));
+    labels[0] = @constCast("");
+    labels[511] = @constCast("字");
+    var logits: [512]f32 = @splat(0);
+    logits[511] = 0.1;
+    const result = try decode(a, &logits, 512, 1, .{ .labels = &labels }, .{ .beam_width = 2 });
+    defer result.deinit(a);
+    try std.testing.expectEqualStrings("字", result.text);
+}
+
+test "prefix probability includes weak evidence in a mostly blank frame" {
+    const a = std.testing.allocator;
+    const codec = try Codec.initFromCorpus(a, &.{"a"}, .nfc);
+    defer codec.deinit(a);
+    // P(empty) = 0.99 * 0.501 < 0.5. The remaining three paths all emit a.
+    const logits = [_]f32{ @log(0.99), @log(0.501), @log(0.01), @log(0.499) };
+    const result = try decode(a, &logits, 2, 2, codec, .{ .beam_width = 2 });
+    defer result.deinit(a);
+    try std.testing.expectEqualStrings("a", result.text);
 }
