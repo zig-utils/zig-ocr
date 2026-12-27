@@ -81,8 +81,26 @@ for split in latin letters scans documents; do
 done
 ```
 
+### Thermal and monospaced print
+
+The [thermal print stage](training/README.md#thermal-print) uses the
+171-class FP16 model from [0e345f8](https://github.com/zig-utils/zig-ocr/tree/0e345f8/models)
+as `field-print.safetensors`. Keep the same alphabet. This stage varies
+character width and dot pitch independently of the final scan resolution.
+The validation CER fell from 2.33% at epoch 1 to 2.12% at epoch 2.
+
+```sh
+echo 'efca47d7afce17786ffd9f3bc31e0d8cf1d0cfe3408528df3ba128f194428fd7  field-print.safetensors' | shasum -a 256 -c -
+"$ocr" train --base field-print.safetensors -t train.lst -e val.lst \
+  -o thermal --epochs 2 --warmup 30 --lrate 0.00008 --ema 0.998 --threads 4
+"$ocr" models convert thermal_best.safetensors thermal.safetensors --fp16
+for split in latin letters scans documents thermal; do
+  "$ocr" eval -m thermal.safetensors -e "$split-test.lst" --threads 3
+done
+```
+
 The distributed FP16 file has SHA-256
-`efca47d7afce17786ffd9f3bc31e0d8cf1d0cfe3408528df3ba128f194428fd7`.
+`a3d8510d3c5bb372a38d61301274d243c0b0f9b4df22ba7527b7c09af19e39d6`.
 
 ## Evaluation
 
@@ -104,9 +122,17 @@ limitations see the [real-scan benchmark](../bench/scans.md).
 The field and glyph stages improved small fields most. One random-letter
 line that the previous model read correctly now has a substitution.
 
-| Synthetic test set | Scan model exact | Scan CER | Current exact | Current CER |
+| Synthetic test set | Scan model exact | Scan CER | Field model exact | Field CER |
 | --- | ---: | ---: | ---: | ---: |
 | Phrases and numbers | 40/40 | 0.00% | 40/40 | 0.00% |
 | Random letter sequences | 80/80 | 0.00% | 79/80 | 0.12% |
 | Low-resolution lines | 181/200 | 3.04% | 183/200 | 2.91% |
 | Small fields | 125/240 | 10.48% | 222/240 | 1.79% |
+
+With the thermal stage, exact matches on 200 separate simulated thermal
+lines rose from 159 to 179 and CER fell from 3.16% to 1.15%. Small fields
+improved from 222 to 224 exact matches out of 240, with 1.49% CER.
+Low-resolution lines improved from 183 to 184 exact matches out of 200,
+with 2.91% CER. The two clean sets retained 40/40 and 79/80 exact matches.
+These results use the trainer's evaluation transform. The scan benchmark
+also exercises input preparation in the recognition CLI.

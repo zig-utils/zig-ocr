@@ -137,6 +137,10 @@ def check_kraken_transcriptions():
     # Every newly trained field symbol must survive both greedy and beam decoding.
     cases.extend((fixtures / f"documents-test-{i}", "modern-print")
                  for i in (0, 4, 9, 14, 36, 44, 48))
+    # Monospaced fields cover letter/digit confusion, decimal marks,
+    # deliberate spaces and uninterrupted digit sequences.
+    cases.extend((fixtures / f"thermal-test-{i}", "modern-print")
+                 for i in (24, 40, 65, 110, 163))
     # The tiny final dot on book-test-36 and the repeated letters on
     # clusters-test-112 exercise reductions at different scales.
     cases.extend((fixtures / name, "estrangela") for name in (
