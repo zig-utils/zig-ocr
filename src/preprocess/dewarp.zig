@@ -8,115 +8,143 @@ pub const Point = struct {
     y: f32,
 };
 
-/// Kraken `CenterNormalizer` (matching `kraken/lib/lineest.py`):
-/// Estimates smoothed ink center-of-mass curve along X and remaps the text line
-/// to `target_height` with normalized x-height and aspect ratio.
-pub fn centerNormalize(allocator: std.mem.Allocator, img: Image.GrayImage, target_height: u32) !Image.GrayImage {
-    if (target_height == 0 or img.height == 0 or img.width == 0) return error.InvalidDimensions;
+fn gaussian(a: std.mem.Allocator, sigma: f64) ![]f64 {
+    const radius: usize = @intFromFloat(@round(4 * sigma));
+    const weights = try a.alloc(f64, 2 * radius + 1);
+    var total: f64 = 0;
+    for (weights, 0..) |*v, i| {
+        const d = (@as(f64, @floatFromInt(i)) - @as(f64, @floatFromInt(radius))) / sigma;
+        v.* = @exp(-0.5 * d * d);
+        total += v.*;
+    }
+    for (weights) |*v| v.* /= total;
+    return weights;
+}
 
-    const h: usize = img.height;
+fn accumulate(dst: []f64, src: []const f64, weight: f64) void {
+    const scale: @Vector(4, f64) = @splat(weight);
+    var i: usize = 0;
+    while (i + 4 <= dst.len) : (i += 4) {
+        const old: @Vector(4, f64) = dst[i..][0..4].*;
+        dst[i..][0..4].* = old + scale * @as(@Vector(4, f64), src[i..][0..4].*);
+    }
+    while (i < dst.len) : (i += 1) dst[i] += src[i] * weight;
+}
+
+// Locate the mode of the ink density, with a weak page-wide box average
+// providing a center across wide spaces. Both filters use zero extension.
+fn measureCenters(a: std.mem.Allocator, img: Image.GrayImage, bg: u8, centers: []usize) !void {
     const w: usize = img.width;
+    const h: usize = img.height;
+    const height: f64 = @floatFromInt(h);
+    const gx = try gaussian(a, height);
+    defer a.free(gx);
+    const gy = try gaussian(a, height * 0.5);
+    defer a.free(gy);
+    const density = try a.alloc(f64, w * h);
+    defer a.free(density);
+    @memset(density, 0);
+    const row = try a.alloc(f64, w);
+    defer a.free(row);
+    for (0..h) |y| {
+        @memset(row, 0);
+        var ink = false;
+        for (img.row(@intCast(y)), 0..) |px, x| {
+            if (px == bg) continue;
+            ink = true;
+            const r = gx.len / 2;
+            const left = x -| r;
+            const right = @min(w, x + r + 1);
+            accumulate(row[left..right], gx[left + r - x ..], @floatFromInt(bg - px));
+        }
+        if (!ink) continue;
+        for (0..h) |dy| accumulate(density[dy * w ..][0..w], row, gy[gy.len / 2 + dy - y]);
+    }
 
-    // 1. Invert into foreground intensity [0, 1] and compute vertical center-of-mass per column.
-    const center = try allocator.alloc(f32, w);
-    defer allocator.free(center);
-    const weight = try allocator.alloc(f32, w);
-    defer allocator.free(weight);
-
-    const bg = img.percentile(90.0);
-    const scale_inv: f32 = if (bg > 20.0) @floatCast(1.0 / bg) else (1.0 / 255.0);
-
-    var global_num: f64 = 0.0;
-    var global_den: f64 = 0.0;
-    for (0..w) |x| {
-        var num: f64 = 0.0;
-        var den: f64 = 0.0;
-        for (0..h) |y| {
-            const px: f32 = @floatFromInt(img.at(@intCast(x), @intCast(y)));
-            const fg: f32 = @max(0.0, 1.0 - px * scale_inv);
-            if (fg > 0.15) {
-                num += @as(f64, fg) * @as(f64, @floatFromInt(y));
-                den += @as(f64, fg);
+    const peak = try a.alloc(f64, w);
+    defer a.free(peak);
+    @memset(peak, -1);
+    @memset(row, 0);
+    const box_h = @max(1, h / 2);
+    const scale = 0.001 / @as(f64, @floatFromInt(box_h * w));
+    for (0..box_h - box_h / 2) |i| accumulate(row, density[i * w ..], 1);
+    for (0..h) |y| {
+        var sum: f64 = 0;
+        for (row[0 .. w - w / 2]) |v| sum += v;
+        for (0..w) |x| {
+            const value = density[y * w + x] + sum * scale;
+            if (value > peak[x]) {
+                peak[x] = value;
+                centers[x] = y;
             }
+            if (x >= w / 2) sum -= row[x - w / 2];
+            if (x < w / 2) sum += row[x + w - w / 2];
         }
-        weight[x] = @floatCast(den);
-        center[x] = if (den > 0.5) @floatCast(num / den) else @as(f32, @floatFromInt(h)) * 0.5;
-        global_num += num;
-        global_den += den;
+        if (y >= box_h / 2) accumulate(row, density[(y - box_h / 2) * w ..], -1);
+        const next = y + box_h - box_h / 2;
+        if (next < h) accumulate(row, density[next * w ..], 1);
     }
 
-    const default_center: f32 = if (global_den > 1.0)
-        @floatCast(global_num / global_den)
-    else
-        @as(f32, @floatFromInt(h)) * 0.5;
-
-    // Smooth center curve using a wide moving Gaussian/box kernel (sigma ~ 2 * h, matching Kraken).
-    const smooth_center = try allocator.alloc(f32, w);
-    defer allocator.free(smooth_center);
-    const radius: usize = @max(4, @min(w, h));
-    for (0..w) |x| {
-        const x0 = if (x > radius) x - radius else 0;
-        const x1 = @min(w, x + radius + 1);
-        var s_num: f64 = 0.0;
-        var s_den: f64 = 0.0;
-        for (x0..x1) |k| {
-            s_num += @as(f64, center[k]) * @as(f64, weight[k]);
-            s_den += @as(f64, weight[k]);
+    // The final smoothing uses half-sample reflection at both ends.
+    const curve = try gaussian(a, 0.3 * height);
+    defer a.free(curve);
+    for (centers, 0..) |cy, x| row[x] = @floatFromInt(cy);
+    const offset = (2 * w - (curve.len / 2) % (2 * w)) % (2 * w);
+    for (centers, 0..) |*cy, x| {
+        var sum: f64 = 0;
+        for (curve, 0..) |weight, k| {
+            const i = (x + k + offset) % (2 * w);
+            sum += weight * row[if (i < w) i else 2 * w - 1 - i];
         }
-        smooth_center[x] = if (s_den > 1e-3) @floatCast(s_num / s_den) else default_center;
+        cy.* = @intFromFloat(sum);
     }
+}
 
-    // Estimate vertical spread `r` (mean absolute deviation from smoothed center).
-    var mad_num: f64 = 0.0;
-    var mad_den: f64 = 0.0;
-    for (0..w) |x| {
-        for (0..h) |y| {
-            const px: f32 = @floatFromInt(img.at(@intCast(x), @intCast(y)));
-            const fg: f32 = @max(0.0, 1.0 - px * scale_inv);
-            if (fg > 0.15) {
-                mad_num += @as(f64, fg) * @abs(@as(f64, @floatFromInt(y)) - @as(f64, smooth_center[x]));
-                mad_den += @as(f64, fg);
-            }
+fn sample(img: Image.GrayImage, bg: u8, x: usize, y: usize, r: usize) f64 {
+    if (y < r or y - r >= img.height) return @floatFromInt(bg);
+    return @floatFromInt(img.pixels[(y - r) * img.width + x]);
+}
+
+/// Kraken CenterNormalizer. Rectify around the smoothed stroke centers
+/// before scaling so the two source columns can have different offsets.
+pub fn centerNormalize(allocator: std.mem.Allocator, img: Image.GrayImage, target_height: u32) !Image.GrayImage {
+    if (target_height == 0 or target_height > Image.max_image_dim or img.height == 0 or img.width == 0) return error.InvalidDimensions;
+    const bg = std.mem.max(u8, img.pixels);
+    if (std.mem.allEqual(u8, img.pixels, bg)) {
+        return Image.GrayImage.initFill(allocator, @max(1, img.width * target_height / img.height), target_height, bg);
+    }
+    const centers = try allocator.alloc(usize, img.width);
+    defer allocator.free(centers);
+    try measureCenters(allocator, img, bg, centers);
+    var deviation: u64 = 0;
+    var count: u64 = 0;
+    for (0..img.height) |y| {
+        for (img.row(@intCast(y)), centers) |px, cy| {
+            if (px == bg) continue;
+            deviation += @max(cy, y) - @min(cy, y);
+            count += 1;
         }
     }
-    const r: f32 = if (mad_den > 1.0)
-        @max(@as(f32, @floatFromInt(h)) * 0.12, @as(f32, @floatCast(mad_num / mad_den)))
-    else
-        @as(f32, @floatFromInt(h)) * 0.25;
-
-    // Remap vertically around `smooth_center[x]` covering [center - 2*range, center + 2*range].
-    const half_span = @max(r * 2.5, @as(f32, @floatFromInt(h)) * 0.45);
-    const scale_ratio = @as(f32, @floatFromInt(target_height)) / (2.0 * half_span);
-    const dst_w: u32 = @max(16, @as(u32, @intFromFloat(@round(@as(f32, @floatFromInt(w)) * scale_ratio))));
-    const bg_u8: u8 = @intFromFloat(std.math.clamp(@round(bg), 0.0, 255.0));
-
-    var out = try Image.GrayImage.initFill(allocator, dst_w, target_height, bg_u8);
-    const inv_scale_x = @as(f32, @floatFromInt(w)) / @as(f32, @floatFromInt(dst_w));
-    const max_x: f32 = @floatFromInt(w - 1);
-    const max_y: f32 = @floatFromInt(h - 1);
-
-    for (0..dst_w) |dx| {
-        const sx = std.math.clamp((@as(f32, @floatFromInt(dx)) + 0.5) * inv_scale_x - 0.5, 0.0, max_x);
-        const sx_idx: usize = @intFromFloat(@round(sx));
-        const c_y = smooth_center[sx_idx];
-
-        for (0..target_height) |dy| {
-            const frac = (@as(f32, @floatFromInt(dy)) + 0.5) / @as(f32, @floatFromInt(target_height)); // 0..1
-            const sy = c_y + (frac - 0.5) * 2.0 * half_span;
-            if (sy < 0.0 or sy >= max_y) continue;
-            const x0: u32 = @intFromFloat(@floor(sx));
-            const y0: u32 = @intFromFloat(@floor(sy));
-            const x1: u32 = @min(x0 + 1, img.width - 1);
-            const y1: u32 = @min(y0 + 1, img.height - 1);
-            const wx = sx - @as(f32, @floatFromInt(x0));
-            const wy = sy - @as(f32, @floatFromInt(y0));
-
-            const p00: f32 = @floatFromInt(img.at(x0, y0));
-            const p01: f32 = @floatFromInt(img.at(x1, y0));
-            const p10: f32 = @floatFromInt(img.at(x0, y1));
-            const p11: f32 = @floatFromInt(img.at(x1, y1));
-            const val = (p00 + wx * (p01 - p00)) * (1.0 - wy) + (p10 + wx * (p11 - p10)) * wy;
-            out.set(@intCast(dx), @intCast(dy), @intFromFloat(std.math.clamp(@round(val), 0.0, 255.0)));
+    const r: usize = @intCast(1 + 4 * deviation / count);
+    const width: u32 = @intCast(@max(1, img.width * target_height / (2 * r)));
+    var out = try Image.GrayImage.initFill(allocator, width, target_height, bg);
+    const step = @as(f64, @floatFromInt(2 * r)) / @as(f64, @floatFromInt(target_height));
+    for (0..target_height) |dy| {
+        const sy = @as(f64, @floatFromInt(dy)) * step;
+        if (sy > @as(f64, @floatFromInt(2 * r - 1))) continue;
+        const y: usize = @intFromFloat(sy);
+        const fy = sy - @floor(sy);
+        for (out.rowMut(@intCast(dy)), 0..) |*px, dx| {
+            const sx = @as(f64, @floatFromInt(dx)) * step;
+            if (sx > @as(f64, @floatFromInt(img.width - 1))) break;
+            const x0: usize = @intFromFloat(sx);
+            const x1 = @min(x0 + 1, img.width - 1);
+            const fx = sx - @floor(sx);
+            const y0 = centers[x0] + y;
+            const y1 = centers[x1] + y;
+            const left = std.math.lerp(sample(img, bg, x0, y0, r), sample(img, bg, x0, y0 + 1, r), fy);
+            const right = std.math.lerp(sample(img, bg, x1, y1, r), sample(img, bg, x1, y1 + 1, r), fy);
+            px.* = @intFromFloat(std.math.lerp(left, right, fx));
         }
     }
     return out;
@@ -211,4 +239,22 @@ test "centerNormalize and dewarpBaseline produce valid rectified strips" {
     defer dw.deinit(a);
     try std.testing.expectEqual(@as(u32, 32), dw.height);
     try std.testing.expect(dw.width >= 100);
+}
+
+test "Kraken box normalization measures ink modes and rectifies before resampling" {
+    const a = std.testing.allocator;
+    var img = try Image.GrayImage.initFill(a, 27, 12, 255);
+    defer img.deinit(a);
+    for (2..5) |y| @memset(img.rowMut(@intCast(y))[2..10], 0);
+    for (6..10) |y| @memset(img.rowMut(@intCast(y))[14..25], 0);
+    img.set(9, 1, 0);
+    var centers: [27]usize = undefined;
+    try measureCenters(a, img, 255, &centers);
+    for (centers, 0..) |cy, x| try std.testing.expectEqual(@as(usize, if (x < 14) 5 else 6), cy);
+    const out = try centerNormalize(a, img, 14);
+    defer out.deinit(a);
+    try std.testing.expectEqual(27, out.width);
+    try std.testing.expectEqual(0, out.at(9, 3));
+    try std.testing.expectEqual(0, out.at(14, 7));
+    try std.testing.expectEqual(255, out.at(14, 6));
 }

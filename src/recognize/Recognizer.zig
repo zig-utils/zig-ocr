@@ -155,7 +155,7 @@ fn scaleLine(a: std.mem.Allocator, net: *const Network, work: Image.GrayImage, l
         return work.resizeBilinear(a, new_w, target_h);
     }
 
-    if (w == 0 and h > 1 and net.seg_type == .bbox and net.one_channel_mode == '1')
+    if (w == 0 and h > 1 and net.seg_type == .bbox and (net.input_channels == 1 or legacy_1d))
         return dewarp.centerNormalize(a, work, @intCast(h));
     // A zero dimension is proportional. Kraken truncates fractional pixels.
     const target_h: u32 = @intCast(if (h == 0) @max(1, work.height * w / work.width) else h);
