@@ -974,13 +974,22 @@ fn scoreTokens(a: std.mem.Allocator, lex: *const Lexicon, book: *const Book, ids
         const text = book.entries[steps[i].index.?].text;
         for (text) |ch| {
             if (ch == ' ') {
-                score += if (word.items.len == 0) -0.4 else lex.bonus(a, word.items, true);
+                score += if (word.items.len == 0) -0.4 else try tokenBonus(a, lex, word.items, true);
                 word.clearRetainingCapacity();
             } else try word.append(a, ch);
         }
-        if (word.items.len != 0) score += lex.bonus(a, word.items, false);
+        if (word.items.len != 0) score += try tokenBonus(a, lex, word.items, false);
     }
     return score;
+}
+
+fn tokenBonus(a: std.mem.Allocator, lex: *const Lexicon, word: []const u8, complete: bool) !f32 {
+    for (word) |ch| {
+        if (ch >= 128) break;
+    } else return lex.bonus(a, word, complete);
+    const normalized = try unicode.normalize(a, word, .nfc);
+    defer a.free(normalized);
+    return lex.bonus(a, normalized, complete);
 }
 
 fn scoreLexiconExtension(allocator: std.mem.Allocator, lexicon: ?*const Lexicon, codec: Codec, ids: []const u32, added_id: u32) !f32 {
@@ -1229,4 +1238,45 @@ test "multi-ID beam resolves overlapping Tesseract suffixes and scores completed
     defer ranked.deinit(a);
     try std.testing.expectEqualStrings("ac", ranked.text);
     try std.testing.expectApproxEqAbs(lex.bonus(a, "ac", false) + lex.bonus(a, "ac", true), try scoreTokens(a, &lex, codec.book.?, &.{ 1, 2, 4, 3, 2 }), 1e-5);
+}
+
+test "multi-ID beam matches exhaustive CTC probability over complete sequences" {
+    const a = std.testing.allocator;
+    const codec = try Codec.initFromMappings(a, &.{
+        .{ .text = "a", .ids = &.{ 1, 1 } },
+        .{ .text = "b", .ids = &.{ 1, 2 } },
+    }, 3, .nfc, .kraken);
+    defer codec.deinit(a);
+    // All complete paths using at most four frames, after CTC collapse.
+    const paths = [_][]const u32{ &.{}, &.{ 1, 1 }, &.{ 1, 2 }, &.{ 1, 2, 1, 2 } };
+    const readings = [_][]const u8{ "", "a", "b", "bb" };
+    var rng = std.Random.DefaultPrng.init(1234);
+    for (0..48) |_| {
+        var logits: [12]f32 = undefined;
+        for (&logits) |*value| value.* = rng.random().float(f32) * 8 - 4;
+        var mass: [4]f64 = @splat(0);
+        for (0..81) |alignment| {
+            var raw = alignment;
+            var prev: usize = 0;
+            var collapsed: [4]u32 = undefined;
+            var n: usize = 0;
+            var score: f64 = 1;
+            for (0..4) |t| {
+                const id = raw % 3;
+                raw /= 3;
+                if (id != 0 and prev != id) {
+                    collapsed[n] = @intCast(id);
+                    n += 1;
+                }
+                prev = id;
+                score *= @exp(@as(f64, logits[id * 4 + t]));
+            }
+            for (paths, 0..) |path, index| {
+                if (std.mem.eql(u32, path, collapsed[0..n])) mass[index] += score;
+            }
+        }
+        const result = try decode(a, &logits, 3, 4, codec, .{ .beam_width = 32 });
+        defer result.deinit(a);
+        try std.testing.expectEqualStrings(readings[std.mem.indexOfMax(f64, &mass)], result.text);
+    }
 }
