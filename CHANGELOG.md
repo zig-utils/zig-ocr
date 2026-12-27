@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.8.17 (2026-12-27)
+
+[Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.16...v0.8.17)
+
+- Check printed colons and word positions before expanding clipped form labels into names. Preserve the original pixels, raw reading and known spellings.
+
 ## v0.8.16 (2026-12-27)
 
 [Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.15...v0.8.16)
