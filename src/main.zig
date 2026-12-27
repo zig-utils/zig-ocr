@@ -86,8 +86,8 @@ fn cmdPreprocess(allocator: std.mem.Allocator, io: std.Io, args: []const []const
     while (i < args.len) : (i += 1) {
         const arg = args[i];
         if (std.mem.eql(u8, arg, "--batch") and i + 1 < args.len) {
-            i += 1;
-            batch_path = args[i];
+            if (batch_path != null) return error.MultipleInputs;
+            batch_path = try value(args, &i);
         } else if (std.mem.eql(u8, arg, "--height") and i + 1 < args.len) {
             i += 1;
             target_height = try std.fmt.parseInt(u32, args[i], 10);
@@ -236,12 +236,21 @@ const Common = struct {
     fn consume(self: *Common, args: []const []const u8, i: *usize) !bool {
         const arg = args[i.*];
         const opts = &self.opts;
-        if (equal(arg, "--mode")) opts.mode = try parseMode(try value(args, i)) else if (equal(arg, "--preprocess")) {
+        if (equal(arg, "--mode")) {
+            opts.mode = try parseMode(try value(args, i));
+        } else if (equal(arg, "--preprocess")) {
             opts.preprocess = .card_strip;
             if (i.* + 1 < args.len and !std.mem.startsWith(u8, args[i.* + 1], "-")) {
-                opts.preprocess = try parsePreset(try value(args, i));
+                // The legacy flag takes no value. Consume only a named preset
+                // so that a following positional image remains available.
+                if (parsePreset(args[i.* + 1])) |preset| {
+                    opts.preprocess = preset;
+                    i.* += 1;
+                } else |_| {}
             }
-        } else if (equal(arg, "--clean-name") or equal(arg, "--clean-form-name")) opts.clean_form_name = true else if (equal(arg, "--beam-width")) {
+        } else if (equal(arg, "--clean-name") or equal(arg, "--clean-form-name")) {
+            opts.clean_form_name = true;
+        } else if (equal(arg, "--beam-width")) {
             opts.beam_width = try std.fmt.parseInt(u32, try value(args, i), 10);
             if (opts.beam_width == 0 or opts.beam_width > 32) return error.InvalidBeamWidth;
             self.beam_explicit = true;
@@ -254,7 +263,18 @@ const Common = struct {
         } else if (equal(arg, "--height")) {
             opts.target_height = try std.fmt.parseInt(u32, try value(args, i), 10);
             if (opts.target_height == 0) return error.InvalidHeight;
-        } else if (equal(arg, "--threads")) opts.threads = try std.fmt.parseInt(u32, try value(args, i), 10) else if (equal(arg, "--int8")) self.int8 = true else if (equal(arg, "--tta")) opts.tta = true else if (equal(arg, "--deskew")) opts.auto_deskew = true else return false;
+        } else if (equal(arg, "--threads")) {
+            opts.threads = try std.fmt.parseInt(u32, try value(args, i), 10);
+        } else if (equal(arg, "--int8")) {
+            self.int8 = true;
+        } else if (equal(arg, "--tta")) {
+            opts.tta = true;
+        } else if (equal(arg, "--deskew")) {
+            opts.auto_deskew = true;
+        } else if (equal(arg, "--normalization")) {
+            const form = try value(args, i);
+            opts.norm_form = std.meta.stringToEnum(ocr.unicode.Form, form) orelse return error.InvalidNormalization;
+        } else return false;
         return true;
     }
 };
@@ -283,15 +303,22 @@ fn cmdRead(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
     while (i < args.len) : (i += 1) {
         const arg = args[i];
         if ((std.mem.eql(u8, arg, "-m") or std.mem.eql(u8, arg, "--model")) and i + 1 < args.len) {
-            i += 1;
-            try model_paths.append(allocator, args[i]);
+            try model_paths.append(allocator, try value(args, &i));
         } else if (std.mem.eql(u8, arg, "--batch") and i + 1 < args.len) {
-            i += 1;
-            batch_path = args[i];
+            if (batch_path != null) return error.MultipleInputs;
+            batch_path = try value(args, &i);
         } else if (equal(arg, "-o") or equal(arg, "--output")) {
             if (out_file_path != null) return error.DuplicateOutput;
             out_file_path = try value(args, &i);
-        } else if (equal(arg, "--all-pages")) all_pages = true else if (equal(arg, "--seg-model")) seg_path = try value(args, &i) else if (equal(arg, "-f") or equal(arg, "--format")) format = ocr.formats.Format.parse(try value(args, &i)) orelse return error.InvalidFormat else if (try common.consume(args, &i)) continue else if (equal(arg, "-") or !std.mem.startsWith(u8, arg, "-")) {
+        } else if (equal(arg, "--all-pages")) {
+            all_pages = true;
+        } else if (equal(arg, "--seg-model")) {
+            seg_path = try value(args, &i);
+        } else if (equal(arg, "-f") or equal(arg, "--format")) {
+            format = ocr.formats.Format.parse(try value(args, &i)) orelse return error.InvalidFormat;
+        } else if (try common.consume(args, &i)) {
+            continue;
+        } else if (equal(arg, "-") or !std.mem.startsWith(u8, arg, "-")) {
             if (image_path != null) return error.MultipleInputs;
             image_path = arg;
         } else return error.InvalidArgument;
@@ -454,16 +481,17 @@ const Batch = struct {
             var n: usize = 0;
             defer for (pending[0..n]) |*job| job.result.deinit(self.a);
             while (n < workers * 2) {
-                var too_long = false;
                 const raw = reader.takeDelimiter('\n') catch |err| switch (err) {
                     error.ReadFailed => return err,
-                    error.StreamTooLong => blk: {
+                    error.StreamTooLong => {
                         _ = reader.discardDelimiterInclusive('\n') catch |e| switch (e) {
                             error.EndOfStream => 0,
                             else => return e,
                         };
-                        too_long = true;
-                        break :blk "!";
+                        line_num += 1;
+                        pending[n] = .{ .line = line_num, .reason = "RecordTooLong" };
+                        n += 1;
+                        continue;
                     },
                 } orelse break;
                 line_num += 1;
@@ -472,10 +500,6 @@ const Batch = struct {
                 const job = &pending[n];
                 job.* = .{ .line = line_num };
                 n += 1;
-                if (too_long) {
-                    job.reason = "RecordTooLong";
-                    continue;
-                }
                 job.parse(arena.allocator(), line, self.preprocess != null) catch |err| {
                     job.reason = @errorName(err);
                 };
@@ -666,7 +690,13 @@ fn cmdTrain(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, 
     try cfg.validate(io);
     const checkpoint = try std.fmt.allocPrint(allocator, "{s}_best.safetensors", .{cfg.output_prefix.?});
     defer allocator.free(checkpoint);
+    try distinct(io, train_manifest.?, checkpoint);
+    if (eval_manifest) |path| try distinct(io, path, checkpoint);
+    if (cfg.base_model_path) |path| try distinct(io, path, checkpoint);
     try ocr.image.detect.ensureParentDir(io, checkpoint);
+    if (std.Io.Dir.cwd().statFile(io, checkpoint, .{})) |stat| {
+        if (stat.kind != .file) return error.InvalidCheckpoint;
+    } else |err| if (err != error.FileNotFound) return err;
     var probe = try std.Io.Dir.cwd().createFileAtomic(io, checkpoint, .{ .replace = true });
     probe.deinit(io);
     try out.print("Best checkpoint {s}\n", .{checkpoint});
@@ -703,8 +733,7 @@ fn cmdEval(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
     while (i < args.len) : (i += 1) {
         const arg = args[i];
         if ((std.mem.eql(u8, arg, "-m") or std.mem.eql(u8, arg, "--model")) and i + 1 < args.len) {
-            i += 1;
-            try model_paths.append(allocator, args[i]);
+            try model_paths.append(allocator, try value(args, &i));
         } else if ((std.mem.eql(u8, arg, "-e") or std.mem.eql(u8, arg, "--eval")) and i + 1 < args.len) {
             i += 1;
             eval_manifest = args[i];
@@ -767,7 +796,7 @@ fn cmdEval(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
 
 fn cmdModels(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, out: anytype) !void {
     if (args.len < 1) {
-        std.debug.print("Usage:\n  ocr models list [dir] [--json]\n  ocr models inspect <model>\n  ocr models convert <in> <out.safetensors> [--fp16|--int8|--fp32]\n  ocr models quantize <in> <out.safetensors>\n  ocr models get <deu|deu_latf|url...> [-o <dir>]\n", .{});
+        std.debug.print("Usage:\n  ocr models list [dir] [--json]\n  ocr models inspect <model>\n  ocr models convert <in> <out.safetensors> [--fp16|--int8|--fp32]\n  ocr models quantize <in> <out.safetensors>\n  ocr models get <deu|deu_latf|url...> [-o <dir>] [--sha256 HEX]\n", .{});
         std.process.exit(2);
     }
     const sub = args[0];
