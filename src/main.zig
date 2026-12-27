@@ -3,6 +3,12 @@ const std = @import("std");
 const ocr = @import("ocr");
 
 pub fn main(init: std.process.Init) !void {
+    runCli(init) catch |err| {
+        if (err == error.MissingTensor) std.debug.print("Missing tensor {s}\n", .{ocr.model.safetensors.missingTensorName()});
+        return err;
+    };
+}
+fn runCli(init: std.process.Init) !void {
     const io = init.io;
     const gpa = init.gpa;
     const args = try init.minimal.args.toSlice(init.arena.allocator());

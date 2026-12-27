@@ -106,11 +106,11 @@ fn initIo() std.Io.Threaded {
 }
 
 fn mapError(err: anyerror) Status {
-    setLastError(@errorName(err));
+    setLastError(if (err == error.MissingTensor) ocr.model.safetensors.missingTensorName() else @errorName(err));
     return switch (err) {
         error.OutOfMemory => .out_of_memory,
         error.InvalidImage, error.InvalidDimensions, error.ImageTooLarge => .invalid_image,
-        error.InvalidModel, error.InvalidVgsl, error.InvalidCodec => .invalid_model,
+        error.MissingTensor, error.InvalidTensorShape, error.AmbiguousTensor, error.InvalidModel, error.InvalidVgsl, error.InvalidCodec => .invalid_model,
         error.UnsupportedFormat, error.UnsupportedLayer, error.UnsupportedDtype => .unsupported,
         error.InvalidArgument => .invalid_argument,
         else => .io_error,

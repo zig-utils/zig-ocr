@@ -194,7 +194,8 @@ pub fn loadFromBytes(allocator: std.mem.Allocator, bytes: []const u8) !Network {
     for (net.layers) |*layer| {
         switch (layer.*) {
             .conv2d => |*c| {
-                try loadTensorMatch(bytes, &hdr.entries, prefix, c.name, "co.weight", c.weight);
+                const weights = try requireTensor(&hdr.entries, prefix, c.name, "co.weight", &.{ if (c.transposed) c.spec.in_c else c.spec.out_c, if (c.transposed) c.spec.out_c else c.spec.in_c, c.spec.kh, c.spec.kw });
+                try copyTensorData(bytes, weights, c.weight);
                 try loadTensorMatch(bytes, &hdr.entries, prefix, c.name, "co.bias", c.bias);
             },
             .groupnorm => |*g| {
@@ -224,29 +225,35 @@ pub fn loadFromBytes(allocator: std.mem.Allocator, bytes: []const u8) !Network {
     return net;
 }
 
-fn findTensorEntry(
-    entries: *const std.StringHashMap(TensorEntry),
-    prefix: []const u8,
-    layer_name: []const u8,
-    param_suffix: []const u8,
-) ?TensorEntry {
-    var key_buf: [256]u8 = undefined;
-    const direct_key = if (prefix.len > 0)
-        std.fmt.bufPrint(&key_buf, "{s}.nn.{s}.{s}", .{ prefix, layer_name, param_suffix }) catch ""
-    else
-        std.fmt.bufPrint(&key_buf, "nn.{s}.{s}", .{ layer_name, param_suffix }) catch "";
+threadlocal var missing_key: [1024]u8 = undefined;
+threadlocal var missing_len: usize = 0;
 
-    if (direct_key.len > 0) {
-        if (entries.get(direct_key)) |e| return e;
-    }
+pub fn missingTensorName() []const u8 {
+    return missing_key[0..missing_len];
+}
 
-    var tail_buf: [256]u8 = undefined;
-    const tail = std.fmt.bufPrint(&tail_buf, ".{s}.{s}", .{ layer_name, param_suffix }) catch return null;
-    var it = entries.iterator();
-    while (it.next()) |kv| {
-        if (std.mem.endsWith(u8, kv.key_ptr.*, tail)) return kv.value_ptr.*;
+fn requireTensor(entries: *const std.StringHashMap(TensorEntry), prefix: []const u8, layer: []const u8, suffix: []const u8, shape: []const usize) !TensorEntry {
+    var buf: [1024]u8 = undefined;
+    const key = std.fmt.bufPrint(&buf, "{s}{s}nn.{s}.{s}", .{ prefix, if (prefix.len == 0) "" else ".", layer, suffix }) catch return error.InvalidModel;
+    var found = entries.get(key);
+    if (found == null and prefix.len == 0) {
+        // Older exports omit the UUID in metadata. Only a unique namespace is safe.
+        var it = entries.iterator();
+        while (it.next()) |kv| {
+            const name = kv.key_ptr.*;
+            if (name.len > key.len and name[name.len - key.len - 1] == '.' and std.mem.endsWith(u8, name, key)) {
+                if (found != null) return error.AmbiguousTensor;
+                found = kv.value_ptr.*;
+            }
+        }
     }
-    return null;
+    const entry = found orelse {
+        @memcpy(missing_key[0..key.len], key);
+        missing_len = key.len;
+        return error.MissingTensor;
+    };
+    if (!std.mem.eql(usize, entry.shape, shape)) return error.InvalidTensorShape;
+    return entry;
 }
 
 fn loadMatrixOrInt8(
@@ -261,13 +268,13 @@ fn loadMatrixOrInt8(
     dst_f32: *[]f32,
     dst_q8: *?@import("../tensor/Tensor.zig").QuantInt8Matrix,
 ) !void {
-    const entry = findTensorEntry(entries, prefix, layer_name, param_suffix) orelse return;
+    const entry = try requireTensor(entries, prefix, layer_name, param_suffix, &.{ rows, cols });
     if (std.mem.eql(u8, entry.dtype, "I8")) {
         const raw = bytes[entry.data_start..entry.data_end];
         if (raw.len != rows * cols) return error.InvalidModel;
         var scale_suffix_buf: [128]u8 = undefined;
         const scale_suffix = std.fmt.bufPrint(&scale_suffix_buf, "{s}.scale", .{param_suffix}) catch return error.InvalidModel;
-        const scale_entry = findTensorEntry(entries, prefix, layer_name, scale_suffix) orelse return error.InvalidModel;
+        const scale_entry = try requireTensor(entries, prefix, layer_name, scale_suffix, &.{rows});
 
         const q_data = try allocator.alloc(i8, rows * cols);
         errdefer allocator.free(q_data);
@@ -298,9 +305,7 @@ fn loadTensorMatch(
     param_suffix: []const u8,
     dst: []f32,
 ) !void {
-    if (findTensorEntry(entries, prefix, layer_name, param_suffix)) |e| {
-        return copyTensorData(bytes, e, dst);
-    }
+    try copyTensorData(bytes, try requireTensor(entries, prefix, layer_name, param_suffix, &.{dst.len}), dst);
 }
 
 fn copyTensorData(bytes: []const u8, entry: TensorEntry, dst: []f32) !void {
@@ -591,9 +596,33 @@ test "safetensors save and reload preserves weights, VGSL, and German codec" {
     var loaded = try loadFromBytes(a, bytes);
     defer loaded.deinit(a);
 
+    const index = std.mem.indexOf(u8, bytes, "weight_hh_l0").?;
+    bytes[index] = 'X';
+    try std.testing.expectError(error.MissingTensor, loadFromBytes(a, bytes));
     try std.testing.expectEqual(net.layers.len, loaded.layers.len);
     try std.testing.expectEqual(net.codec.numClasses(), loaded.codec.numClasses());
     try std.testing.expectEqualSlices(f32, net.layers[0].conv2d.weight, loaded.layers[0].conv2d.weight);
     try std.testing.expectEqualSlices(f32, net.layers[3].lstm.fwd.w_hh, loaded.layers[3].lstm.fwd.w_hh);
     try std.testing.expectEqualSlices(f32, net.layers[4].linear.weight, loaded.layers[4].linear.weight);
+}
+
+test "require a complete unambiguous model with matching tensor axes" {
+    const a = std.testing.allocator;
+    const header =
+        \\{"__metadata__":{"vgsl":"[1,1,0,1 O1c2]"}}
+    ;
+    var bytes: [header.len + 8]u8 = undefined;
+    std.mem.writeInt(u64, bytes[0..8], header.len, .little);
+    @memcpy(bytes[8..], header);
+    try std.testing.expectError(error.MissingTensor, loadFromBytes(a, &bytes));
+    try std.testing.expectEqualStrings("nn.O1c_0.lin.weight", missingTensorName());
+    var map = std.StringHashMap(TensorEntry).init(a);
+    defer map.deinit();
+    var shape = [_]usize{ 2, 3 };
+    const e = TensorEntry{ .name = "w", .dtype = "F32", .shape = &shape, .data_start = 0, .data_end = 24 };
+    try map.put("x.nn.head.w", e);
+    try std.testing.expectError(error.InvalidTensorShape, requireTensor(&map, "x", "head", "w", &.{ 3, 2 }));
+    try map.put("y.nn.head.w", e);
+    try std.testing.expectError(error.AmbiguousTensor, requireTensor(&map, "", "head", "w", &shape));
+    _ = try requireTensor(&map, "y", "head", "w", &shape);
 }
