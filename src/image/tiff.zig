@@ -2,59 +2,63 @@
 const std = @import("std");
 const Image = @import("Image.zig");
 
+/// Each directory offset is validated and followed once, including for multipage OCR.
+pub const PageIterator = struct {
+    bytes: []const u8,
+    endian: std.builtin.Endian,
+    next_offset: usize,
+    visited: std.AutoHashMap(usize, void),
+
+    pub fn init(a: std.mem.Allocator, bytes: []const u8) !PageIterator {
+        if (bytes.len < 8) return error.InvalidImage;
+        const e: std.builtin.Endian = if (std.mem.eql(u8, bytes[0..2], "II")) .little else if (std.mem.eql(u8, bytes[0..2], "MM")) .big else return error.InvalidImage;
+        const first = readU32(bytes[4..8], e);
+        if (first == 0 or readU16(bytes[2..4], e) != 42) return error.InvalidImage;
+        return .{ .bytes = bytes, .endian = e, .next_offset = first, .visited = std.AutoHashMap(usize, void).init(a) };
+    }
+    pub fn deinit(self: *PageIterator) void {
+        self.visited.deinit();
+    }
+    fn advance(self: *PageIterator) !?usize {
+        const off = self.next_offset;
+        if (off == 0) return null;
+        if (self.visited.count() >= 100000) return error.PageLimitExceeded;
+        if (off + 2 > self.bytes.len or (try self.visited.getOrPut(off)).found_existing) return error.InvalidImage;
+        const pos = off + 2 + @as(usize, readU16(self.bytes[off..], self.endian)) * 12;
+        if (pos + 4 > self.bytes.len) return error.InvalidImage;
+        self.next_offset = readU32(self.bytes[pos..], self.endian);
+        return off;
+    }
+    pub fn next(self: *PageIterator, a: std.mem.Allocator) !?Image.GrayImage {
+        const off = try self.advance() orelse return null;
+        return try decodeAt(a, self.bytes, self.endian, off);
+    }
+};
 pub fn pageCount(bytes: []const u8) !usize {
-    if (bytes.len < 8) return error.InvalidImage;
-    const endian: std.builtin.Endian = if (bytes[0] == 'I' and bytes[1] == 'I')
-        .little
-    else if (bytes[0] == 'M' and bytes[1] == 'M')
-        .big
-    else
-        return error.InvalidImage;
-
-    if (readU16(bytes[2..4], endian) != 42) return error.InvalidImage;
-    var ifd_off: usize = readU32(bytes[4..8], endian);
-    var count: usize = 0;
-    while (ifd_off != 0 and count < 100_000) {
-        if (ifd_off + 2 > bytes.len) return error.InvalidImage;
-        const num_entries = readU16(bytes[ifd_off..][0..2], endian);
-        const next_off_pos = ifd_off + 2 + @as(usize, num_entries) * 12;
-        if (next_off_pos + 4 > bytes.len) return error.InvalidImage;
-        ifd_off = readU32(bytes[next_off_pos..][0..4], endian);
-        count += 1;
-    }
-    return count;
+    var it = try PageIterator.init(std.heap.page_allocator, bytes);
+    defer it.deinit();
+    while (try it.advance() != null) {}
+    return it.visited.count();
 }
-
-pub fn decodeGrayPage(allocator: std.mem.Allocator, bytes: []const u8, page_index: usize) !Image.GrayImage {
-    if (bytes.len < 8) return error.InvalidImage;
-    const endian: std.builtin.Endian = if (bytes[0] == 'I' and bytes[1] == 'I')
-        .little
-    else if (bytes[0] == 'M' and bytes[1] == 'M')
-        .big
-    else
-        return error.InvalidImage;
-
-    if (readU16(bytes[2..4], endian) != 42) return error.InvalidImage;
-    var ifd_off: usize = readU32(bytes[4..8], endian);
-    var cur_page: usize = 0;
-    while (cur_page < page_index) : (cur_page += 1) {
-        if (ifd_off == 0 or ifd_off + 2 > bytes.len) return error.InvalidImage;
-        const n = readU16(bytes[ifd_off..][0..2], endian);
-        const next_pos = ifd_off + 2 + @as(usize, n) * 12;
-        if (next_pos + 4 > bytes.len) return error.InvalidImage;
-        ifd_off = readU32(bytes[next_pos..][0..4], endian);
-    }
-    if (ifd_off == 0 or ifd_off + 2 > bytes.len) return error.InvalidImage;
+pub fn decodeGrayPage(a: std.mem.Allocator, bytes: []const u8, page_index: usize) !Image.GrayImage {
+    var it = try PageIterator.init(a, bytes);
+    defer it.deinit();
+    for (0..page_index) |_| _ = try it.advance() orelse return error.InvalidImage;
+    return try it.next(a) orelse error.InvalidImage;
+}
+fn decodeAt(allocator: std.mem.Allocator, bytes: []const u8, endian: std.builtin.Endian, ifd_off: usize) !Image.GrayImage {
     const num_entries = readU16(bytes[ifd_off..][0..2], endian);
     if (ifd_off + 2 + @as(usize, num_entries) * 12 > bytes.len) return error.InvalidImage;
 
     var width: u32 = 0;
     var height: u32 = 0;
-    var bps: u16 = 8;
-    var compression: u16 = 1;
-    var photometric: u16 = 1; // 0=WhiteIsZero, 1=BlackIsZero, 2=RGB
-    var spp: u16 = 1;
-    var predictor: u16 = 1; // 1=None, 2=Horizontal differencing
+    var depths: std.ArrayList(u32) = .empty;
+    defer depths.deinit(allocator);
+    var planar: u32 = 1;
+    var compression: u32 = 1;
+    var photometric: u32 = 1; // 0=WhiteIsZero, 1=BlackIsZero, 2=RGB
+    var spp: u32 = 1;
+    var predictor: u32 = 1; // 1=None, 2=Horizontal differencing
     var rows_per_strip: u32 = 0;
     var strip_offsets: std.ArrayList(u32) = .empty;
     defer strip_offsets.deinit(allocator);
@@ -71,14 +75,15 @@ pub fn decodeGrayPage(allocator: std.mem.Allocator, bytes: []const u8, page_inde
         switch (tag) {
             256 => width = val,
             257 => height = val,
-            258 => bps = @intCast(val),
-            259 => compression = @intCast(val),
-            262 => photometric = @intCast(val),
+            258 => try readTagArray(allocator, bytes, entry, ftype, fcount, endian, &depths),
+            284 => planar = val,
+            259 => compression = val,
+            262 => photometric = val,
             273 => try readTagArray(allocator, bytes, entry, ftype, fcount, endian, &strip_offsets),
-            277 => spp = @intCast(val),
+            277 => spp = val,
             278 => rows_per_strip = val,
             279 => try readTagArray(allocator, bytes, entry, ftype, fcount, endian, &strip_counts),
-            317 => predictor = @intCast(val),
+            317 => predictor = val,
             else => {},
         }
     }
@@ -86,6 +91,13 @@ pub fn decodeGrayPage(allocator: std.mem.Allocator, bytes: []const u8, page_inde
     _ = try Image.validateDimensions(width, height);
     if (rows_per_strip == 0) rows_per_strip = height;
     if (strip_offsets.items.len == 0 or strip_offsets.items.len != strip_counts.items.len) return error.InvalidImage;
+    if (planar != 1 or (predictor != 1 and predictor != 2)) return error.UnsupportedFormat;
+    if ((spp == 1 and photometric > 1) or (spp != 1 and photometric != 2)) return error.UnsupportedFormat;
+    const bps = if (depths.items.len == 0) 1 else depths.items[0];
+    if (depths.items.len != 0 and depths.items.len != spp) return error.InvalidImage;
+    for (depths.items) |bits| if (bits != bps) return error.UnsupportedFormat;
+    if (bps == 1 and (spp != 1 or predictor != 1)) return error.UnsupportedFormat;
+    if (strip_offsets.items.len != 1 + (height - 1) / rows_per_strip) return error.InvalidImage;
     if (bps != 1 and bps != 8) return error.UnsupportedFormat;
     if (spp != 1 and spp != 3 and spp != 4) return error.UnsupportedFormat;
 
@@ -170,6 +182,7 @@ pub fn decodeGrayPage(allocator: std.mem.Allocator, bytes: []const u8, page_inde
         if (y_cursor >= height) break;
     }
 
+    if (y_cursor != height) return error.InvalidImage;
     return out;
 }
 
@@ -366,4 +379,27 @@ test "TIFF decoder handles synthetic uncompressed grayscale TIFF" {
     try std.testing.expectEqual(@as(u32, 4), img.width);
     try std.testing.expectEqual(@as(u32, 2), img.height);
     try std.testing.expectEqual(@as(u8, 80), img.at(3, 1));
+}
+
+test "TIFF RGB depths, planar layout and missing strips" {
+    const a = std.testing.allocator;
+    inline for (.{ "rgb-le", "rgb-be", "rgba-le", "rgba-be" }) |name| {
+        const im = try decodeGrayPage(a, @embedFile("fixtures/" ++ name ++ ".tif"), 0);
+        defer im.deinit(a);
+        try std.testing.expectEqualSlices(u8, &.{ 76, 150 }, im.pixels);
+    }
+    var file = @embedFile("fixtures/rgb-le.tif").*;
+    file[10 + 12 + 8] = 2;
+    try std.testing.expectError(error.InvalidImage, decodeGrayPage(a, &file, 0));
+    file[10 + 12 + 8] = 1;
+    file[10 + 4 * 12 + 8] = 3;
+    try std.testing.expectError(error.UnsupportedFormat, decodeGrayPage(a, &file, 0));
+    file[118] = 8;
+    try std.testing.expectError(error.InvalidImage, pageCount(&file));
+}
+test "TIFF directory iterator visits a thousand offsets exactly once" {
+    var bytes: [6008]u8 = @splat(0);
+    @memcpy(bytes[0..8], "II\x2a\x00\x08\x00\x00\x00");
+    for (0..999) |i| std.mem.writeInt(u32, bytes[10 + i * 6 ..][0..4], @intCast(14 + i * 6), .little);
+    try std.testing.expectEqual(@as(usize, 1000), try pageCount(&bytes));
 }
