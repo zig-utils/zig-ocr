@@ -576,6 +576,7 @@ pub fn decode(
         };
     }
 
+    if (num_classes != codec.numClasses()) return error.InvalidCodec;
     const inv_temp = 1.0 / @max(0.05, opts.temperature);
     const max_ent = @log(@as(f32, @floatFromInt(@max(2, num_classes))));
 
@@ -610,10 +611,10 @@ pub fn decode(
             for (0..num_classes) |c| {
                 const v = logits[c * seq_len + t] * inv_temp;
                 scaled[c] = v;
-                if (v > max_v) {
-                    max_v = v;
-                    best_c = @intCast(c);
-                }
+                // Keep the physical head distribution for confidence, but
+                // choose a label only from classes the model can emit.
+                max_v = @max(max_v, v);
+                if (v > scaled[best_c] and (codec.book == null or codec.book.?.used[c])) best_c = @intCast(c);
             }
             const mv: Vec = @splat(max_v);
             var sum_v: Vec = @splat(0.0);
@@ -760,7 +761,7 @@ fn decodePrefixBeam(
         // Even mostly blank frames can change the winning collapsed path.
         // Prune by relative rank, keeping blank and repeats separately.
         const remaining = seq_len - t - 1;
-        const common = if (book == null) topClasses(row, top_buf, null, &.{}, remaining, 0, true) else &.{};
+        const common = if (book == null) topClasses(row, top_buf, if (codec.book) |b| b.used else null, null, &.{}, remaining, 0, true) else &.{};
         _ = arena.reset(.retain_capacity);
         var index = std.StringHashMap(usize).init(sa);
         var next_beams: std.ArrayList(Beam) = .empty;
@@ -784,7 +785,7 @@ fn decodePrefixBeam(
             }
             // Rank *legal* extensions per prefix. An invalid class must not
             // displace the only possible continuation from the shortlist.
-            const candidates = if (book != null) topClasses(row, top_buf, book, beam.states, remaining, last_id, beam.p_blank > -std.math.inf(f32)) else common;
+            const candidates = if (book != null) topClasses(row, top_buf, null, book, beam.states, remaining, last_id, beam.p_blank > -std.math.inf(f32)) else common;
             for (candidates) |cand| {
                 const source = if (cand.c == last_id) beam.p_blank else p_total;
                 if (source == -std.math.inf(f32)) continue;
@@ -924,13 +925,14 @@ fn mergeBeam(
 const Book = @import("../model/codebook.zig").Book;
 const TopEntry = struct { c: u32, lp: f32 };
 
-fn topClasses(row: []const f32, buf: []TopEntry, book: ?*const Book, states: []const u32, remaining: usize, last_id: u32, can_repeat: bool) []const TopEntry {
+fn topClasses(row: []const f32, buf: []TopEntry, used: ?[]const bool, book: ?*const Book, states: []const u32, remaining: usize, last_id: u32, can_repeat: bool) []const TopEntry {
     if (buf.len == 0) return buf;
     var n: usize = 0;
     var weakest: usize = 0;
     for (row[1..], 1..) |lp, c| {
         if (c == last_id and !can_repeat) continue;
         if (n == buf.len and lp <= buf[weakest].lp) continue;
+        if (used) |mapped| if (!mapped[c]) continue;
         if (book) |b| if (!b.canExtend(states, @intCast(c), remaining)) continue;
         const entry = TopEntry{ .c = @intCast(c), .lp = lp };
         if (n < buf.len) {
@@ -1301,4 +1303,30 @@ test "complete final word participates in pruning the last frame" {
     const result = try decode(a, &.{ -4, 2, 1.9, 1.8 }, 4, 1, codec, .{ .beam_width = 2, .lexicon = &lex });
     defer result.deinit(a);
     try std.testing.expectEqualStrings("c", result.text);
+}
+
+test "reserved head rows cannot displace mapped classes or multi-ID components" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |multi| {
+        const codec = try Codec.initFromMappings(a, &.{
+            .{ .text = "字", .ids = if (multi) &.{ 1, 2 } else &.{1} },
+        }, 12, .nfc, if (multi) .tesseract else .kraken);
+        defer codec.deinit(a);
+        var logits: [24]f32 = @splat(8);
+        logits[0] = -5;
+        logits[1] = -5;
+        logits[2] = 6;
+        logits[3] = if (multi) -5 else 6;
+        if (multi) {
+            logits[4] = -5;
+            logits[5] = 6;
+        }
+        for ([_]u32{ 1, 2 }) |width| {
+            const result = try decode(a, &logits, 12, 2, codec, .{ .beam_width = width });
+            defer result.deinit(a);
+            try std.testing.expectEqualStrings("字", result.text);
+            try std.testing.expectEqual(1, result.spans.len);
+            try std.testing.expectEqual(1, result.spans[0].end_t);
+        }
+    }
 }

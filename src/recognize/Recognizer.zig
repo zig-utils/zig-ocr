@@ -230,18 +230,23 @@ pub fn lineToInputTensor(allocator: std.mem.Allocator, net: *const Network, line
 
 // Tesseract LSTMRecognizer::OutputStats measures winning non-blank
 // probabilities before CTC collapse, including every frame of a repeated run.
-fn nonBlankMean(logits: Tensor) f32 {
+fn nonBlankMean(logits: Tensor, used: ?[]const bool) f32 {
     const steps = logits.shape.w;
     var total: f64 = 0;
     var count: usize = 0;
     for (0..steps) |t| {
         const blank = logits.data[t];
         var best = blank;
-        for (1..logits.shape.c) |c| best = @max(best, logits.data[c * steps + t]);
+        var maximum = blank;
+        for (1..logits.shape.c) |c| {
+            const value = logits.data[c * steps + t];
+            maximum = @max(maximum, value);
+            if (used == null or used.?[c]) best = @max(best, value);
+        }
         if (best == blank) continue;
         var sum: f32 = 0;
-        for (0..logits.shape.c) |c| sum += @exp(logits.data[c * steps + t] - best);
-        total += @floor(127 / sum);
+        for (0..logits.shape.c) |c| sum += @exp(logits.data[c * steps + t] - maximum);
+        total += @floor(127 * @exp(best - maximum) / sum);
         count += 1;
     }
     return if (count == 0) 0 else @floatCast(total / (127 * @as(f64, @floatFromInt(count))));
@@ -278,13 +283,14 @@ fn forwardLine(tmp: std.mem.Allocator, net: *const Network, image: Image.GrayIma
     try net.validateRecognition(normal.logits);
     if (net.norm_mode != .tesseract_signed) return normal;
 
-    const mean = nonBlankMean(normal.logits);
+    const used = if (net.codec.book) |b| b.used else null;
+    const mean = nonBlankMean(normal.logits, used);
     if ((mean >= 0.7 and !darkMargins(input)) or std.mem.allEqual(u8, image.pixels, image.pixels[0])) return normal;
     const negative = try image.clone(tmp);
     for (negative.pixels) |*px| px.* = 255 - px.*;
     const inverted = try net.forwardWithOptions(tmp, try lineToInputTensor(tmp, net, negative), null, opts);
     try net.validateRecognition(inverted.logits);
-    return if (nonBlankMean(inverted.logits) > mean) inverted else normal;
+    return if (nonBlankMean(inverted.logits, used) > mean) inverted else normal;
 }
 
 /// Generate a stroke-thinned morphological view (blended 3x3 grayscale dilation)
@@ -1435,9 +1441,10 @@ test "polarity confidence excludes blank frames and counts repeated labels" {
     const t = try Tensor.init(a, .{ .n = 1, .c = 2, .h = 1, .w = 3 });
     defer t.deinit(a);
     @memcpy(t.data, &[_]f32{ 1000, 0, 0, -1000, 1000, @log(@as(f32, 3)) });
-    try std.testing.expectApproxEqAbs(@as(f32, 222.0 / 254.0), nonBlankMean(t), 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 222.0 / 254.0), nonBlankMean(t, null), 1e-5);
+    try std.testing.expectEqual(0, nonBlankMean(t, &.{ true, false }));
     @memset(t.data, 0);
-    try std.testing.expectEqual(0, nonBlankMean(t));
+    try std.testing.expectEqual(0, nonBlankMean(t, null));
 }
 
 test "a confident inverted line with dark margins is scored in both polarities" {

@@ -24,6 +24,8 @@ pub const Book = struct {
     kind: Kind,
     entries: []Mapping,
     singles: [][]u8,
+    // Includes blank and every component, even if it has no standalone text.
+    used: []bool,
     by_text: std.StringHashMapUnmanaged(u32) = .empty,
     max_bytes: usize = 0,
     nodes: std.ArrayList(Node) = .empty,
@@ -39,9 +41,12 @@ pub const Book = struct {
         self.* = .{
             .entries = try a.alloc(Mapping, entries.len),
             .singles = try a.alloc([]u8, classes),
+            .used = try a.alloc(bool, classes),
             .kind = kind,
         };
         @memset(self.singles, &.{});
+        @memset(self.used, false);
+        self.used[0] = true;
         try self.nodes.append(a, .{}); // root
         var seen = std.StringHashMap(void).init(allocator);
         defer seen.deinit();
@@ -66,6 +71,7 @@ pub const Book = struct {
             }
             for (entry.ids, 0..) |id, j| {
                 if (id == 0 or id >= classes) return error.InvalidCodec;
+                self.used[id] = true;
                 if (kind == .kraken and self.nodes.items[node].terminal != null) return error.InvalidCodec;
                 self.nodes.items[node].branches = true;
                 const edge = try self.edges.getOrPut(a, .{ node, id });
