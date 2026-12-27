@@ -1,6 +1,6 @@
 """Score raw line recognition on public scans. See scans.md for inputs."""
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
 import io
 import json
 from pathlib import Path
@@ -58,11 +58,11 @@ def crops(source, stats):
                 stats["degenerate"] += 1
                 continue
             image = image.crop(box)
-        yield image, text
+        yield page, image, text
     stats["pages"] = len(pages)
 
 
-def score_batch(args, folder, labels, stats):
+def score_batch(args, folder, labels, stats, by_page):
     jobs = folder / "jobs.jsonl"
     with jobs.open("w", encoding="utf-8") as out:
         for index in range(len(labels)):
@@ -72,36 +72,39 @@ def score_batch(args, folder, labels, stats):
     for model in args.model:
         command.extend(["-m", model])
     results = json.loads(subprocess.check_output(command))["results"]
-    for i, (ref, result) in enumerate(zip(labels, results, strict=True)):
+    for i, ((page, ref), result) in enumerate(zip(labels, results, strict=True)):
         if result["index"] != i or not result["ok"]:
             raise RuntimeError(result)
         text = result["raw_text"]
-        stats["regions"] += 1
-        stats["empty_references"] += not ref
-        stats["characters"] += len(ref)
-        stats["exact"] += ref == text
-        stats["edits"] += Levenshtein.distance(ref, text)
-        stats["lowercase_edits"] += Levenshtein.distance(ref.lower(), text.lower())
-        stats["lowercase_characters"] += len(ref.lower())
+        scores = dict(regions=1, empty_references=int(not ref), characters=len(ref),
+                      exact=int(ref == text), edits=Levenshtein.distance(ref, text),
+                      lowercase_edits=Levenshtein.distance(ref.lower(), text.lower()),
+                      lowercase_characters=len(ref.lower()))
+        stats.update(scores)
+        if by_page is not None:
+            by_page[page].update(scores)
 
 
 def evaluate(args, source):
     stats = Counter(degenerate=0)
+    by_page = defaultdict(Counter) if args.by_page else None
     with TemporaryDirectory() as tmp:
         folder = Path(tmp)
         labels = []
-        for image, text in crops(source, stats):
+        for page, image, text in crops(source, stats):
             image.save(folder / f"{len(labels)}.png", compress_level=1)
-            labels.append(text)
+            labels.append((page, text))
             if len(labels) == 400:
-                score_batch(args, folder, labels, stats)
+                score_batch(args, folder, labels, stats, by_page)
                 labels.clear()
         if labels:
-            score_batch(args, folder, labels, stats)
+            score_batch(args, folder, labels, stats, by_page)
     if not stats["characters"]:
         raise ValueError("No reference text found. Check the input archive and split.")
     stats["cer"] = stats["edits"] / stats["characters"]
     stats["lowercase_cer"] = stats["lowercase_edits"] / stats["lowercase_characters"]
+    if by_page is not None:
+        return dict(stats, by_page=by_page)
     return stats
 
 
@@ -110,6 +113,8 @@ def main():
     parser.add_argument("--ocr", default="zig-out/bin/ocr")
     parser.add_argument("--model", action="append", required=True)
     parser.add_argument("--threads", type=int, default=3)
+    parser.add_argument("--by-page", action="store_true",
+                        help="Include raw counts for each page with scorable regions")
     parser.add_argument("corpus", choices=["train", "test", "receipts", "hist"])
     parser.add_argument("source", type=Path)
     args = parser.parse_args()

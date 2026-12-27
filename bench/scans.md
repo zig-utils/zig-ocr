@@ -30,6 +30,12 @@ for model in models/modern-print.safetensors "$data/eng.traineddata"; do
 done
 ```
 
+Pass `--by-page` to include a `by_page` object keyed by the source page
+identifier. Each value contains the raw counts from all valid regions on
+that page, including regions processed in different batches. Compare the
+`edits` counts for matching page identifiers across two runs. Summing those
+counts also works for pages with no reference characters.
+
 ## Protocol
 
 Convert each page to grayscale and crop using the supplied coordinates as
@@ -52,6 +58,18 @@ was trained on these scans by this project. The historical set tests the
 limits of the two models. It contains mixed languages and typefaces, including
 1,800 lines with Greek characters. English and modern Latin models cannot
 represent all of those transcriptions.
+
+### Reference conflicts
+
+Two [GT4HistComment crops](https://github.com/AjaxMultiCommentary/GT-commentaries-OCR/tree/d2c4b09d12c2f73f804860938a7259317dca603c/data/sophoclesplaysa05campgoog/GT-pairs)
+with stems `sophoclesplaysa05campgoog_0112_80` and
+`sophoclesplaysa05campgoog_0112_83` have the same 1,443 × 108 grayscale
+pixels. The SHA-256 of the row-major bytes is
+`f64aad9d508a5ab6afa26eaf2c5f68269d669ec6ec4ef61104cae7690fc1702e`.
+Their transcriptions differ by six code-point edits, or five after NFC
+normalization. A deterministic recognizer given those pixels incurs at least
+six edits across the pair under the primary metric. Both rows remain in the
+benchmark.
 
 ## Results
 
