@@ -72,7 +72,37 @@ pub fn savePngToFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8,
     try ensureParentDir(io, path);
     const encoded = try png.encodeGray(allocator, img);
     defer allocator.free(encoded);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = encoded });
+    try atomicWrite(io, path, encoded);
+}
+
+pub fn atomicWrite(io: std.Io, path: []const u8, data: []const u8) !void {
+    try replaceFrom(std.Io.Dir.cwd(), io, path, data, writeBytes);
+}
+fn writeBytes(file: std.Io.File, io: std.Io, data: []const u8) !void {
+    try file.writeStreamingAll(io, data);
+}
+fn replaceFrom(dir: std.Io.Dir, io: std.Io, path: []const u8, data: []const u8, comptime write: anytype) !void {
+    var tmp = try dir.createFileAtomic(io, path, .{ .replace = true });
+    defer tmp.deinit(io);
+    try write(tmp.file, io, data);
+    try tmp.file.sync(io);
+    try tmp.replace(io);
+}
+
+test "interrupted replacement leaves previous file intact" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "checkpoint", .data = "previous" });
+    try std.testing.expectError(error.NoSpaceLeft, replaceFrom(tmp.dir, io, "checkpoint", "new", struct {
+        fn fail(file: std.Io.File, i: std.Io, data: []const u8) !void {
+            try file.writeStreamingAll(i, data[0..1]);
+            return error.NoSpaceLeft;
+        }
+    }.fail));
+    const bytes = try tmp.dir.readFileAlloc(io, "checkpoint", std.testing.allocator, .limited(16));
+    defer std.testing.allocator.free(bytes);
+    try std.testing.expectEqualStrings("previous", bytes);
 }
 
 test "detectFormat identifies PNG, JPEG, TIFF, BMP, PNM" {

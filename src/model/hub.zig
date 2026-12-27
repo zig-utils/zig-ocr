@@ -54,7 +54,7 @@ pub fn saveSafetensorsWithDtypeToFile(allocator: std.mem.Allocator, io: std.Io, 
     try detect_img.ensureParentDir(io, path);
     const bytes = try safetensors.saveToBytesWithDtype(allocator, net, dtype);
     defer allocator.free(bytes);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes });
+    try detect_img.atomicWrite(io, path, bytes);
 }
 
 /// Resolve shorthand model aliases (`deu`, `deu_latf`, `eng`, `frk`) to official
