@@ -876,6 +876,7 @@ fn cmdModels(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8,
         try ocr.model.hub.saveSafetensorsWithDtypeToFile(allocator, io, args[2], net, dtype);
         try out.print("converted {s} -> {s} ({s}, {d} params)\n", .{ args[1], args[2], @tagName(dtype), net.paramCount() });
     } else if (std.mem.eql(u8, sub, "get")) {
+        var digest: ?[]const u8 = null;
         var dest_dir: []const u8 = "storage/ocr/models";
         var specs: std.ArrayList([]const u8) = .empty;
         defer specs.deinit(allocator);
@@ -884,12 +885,15 @@ fn cmdModels(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8,
             if ((std.mem.eql(u8, args[i], "-o") or std.mem.eql(u8, args[i], "--out")) and i + 1 < args.len) {
                 i += 1;
                 dest_dir = args[i];
-            } else {
+            } else if (equal(args[i], "--sha256")) {
+                digest = try value(args, &i);
+            } else if (std.mem.startsWith(u8, args[i], "-")) return error.InvalidArgument else {
                 try specs.append(allocator, args[i]);
             }
         }
+        if (specs.items.len == 0 or (digest != null and specs.items.len != 1)) return error.InvalidArgument;
         for (specs.items) |sp| {
-            const dl = try ocr.model.hub.downloadModel(allocator, io, sp, dest_dir);
+            const dl = try ocr.model.hub.downloadVerified(allocator, io, sp, dest_dir, digest);
             defer allocator.free(dl.path);
             try out.print("downloaded {s} ({d} bytes, sha256 {s})\n", .{ dl.path, dl.bytes, &dl.sha256 });
         }
