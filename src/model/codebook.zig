@@ -1,0 +1,134 @@
+//! A network emits classes. One text token may consume several of them.
+const std = @import("std");
+const unicode = @import("../unicode.zig");
+const Allocator = std.mem.Allocator;
+
+pub const Mapping = struct {
+    text: []const u8,
+    ids: []const u32,
+};
+
+pub const Kind = enum { kraken, tesseract };
+
+const Node = struct {
+    terminal: ?u32 = null,
+    branches: bool = false,
+};
+
+pub const Book = struct {
+    storage: std.heap.ArenaAllocator.State = .{},
+    kind: Kind,
+    entries: []Mapping,
+    singles: [][]u8,
+    by_text: std.StringHashMapUnmanaged(u32) = .empty,
+    max_bytes: usize = 0,
+    nodes: std.ArrayList(Node) = .empty,
+    edges: std.AutoHashMapUnmanaged([2]u32, u32) = .empty,
+    multi: bool = false,
+
+    pub fn init(allocator: Allocator, entries: []const Mapping, classes: usize, form: unicode.Form, kind: Kind) !*Book {
+        if (classes == 0 or classes > 65536) return error.InvalidCodec;
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+        const self = try a.create(Book);
+        self.* = .{
+            .entries = try a.alloc(Mapping, entries.len),
+            .singles = try a.alloc([]u8, classes),
+            .kind = kind,
+        };
+        @memset(self.singles, &.{});
+        try self.nodes.append(a, .{}); // root
+        for (entries, 0..) |entry, i| {
+            if (entry.ids.len == 0 or entry.text.len == 0 or !std.unicode.utf8ValidateSlice(entry.text)) return error.InvalidCodec;
+            const text = try a.dupe(u8, entry.text);
+            self.entries[i] = .{ .text = text, .ids = try a.dupe(u32, entry.ids) };
+            const key = try unicode.normalize(allocator, text, form);
+            defer allocator.free(key);
+            const normalized = if (std.mem.eql(u8, key, text)) text else try a.dupe(u8, key);
+            self.max_bytes = @max(self.max_bytes, normalized.len);
+            const slot = try self.by_text.getOrPut(a, normalized);
+            // Canonically equivalent keys may occur in the same model. Prefer
+            // the exact spelling of the normalized input for encoding.
+            if (!slot.found_existing or normalized.ptr == text.ptr) slot.value_ptr.* = @intCast(i);
+
+            var node: u32 = 0;
+            for (entry.ids) |id| {
+                if (id == 0 or id >= classes) return error.InvalidCodec;
+                if (kind == .kraken and self.nodes.items[node].terminal != null) return error.InvalidCodec;
+                self.nodes.items[node].branches = true;
+                const edge = try self.edges.getOrPut(a, .{ node, id });
+                if (!edge.found_existing) {
+                    edge.value_ptr.* = @intCast(self.nodes.items.len);
+                    try self.nodes.append(a, .{});
+                }
+                node = edge.value_ptr.*;
+            }
+            const end = &self.nodes.items[node];
+            if (kind == .kraken and (end.branches or end.terminal != null)) return error.InvalidCodec;
+            // Tesseract's decoder uses the last unichar for identical codes.
+            end.terminal = @intCast(i);
+            if (entry.ids.len == 1) self.singles[entry.ids[0]] = text else self.multi = true;
+        }
+        self.storage = arena.state;
+        return self;
+    }
+
+    pub fn deinit(self: *const Book, allocator: Allocator) void {
+        self.storage.promote(allocator).deinit();
+    }
+
+    pub fn match(self: *const Book, text: []const u8) ?struct { index: u32, len: usize } {
+        var n = @min(text.len, self.max_bytes);
+        while (n > 0) : (n -= 1) {
+            if (self.by_text.get(text[0..n])) |index| return .{ .index = index, .len = n };
+        }
+        return null;
+    }
+
+    pub fn child(self: *const Book, node: u32, id: u32) ?u32 {
+        return self.edges.get(.{ node, id });
+    }
+
+    pub fn terminal(self: *const Book, node: u32) ?u32 {
+        return self.nodes.items[node].terminal;
+    }
+
+    pub fn branches(self: *const Book, node: u32) bool {
+        return self.nodes.items[node].branches;
+    }
+
+    pub const Step = struct {
+        index: ?u32 = null,
+        next: usize = 0,
+        missed: usize = 0,
+        tokens: usize = 0,
+    };
+
+    /// Choose cuts on a collapsed CTC path. Tesseract codes can be prefixes
+    /// of each other, so the longest local match can strand a valid suffix.
+    /// Cover as many IDs as possible, then minimize token count, breaking
+    /// ties in favor of the longest leftmost code.
+    pub fn plan(self: *const Book, a: Allocator, ids: []const u32) ![]Step {
+        const steps = try a.alloc(Step, ids.len + 1);
+        steps[ids.len] = .{};
+        var pos = ids.len;
+        while (pos > 0) {
+            pos -= 1;
+            const best = &steps[pos];
+            best.* = .{ .next = pos + 1, .missed = steps[pos + 1].missed + 1, .tokens = steps[pos + 1].tokens };
+            var node: u32 = 0;
+            for (ids[pos..], pos + 1..) |id, next| {
+                node = self.child(node, id) orelse break;
+                if (self.terminal(node)) |index| {
+                    const rest = steps[next];
+                    if (rest.missed < best.missed or (rest.missed == best.missed and rest.tokens + 1 <= best.tokens)) {
+                        best.* = .{ .index = index, .next = next, .missed = rest.missed, .tokens = rest.tokens + 1 };
+                    }
+                }
+                if (!self.branches(node)) break;
+            }
+        }
+        return steps;
+    }
+};
