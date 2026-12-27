@@ -300,27 +300,31 @@ fn nonBlankMean(logits: Tensor, used: ?[]const bool) f32 {
     return if (count == 0) 0 else @floatCast(total / (127 * @as(f64, @floatFromInt(count))));
 }
 
-// A short inverted line can produce one very confident, spurious label.
-// If all four edges lie on the ink side of the measured intensity range,
-// evaluate both polarities even when that label cleared the usual threshold.
-fn darkMargins(input: Tensor) bool {
+// The mean over nonblank frames can favor a single confident speck over
+// a longer, correctly oriented transcription. Agreement on light paper
+// keeps the normal reading. Dark margins trigger a comparison even when
+// the normal score cleared the confidence threshold.
+const Paper = enum { light, dark, unknown };
+
+fn marginPaper(input: Tensor) Paper {
     const w = input.shape.w;
     const h = input.data.len / w;
-    if (w < 3 or h < 3) return false;
+    if (w < 3 or h < 3) return .unknown;
     var top: f64 = 0;
     var bottom: f64 = 0;
     for (0..w) |x| {
         top += input.data[x];
         bottom += input.data[(h - 1) * w + x];
     }
-    if (top >= 0 or bottom >= 0) return false;
     var left: f64 = 0;
     var right: f64 = 0;
     for (0..h) |y| {
         left += input.data[y * w];
         right += input.data[y * w + w - 1];
     }
-    return left < 0 and right < 0;
+    if (@min(left, right, top, bottom) > 0) return .light;
+    if (@max(left, right, top, bottom) < 0) return .dark;
+    return .unknown;
 }
 
 // The caller owns the per-view arena. Invert in image space so the opposite
@@ -331,9 +335,11 @@ fn forwardLine(tmp: std.mem.Allocator, net: *const Network, image: Image.GrayIma
     try net.validateRecognition(normal.logits);
     if (net.norm_mode != .tesseract_signed) return normal;
 
+    const paper = marginPaper(input);
+    if (paper == .light or std.mem.allEqual(u8, image.pixels, image.pixels[0])) return normal;
     const used = if (net.codec.book) |b| b.used else null;
     const mean = nonBlankMean(normal.logits, used);
-    if ((mean >= 0.7 and !darkMargins(input)) or std.mem.allEqual(u8, image.pixels, image.pixels[0])) return normal;
+    if (paper == .unknown and mean >= 0.7) return normal;
     const negative = try image.clone(tmp);
     for (negative.pixels) |*px| px.* = 255 - px.*;
     const inverted = try net.forwardWithOptions(tmp, try lineToInputTensor(tmp, net, negative), null, opts);
@@ -2035,4 +2041,34 @@ test "Tesseract restores only missing vertical context without moving page coord
         try std.testing.expectEqual(view.image.pixels.ptr, again.image.pixels.ptr);
         for (image.pixels) |*px| px.* = 255 - px.*;
     }
+}
+
+test "four light margins keep a weak glyph even when a negative scores higher" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    const codec = try @import("../model/codec.zig").Codec.initFromCorpus(tmp, &.{"ab"}, .nfc);
+    var net = try Network.initFromVgsl(tmp, "[1,3,0,1 S1(1x0)1,3 O1c3]", codec, 1);
+    net.setTesseractInput();
+    const head = net.layers[1].linear;
+    @memcpy(head.weight, &[_]f32{ 0, 0, 0, 1, -2, 1, -2, 4, -2 });
+    @memcpy(head.bias, &[_]f32{ 3.5, 0, 0 });
+    var image = try Image.GrayImage.initFill(tmp, 9, 3, 255);
+    @memset(image.rowMut(1)[2..7], 0);
+    const input = try lineToInputTensor(tmp, &net, image);
+    try std.testing.expectEqual(Paper.light, marginPaper(input));
+    const fwd = try forwardLine(tmp, &net, image, input, false);
+    try std.testing.expect(nonBlankMean(fwd.logits, null) < 0.7);
+    const decoded = try ctc.decode(tmp, fwd.logits.data, 3, 9, net.codec, .{});
+    try std.testing.expectEqualStrings("a", decoded.text);
+    for (image.pixels) |*pixel| pixel.* = 255 - pixel.*;
+    const negative = try lineToInputTensor(tmp, &net, image);
+    try std.testing.expectEqual(Paper.dark, marginPaper(negative));
+    const inverted = try net.forward(tmp, negative, null);
+    try std.testing.expect(nonBlankMean(inverted.logits, null) > nonBlankMean(fwd.logits, null));
+    const wrong = try ctc.decode(tmp, inverted.logits.data, 3, 9, net.codec, .{});
+    try std.testing.expectEqualStrings("b", wrong.text);
+    @memset(input.data[0..9], -1);
+    try std.testing.expectEqual(Paper.unknown, marginPaper(input));
 }
