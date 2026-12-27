@@ -307,14 +307,22 @@ fn parseToken(allocator: std.mem.Allocator, tok: []const u8, idx: usize) !struct
     }
 
     // Dropout: `Do[<p>[,<dim>]]`
-    if (std.mem.eql(u8, parts.prefix, "Do")) {
+    // Some Kraken writers insert the layer name after the decimal point
+    // in a leading-fraction dropout (Do.{name}1,2 means p=0.1).
+    const fractional = std.mem.eql(u8, parts.prefix, "Do.");
+    if (fractional or std.mem.eql(u8, parts.prefix, "Do")) {
         var p: f32 = 0.5;
         var dim: u8 = 1;
         if (parts.args.len > 0) {
             var nit = std.mem.splitScalar(u8, parts.args, ',');
-            if (nit.next()) |s| p = std.fmt.parseFloat(f32, s) catch return error.InvalidVgsl;
+            const rate = nit.next().?;
+            const digits = if (fractional) try std.fmt.allocPrint(allocator, "0.{s}", .{rate}) else rate;
+            defer if (fractional) allocator.free(digits);
+            if (rate.len == 0) return error.InvalidVgsl;
+            p = std.fmt.parseFloat(f32, digits) catch return error.InvalidVgsl;
             if (nit.next()) |s| dim = std.fmt.parseInt(u8, s, 10) catch return error.InvalidVgsl;
         }
+        if (fractional and parts.args.len == 0) return error.InvalidVgsl;
         if (!std.math.isFinite(p) or p < 0 or p >= 1 or (dim != 1 and dim != 2)) return error.InvalidVgsl;
         return .{ .spec = .{ .dropout = .{ .name = parts.name, .p = p, .dim = dim } }, .owned_name = parts.name };
     }
@@ -377,4 +385,14 @@ test "VGSL parser parses Kraken recognition specs with named and unnamed blocks"
     try std.testing.expectEqual(@as(usize, 8), parsed.layers.len);
     try std.testing.expectEqualStrings("lstm_main", parsed.layers[6].layerName());
     try std.testing.expectEqual(@as(usize, 103), parsed.layers[7].output.classes);
+}
+
+test "Kraken decimal dropout names retain their probability" {
+    const a = std.testing.allocator;
+    const parsed = try parse(a, "[1,120,0,1 Do.{Do_15}1,2 Do{Do_16}0.1,2 Do{Do_17} O{O_18}1c161]");
+    defer parsed.deinit(a);
+    try std.testing.expectEqualStrings("Do_15", parsed.layers[0].dropout.name);
+    try std.testing.expectEqual(parsed.layers[1].dropout.p, parsed.layers[0].dropout.p);
+    try std.testing.expectEqual(2, parsed.layers[0].dropout.dim);
+    try std.testing.expectError(error.InvalidVgsl, parse(a, "[1,1,0,1 Do.{name}x,2]"));
 }
