@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.8.18 (2026-12-27)
+
+[Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.17...v0.8.18)
+
+- Preserve initials, capital I suffixes and printed periods on abbreviated names and titles when cleaning form fields.
+
 ## v0.8.17 (2026-12-27)
 
 [Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.16...v0.8.17)
