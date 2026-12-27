@@ -72,6 +72,11 @@ pub const PreprocessInfo = extern struct {
     quality_score: u8,
 };
 
+comptime {
+    if (@sizeOf(PreprocessInfo) != 28 or @offsetOf(PreprocessInfo, "quality_score") != 24 or @offsetOf(ReadOptions, "threads") != 16) @compileError("invalid v1 ABI prefix");
+    if (@sizeOf(usize) == 8 and (@sizeOf(ReadOptions) != 40 or @offsetOf(ReadOptions, "lexicon") != 24 or @offsetOf(ReadOptions, "auto_deskew") != 32 or @offsetOf(ReadOptions, "tta") != 33 or @offsetOf(Result, "json") != 32 or @sizeOf(Result) != 88 or @sizeOf(Word) != 40)) @compileError("invalid Bun ABI layout");
+}
+
 pub const ModelHandle = struct {
     net: ocr.model.Network.Network,
 };
@@ -105,6 +110,16 @@ fn initIo() std.Io.Threaded {
     return std.Io.Threaded.init(capiAllocator(), .{});
 }
 
+fn failure(status: Status) Status {
+    setLastError(switch (status) {
+        .invalid_argument => "Invalid argument: check pointers, lengths and option values",
+        .out_of_memory => "Out of memory",
+        .sliver_rejected => "Image rejected as a sliver",
+        else => @tagName(status),
+    });
+    return status;
+}
+
 fn mapError(err: anyerror) Status {
     setLastError(if (err == error.MissingTensor) ocr.model.safetensors.missingTensorName() else @errorName(err));
     return switch (err) {
@@ -134,9 +149,10 @@ export fn ocr_last_error_v1() [*:0]const u8 {
 
 export fn ocr_model_load_file_v1(path: ?[*]const u8, path_len: usize, out_model: ?*?*ModelHandle) Status {
     clearLastError();
-    const out = out_model orelse return .invalid_argument;
-    const p = path orelse return .invalid_argument;
-    if (path_len == 0) return .invalid_argument;
+    if (out_model) |ptr| ptr.* = null;
+    const out = out_model orelse return failure(.invalid_argument);
+    const p = path orelse return failure(.invalid_argument);
+    if (path_len == 0) return failure(.invalid_argument);
 
     const a = capiAllocator();
     var threaded = initIo();
@@ -146,7 +162,7 @@ export fn ocr_model_load_file_v1(path: ?[*]const u8, path_len: usize, out_model:
     const handle = a.create(ModelHandle) catch {
         var tmp = net;
         tmp.deinit(a);
-        return .out_of_memory;
+        return failure(.out_of_memory);
     };
     handle.* = .{ .net = net };
     out.* = handle;
@@ -155,9 +171,10 @@ export fn ocr_model_load_file_v1(path: ?[*]const u8, path_len: usize, out_model:
 
 export fn ocr_model_load_bytes_v1(bytes: ?[*]const u8, len: usize, hint: ?[*]const u8, hint_len: usize, out_model: ?*?*ModelHandle) Status {
     clearLastError();
-    const out = out_model orelse return .invalid_argument;
-    const b = bytes orelse return .invalid_argument;
-    if (len == 0) return .invalid_argument;
+    if (out_model) |ptr| ptr.* = null;
+    const out = out_model orelse return failure(.invalid_argument);
+    const b = bytes orelse return failure(.invalid_argument);
+    if (len == 0) return failure(.invalid_argument);
     const h = if (hint != null and hint_len > 0) hint.?[0..hint_len] else "";
 
     const a = capiAllocator();
@@ -165,7 +182,7 @@ export fn ocr_model_load_bytes_v1(bytes: ?[*]const u8, len: usize, hint: ?[*]con
     const handle = a.create(ModelHandle) catch {
         var tmp = net;
         tmp.deinit(a);
-        return .out_of_memory;
+        return failure(.out_of_memory);
     };
     handle.* = .{ .net = net };
     out.* = handle;
@@ -179,7 +196,7 @@ export fn ocr_model_classes_v1(model: ?*const ModelHandle) u32 {
 
 export fn ocr_model_quantize_int8_v1(model: ?*ModelHandle) Status {
     clearLastError();
-    const m = model orelse return .invalid_argument;
+    const m = model orelse return failure(.invalid_argument);
     const a = capiAllocator();
     m.net.quantizeInt8(a) catch |err| return mapError(err);
     m.net.dropRedundantFp32Weights(a);
@@ -188,15 +205,17 @@ export fn ocr_model_quantize_int8_v1(model: ?*ModelHandle) Status {
 
 export fn ocr_model_info_v1(model: ?*const ModelHandle, out_json: ?*?[*]u8, out_len: ?*usize) Status {
     clearLastError();
-    const m = model orelse return .invalid_argument;
-    const oj = out_json orelse return .invalid_argument;
-    const ol = out_len orelse return .invalid_argument;
+    if (out_json) |ptr| ptr.* = null;
+    if (out_len) |ptr| ptr.* = 0;
+    const m = model orelse return failure(.invalid_argument);
+    const oj = out_json orelse return failure(.invalid_argument);
+    const ol = out_len orelse return failure(.invalid_argument);
 
     const a = capiAllocator();
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(a);
-    buf.appendSlice(a, "{\"vgsl\":") catch return .out_of_memory;
-    ocr.formats.appendJsonStr(a, &buf, m.net.vgsl_spec) catch return .out_of_memory;
+    buf.appendSlice(a, "{\"vgsl\":") catch return failure(.out_of_memory);
+    ocr.formats.appendJsonStr(a, &buf, m.net.vgsl_spec) catch return failure(.out_of_memory);
     buf.print(a, ",\"layers\":{d},\"params\":{d},\"ram_bytes\":{d},\"classes\":{d},\"quantized\":{s},\"seg_type\":\"{s}\",\"norm_mode\":\"{s}\"}}", .{
         m.net.layers.len,
         m.net.paramCount(),
@@ -205,9 +224,9 @@ export fn ocr_model_info_v1(model: ?*const ModelHandle, out_json: ?*?[*]u8, out_
         if (m.net.isQuantized()) "true" else "false",
         @tagName(m.net.seg_type),
         @tagName(m.net.norm_mode),
-    }) catch return .out_of_memory;
+    }) catch return failure(.out_of_memory);
 
-    const z = dupeZ(a, buf.items) catch return .out_of_memory;
+    const z = dupeZ(a, buf.items) catch return failure(.out_of_memory);
     oj.* = z.ptr;
     ol.* = z.len;
     return .ok;
@@ -222,9 +241,10 @@ export fn ocr_model_free_v1(model: ?*ModelHandle) void {
 
 export fn ocr_lexicon_load_file_v1(path: ?[*]const u8, path_len: usize, out_lex: ?*?*LexiconHandle) Status {
     clearLastError();
-    const out = out_lex orelse return .invalid_argument;
-    const p = path orelse return .invalid_argument;
-    if (path_len == 0) return .invalid_argument;
+    if (out_lex) |ptr| ptr.* = null;
+    const out = out_lex orelse return failure(.invalid_argument);
+    const p = path orelse return failure(.invalid_argument);
+    if (path_len == 0) return failure(.invalid_argument);
 
     const a = capiAllocator();
     var threaded = initIo();
@@ -237,7 +257,7 @@ export fn ocr_lexicon_load_file_v1(path: ?[*]const u8, path_len: usize, out_lex:
     const handle = a.create(LexiconHandle) catch {
         var tmp = lex;
         tmp.deinit(a);
-        return .out_of_memory;
+        return failure(.out_of_memory);
     };
     handle.* = .{ .lex = lex };
     out.* = handle;
@@ -246,8 +266,9 @@ export fn ocr_lexicon_load_file_v1(path: ?[*]const u8, path_len: usize, out_lex:
 
 export fn ocr_lexicon_load_bytes_v1(bytes: ?[*]const u8, len: usize, out_lex: ?*?*LexiconHandle) Status {
     clearLastError();
-    const out = out_lex orelse return .invalid_argument;
-    if (len > 0 and bytes == null) return .invalid_argument;
+    if (out_lex) |ptr| ptr.* = null;
+    const out = out_lex orelse return failure(.invalid_argument);
+    if (len > 0 and bytes == null) return failure(.invalid_argument);
 
     const a = capiAllocator();
     const slice = if (len == 0) "" else bytes.?[0..len];
@@ -255,7 +276,7 @@ export fn ocr_lexicon_load_bytes_v1(bytes: ?[*]const u8, len: usize, out_lex: ?*
     const handle = a.create(LexiconHandle) catch {
         var tmp = lex;
         tmp.deinit(a);
-        return .out_of_memory;
+        return failure(.out_of_memory);
     };
     handle.* = .{ .lex = lex };
     out.* = handle;
@@ -273,11 +294,12 @@ fn parseReadOptions(options: ?*const ReadOptions) !ocr.recognize.Recognizer.Read
     var opts = ocr.recognize.Recognizer.ReadOptions{};
     if (options) |o| {
         if (o.size < 16) return error.InvalidArgument;
-        opts.mode = std.enums.fromInt(ocr.segment.types.PageSegMode, o.page_seg_mode) orelse .line;
-        opts.preprocess = std.enums.fromInt(ocr.recognize.Recognizer.PreprocessPreset, o.preprocess_mode) orelse .none;
+        opts.mode = std.enums.fromInt(ocr.segment.types.PageSegMode, o.page_seg_mode) orelse return error.InvalidArgument;
+        opts.preprocess = std.enums.fromInt(ocr.recognize.Recognizer.PreprocessPreset, o.preprocess_mode) orelse return error.InvalidArgument;
         opts.clean_form_name = o.clean_form_name != 0;
-        opts.norm_form = std.enums.fromInt(ocr.unicode.Form, o.unicode_norm) orelse .nfc;
+        opts.norm_form = std.enums.fromInt(ocr.unicode.Form, o.unicode_norm) orelse return error.InvalidArgument;
         if (o.target_height > 0) opts.target_height = o.target_height;
+        if (o.beam_width > 32) return error.InvalidArgument;
         if (o.beam_width > 0) opts.beam_width = o.beam_width;
         if (o.size >= @offsetOf(ReadOptions, "threads") + @sizeOf(u32)) {
             opts.threads = o.threads;
@@ -317,6 +339,7 @@ fn buildOwnedResult(a: std.mem.Allocator, page: ocr.recognize.Recognizer.PageRea
     errdefer a.free(word_strs);
 
     var wi: usize = 0;
+    errdefer for (word_strs[0..wi]) |str| a.free(str);
     for (page.lines) |l| {
         for (l.words) |w| {
             const wz = try dupeZ(a, w.text);
@@ -370,20 +393,21 @@ export fn ocr_recognize_file_v1(
     out_result: ?*?*Result,
 ) Status {
     clearLastError();
-    const out = out_result orelse return .invalid_argument;
-    const mp = models_ptr orelse return .invalid_argument;
-    const ip = img_path orelse return .invalid_argument;
-    if (model_count == 0 or img_path_len == 0) return .invalid_argument;
+    if (out_result) |ptr| ptr.* = null;
+    const out = out_result orelse return failure(.invalid_argument);
+    const mp = models_ptr orelse return failure(.invalid_argument);
+    const ip = img_path orelse return failure(.invalid_argument);
+    if (model_count == 0 or img_path_len == 0) return failure(.invalid_argument);
 
     const a = capiAllocator();
     const opts = parseReadOptions(options) catch |err| return mapError(err);
     var threaded = initIo();
     defer threaded.deinit();
 
-    const nets = a.alloc(*const ocr.model.Network.Network, model_count) catch return .out_of_memory;
+    const nets = a.alloc(*const ocr.model.Network.Network, model_count) catch return failure(.out_of_memory);
     defer a.free(nets);
     for (0..model_count) |i| {
-        const m = mp[i] orelse return .invalid_argument;
+        const m = mp[i] orelse return failure(.invalid_argument);
         nets[i] = &m.net;
     }
 
@@ -394,7 +418,7 @@ export fn ocr_recognize_file_v1(
     defer page.deinit(a);
 
     out.* = buildOwnedResult(a, page, ip[0..img_path_len]) catch |err| return mapError(err);
-    return if (page.rejected_sliver) .sliver_rejected else .ok;
+    return if (page.rejected_sliver) failure(.sliver_rejected) else .ok;
 }
 
 export fn ocr_recognize_bytes_v1(
@@ -406,18 +430,19 @@ export fn ocr_recognize_bytes_v1(
     out_result: ?*?*Result,
 ) Status {
     clearLastError();
-    const out = out_result orelse return .invalid_argument;
-    const mp = models_ptr orelse return .invalid_argument;
-    const ib = img_bytes orelse return .invalid_argument;
-    if (model_count == 0 or img_len == 0) return .invalid_argument;
+    if (out_result) |ptr| ptr.* = null;
+    const out = out_result orelse return failure(.invalid_argument);
+    const mp = models_ptr orelse return failure(.invalid_argument);
+    const ib = img_bytes orelse return failure(.invalid_argument);
+    if (model_count == 0 or img_len == 0) return failure(.invalid_argument);
 
     const a = capiAllocator();
     const opts = parseReadOptions(options) catch |err| return mapError(err);
 
-    const nets = a.alloc(*const ocr.model.Network.Network, model_count) catch return .out_of_memory;
+    const nets = a.alloc(*const ocr.model.Network.Network, model_count) catch return failure(.out_of_memory);
     defer a.free(nets);
     for (0..model_count) |i| {
-        const m = mp[i] orelse return .invalid_argument;
+        const m = mp[i] orelse return failure(.invalid_argument);
         nets[i] = &m.net;
     }
 
@@ -428,13 +453,13 @@ export fn ocr_recognize_bytes_v1(
     defer page.deinit(a);
 
     out.* = buildOwnedResult(a, page, "memory") catch |err| return mapError(err);
-    return if (page.rejected_sliver) .sliver_rejected else .ok;
+    return if (page.rejected_sliver) failure(.sliver_rejected) else .ok;
 }
 
 fn formatBatchItemJson(a: std.mem.Allocator, page: ocr.recognize.Recognizer.PageReading, ms: u64) ![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(a);
-    try buf.appendSlice(a, "{\"ok\":true,\"rejected_sliver\":");
+    try buf.appendSlice(a, if (page.rejected_sliver) "{\"ok\":false,\"reason\":\"sliver\",\"rejected_sliver\":" else "{\"ok\":true,\"rejected_sliver\":");
     try buf.appendSlice(a, if (page.rejected_sliver) "true" else "false");
     try buf.print(a, ",\"confidence\":{d},\"entropy\":{d:.4},\"width\":{d},\"height\":{d},\"ms\":{d},\"text\":", .{
         page.confidence, page.entropy, page.width, page.height, ms,
@@ -465,24 +490,27 @@ export fn ocr_recognize_batch_files_v1(
     out_len: ?*usize,
 ) Status {
     clearLastError();
-    const mp = models_ptr orelse return .invalid_argument;
-    const oj = out_json orelse return .invalid_argument;
-    const ol = out_len orelse return .invalid_argument;
-    if (model_count == 0) return .invalid_argument;
+    if (out_json) |ptr| ptr.* = null;
+    if (out_len) |ptr| ptr.* = 0;
+    const mp = models_ptr orelse return failure(.invalid_argument);
+    const oj = out_json orelse return failure(.invalid_argument);
+    const ol = out_len orelse return failure(.invalid_argument);
+    if (model_count == 0) return failure(.invalid_argument);
 
     const a = capiAllocator();
-    if (paths_len == 0 or paths_utf8 == null) {
-        const z = dupeZ(a, "[]") catch return .out_of_memory;
+    if (paths_len > 0 and paths_utf8 == null) return failure(.invalid_argument);
+    if (paths_len == 0) {
+        const z = dupeZ(a, "[]") catch return failure(.out_of_memory);
         oj.* = z.ptr;
         ol.* = z.len;
         return .ok;
     }
 
     const opts = parseReadOptions(options) catch |err| return mapError(err);
-    const nets = a.alloc(*const ocr.model.Network.Network, model_count) catch return .out_of_memory;
+    const nets = a.alloc(*const ocr.model.Network.Network, model_count) catch return failure(.out_of_memory);
     defer a.free(nets);
     for (0..model_count) |i| {
-        const m = mp[i] orelse return .invalid_argument;
+        const m = mp[i] orelse return failure(.invalid_argument);
         nets[i] = &m.net;
     }
 
@@ -490,17 +518,10 @@ export fn ocr_recognize_batch_files_v1(
     defer paths.deinit(a);
     var it = std.mem.splitScalar(u8, paths_utf8.?[0..paths_len], '\n');
     while (it.next()) |raw| {
-        const trimmed = std.mem.trim(u8, raw, "\r");
-        if (trimmed.len > 0) paths.append(a, trimmed) catch return .out_of_memory;
+        if (raw.len == 0 or std.mem.indexOfAny(u8, raw, "\r\x00") != null) return failure(.invalid_argument);
+        paths.append(a, raw) catch return failure(.out_of_memory);
     }
-    if (paths.items.len == 0) {
-        const z = dupeZ(a, "[]") catch return .out_of_memory;
-        oj.* = z.ptr;
-        ol.* = z.len;
-        return .ok;
-    }
-
-    const slots = a.alloc(?[]u8, paths.items.len) catch return .out_of_memory;
+    const slots = a.alloc(?[]u8, paths.items.len) catch return failure(.out_of_memory);
     defer {
         for (slots) |s| if (s) |buf| a.free(buf);
         a.free(slots);
@@ -576,7 +597,7 @@ export fn ocr_recognize_batch_files_v1(
     if (num_workers <= 1) {
         WorkerCtx.run(&ctx);
     } else {
-        const threads = a.alloc(std.Thread, num_workers - 1) catch return .out_of_memory;
+        const threads = a.alloc(std.Thread, num_workers - 1) catch return failure(.out_of_memory);
         defer a.free(threads);
         var spawned: usize = 0;
         for (0..num_workers - 1) |ti| {
@@ -587,18 +608,18 @@ export fn ocr_recognize_batch_files_v1(
         for (threads[0..spawned]) |th| th.join();
     }
 
-    if (oom_flag.load(.acquire)) return .out_of_memory;
+    if (oom_flag.load(.acquire)) return failure(.out_of_memory);
 
     var joined: std.ArrayList(u8) = .empty;
     defer joined.deinit(a);
-    joined.append(a, '[') catch return .out_of_memory;
+    joined.append(a, '[') catch return failure(.out_of_memory);
     for (slots, 0..) |s, idx| {
-        if (idx > 0) joined.append(a, ',') catch return .out_of_memory;
-        joined.appendSlice(a, s orelse "{\"ok\":false,\"error\":\"internal\"}") catch return .out_of_memory;
+        if (idx > 0) joined.append(a, ',') catch return failure(.out_of_memory);
+        joined.appendSlice(a, s orelse "{\"ok\":false,\"error\":\"internal\"}") catch return failure(.out_of_memory);
     }
-    joined.append(a, ']') catch return .out_of_memory;
+    joined.append(a, ']') catch return failure(.out_of_memory);
 
-    const z = dupeZ(a, joined.items) catch return .out_of_memory;
+    const z = dupeZ(a, joined.items) catch return failure(.out_of_memory);
     oj.* = z.ptr;
     ol.* = z.len;
     return .ok;
@@ -607,7 +628,7 @@ export fn ocr_recognize_batch_files_v1(
 fn formatBatchPageJson(a: std.mem.Allocator, page: ocr.recognize.Recognizer.PageReading, ms: u64) ![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(a);
-    try buf.appendSlice(a, "{\"ok\":true,\"rejected_sliver\":");
+    try buf.appendSlice(a, if (page.rejected_sliver) "{\"ok\":false,\"reason\":\"sliver\",\"rejected_sliver\":" else "{\"ok\":true,\"rejected_sliver\":");
     try buf.appendSlice(a, if (page.rejected_sliver) "true" else "false");
     try buf.print(a, ",\"confidence\":{d},\"entropy\":{d:.4},\"width\":{d},\"height\":{d},\"ms\":{d},\"text\":", .{
         page.confidence, page.entropy, page.width, page.height, ms,
@@ -650,38 +671,40 @@ export fn ocr_recognize_batch_bytes_v1(
     out_len: ?*usize,
 ) Status {
     clearLastError();
-    const mp = models_ptr orelse return .invalid_argument;
-    const oj = out_json orelse return .invalid_argument;
-    const ol = out_len orelse return .invalid_argument;
-    if (model_count == 0) return .invalid_argument;
+    if (out_json) |ptr| ptr.* = null;
+    if (out_len) |ptr| ptr.* = 0;
+    const mp = models_ptr orelse return failure(.invalid_argument);
+    const oj = out_json orelse return failure(.invalid_argument);
+    const ol = out_len orelse return failure(.invalid_argument);
+    if (model_count == 0) return failure(.invalid_argument);
 
     const a = capiAllocator();
     if (item_count == 0) {
-        const z = dupeZ(a, "[]") catch return .out_of_memory;
+        const z = dupeZ(a, "[]") catch return failure(.out_of_memory);
         oj.* = z.ptr;
         ol.* = z.len;
         return .ok;
     }
-    const bl = blobs orelse return .invalid_argument;
-    const offs = offsets orelse return .invalid_argument;
-    const lens = lengths orelse return .invalid_argument;
+    const bl = blobs orelse return failure(.invalid_argument);
+    const offs = offsets orelse return failure(.invalid_argument);
+    const lens = lengths orelse return failure(.invalid_argument);
 
     // Validate all item slices up front before spawning worker threads.
     for (0..item_count) |i| {
         const off: usize = @intCast(offs[i]);
         const ln: usize = @intCast(lens[i]);
-        if (off > blobs_len or ln > blobs_len - off) return .invalid_argument;
+        if (off > blobs_len or ln > blobs_len - off) return failure(.invalid_argument);
     }
 
     const opts = parseReadOptions(options) catch |err| return mapError(err);
-    const nets = a.alloc(*const ocr.model.Network.Network, model_count) catch return .out_of_memory;
+    const nets = a.alloc(*const ocr.model.Network.Network, model_count) catch return failure(.out_of_memory);
     defer a.free(nets);
     for (0..model_count) |i| {
-        const m = mp[i] orelse return .invalid_argument;
+        const m = mp[i] orelse return failure(.invalid_argument);
         nets[i] = &m.net;
     }
 
-    const slots = a.alloc(?[]u8, item_count) catch return .out_of_memory;
+    const slots = a.alloc(?[]u8, item_count) catch return failure(.out_of_memory);
     defer {
         for (slots) |s| if (s) |buf| a.free(buf);
         a.free(slots);
@@ -767,7 +790,7 @@ export fn ocr_recognize_batch_bytes_v1(
     if (num_workers <= 1) {
         WorkerCtx.run(&ctx);
     } else {
-        const threads = a.alloc(std.Thread, num_workers - 1) catch return .out_of_memory;
+        const threads = a.alloc(std.Thread, num_workers - 1) catch return failure(.out_of_memory);
         defer a.free(threads);
         var spawned: usize = 0;
         for (0..num_workers - 1) |ti| {
@@ -778,18 +801,18 @@ export fn ocr_recognize_batch_bytes_v1(
         for (threads[0..spawned]) |th| th.join();
     }
 
-    if (oom_flag.load(.acquire)) return .out_of_memory;
+    if (oom_flag.load(.acquire)) return failure(.out_of_memory);
 
     var joined: std.ArrayList(u8) = .empty;
     defer joined.deinit(a);
-    joined.append(a, '[') catch return .out_of_memory;
+    joined.append(a, '[') catch return failure(.out_of_memory);
     for (slots, 0..) |s, idx| {
-        if (idx > 0) joined.append(a, ',') catch return .out_of_memory;
-        joined.appendSlice(a, s orelse "{\"ok\":false,\"error\":\"internal\"}") catch return .out_of_memory;
+        if (idx > 0) joined.append(a, ',') catch return failure(.out_of_memory);
+        joined.appendSlice(a, s orelse "{\"ok\":false,\"error\":\"internal\"}") catch return failure(.out_of_memory);
     }
-    joined.append(a, ']') catch return .out_of_memory;
+    joined.append(a, ']') catch return failure(.out_of_memory);
 
-    const z = dupeZ(a, joined.items) catch return .out_of_memory;
+    const z = dupeZ(a, joined.items) catch return failure(.out_of_memory);
     oj.* = z.ptr;
     ol.* = z.len;
     return .ok;
@@ -797,7 +820,9 @@ export fn ocr_recognize_batch_bytes_v1(
 
 export fn ocr_result_free_v1(result: ?*Result) void {
     const r = result orelse return;
-    const a = capiAllocator();
+    freeOwnedResult(capiAllocator(), r);
+}
+fn freeOwnedResult(a: std.mem.Allocator, r: *Result) void {
     const owned: *OwnedResult = @fieldParentPtr("c_res", r);
     a.free(owned.text_z);
     a.free(owned.raw_z);
@@ -829,10 +854,12 @@ export fn ocr_segment_file_v1(
     out_len: ?*usize,
 ) Status {
     clearLastError();
-    const ip = img_path orelse return .invalid_argument;
-    const oj = out_json orelse return .invalid_argument;
-    const ol = out_len orelse return .invalid_argument;
-    if (img_path_len == 0) return .invalid_argument;
+    if (out_json) |ptr| ptr.* = null;
+    if (out_len) |ptr| ptr.* = 0;
+    const ip = img_path orelse return failure(.invalid_argument);
+    const oj = out_json orelse return failure(.invalid_argument);
+    const ol = out_len orelse return failure(.invalid_argument);
+    if (img_path_len == 0) return failure(.invalid_argument);
 
     const a = capiAllocator();
     var threaded = initIo();
@@ -859,10 +886,12 @@ export fn ocr_segment_bytes_v1(
     out_len: ?*usize,
 ) Status {
     clearLastError();
-    const ib = img_bytes orelse return .invalid_argument;
-    const oj = out_json orelse return .invalid_argument;
-    const ol = out_len orelse return .invalid_argument;
-    if (img_len == 0) return .invalid_argument;
+    if (out_json) |ptr| ptr.* = null;
+    if (out_len) |ptr| ptr.* = 0;
+    const ib = img_bytes orelse return failure(.invalid_argument);
+    const oj = out_json orelse return failure(.invalid_argument);
+    const ol = out_len orelse return failure(.invalid_argument);
+    if (img_len == 0) return failure(.invalid_argument);
 
     const a = capiAllocator();
     const img = ocr.image.detect.loadGrayFromBytes(a, ib[0..img_len]) catch |err| return mapError(err);
@@ -886,9 +915,10 @@ export fn ocr_preprocess_file_v1(
     out_info: ?*PreprocessInfo,
 ) Status {
     clearLastError();
-    const sp = src_path orelse return .invalid_argument;
-    const dp = dst_path orelse return .invalid_argument;
-    if (src_len == 0 or dst_len == 0) return .invalid_argument;
+    if (out_info) |ptr| ptr.* = std.mem.zeroes(PreprocessInfo);
+    const sp = src_path orelse return failure(.invalid_argument);
+    const dp = dst_path orelse return failure(.invalid_argument);
+    if (src_len == 0 or dst_len == 0) return failure(.invalid_argument);
 
     const a = capiAllocator();
     var threaded = initIo();
@@ -913,7 +943,7 @@ export fn ocr_preprocess_file_v1(
             .quality_score = res.quality_score,
         };
     }
-    if (!res.ok) return .sliver_rejected;
+    if (!res.ok) return failure(.sliver_rejected);
 
     ocr.image.detect.savePngToFile(a, threaded.io(), dp[0..dst_len], res.image.?) catch |err| return mapError(err);
     return .ok;
@@ -928,10 +958,13 @@ export fn ocr_preprocess_bytes_v1(
     out_png_len: ?*usize,
 ) Status {
     clearLastError();
-    const sb = src_bytes orelse return .invalid_argument;
-    const op = out_png orelse return .invalid_argument;
-    const ol = out_png_len orelse return .invalid_argument;
-    if (src_len == 0) return .invalid_argument;
+    if (out_info) |ptr| ptr.* = std.mem.zeroes(PreprocessInfo);
+    if (out_png) |ptr| ptr.* = null;
+    if (out_png_len) |ptr| ptr.* = 0;
+    const sb = src_bytes orelse return failure(.invalid_argument);
+    const op = out_png orelse return failure(.invalid_argument);
+    const ol = out_png_len orelse return failure(.invalid_argument);
+    if (src_len == 0) return failure(.invalid_argument);
     op.* = null;
     ol.* = 0;
 
@@ -955,7 +988,7 @@ export fn ocr_preprocess_bytes_v1(
             .quality_score = res.quality_score,
         };
     }
-    if (!res.ok) return .sliver_rejected;
+    if (!res.ok) return failure(.sliver_rejected);
 
     const encoded = ocr.image.png.encodeGray(a, res.image.?) catch |err| return mapError(err);
     op.* = encoded.ptr;
@@ -970,8 +1003,10 @@ export fn ocr_trim_film_edge_file_v1(
     out_width: ?*u32,
 ) Status {
     clearLastError();
-    const pp = png_path orelse return .invalid_argument;
-    if (path_len == 0) return .invalid_argument;
+    if (out_trimmed) |ptr| ptr.* = 0;
+    if (out_width) |ptr| ptr.* = 0;
+    const pp = png_path orelse return failure(.invalid_argument);
+    if (path_len == 0) return failure(.invalid_argument);
 
     const a = capiAllocator();
     var threaded = initIo();
@@ -1000,10 +1035,14 @@ export fn ocr_trim_film_edge_bytes_v1(
     out_png_len: ?*usize,
 ) Status {
     clearLastError();
-    const sb = src_bytes orelse return .invalid_argument;
-    const op = out_png orelse return .invalid_argument;
-    const ol = out_png_len orelse return .invalid_argument;
-    if (src_len == 0) return .invalid_argument;
+    if (out_trimmed) |ptr| ptr.* = 0;
+    if (out_width) |ptr| ptr.* = 0;
+    if (out_png) |ptr| ptr.* = null;
+    if (out_png_len) |ptr| ptr.* = 0;
+    const sb = src_bytes orelse return failure(.invalid_argument);
+    const op = out_png orelse return failure(.invalid_argument);
+    const ol = out_png_len orelse return failure(.invalid_argument);
+    if (src_len == 0) return failure(.invalid_argument);
     op.* = null;
     ol.* = 0;
 
@@ -1026,16 +1065,18 @@ export fn ocr_trim_film_edge_bytes_v1(
 
 export fn ocr_clean_form_name_v1(raw: ?[*]const u8, raw_len: usize, out_text: ?*?[*]u8, out_len: ?*usize) Status {
     clearLastError();
-    const ot = out_text orelse return .invalid_argument;
-    const ol = out_len orelse return .invalid_argument;
-    if (raw_len > 0 and raw == null) return .invalid_argument;
+    if (out_text) |ptr| ptr.* = null;
+    if (out_len) |ptr| ptr.* = 0;
+    const ot = out_text orelse return failure(.invalid_argument);
+    const ol = out_len orelse return failure(.invalid_argument);
+    if (raw_len > 0 and raw == null) return failure(.invalid_argument);
 
     const a = capiAllocator();
     const input = if (raw_len == 0) "" else raw.?[0..raw_len];
     const cleaned = ocr.recognize.postprocess.cleanFormNameReading(a, input) catch |err| return mapError(err);
     const z = dupeZ(a, cleaned) catch {
         a.free(cleaned);
-        return .out_of_memory;
+        return failure(.out_of_memory);
     };
     a.free(cleaned);
     ot.* = z.ptr;
@@ -1069,4 +1110,18 @@ test "C ABI version, lexicon handle, and form-name cleaning" {
     try std.testing.expectEqual(Status.ok, ocr_clean_form_name_v1(raw.ptr, raw.len, &out_ptr, &out_len));
     defer ocr_string_free_v1(out_ptr, out_len);
     try std.testing.expectEqualStrings("Abbing Elisabeth", out_ptr.?[0..out_len]);
+}
+
+test "partial C result releases every initialized word on failure" {
+    const box = ocr.segment.types.BBox{ .x = 1, .y = 2, .w = 3, .h = 4 };
+    var text = [_]u8{'a'};
+    var words: [3]ocr.segment.types.WordBox = @splat(.{ .bbox = box, .text = &text, .conf = 100 });
+    var lines = [_]ocr.recognize.Recognizer.LineReading{.{ .line_idx = 0, .text = &text, .raw_text = &text, .confidence = 100, .entropy = 0, .bbox = box, .words = &words }};
+    const page = ocr.recognize.Recognizer.PageReading{ .width = 8, .height = 8, .lines = &lines, .text = &text, .raw_text = &text, .confidence = 100, .entropy = 0 };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(a: std.mem.Allocator, p: ocr.recognize.Recognizer.PageReading) !void {
+            const result = try buildOwnedResult(a, p, "memory");
+            freeOwnedResult(a, result);
+        }
+    }.run, .{page});
 }

@@ -554,6 +554,10 @@ export function recognizeBatchFilesWithModels(
   if (models.length === 0) throw new OcrError(Status.invalidArgument, 'at least one model required')
   if (imagePaths.length === 0) return []
   const handles = new BigUint64Array(models.map(m => m.handle))
+  for (const [i, path] of imagePaths.entries()) {
+    if (!path || /[\r\n\0]/.test(path))
+      throw new OcrError(Status.invalidArgument, 'invalid batch path at index ' + i)
+  }
   const joinedBytes = encoder.encode(imagePaths.join('\n'))
   const optsBuf = encodeOptions(options)
   const outPtr = new BigUint64Array(1)

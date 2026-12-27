@@ -96,6 +96,16 @@ typedef struct zig_ocr_preprocess_info {
   uint8_t quality_score;
 } zig_ocr_preprocess_info;
 
+/* C99 layout checks for the offsets read by Bun and the legacy options prefix. */
+typedef char zig_ocr_prefix_layout[(offsetof(zig_ocr_read_options, threads) == 16) ? 1 : -1];
+typedef char zig_ocr_info_layout[(sizeof(zig_ocr_preprocess_info) == 28 && offsetof(zig_ocr_preprocess_info, quality_score) == 24) ? 1 : -1];
+#if UINTPTR_MAX == UINT64_MAX
+typedef char zig_ocr_options_layout[(sizeof(zig_ocr_read_options) == 40 &&
+    offsetof(zig_ocr_read_options, lexicon) == 24 && offsetof(zig_ocr_read_options, auto_deskew) == 32 &&
+    offsetof(zig_ocr_read_options, tta) == 33) ? 1 : -1];
+typedef char zig_ocr_result_layout[(sizeof(zig_ocr_result) == 88 && offsetof(zig_ocr_result, json) == 32 && sizeof(zig_ocr_word) == 40) ? 1 : -1];
+#endif
+
 /* Library version encoded as major * 10000 + minor * 100 + patch. */
 uint32_t ocr_version_v1(void);
 
@@ -135,7 +145,7 @@ zig_ocr_status ocr_recognize_bytes_v1(
 );
 
 /* Recognize a newline-delimited list of image file paths in parallel across native worker threads,
- * returning a JSON array of per-image reading objects (free with ocr_string_free_v1). */
+ * without empty entries, carriage returns or embedded NUL, returning a JSON array of per-image reading objects (free with ocr_string_free_v1). */
 zig_ocr_status ocr_recognize_batch_files_v1(
   const zig_ocr_model *const *models,
   size_t model_count,
