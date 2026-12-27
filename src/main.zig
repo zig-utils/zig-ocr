@@ -109,31 +109,8 @@ fn cmdPreprocess(allocator: std.mem.Allocator, io: std.Io, args: []const []const
     if (target_height == 0 or (batch_path != null and src_path != null)) return error.InvalidArgument;
 
     if (batch_path) |bp| {
-        const content = try std.Io.Dir.cwd().readFileAlloc(io, bp, allocator, .limited(64 * 1024 * 1024));
-        defer allocator.free(content);
-
-        var count: usize = 0;
-        var results_json: std.ArrayList(u8) = .empty;
-        defer results_json.deinit(allocator);
-        try results_json.append(allocator, '[');
-
-        var lines = std.mem.splitScalar(u8, content, '\n');
-        while (lines.next()) |raw| {
-            const line = std.mem.trim(u8, raw, " \t\r");
-            if (line.len == 0) continue;
-            const parsed = std.json.parseFromSlice(std.json.Value, allocator, line, .{}) catch continue;
-            defer parsed.deinit();
-            if (parsed.value != .object) continue;
-            const s = (parsed.value.object.get("src") orelse continue).string;
-            const d = (parsed.value.object.get("dst") orelse continue).string;
-
-            if (count > 0) try results_json.append(allocator, ',');
-            try runPreprocessOneJson(allocator, io, s, d, target_height, preset, suppress_dots, &results_json);
-            count += 1;
-        }
-        try results_json.append(allocator, ']');
-        try out.print("{{\"processed\":{d},\"results\":{s}}}\n", .{ count, results_json.items });
-        return;
+        var batch = Batch{ .a = allocator, .io = io, .preprocess = .{ .height = target_height, .preset = preset, .suppress = suppress_dots } };
+        return batch.process(bp, out);
     }
 
     if (src_path == null or dst_path == null) {
@@ -366,167 +343,210 @@ fn cmdRead(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
         opts.lexicon = &lexicon.?;
     }
 
+    if (all_pages and format == .pagexml and out_file_path != null and std.mem.indexOf(u8, out_file_path.?, "{page}") != null) {
+        return readDocument(allocator, io, image_path.?, model_ptrs, opts, all_pages, format, out, out_file_path);
+    }
+    var tmp: ?std.Io.File.Atomic = null;
+    defer if (tmp) |*file| file.deinit(io);
+    var storage: [16384]u8 = undefined;
+    var writer: std.Io.File.Writer = undefined;
+    const dest = if (out_file_path) |path| blk: {
+        try ocr.image.detect.ensureParentDir(io, path);
+        tmp = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true });
+        writer = tmp.?.file.writer(io, &storage);
+        break :blk &writer.interface;
+    } else out;
     if (batch_path) |bp| {
-        const content = try std.Io.Dir.cwd().readFileAlloc(io, bp, allocator, .limited(64 * 1024 * 1024));
-        defer allocator.free(content);
+        var batch = Batch{ .a = allocator, .io = io, .nets = model_ptrs, .opts = opts, .model = std.fs.path.basename(model_paths.items[0]), .destination = out_file_path };
+        try batch.process(bp, dest);
+    } else try readDocument(allocator, io, image_path.?, model_ptrs, opts, all_pages, format, dest, null);
+    try dest.flush();
+    if (tmp) |*file| {
+        try file.file.sync(io);
+        try file.replace(io);
+    }
+}
 
-        var job_paths: std.ArrayList([]u8) = .empty;
-        defer {
-            for (job_paths.items) |p| allocator.free(p);
-            job_paths.deinit(allocator);
+const ReadOptions = ocr.recognize.Recognizer.ReadOptions;
+const Nets = []const *const ocr.model.Network.Network;
+const Job = struct {
+    line: usize,
+    path: ?[]const u8 = null,
+    dst: ?[]const u8 = null,
+    reason: ?[]const u8 = null,
+    result: std.ArrayList(u8) = .empty,
+    fn field(obj: std.json.Value, key: []const u8) ![]const u8 {
+        if (obj != .object) return error.ExpectedObject;
+        const v = obj.object.get(key) orelse return error.MissingPath;
+        if (v != .string or v.string.len == 0 or std.mem.indexOfScalar(u8, v.string, 0) != null) return error.InvalidPath;
+        return v.string;
+    }
+    fn parse(job: *Job, a: std.mem.Allocator, line: []const u8, prep: bool) !void {
+        const obj = std.json.parseFromSliceLeaky(std.json.Value, a, line, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.InvalidJson,
+        };
+        job.path = try field(obj, if (prep) "src" else "path");
+        if (prep) job.dst = try field(obj, "dst");
+    }
+};
+
+const Batch = struct {
+    a: std.mem.Allocator,
+    io: std.Io,
+    nets: Nets = &.{},
+    opts: ReadOptions = .{},
+    model: ?[]const u8 = null,
+    destination: ?[]const u8 = null,
+    preprocess: ?struct { height: u32, preset: []const u8, suppress: bool } = null,
+    jobs: []Job = &.{},
+    next: std.atomic.Value(usize) = .init(0),
+
+    fn run(self: *Batch) void {
+        while (true) {
+            const i = self.next.fetchAdd(1, .monotonic);
+            if (i >= self.jobs.len) return;
+            const job = &self.jobs[i];
+            if (job.reason != null) continue;
+            self.execute(job) catch |err| {
+                job.reason = @errorName(err);
+            };
         }
-        var lines = std.mem.splitScalar(u8, content, '\n');
-        while (lines.next()) |raw| {
-            const line = std.mem.trim(u8, raw, " \t\r");
-            if (line.len == 0) continue;
-            const parsed = std.json.parseFromSlice(std.json.Value, allocator, line, .{}) catch continue;
-            defer parsed.deinit();
-            if (parsed.value != .object) continue;
-            const p_val = parsed.value.object.get("path") orelse continue;
-            if (p_val != .string) continue;
-            try job_paths.append(allocator, try allocator.dupe(u8, p_val.string));
-        }
-
-        const slots = try allocator.alloc(?[]u8, job_paths.items.len);
-        defer {
-            for (slots) |s| if (s) |b| allocator.free(b);
-            allocator.free(slots);
-        }
-        @memset(slots, null);
-
-        const cpu_n: usize = std.Thread.getCpuCount() catch 1;
-        const max_t: usize = if (opts.threads == 0) @min(4, cpu_n) else @as(usize, opts.threads);
-        const num_workers = @min(job_paths.items.len, @max(1, max_t));
-
-        var inner_opts = opts;
-        inner_opts.threads = 1;
-        var next_idx = std.atomic.Value(usize).init(0);
-
-        const BatchWorker = struct {
-            a: std.mem.Allocator,
-            io: std.Io,
-            nets: []const *const ocr.model.Network.Network,
-            paths: []const []u8,
-            opts: ocr.recognize.Recognizer.ReadOptions,
-            slots: []?[]u8,
-            next_idx: *std.atomic.Value(usize),
-
-            fn run(ctx: *@This()) void {
-                while (true) {
-                    const idx = ctx.next_idx.fetchAdd(1, .monotonic);
-                    if (idx >= ctx.paths.len) return;
-                    const p = ctx.paths[idx];
-                    var buf: std.ArrayList(u8) = .empty;
-                    const img = ocr.image.detect.loadGrayFromFile(ctx.a, ctx.io, p) catch {
-                        buf.appendSlice(ctx.a, "{\"ok\":false,\"reason\":\"load_failed\",\"path\":") catch continue;
-                        ocr.formats.appendJsonStr(ctx.a, &buf, p) catch continue;
-                        buf.append(ctx.a, '}') catch continue;
-                        ctx.slots[idx] = buf.toOwnedSlice(ctx.a) catch null;
-                        continue;
-                    };
-                    defer img.deinit(ctx.a);
-                    const page = ocr.recognize.Recognizer.recognizeImage(ctx.a, ctx.nets, img, ctx.opts) catch {
-                        buf.appendSlice(ctx.a, "{\"ok\":false,\"reason\":\"recognize_failed\",\"path\":") catch continue;
-                        ocr.formats.appendJsonStr(ctx.a, &buf, p) catch continue;
-                        buf.append(ctx.a, '}') catch continue;
-                        ctx.slots[idx] = buf.toOwnedSlice(ctx.a) catch null;
-                        continue;
-                    };
-                    defer page.deinit(ctx.a);
-                    buf.appendSlice(ctx.a, "{\"ok\":") catch continue;
-                    buf.appendSlice(ctx.a, if (page.rejected_sliver) "false,\"reason\":\"sliver\"" else "true") catch continue;
-                    buf.appendSlice(ctx.a, ",\"path\":") catch continue;
-                    ocr.formats.appendJsonStr(ctx.a, &buf, p) catch continue;
-                    buf.appendSlice(ctx.a, ",\"text\":") catch continue;
-                    ocr.formats.appendJsonStr(ctx.a, &buf, page.text) catch continue;
-                    buf.appendSlice(ctx.a, ",\"raw_text\":") catch continue;
-                    ocr.formats.appendJsonStr(ctx.a, &buf, page.raw_text) catch continue;
-                    buf.print(ctx.a, ",\"confidence\":{d},\"entropy\":{d:.4}}}", .{ page.confidence, page.entropy }) catch continue;
-                    ctx.slots[idx] = buf.toOwnedSlice(ctx.a) catch null;
+    }
+    fn execute(self: *Batch, job: *Job) !void {
+        const path = job.path.?;
+        const buf = &job.result;
+        const a = self.a;
+        if (self.preprocess) |prep| return runPreprocessOneJson(a, self.io, path, job.dst.?, prep.height, prep.preset, prep.suppress, buf);
+        const img = try ocr.image.detect.loadGrayFromFile(a, self.io, path);
+        defer img.deinit(a);
+        const page = try ocr.recognize.Recognizer.recognizeImage(a, self.nets, img, self.opts);
+        defer page.deinit(a);
+        try buf.print(a, "{{\"ok\":{},\"rejected_sliver\":{},\"segmentation_fallback\":{}", .{ !page.rejected_sliver, page.rejected_sliver, page.segmentation_fallback });
+        if (page.rejected_sliver) try buf.appendSlice(a, ",\"reason\":\"sliver\"");
+        try buf.appendSlice(a, ",\"path\":");
+        try ocr.formats.appendJsonStr(a, buf, path);
+        try buf.appendSlice(a, ",\"text\":");
+        try ocr.formats.appendJsonStr(a, buf, page.text);
+        try buf.appendSlice(a, ",\"raw_text\":");
+        try ocr.formats.appendJsonStr(a, buf, page.raw_text);
+        try buf.print(a, ",\"confidence\":{d},\"entropy\":{d:.4}}}", .{ page.confidence, page.entropy });
+    }
+    fn process(self: *Batch, path: []const u8, out: *std.Io.Writer) !void {
+        const file = try std.Io.Dir.cwd().openFile(self.io, path, .{});
+        defer file.close(self.io);
+        const buf = try self.a.alloc(u8, 1024 * 1024);
+        defer self.a.free(buf);
+        var stream = file.reader(self.io, buf);
+        const reader = &stream.interface;
+        const workers: usize = if (self.preprocess != null) 1 else if (self.opts.threads == 0) @min(4, std.Thread.getCpuCount() catch 1) else @min(32, self.opts.threads);
+        self.opts.threads = 1;
+        try out.writeAll("{");
+        if (self.model) |name| try out.print("\"model\":{f},", .{std.json.fmt(name, .{})});
+        try out.writeAll("\"results\":[");
+        try out.flush();
+        var line_num: usize = 0;
+        var count: usize = 0;
+        var pending: [64]Job = undefined;
+        while (true) {
+            var arena = std.heap.ArenaAllocator.init(self.a);
+            defer arena.deinit();
+            var n: usize = 0;
+            defer for (pending[0..n]) |*job| job.result.deinit(self.a);
+            while (n < workers * 2) {
+                var too_long = false;
+                const raw = reader.takeDelimiter('\n') catch |err| switch (err) {
+                    error.ReadFailed => return err,
+                    error.StreamTooLong => blk: {
+                        _ = reader.discardDelimiterInclusive('\n') catch |e| switch (e) {
+                            error.EndOfStream => 0,
+                            else => return e,
+                        };
+                        too_long = true;
+                        break :blk "!";
+                    },
+                } orelse break;
+                line_num += 1;
+                const line = std.mem.trim(u8, raw, " \t\r");
+                if (line.len == 0) continue;
+                const job = &pending[n];
+                job.* = .{ .line = line_num };
+                n += 1;
+                if (too_long) {
+                    job.reason = "RecordTooLong";
+                    continue;
                 }
+                job.parse(arena.allocator(), line, self.preprocess != null) catch |err| {
+                    job.reason = @errorName(err);
+                };
+                if (self.destination) |dest| if (job.path) |src| {
+                    distinct(self.io, src, dest) catch |err| switch (err) {
+                        error.FileNotFound => {},
+                        else => return err,
+                    };
+                };
             }
-        };
-
-        var ctx = BatchWorker{
-            .a = allocator,
-            .io = io,
-            .nets = model_ptrs,
-            .paths = job_paths.items,
-            .opts = inner_opts,
-            .slots = slots,
-            .next_idx = &next_idx,
-        };
-        if (num_workers <= 1) {
-            BatchWorker.run(&ctx);
-        } else {
-            const threads = try allocator.alloc(std.Thread, num_workers - 1);
-            defer allocator.free(threads);
+            if (n == 0) break;
+            self.jobs = pending[0..n];
+            self.next.store(0, .monotonic);
+            var threads: [31]std.Thread = undefined;
             var spawned: usize = 0;
-            for (0..num_workers - 1) |ti| {
-                threads[ti] = std.Thread.spawn(.{}, BatchWorker.run, .{&ctx}) catch break;
-                spawned += 1;
+            while (spawned + 1 < @min(n, workers)) : (spawned += 1) {
+                threads[spawned] = std.Thread.spawn(.{}, run, .{self}) catch break;
             }
-            BatchWorker.run(&ctx);
-            for (threads[0..spawned]) |th| th.join();
+            self.run();
+            for (threads[0..spawned]) |t| t.join();
+            for (self.jobs) |job| {
+                if (count > 0) try out.writeAll(",");
+                try out.print("{{\"index\":{d},\"line\":{d},", .{ count, job.line });
+                if (job.reason) |reason| {
+                    if (job.path) |p| try out.print("\"path\":{f},", .{std.json.fmt(p, .{})});
+                    try out.print("\"ok\":false,\"reason\":{f}}}", .{std.json.fmt(reason, .{})});
+                } else try out.writeAll(job.result.items[1..]);
+                count += 1;
+            }
+            try out.flush();
         }
+        try out.print("],\"processed\":{d}}}\n", .{count});
+    }
+};
 
-        var results: std.ArrayList(u8) = .empty;
-        defer results.deinit(allocator);
-        try results.appendSlice(allocator, "{\"model\":");
-        try ocr.formats.appendJsonStr(allocator, &results, std.fs.path.basename(model_paths.items[0]));
-        try results.appendSlice(allocator, ",\"results\":[");
-        for (slots, 0..) |s, idx| {
-            if (idx > 0) try results.append(allocator, ',');
-            try results.appendSlice(allocator, s orelse "{\"ok\":false,\"reason\":\"internal\"}");
+fn readDocument(a: std.mem.Allocator, io: std.Io, path: []const u8, nets: Nets, opts: ReadOptions, all_pages: bool, format: ocr.formats.Format, out: *std.Io.Writer, template: ?[]const u8) !void {
+    const raw = if (equal(path, "-")) try readAllStdin(a, io) else try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(256 * 1024 * 1024));
+    defer a.free(raw);
+    const name = if (equal(path, "-")) "stdin" else path;
+    if (all_pages and ocr.image.detect.detectFormat(raw) == .tiff) {
+        var it = try ocr.image.tiff.PageIterator.init(a, raw);
+        defer it.deinit();
+        var doc = ocr.formats.DocumentWriter{ .out = out, .format = format, .name = name };
+        while (try it.next(a)) |img| {
+            defer img.deinit(a);
+            const page = try ocr.recognize.Recognizer.recognizeImage(a, nets, img, opts);
+            defer page.deinit(a);
+            if (template) |tpl| try writePageFile(a, io, tpl, name, page, doc.count + 1) else try doc.append(a, page, it.next_offset == 0);
+            if (template != null) doc.count += 1;
         }
-        try results.appendSlice(allocator, "]}\n");
-        try out.writeAll(results.items);
         return;
     }
+    const img = try ocr.image.detect.loadGrayFromBytes(a, raw);
+    defer img.deinit(a);
+    const page = try ocr.recognize.Recognizer.recognizeImage(a, nets, img, opts);
+    defer page.deinit(a);
+    if (template) |tpl| return writePageFile(a, io, tpl, name, page, 1);
+    const rendered = try ocr.formats.render(a, page, name, format);
+    defer a.free(rendered);
+    try out.print("{s}\n", .{rendered});
+}
 
-    if (all_pages) {
-        const raw_bytes = if (std.mem.eql(u8, image_path.?, "-"))
-            try readAllStdin(allocator, io)
-        else
-            try std.Io.Dir.cwd().readFileAlloc(io, image_path.?, allocator, .limited(256 * 1024 * 1024));
-        defer allocator.free(raw_bytes);
-        if (ocr.image.detect.detectFormat(raw_bytes) == .tiff) {
-            const npages = try ocr.image.tiff.pageCount(raw_bytes);
-            var combined: std.ArrayList(u8) = .empty;
-            defer combined.deinit(allocator);
-            for (0..npages) |pi| {
-                const pimg = try ocr.image.tiff.decodeGrayPage(allocator, raw_bytes, pi);
-                defer pimg.deinit(allocator);
-                const page = try ocr.recognize.Recognizer.recognizeImage(allocator, model_ptrs, pimg, opts);
-                defer page.deinit(allocator);
-                const rendered = try ocr.formats.render(allocator, page, image_path.?, format);
-                defer allocator.free(rendered);
-                if (pi > 0) try combined.append(allocator, '\n');
-                try combined.appendSlice(allocator, rendered);
-            }
-            if (out_file_path) |ofp| {
-                try ocr.image.detect.ensureParentDir(io, ofp);
-                try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = ofp, .data = combined.items });
-            } else {
-                try out.print("{s}\n", .{combined.items});
-            }
-            return;
-        }
-    }
-
-    const img = try loadImagePathOrStdin(allocator, io, image_path.?);
-    defer img.deinit(allocator);
-    const page = try ocr.recognize.Recognizer.recognizeImage(allocator, model_ptrs, img, opts);
-    defer page.deinit(allocator);
-    const display_name = if (std.mem.eql(u8, image_path.?, "-")) "stdin" else image_path.?;
-    const rendered = try ocr.formats.render(allocator, page, display_name, format);
-    defer allocator.free(rendered);
-    if (out_file_path) |ofp| {
-        try ocr.image.detect.ensureParentDir(io, ofp);
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = ofp, .data = rendered });
-    } else {
-        try out.print("{s}\n", .{rendered});
-    }
+fn writePageFile(a: std.mem.Allocator, io: std.Io, tpl: []const u8, name: []const u8, page: ocr.recognize.Recognizer.PageReading, n: usize) !void {
+    var buf: [24]u8 = undefined;
+    const path = try std.mem.replaceOwned(u8, a, tpl, "{page}", try std.fmt.bufPrint(&buf, "{d}", .{n}));
+    defer a.free(path);
+    try distinct(io, name, path);
+    const xml = try ocr.formats.renderPageXml(a, page, name);
+    defer a.free(xml);
+    try ocr.image.detect.ensureParentDir(io, path);
+    try ocr.image.detect.atomicWrite(io, path, xml);
 }
 
 fn cmdSegment(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, out: anytype) !void {
