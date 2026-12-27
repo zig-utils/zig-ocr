@@ -358,6 +358,8 @@ fn isCleanAlphaWord(w: []const u8) bool {
             i += 1;
         } else if (c == 0xC3 and i + 1 < w.len) {
             i += 2; // Latin-1 German umlauts & ß
+        } else if (c == 0xC5 and i + 1 < w.len and w[i + 1] == 0xBF) {
+            i += 2; // Fraktur long-s (ſ, U+017F)
         } else {
             return false;
         }
@@ -449,6 +451,120 @@ fn fusePageWordsByOverlap(
             }
         }
     }
+}
+
+/// Selective spatial per-word rescue for heterogeneous full-page ensembles (printed Tesseract
+/// `deu`/`deu_latf` + handwritten Kraken HTR model). Preserves ALL printed digits, dates, and
+/// crisp form labels (`Name:`, `Wohnung:`, `Ortsgr.:`), while letting HTR rescue low-confidence
+/// or garbled handwritten words AND insert clean high-confidence handwritten words in empty
+/// horizontal regions where printed OCR saw nothing!
+fn fusePrintedWithHtrWords(
+    allocator: std.mem.Allocator,
+    words_list: *std.ArrayList(seg_types.WordBox),
+    htr_words: []const seg_types.WordBox,
+) !bool {
+    if (htr_words.len == 0) return false;
+    var changed = false;
+
+    // 1. Rescue uncertain or garbled non-digit printed words using overlapping clean HTR words.
+    for (words_list.items) |*bw| {
+        if (countAsciiDigits(bw.text) >= 1) continue;
+        if (std.mem.endsWith(u8, bw.text, ":")) continue;
+        // Crisp high-confidence printed Fraktur/Antiqua words (`>= 82%`, e.g. `Ausſchluß`,
+        // `Aufgehoben*`, `Zurückgenommen`) are never overwritten by HTR!
+        if (bw.conf >= 82) continue;
+        const trimmed_bw = std.mem.trim(u8, bw.text, " .,:;-*!?\"'“”‘’");
+        const bw_clean = trimmed_bw.len >= 2 and isCleanAlphaWord(trimmed_bw) and !isMixedCaseGarbage(trimmed_bw);
+        if (bw_clean and bw.conf >= 75) continue;
+
+        const bx0 = bw.bbox.x;
+        const bx1 = bw.bbox.x + bw.bbox.w;
+        var best_hw: ?seg_types.WordBox = null;
+        var best_ov: u32 = 0;
+
+        for (htr_words) |hw| {
+            const h_trim = std.mem.trim(u8, hw.text, " .,:;-");
+            if (h_trim.len < 3 or hw.conf < 80) continue;
+            if (!isCleanAlphaWord(h_trim) or isMixedCaseGarbage(h_trim)) continue;
+            const hx0 = hw.bbox.x;
+            const hx1 = hw.bbox.x + hw.bbox.w;
+            const ox0 = @max(bx0, hx0);
+            const ox1 = @min(bx1, hx1);
+            if (ox1 <= ox0) continue;
+            const ov = ox1 - ox0;
+            const min_w = @max(1, @min(bw.bbox.w, hw.bbox.w));
+            if (ov * 100 >= min_w * 40 and ov > best_ov) {
+                best_ov = ov;
+                best_hw = hw;
+            }
+        }
+
+        if (best_hw) |hw| {
+            const h_trim = std.mem.trim(u8, hw.text, " .,:;-");
+            if (!std.mem.eql(u8, h_trim, bw.text)) {
+                const duped = try allocator.dupe(u8, h_trim);
+                allocator.free(bw.text);
+                bw.text = duped;
+                bw.conf = hw.conf;
+                changed = true;
+            }
+        }
+    }
+
+    // 2. Insert clean high-confidence handwritten HTR words from horizontal spans where printed
+    //    OCR emitted nothing (e.g. cursive surname/given name to the right of `Vor- und Zuname`).
+    const orig_len = words_list.items.len;
+    for (htr_words) |hw| {
+        const h_trim = std.mem.trim(u8, hw.text, " .,:;-");
+        if (h_trim.len < 3 or hw.conf < 84) continue;
+        if (!isCleanAlphaWord(h_trim) or isMixedCaseGarbage(h_trim)) continue;
+
+        const hx0 = hw.bbox.x;
+        const hx1 = hw.bbox.x + hw.bbox.w;
+        var overlaps_any = false;
+        for (words_list.items[0..orig_len]) |bw| {
+            const bx0 = bw.bbox.x;
+            const bx1 = bw.bbox.x + bw.bbox.w;
+            if (@min(hx1, bx1) > @max(hx0, bx0)) {
+                overlaps_any = true;
+                break;
+            }
+        }
+        if (!overlaps_any) {
+            const duped = try allocator.dupe(u8, h_trim);
+            errdefer allocator.free(duped);
+            try words_list.append(allocator, .{
+                .text = duped,
+                .conf = hw.conf,
+                .bbox = hw.bbox,
+                .line_idx = hw.line_idx,
+            });
+            changed = true;
+        }
+    }
+
+    if (words_list.items.len > orig_len) {
+        std.mem.sort(seg_types.WordBox, words_list.items, {}, struct {
+            fn lt(_: void, a: seg_types.WordBox, b: seg_types.WordBox) bool {
+                if (a.bbox.x != b.bbox.x) return a.bbox.x < b.bbox.x;
+                return a.bbox.y < b.bbox.y;
+            }
+        }.lt);
+    }
+    return changed;
+}
+
+fn lineNeedsHtrRescue(words: []const seg_types.WordBox, line_conf: u8) bool {
+    if (words.len == 0 or line_conf < 76) return true;
+    for (words) |w| {
+        if (countAsciiDigits(w.text) >= 1) continue;
+        if (std.mem.endsWith(u8, w.text, ":") or w.conf >= 82) continue;
+        const trimmed = std.mem.trim(u8, w.text, " .,:;-*!?\"'“”‘’");
+        if (trimmed.len < 2 or w.conf < 74 or isMixedCaseGarbage(trimmed) or !isCleanAlphaWord(trimmed)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /// Token-level multi-model / multi-view consensus fusion.
@@ -602,15 +718,24 @@ fn recognizeLineWithSoft(
     var alt_confs: std.ArrayList(u8) = .empty;
 
     // Only allow early short-circuit when all models share the same normalization family
-    // (e.g. `deu` + `deu_latf` printed fallback). Heterogeneous ensembles (`deu` + Kraken HTR)
-    // ALWAYS evaluate every model family so printed & handwritten specialists both vote!
+    // (e.g. `deu` + `deu_latf` printed fallback). On full-page heterogeneous ensembles
+    // (`deu` + `deu_latf` + Kraken HTR), Phase 1 builds the crisp printed word grid and
+    // Phase 2 selectively rescues uncertain handwritten non-digit words with HTR!
     var same_family = true;
-    for (models[1..]) |m| {
-        if (m.norm_mode != models[0].norm_mode) {
-            same_family = false;
-            break;
+    var has_printed = false;
+    var has_htr = false;
+    var printed_primary_idx: usize = 0;
+    for (models, 0..) |m, mi| {
+        if (m.norm_mode != models[0].norm_mode) same_family = false;
+        if (m.norm_mode == .tesseract_signed) {
+            if (!has_printed) printed_primary_idx = mi;
+            has_printed = true;
+        } else if (m.norm_mode == .kraken_invert) {
+            has_htr = true;
         }
     }
+    const hetero_page = (opts.mode != .line and has_printed and has_htr);
+    const use_printed_page_fusion = (opts.mode != .line and (same_family or hetero_page));
 
     const parallel_bidir = opts.threads != 1;
     var lazy_soft_img: ?Image.GrayImage = null;
@@ -618,8 +743,8 @@ fn recognizeLineWithSoft(
     var primary_alnum_len: usize = 0;
     var primary_conf: u8 = 0;
 
-    // For full-page same-family multi-model ensembles (`deu` + `deu_latf`), record every
-    // model's projected WordBox slice in scratch arena for true spatial per-word CTC fusion!
+    // For full-page multi-model printed ensembles (`deu` + `deu_latf`), record every
+    // printed model's projected WordBox slice in scratch arena for true spatial per-word fusion!
     const SavedWordView = struct {
         words: []seg_types.WordBox,
         conf: u8,
@@ -627,6 +752,8 @@ fn recognizeLineWithSoft(
     var page_word_views: std.ArrayList(SavedWordView) = .empty;
 
     for (models, 0..) |net, mi| {
+        // In heterogeneous full-page mode, reserve Kraken HTR models for selective Phase 2 word rescue!
+        if (hetero_page and net.norm_mode == .kraken_invert) continue;
         const view_count: usize = if (net.norm_mode == .kraken_invert and soft_src_img != null) 2 else 1;
         for (0..view_count) |vi| {
             const view_img = if (vi == 0) line_img else blk: {
@@ -666,10 +793,10 @@ fn recognizeLineWithSoft(
                 try alt_confs.append(sa, dec.confidence);
             }
 
-            // On full-page same-family ensembles (e.g. `deu` + Fraktur `deu_latf`), record spatial
-            // per-word boxes for every model AND prevent Fraktur fallback from winning the whole
-            // line by dropping modern typewriter words or digits!
-            if (same_family and opts.mode != .line) {
+            // On full-page printed ensembles (e.g. `deu` + Fraktur `deu_latf`), record spatial
+            // per-word boxes for every printed model AND prevent Fraktur fallback from winning the
+            // whole line by dropping modern typewriter words or digits!
+            if (use_printed_page_fusion) {
                 const vw = try projectWordBoxes(sa, dec.spans, T, info.scaled_w, info.pad_px, net.codec, bbox, line_idx, opts.norm_form);
                 if (vw.len > 0) try page_word_views.append(sa, .{ .words = vw, .conf = dec.confidence });
 
@@ -677,12 +804,12 @@ fn recognizeLineWithSoft(
                 for (cand_clean) |ch| {
                     if (std.ascii.isAlphanumeric(ch) or ch >= 0x80) alnum_n += 1;
                 }
-                if (mi == 0 and vi == 0) {
+                if (mi == printed_primary_idx and vi == 0) {
                     primary_alnum_len = alnum_n;
                     primary_conf = dec.confidence;
-                } else if (mi > 0) {
-                    // Prefer keeping `deu` (models[0]) as the line base on mixed-script lines
-                    // unless Fraktur beats `deu` dramatically (+12 pts) without dropping content;
+                } else if (mi != printed_primary_idx) {
+                    // Prefer keeping `deu` (printed primary) as the line base on mixed-script lines
+                    // unless Fraktur beats `deu` dramatically without dropping content;
                     // individual Fraktur labels (`Name:`, `Wohnung:`, `Ortsgr.:`) are fused per-word below!
                     sc -= 8.0;
                     if (primary_alnum_len >= 6 and primary_conf >= 50 and alnum_n * 10 < primary_alnum_len * 7) {
@@ -699,8 +826,8 @@ fn recognizeLineWithSoft(
                 best_scaled_w = info.scaled_w;
                 best_pad_px = info.pad_px;
                 best_codec_idx = mi;
-                // Same-family fast short-circuit (e.g. modern German `deu` skipping Fraktur `deu_latf`).
-                if (same_family and mi == 0 and models.len > 1 and dec.text.len > 0 and dec.confidence >= 92 and dec.entropy <= 0.09) {
+                // Printed fast short-circuit (e.g. modern German `deu` skipping Fraktur `deu_latf`).
+                if (use_printed_page_fusion and mi == printed_primary_idx and models.len > 1 and dec.text.len > 0 and dec.confidence >= 92 and dec.entropy <= 0.09) {
                     break;
                 }
             } else {
@@ -729,17 +856,17 @@ fn recognizeLineWithSoft(
                 if (all_ok and tok_cnt >= 2) break;
             }
         }
-        if (same_family and mi == 0 and models.len > 1 and best_dec != null and best_dec.?.text.len > 0 and best_dec.?.confidence >= 92 and best_dec.?.entropy <= 0.09) {
+        if (use_printed_page_fusion and mi == printed_primary_idx and models.len > 1 and best_dec != null and best_dec.?.text.len > 0 and best_dec.?.confidence >= 92 and best_dec.?.entropy <= 0.09) {
             break;
         }
     }
 
     // Automatic full-page low-confidence darkened-view recovery:
     // when primary printed OCR reads a faint typewriter/rubber-stamp line at < 76% confidence
-    // (e.g. faded `7299941` next to dark `Nr.:`), evaluate a gamma-darkened view on `models[0]`
-    // and adopt higher-confidence digits/words cleanly!
-    if (opts.mode != .line and same_family and best_dec != null and primary_conf < 76) {
-        const pri_net = models[0];
+    // (e.g. faded `7299941` next to dark `Nr.:`), evaluate a gamma-darkened view on primary printed
+    // model and adopt higher-confidence digits/words cleanly!
+    if (use_printed_page_fusion and best_dec != null and primary_conf < 76) {
+        const pri_net = models[printed_primary_idx];
         var pass = std.heap.ArenaAllocator.init(allocator);
         defer pass.deinit();
         const tmp = pass.allocator();
@@ -764,7 +891,7 @@ fn recognizeLineWithSoft(
             best_seq_len = T;
             best_scaled_w = info.scaled_w;
             best_pad_px = info.pad_px;
-            best_codec_idx = 0;
+            best_codec_idx = printed_primary_idx;
         } else {
             dec.deinit(allocator);
         }
@@ -861,7 +988,7 @@ fn recognizeLineWithSoft(
     const best_net = models[best_codec_idx];
     // Project CTC character cut spans back into exact page WordBox pixel rectangles
     // subtracting the horizontal `pad_px` added by `lineToInputTensorDetailed`!
-    const words = try projectWordBoxes(
+    const init_words = try projectWordBoxes(
         allocator,
         dec.spans,
         best_seq_len,
@@ -872,19 +999,51 @@ fn recognizeLineWithSoft(
         line_idx,
         opts.norm_form,
     );
+    var words_list: std.ArrayList(seg_types.WordBox) = .fromOwnedSlice(init_words);
     errdefer {
-        for (words) |w| w.deinit(allocator);
-        allocator.free(words);
+        for (words_list.items) |w| w.deinit(allocator);
+        words_list.deinit(allocator);
     }
 
     // Spatial per-word CTC confidence fusion for full-page multi-model OCR (`deu` + `deu_latf` + darkened view):
     // fuses crisp Fraktur labels with crisp Antiqua typewriter values & stamped digits on the SAME line!
     var did_spatial_fuse = false;
-    if (opts.mode != .line and same_family and page_word_views.items.len >= 2 and words.len > 0) {
+    if (use_printed_page_fusion and page_word_views.items.len >= 2 and words_list.items.len > 0) {
         for (page_word_views.items) |vw| {
-            try fusePageWordsByOverlap(allocator, words, vw.words);
+            try fusePageWordsByOverlap(allocator, words_list.items, vw.words);
         }
         did_spatial_fuse = true;
+    }
+
+    // Phase 2 selective HTR word-box rescue for heterogeneous full-page ensembles (`deu` + `deu_latf` + HTR):
+    // runs ONLY on lines with uncertain/garbled non-digit words so crisp printed lines pay 0 ms overhead,
+    // stamped numbers & Fraktur labels stay 100% protected, and handwritten names/places are read in-place!
+    if (hetero_page and lineNeedsHtrRescue(words_list.items, dec.confidence)) {
+        for (models) |htr_net| {
+            if (htr_net.norm_mode != .kraken_invert) continue;
+            var pass = std.heap.ArenaAllocator.init(allocator);
+            defer pass.deinit();
+            const tmp = pass.allocator();
+            const info = try lineToInputTensorDetailed(tmp, htr_net, line_img);
+            const fwd = try forwardLine(tmp, htr_net, line_img, info.tensor, parallel_bidir);
+            const T = fwd.logits.shape.w;
+            const hdec = try ctc.decode(tmp, fwd.logits.data, fwd.logits.shape.c, T, htr_net.codec, .{
+                .beam_width = opts.beam_width,
+                .lexicon = opts.lexicon,
+                .lexicon_weight = opts.lexicon_weight,
+                .norm_form = opts.norm_form,
+            });
+            const htr_words = try projectWordBoxes(sa, hdec.spans, T, info.scaled_w, info.pad_px, htr_net.codec, bbox, line_idx, opts.norm_form);
+            if (try fusePrintedWithHtrWords(allocator, &words_list, htr_words)) {
+                did_spatial_fuse = true;
+            }
+        }
+    }
+
+    const words = try words_list.toOwnedSlice(allocator);
+    errdefer {
+        for (words) |w| w.deinit(allocator);
+        allocator.free(words);
     }
 
     // Preserve the decoder reading unless multiple views contributed words.
@@ -1526,4 +1685,32 @@ test "Kraken input dimensions determine scaling and horizontal padding" {
         try std.testing.expectEqual(case.pad, info.pad_px);
         try std.testing.expectEqual(case.width + 2 * case.pad, info.tensor.shape.w);
     }
+}
+
+test "fusePrintedWithHtrWords rescues garbled handwritten names while protecting digits and labels" {
+    const a = std.testing.allocator;
+    var words_list: std.ArrayList(seg_types.WordBox) = .empty;
+    defer {
+        for (words_list.items) |w| w.deinit(a);
+        words_list.deinit(a);
+    }
+    try words_list.append(a, .{ .text = try a.dupe(u8, "Name:"), .conf = 92, .bbox = .{ .x = 10, .y = 10, .w = 80, .h = 30 }, .line_idx = 0 });
+    try words_list.append(a, .{ .text = try a.dupe(u8, "5290594"), .conf = 68, .bbox = .{ .x = 110, .y = 10, .w = 120, .h = 30 }, .line_idx = 0 });
+    try words_list.append(a, .{ .text = try a.dupe(u8, "Qaeptinnit;"), .conf = 54, .bbox = .{ .x = 260, .y = 10, .w = 150, .h = 30 }, .line_idx = 0 });
+
+    const htr_words = [_]seg_types.WordBox{
+        .{ .text = try a.dupe(u8, "Alamg"), .conf = 85, .bbox = .{ .x = 10, .y = 10, .w = 80, .h = 30 }, .line_idx = 0 },
+        .{ .text = try a.dupe(u8, "Paobost"), .conf = 86, .bbox = .{ .x = 110, .y = 10, .w = 120, .h = 30 }, .line_idx = 0 },
+        .{ .text = try a.dupe(u8, "Geesthacht"), .conf = 84, .bbox = .{ .x = 262, .y = 10, .w = 148, .h = 30 }, .line_idx = 0 },
+        .{ .text = try a.dupe(u8, "Friedrich"), .conf = 88, .bbox = .{ .x = 450, .y = 10, .w = 130, .h = 30 }, .line_idx = 0 },
+    };
+    defer for (htr_words) |w| w.deinit(a);
+
+    const changed = try fusePrintedWithHtrWords(a, &words_list, &htr_words);
+    try std.testing.expect(changed);
+    try std.testing.expectEqual(@as(usize, 4), words_list.items.len);
+    try std.testing.expectEqualStrings("Name:", words_list.items[0].text);
+    try std.testing.expectEqualStrings("5290594", words_list.items[1].text);
+    try std.testing.expectEqualStrings("Geesthacht", words_list.items[2].text);
+    try std.testing.expectEqualStrings("Friedrich", words_list.items[3].text);
 }
