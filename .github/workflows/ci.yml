@@ -40,6 +40,20 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: ${{ env.ZIG_VERSION }}
+          use-cache: ${{ runner.os != 'Windows' }}
+      # Keep local linker inputs job-specific. actions/cache only publishes
+      # the global cache after success. Cancelled runs cannot publish partial files.
+      - name: Separate Windows compiler and build caches
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          "ZIG_GLOBAL_CACHE_DIR=$env:RUNNER_TEMP\zig-global" >> $env:GITHUB_ENV
+          "ZIG_LOCAL_CACHE_DIR=$env:GITHUB_WORKSPACE\.zig-cache" >> $env:GITHUB_ENV
+      - uses: actions/cache@v6
+        if: runner.os == 'Windows'
+        with:
+          path: ${{ runner.temp }}/zig-global
+          key: zig-global-${{ runner.os }}-${{ runner.arch }}-${{ env.ZIG_VERSION }}-${{ hashFiles('build.zig', 'build.zig.zon') }}
       - uses: oven-sh/setup-bun@v2
       - run: zig build
       - name: Parse CLI exports and validate pinned PAGE and ALTO schemas
