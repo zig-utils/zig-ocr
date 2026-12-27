@@ -793,10 +793,8 @@ test "form label requires visual and decoder agreement without discarding a know
         try std.testing.expectEqual(0, formValueOffset(img, s, s, null));
 }
 
-const LineView = struct {
-    image: Image.GrayImage,
-    box: seg_types.BBox,
-};
+const line_band = @import("line_band.zig");
+const LineView = line_band.Band;
 
 // The diagonal Haar detail of a 2x2 block cancels a smooth lighting
 // gradient and axis-aligned stroke edges. Require a median magnitude of
@@ -904,7 +902,11 @@ fn normalizeScan(a: std.mem.Allocator, src: Image.GrayImage, max_filtered_range:
     return out;
 }
 
-fn recognitionView(tmp: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox) !LineView {
+fn recognitionView(tmp: std.mem.Allocator, net: *const Network, input: Image.GrayImage, bounds: seg_types.BBox) !LineView {
+    const band = line_band.center(input, bounds);
+    const src = band.image;
+    const box = band.box;
+
     // Lanczos already integrates fine detail on reduction. For Kraken
     // intervene only when the level stretch would at least double noise.
     // Tesseract also expands local extrema in the middle scanline, even

@@ -1,0 +1,108 @@
+//! Detect a clipped neighboring line in a bilevel text strip.
+const std = @import("std");
+const GrayImage = @import("../image/Image.zig").GrayImage;
+const BBox = @import("../segment/types.zig").BBox;
+
+pub const Band = struct {
+    image: GrayImage,
+    box: BBox,
+};
+
+fn edgeDepth(src: GrayImage, ink: u8, bottom: bool) u32 {
+    // A neighboring line must cross the edge in several distinct strokes.
+    // Preserve isolated dots, short rules and thin borders. Stop at the
+    // first paper gap, allowing a little dirt or skew across a long line.
+    var strokes: u32 = 0;
+    var gap: u32 = 0;
+    for (0..src.height / 3) |i| {
+        const depth: u32 = @intCast(i);
+        const row = src.row(if (bottom) src.height - 1 - depth else depth);
+        var coverage: u32 = 0;
+        var runs: u32 = 0;
+        var prev = false;
+        for (row) |px| {
+            const cur = px == ink;
+            coverage += @intFromBool(cur);
+            runs += @intFromBool(cur and !prev);
+            prev = cur;
+        }
+        if (depth == 0 and (16 * coverage < src.width or 2 * coverage > src.width)) return 0;
+        if (64 * coverage <= src.width) {
+            gap += 1;
+            if (gap >= @max(2, src.height / 32)) return if (strokes >= 2) depth + 1 - gap else 0;
+        } else {
+            gap = 0;
+            if (runs >= 3) strokes += 1;
+        }
+    }
+    return 0;
+}
+
+/// Both the returned pixels and the original pixels belong to the caller.
+/// The returned view borrows whole rows and retains the separator as context.
+pub fn center(src: GrayImage, box: BBox) Band {
+    const original: Band = .{ .image = src, .box = box };
+    if (src.height < 16 or src.width < 3 * src.height) return original;
+    var black: usize = 0;
+    for (src.pixels) |px| {
+        if (px != 0 and px != 255) return original;
+        black += @intFromBool(px == 0);
+    }
+    const ink: u8 = if (2 * black > src.pixels.len) 255 else 0;
+    const top = edgeDepth(src, ink, false);
+    const bottom = edgeDepth(src, ink, true);
+    if (top == 0 and bottom == 0) return original;
+
+    // Require a substantial central line in addition to the edge fragment.
+    for (src.height / 3..src.height - src.height / 3) |y| {
+        if (8 * std.mem.countScalar(u8, src.row(@intCast(y)), ink) >= src.width) break;
+    } else return original;
+
+    const end = src.height - bottom;
+    const y0 = @as(u64, top) * box.h / src.height;
+    const y1 = (@as(u64, end) * box.h + src.height - 1) / src.height;
+    var mapped = box;
+    mapped.y +|= @intCast(y0);
+    mapped.h = @intCast(y1 - y0);
+    return .{
+        .image = .{ .width = src.width, .height = end - top, .pixels = src.pixels[top * src.width .. end * src.width] },
+        .box = mapped,
+    };
+}
+
+test "neighboring fragments are excluded on both polarities with outward page rounding" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 100, 30, 255);
+    defer src.deinit(a);
+    const box: BBox = .{ .x = 10, .y = 20, .w = 200, .h = 53 };
+    for (0..30) |y| {
+        if (y >= 4 and y < 9 or y >= 23 and y < 27) continue;
+        for (0..5) |i| @memset(src.rowMut(@intCast(y))[10 + 12 * i ..][0..4], 0);
+    }
+    for (0..2) |_| {
+        const band = center(src, box);
+        try std.testing.expectEqual(23, band.image.height);
+        try std.testing.expectEqual(src.row(4).ptr, band.image.pixels.ptr);
+        try std.testing.expectEqual(BBox{ .x = 10, .y = 27, .w = 200, .h = 41 }, band.box);
+        for (src.pixels) |*px| px.* = 255 - px.*;
+    }
+}
+
+test "edge marks, borders and empty centers do not establish another line" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 100, 30, 255);
+    defer src.deinit(a);
+    const box: BBox = .{ .x = 0, .y = 0, .w = 100, .h = 30 };
+    for (0..4) |y| {
+        for (0..5) |i| @memset(src.rowMut(@intCast(y))[10 + 12 * i ..][0..4], 0);
+    }
+    try std.testing.expectEqual(box, center(src, box).box);
+    @memset(src.rowMut(15)[20..60], 0);
+    for (0..4) |y| {
+        const row = src.rowMut(@intCast(y));
+        @memset(row, 255);
+        @memset(row[30..40], 0);
+    }
+    @memset(src.rowMut(29), 0);
+    try std.testing.expectEqual(box, center(src, box).box);
+}
