@@ -72,13 +72,25 @@ Each nonblank JSONL input line supplies `{"path":"scan.png"}` for recognition or
 
 Use `ocr models get URL --sha256 HEX -o models` to check an expected SHA-256 digest for one download. Downloads are limited to 512 MiB and must load as models before installation. Missing parameters, incompatible tensor dimensions and ambiguous names are errors.
 
-Kraken models use their configured horizontal padding, which defaults to 16 pixels per side. Tesseract models use the [scaled line width](https://github.com/tesseract-ocr/tesseract/blob/main/src/lstm/networkio.cpp) directly. This also applies to older safetensors exports marked `tesseract_signed`, even when their Kraken metadata specifies padding. No reconversion is needed.
+### Line preparation
+
+Kraken input dimensions follow the [image transforms](https://github.com/mittagessen/kraken/blob/main/kraken/lib/dataset/utils.py). With one dimension fixed, the other scales proportionally and the model's horizontal padding defaults to 16 pixels per side. A model with both dimensions fixed or both dynamic receives no extra columns. Single-channel box models with a fixed height above one pixel and a dynamic width use [center normalization](https://github.com/mittagessen/kraken/blob/main/kraken/lib/lineest.py). Baseline models use proportional scaling for variable-width lines.
+
+Tesseract models use the [scaled line width and center-row contrast estimate](https://github.com/tesseract-ocr/tesseract/blob/main/src/lstm/networkio.cpp). When the mean winning probability on nonblank frames is below 0.7, recognition also evaluates the [opposite polarity](https://github.com/tesseract-ocr/tesseract/blob/main/src/lstm/lstmrecognizer.cpp). The engine also checks both polarities when all four margins are dark. The higher-scoring output goes to CTC decoding. This can add a second inference pass.
+
+Older safetensors exports marked `tesseract_signed` still use zero horizontal padding. New conversions record `tesseract_int_input` to preserve integer input rounding and clipping. Earlier exports without this field use floating-point input. To recover integer input behavior for a previously converted model, convert the original integer traineddata again.
+
+### Reading order
+
+The decoder groups components into tokens and applies the implicit rules of the [Unicode bidirectional algorithm](https://www.unicode.org/reports/tr9/) to each line. Text and words follow logical reading order. Timesteps and pixel coordinates stay attached to the original tokens, so a right-to-left line can have decreasing word positions. Numbers keep their internal order.
+
+The engine infers the base direction from the first strong token. Mixed lines with an ambiguous base direction can have more than one plausible reading. The engine assumes plain OCR lines without explicit directional embeddings or isolates. Training accepts logical transcripts and orders complete tokens for left-to-right image traversal. The Zig codec's `encode` preserves caller order and `encodeVisual` produces the CTC training order.
 
 ### Multi-ID codecs
 
 Kraken safetensors and CoreML models accept a bare text-to-ID map or a wrapped `c2l` map. For example, `{"c2l":{"ch":[1,2],"x":[1,1]," ":[3]}}` encodes `chx` as `[1,2,1,1]`. Encoding takes the longest matching text token. Zero is the CTC blank. Codes may share initial IDs, but each complete Kraken code must be unique and cannot prefix another code. See the [Kraken codec](https://github.com/mittagessen/kraken/blob/main/kraken/lib/codec.py).
 
-Tesseract traineddata models use the [LSTM recoder](https://github.com/tesseract-ocr/tesseract/blob/main/src/ccutil/unicharcompress.cpp). Loading moves the blank to row zero and remaps every component. For overlapping codes, the decoder covers as many IDs as possible, then prefers fewer tokens and the longest leftmost match. If several unichars share an identical code, the last entry supplies its reading. `ocr models convert` preserves these rules in safetensors with the `tesseract_recoder` flag alongside `c2l`. The `num_classes` field preserves unused trailing output rows.
+Tesseract traineddata models use the [LSTM recoder](https://github.com/tesseract-ocr/tesseract/blob/main/src/ccutil/unicharcompress.cpp). Loading moves the blank to row zero and remaps every component. For overlapping codes, the decoder covers as many IDs as possible, then prefers fewer tokens and the longest leftmost match. If several unichars share an identical code, the last entry supplies its reading. `ocr models convert` preserves these rules in safetensors with the `tesseract_recoder` flag alongside `c2l`. The `num_classes` field preserves unused trailing output rows. Only mapped classes and the blank can win a frame. Reserved rows still contribute to the probability distribution used for confidence.
 
 Greedy decoding collapses repeated frames and removes blanks before resolving tokens. Two consecutive identical IDs require a separating blank frame. Incomplete fragments contribute no text or confidence. Beam search tracks valid continuations through blanks and scores complete tokens against the lexicon. Each token spans its first through last component and uses their mean confidence. In Zig, `span.ids(codec)` and `span.text(codec)` expose the complete mapping. `codec.numClasses()` counts network rows including blank.
 
