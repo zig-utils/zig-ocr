@@ -91,6 +91,18 @@ pub const Codec = struct {
         return .{ .labels = try unique.toOwnedSlice(allocator), .norm_form = norm_form };
     }
 
+    /// Training normalization is part of the codec. It is independent
+    /// of the reading form requested by an inference client.
+    pub fn krakenNormalization(value: ?std.json.Value) !unicode.Form {
+        const setting = value orelse return .nfc;
+        if (setting == .null) return .none;
+        if (setting != .string) return error.InvalidNormalization;
+        inline for (std.meta.tags(unicode.Form)) |form| {
+            if (std.ascii.eqlIgnoreCase(setting.string, @tagName(form))) return form;
+        }
+        return error.InvalidNormalization;
+    }
+
     /// Parse Kraken `codec` JSON (`{"c2l": {"a": [1], ...}}` or `{"a": [1], ...}`).
     pub fn parseKrakenJson(allocator: std.mem.Allocator, json_val: std.json.Value, norm_form: unicode.Form) !Codec {
         if (json_val != .object) return error.InvalidCodec;

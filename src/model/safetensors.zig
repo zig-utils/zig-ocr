@@ -127,6 +127,7 @@ pub fn loadFromBytes(allocator: std.mem.Allocator, bytes: []const u8) !Network {
     var int_input = false;
     var one_channel_mode: u8 = 'L';
     var pad: usize = 16;
+    var form: unicode.Form = .nfc;
     var codec: ?Codec = null;
     errdefer if (codec) |c| c.deinit(allocator);
 
@@ -156,13 +157,14 @@ pub fn loadFromBytes(allocator: std.mem.Allocator, bytes: []const u8) !Network {
                 one_channel_mode = ocm.string[0];
             };
             if (mobj.get("hyper_params")) |hp| if (hp == .object) {
+                form = try Codec.krakenNormalization(hp.object.get("normalization"));
                 if (hp.object.get("pad")) |pv| if (pv == .integer and pv.integer >= 0) {
                     pad = @intCast(pv.integer);
                 };
             };
             if (mobj.get("codec")) |cv| {
                 if (codec) |old| old.deinit(allocator);
-                codec = try Codec.parseKrakenJson(allocator, cv, .nfc);
+                codec = try Codec.parseKrakenJson(allocator, cv, form);
             }
             break;
         }
@@ -171,11 +173,11 @@ pub fn loadFromBytes(allocator: std.mem.Allocator, bytes: []const u8) !Network {
     if (codec == null and hdr.codec_json != null) {
         const cp = std.json.parseFromSlice(std.json.Value, allocator, hdr.codec_json.?, .{}) catch return error.InvalidModel;
         defer cp.deinit();
-        codec = try Codec.parseKrakenJson(allocator, cp.value, .nfc);
+        codec = try Codec.parseKrakenJson(allocator, cp.value, form);
     }
 
     const spec = vgsl_spec orelse return error.InvalidModel;
-    const final_codec = codec orelse try Codec.initFromAlphabet(allocator, &.{}, .nfc);
+    const final_codec = codec orelse try Codec.initFromAlphabet(allocator, &.{}, form);
     codec = null;
 
     var net = Network.initFromVgsl(allocator, spec, final_codec, 1) catch |err| {
@@ -501,10 +503,15 @@ pub fn saveToBytesWithDtype(allocator: std.mem.Allocator, net: Network, dtype: S
     const seg_str: []const u8 = if (net.seg_type == .baselines) "baselines" else "bbox";
     const norm_str: []const u8 = if (net.norm_mode == .tesseract_signed) "tesseract_signed" else "kraken_invert";
 
+    const normalization: []const u8 = switch (net.codec.norm_form) {
+        .nfc => "\"NFC\"",
+        .nfd => "\"NFD\"",
+        .none => "null",
+    };
     const kraken_meta = try std.fmt.allocPrint(
         allocator,
-        "{{\"{s}\":{{\"_kraken_min_version\":\"5.0.0\",\"_tasks\":[\"recognition\"],\"_model\":\"TorchVGSLModel\",\"vgsl\":\"{s}\",\"seg_type\":\"{s}\",\"norm_mode\":\"{s}\",\"tesseract_int_input\":{},\"one_channel_mode\":\"{c}\",\"hyper_params\":{{\"pad\":{d},\"normalization\":\"NFC\"}},\"codec\":{s}}}}}",
-        .{ uuid, net.vgsl_spec, seg_str, norm_str, net.tesseract_int_input, net.one_channel_mode, net.pad, codec_json },
+        "{{\"{s}\":{{\"_kraken_min_version\":\"5.0.0\",\"_tasks\":[\"recognition\"],\"_model\":\"TorchVGSLModel\",\"vgsl\":\"{s}\",\"seg_type\":\"{s}\",\"norm_mode\":\"{s}\",\"tesseract_int_input\":{},\"one_channel_mode\":\"{c}\",\"hyper_params\":{{\"pad\":{d},\"normalization\":{s}}},\"codec\":{s}}}}}",
+        .{ uuid, net.vgsl_spec, seg_str, norm_str, net.tesseract_int_input, net.one_channel_mode, net.pad, normalization, codec_json },
     );
     defer allocator.free(kraken_meta);
 
@@ -713,4 +720,24 @@ test "Tesseract uses the scaled line width even in older safetensors with Kraken
     defer padded.tensor.deinit(a);
     try std.testing.expectEqual(7, padded.pad_px);
     try std.testing.expectEqual(33, padded.tensor.shape.w);
+}
+
+test "Kraken preserves training normalization across safetensors conversion" {
+    const a = std.testing.allocator;
+    for ([_]unicode.Form{ .nfd, .none, .nfc }) |form| {
+        const codec = try Codec.initFromAlphabet(a, if (form == .nfd) &.{ "e", "\u{301}", "f" } else &.{ "e", "\u{301}", "é" }, form);
+        var net = try Network.initFromVgsl(a, "[1,1,0,1 O1c4]", codec, 1);
+        defer net.deinit(a);
+        const bytes = try saveToBytes(a, net, false);
+        defer a.free(bytes);
+        var copy = try loadFromBytes(a, bytes);
+        defer copy.deinit(a);
+        try std.testing.expectEqual(form, copy.codec.norm_form);
+        const composed = try copy.codec.encode(a, "é");
+        defer a.free(composed);
+        const decomposed = try copy.codec.encode(a, "e\u{301}");
+        defer a.free(decomposed);
+        try std.testing.expectEqualSlices(u32, if (form == .nfd) &.{ 1, 2 } else &.{3}, composed);
+        try std.testing.expectEqualSlices(u32, if (form == .nfc) &.{3} else &.{ 1, 2 }, decomposed);
+    }
 }

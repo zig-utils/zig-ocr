@@ -10,6 +10,7 @@ const std = @import("std");
 const Network = @import("Network.zig").Network;
 const SegType = @import("Network.zig").SegType;
 const Codec = @import("codec.zig").Codec;
+const unicode = @import("../unicode.zig");
 
 const ProtoReader = struct {
     buf: []const u8,
@@ -222,6 +223,7 @@ pub fn loadFromBytes(allocator: std.mem.Allocator, bytes: []const u8) !Network {
     var seg_type: SegType = .bbox;
     var one_channel_mode: u8 = 'L';
     var pad: usize = 16;
+    var form: unicode.Form = .nfc;
 
     var km_parsed: ?std.json.Parsed(std.json.Value) = null;
     defer if (km_parsed) |*p| p.deinit();
@@ -240,6 +242,7 @@ pub fn loadFromBytes(allocator: std.mem.Allocator, bytes: []const u8) !Network {
                 one_channel_mode = ocm.string[0];
             };
             if (kp.value.object.get("hyper_params")) |hp| if (hp == .object) {
+                form = try Codec.krakenNormalization(hp.object.get("normalization"));
                 if (hp.object.get("pad")) |pv| if (pv == .integer and pv.integer >= 0) {
                     pad = @intCast(pv.integer);
                 };
@@ -252,9 +255,9 @@ pub fn loadFromBytes(allocator: std.mem.Allocator, bytes: []const u8) !Network {
     if (user_meta.get("codec")) |c_str| {
         const cp = std.json.parseFromSlice(std.json.Value, allocator, c_str, .{}) catch return error.InvalidModel;
         defer cp.deinit();
-        codec = try Codec.parseKrakenJson(allocator, cp.value, .nfc);
+        codec = try Codec.parseKrakenJson(allocator, cp.value, form);
     } else {
-        codec = try Codec.initFromAlphabet(allocator, &.{}, .nfc);
+        codec = try Codec.initFromAlphabet(allocator, &.{}, form);
     }
 
     var net = Network.initFromVgsl(allocator, spec, codec, 1) catch |err| {
