@@ -167,6 +167,8 @@ pub fn build(b: *std.Build) void {
             .imports = &.{.{ .name = "ocr", .module = fuzz_lib_mod }},
         }),
     });
+    const fixtures = .{ "image/fixtures/grey.png", "image/fixtures/baseline.jpg", "image/fixtures/rgb-be.tif", "image/fixtures/pair.bmp", "image/fixtures/bars.pgm", "model/fixtures/letter.safetensors", "model/fixtures/letter.mlmodel", "model/fixtures/letter.traineddata" };
+    inline for (fixtures) |name| fuzz_exe.root_module.addAnonymousImport(name, .{ .root_source_file = b.path("src/" ++ name) });
     const run_fuzz = b.addRunArtifact(fuzz_exe);
     const fuzz_iterations = b.option(usize, "fuzz-iterations", "Deterministic fuzz case count") orelse 10_000;
     const fuzz_seed = b.option(u64, "fuzz-seed", "Deterministic fuzz seed") orelse 0x5eed_5eed;
