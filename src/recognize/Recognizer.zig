@@ -389,7 +389,7 @@ fn makeDarkenedView(allocator: std.mem.Allocator, src: Image.GrayImage, gamma_va
 }
 
 fn candidateQualityScore(allocator: std.mem.Allocator, dec: ctc.DecodedSequence, lex: ?*const ctc.Lexicon, norm_mode: @import("../model/Network.zig").InputNormMode) f32 {
-    var score = @as(f32, @floatFromInt(dec.confidence)) - 35.0 * dec.entropy;
+    var score = readingScore(dec.confidence, dec.entropy);
     // Printed German models (`.tesseract_signed`, e.g. `deu`) are slightly more conservative
     // in raw CTC posterior confidence than multilingual Kraken HTR models, yet significantly
     // more faithful to exact German typewriter orthography (`Adamitschka`, `Akkermann`, `Ahrem`,
@@ -1064,7 +1064,72 @@ fn cropLine(tmp: std.mem.Allocator, net: *const Network, src: Image.GrayImage, b
     return .{ .image = view, .box = mapped };
 }
 
+fn canTurnLine(models: []const *const Network, image: Image.GrayImage) bool {
+    if (image.width == 0 or image.height < 2 * image.width) return false;
+    // A legal tall input can exceed the image limits when scaled along
+    // its long axis. Never turn it into an unrepresentable model input.
+    for (models) |net| {
+        if (net.input_width != 0) return false;
+        const h = if (net.input_height == 1 and net.input_channels > 3) net.input_channels else net.input_height;
+        if (h == 0 or h > Image.max_image_dim) return false;
+        const w = (@as(u64, image.height) * h + image.width - 1) / image.width;
+        const padded = w +| net.pad *| 2;
+        if (padded > Image.max_image_dim or padded * h > Image.max_image_pixels) return false;
+    }
+    return @import("sideways.zig").isSideways(image);
+}
+
 fn recognizeLineWithSoft(
+    allocator: std.mem.Allocator,
+    models: []const *const Network,
+    line_img: Image.GrayImage,
+    soft_src_img: ?Image.GrayImage,
+    unbanded_line_img: ?Image.GrayImage,
+    bbox: seg_types.BBox,
+    line_idx: u32,
+    opts: ReadOptions,
+) !LineReading {
+    const sideways = @import("sideways.zig");
+    // Page segmentation and card preprocessing own their coordinate
+    // transforms. Only an unrectified, isolated strip needs this check.
+    if (opts.mode != .line or soft_src_img != null or unbanded_line_img != null or
+        line_img.pixels.len == 0 or !canTurnLine(models, line_img))
+        return recognizeHorizontal(allocator, models, line_img, soft_src_img, unbanded_line_img, bbox, line_idx, opts);
+
+    const rotated = try sideways.counterclockwise(allocator, line_img);
+    defer rotated.deinit(allocator);
+    const local: seg_types.BBox = .{ .x = 0, .y = 0, .w = bbox.h, .h = bbox.w };
+    const ccw = try recognizeHorizontal(allocator, models, rotated, null, null, local, line_idx, opts);
+    errdefer ccw.deinit(allocator);
+    std.mem.reverse(u8, rotated.pixels);
+    const cw = try recognizeHorizontal(allocator, models, rotated, null, null, local, line_idx, opts);
+    // A pointwise classifier can give identical posteriors in reverse
+    // order. For a tie, prefer the direction whose complete tokens cover
+    // more of the strip. A dangling multi-ID prefix covers no pixels.
+    const cw_score = readingScore(cw.confidence, cw.entropy);
+    const ccw_score = readingScore(ccw.confidence, ccw.entropy);
+    const clockwise = if (std.math.approxEqAbs(f32, cw_score, ccw_score, 0.0001))
+        wordCoverage(cw) > wordCoverage(ccw)
+    else
+        cw_score > ccw_score;
+    var result = if (clockwise) cw else ccw;
+    if (clockwise) ccw.deinit(allocator) else cw.deinit(allocator);
+    result.bbox = bbox;
+    for (result.words) |*word| word.bbox = sideways.pageBox(word.bbox, bbox, clockwise);
+    return result;
+}
+
+fn wordCoverage(reading: LineReading) u64 {
+    var width: u64 = 0;
+    for (reading.words) |word| width += word.bbox.w;
+    return width;
+}
+
+fn readingScore(confidence: u8, entropy: f32) f32 {
+    return @as(f32, @floatFromInt(confidence)) - 35.0 * entropy;
+}
+
+fn recognizeHorizontal(
     allocator: std.mem.Allocator,
     models: []const *const Network,
     line_img: Image.GrayImage,

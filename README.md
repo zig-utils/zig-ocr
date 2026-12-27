@@ -115,6 +115,13 @@ containing `000236.png` and `000236.gt.txt` when running `python3 tests/cli.py`.
 
 ### Line preparation
 
+In single-line mode, an unrectified tall strip with repeated separated
+glyphs or dense stroke crossings can contain a sideways page identifier.
+The recognizer evaluates both quarter turns and projects the selected
+word boxes back into the source coordinates. A tall shape alone cannot
+trigger rotation. Card preprocessing and page segmentation retain their
+own orientation handling.
+
 On bilevel strips, both engines check for a second line cut off at the top
 or bottom. A fragment must contain several strokes, be separated by a gap
 and leave substantial text in the center. Word boxes follow the retained

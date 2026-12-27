@@ -168,6 +168,22 @@ def check_kraken_transcriptions():
             assert reading["raw_text"] == reading["text"] == expected, (stem, width, reading)
 
 
+def check_sideways_sequences(folder):
+    # Each 6x6 block becomes one sample. The reverse order leaves an
+    # unmatched class at either end, despite equal per-class confidence.
+    _, models = sequence_models(folder)
+    strip = folder / "sideways.pgm"
+    samples = [255, 0, 128, 255] * 5
+    for order in (samples, samples[::-1]):
+        strip.write_bytes(b"P5\n6 120\n255\n" + b"".join(bytes([v]) * 36 for v in order))
+        for checkpoint in models:
+            doc = json.loads(cli("read", strip, "-m", checkpoint, "--mode", "line",
+                                 "--beam-width", "1"))
+            assert doc["raw_text"] == "ch" * 5, (checkpoint, doc)
+            word, = doc["lines"][0]["words"]
+            assert [word[k] for k in ("left", "top", "width", "height")] == [0, 6, 6, 108], word
+
+
 def check_uniform_lines(folder):
     line = folder / "uniform.pgm"
     for level in (0, 128, 255):
@@ -334,6 +350,7 @@ with tempfile.TemporaryDirectory() as tmp:
     check_kraken_corpora(folder)
     check_kraken_transcriptions()
     check_uniform_lines(folder)
+    check_sideways_sequences(folder)
     check_line_boundaries(folder)
     check_faded_line(folder)
 
