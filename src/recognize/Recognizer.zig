@@ -590,6 +590,7 @@ fn recognizeLineWithSoft(
             };
             const info = try lineToInputTensorDetailed(sa, net, view_img);
             const fwd = try net.forwardWithOptions(sa, info.tensor, null, .{ .parallel_bidir = parallel_bidir });
+            try net.validateRecognition(fwd.logits);
 
             const C = fwd.logits.shape.c;
             const T = fwd.logits.shape.w;
@@ -693,6 +694,7 @@ fn recognizeLineWithSoft(
         const dark_img = try makeDarkenedView(sa, line_img, 1.65);
         const info = try lineToInputTensorDetailed(sa, pri_net, dark_img);
         const fwd = try pri_net.forwardWithOptions(sa, info.tensor, null, .{ .parallel_bidir = parallel_bidir });
+        try pri_net.validateRecognition(fwd.logits);
         const T = fwd.logits.shape.w;
         const dec = try ctc.decode(allocator, fwd.logits.data, fwd.logits.shape.c, T, pri_net.codec, .{
             .beam_width = opts.beam_width,
@@ -731,6 +733,7 @@ fn recognizeLineWithSoft(
                 if (net.norm_mode != .kraken_invert) continue;
                 const info = try lineToInputTensorDetailed(sa, net, ub_img);
                 const fwd = try net.forwardWithOptions(sa, info.tensor, null, .{ .parallel_bidir = parallel_bidir });
+                try net.validateRecognition(fwd.logits);
                 const dec = try ctc.decode(allocator, fwd.logits.data, fwd.logits.shape.c, fwd.logits.shape.w, net.codec, .{
                     .beam_width = opts.beam_width,
                     .lexicon = opts.lexicon,
@@ -772,6 +775,7 @@ fn recognizeLineWithSoft(
         for (tta_views) |view_img| {
             const info = try lineToInputTensorDetailed(sa, best_m, view_img);
             const fwd = try best_m.forwardWithOptions(sa, info.tensor, null, .{ .parallel_bidir = parallel_bidir });
+            try best_m.validateRecognition(fwd.logits);
             const dec = try ctc.decode(allocator, fwd.logits.data, fwd.logits.shape.c, fwd.logits.shape.w, best_m.codec, .{
                 .beam_width = opts.beam_width,
                 .lexicon = opts.lexicon,

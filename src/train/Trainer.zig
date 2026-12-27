@@ -208,6 +208,7 @@ pub fn train(
             const fwd = try net.forward(allocator, input, rng);
             defer fwd.logits.deinit(allocator);
             defer fwd.cache.?.deinit(allocator);
+            try net.validateRecognition(fwd.logits);
 
             var dlogits = try @import("../tensor/Tensor.zig").Tensor.initZero(allocator, fwd.logits.shape);
             defer dlogits.deinit(allocator);
