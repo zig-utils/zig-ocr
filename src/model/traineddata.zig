@@ -505,21 +505,20 @@ fn buildRecodedCodecAndSwapBlank(
 
     if (recoder_blob) |rb| {
         // Parse `UnicharCompress::DeSerialize`: u32 n_enc, followed by n_enc RecodedCharID entries:
-        // u8 length, u32 vec_size, vec_size * i32 codes.
+        // u8 flag, u32 vec_size, vec_size * i32 codes.
         var rfp = TFile{ .buf = rb };
-        const n_enc = rfp.readU32() catch 0;
+        const n_enc = try rfp.readU32();
+        if (n_enc < raw_uc.labels.len) return error.InvalidCodec;
         for (0..n_enc) |u| {
-            const clen = rfp.readU8() catch break;
-            const vec_sz = rfp.readU32() catch break;
-            if (vec_sz > 16) break;
-            var first_code: i32 = -1;
-            for (0..vec_sz) |ci| {
-                const c = rfp.readI32() catch break;
-                if (ci == 0) first_code = c;
-            }
-            if (clen == 1 and first_code >= 0) {
+            _ = try rfp.readU8();
+            const vec_sz = try rfp.readU32();
+            if (vec_sz == 0) return error.InvalidCodec;
+            if (vec_sz != 1) return error.UnsupportedCodec;
+            const first_code = try rfp.readI32();
+            if (first_code < 0 or first_code >= n_classes) return error.InvalidCodec;
+            {
                 const cid: usize = @intCast(first_code);
-                if (cid < n_classes and cid != null_char) {
+                if (cid != null_char) {
                     const ch: []const u8 = if (u == 0) " " else if (u < raw_uc.labels.len) raw_uc.labels[u] else "";
                     if (ch.len > 0 and labels[cid].len == 0) {
                         allocator.free(labels[cid]);
@@ -699,4 +698,11 @@ test "traineddata Archive parser extracts TESSDATA_LSTM and TESSDATA_LSTM_UNICHA
     try std.testing.expectEqual(@as(usize, 3), uc.numClasses());
     try std.testing.expectEqualStrings("A", uc.labels[1]);
     try std.testing.expectEqualStrings("B", uc.labels[2]);
+}
+
+test "Tesseract recoder rejects multiple codes and incomplete entries" {
+    const a = std.testing.allocator;
+    var layer: Layer = undefined;
+    try std.testing.expectError(error.UnsupportedCodec, buildRecodedCodecAndSwapBlank(a, "1\nNULL 0\n", &.{ 1, 0, 0, 0, 1, 2, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0 }, 3, 0, &layer));
+    try std.testing.expectError(error.InvalidModel, buildRecodedCodecAndSwapBlank(a, "1\nNULL 0\n", &.{ 1, 0, 0, 0, 1, 1, 0, 0, 0 }, 3, 0, &layer));
 }

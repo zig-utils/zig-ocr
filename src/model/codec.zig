@@ -93,7 +93,8 @@ pub const Codec = struct {
         var max_id: usize = 0;
         var it = map_obj.iterator();
         while (it.next()) |entry| {
-            const id = extractFirstLabel(entry.value_ptr.*) orelse continue;
+            if (entry.value_ptr.* == .array and entry.value_ptr.array.items.len > 1) return error.UnsupportedCodec;
+            const id = extractFirstLabel(entry.value_ptr.*) orelse return error.InvalidCodec;
             if (id > max_id) max_id = id;
         }
         if (max_id > 65_535) return error.InvalidCodec;
@@ -148,7 +149,7 @@ pub const Codec = struct {
                 try list.append(allocator, try allocator.dupe(u8, tok));
             }
         }
-        if (list.items.len == 0) try list.append(allocator, try allocator.dupe(u8, ""));
+        if (list.items.len != count) return error.InvalidCodec;
         return .{ .labels = try list.toOwnedSlice(allocator), .norm_form = .nfc };
     }
 
@@ -335,4 +336,11 @@ test "Codec encode/decode, Kraken JSON round-trip, and union transfer-learning r
     const reloaded = try Codec.parseKrakenJson(a, parsed.value, .nfc);
     defer reloaded.deinit(a);
     try std.testing.expectEqual(resized.codec.numClasses(), reloaded.numClasses());
+}
+
+test "Kraken multi-code mappings cannot silently alias their first label" {
+    const a = std.testing.allocator;
+    const p = try std.json.parseFromSlice(std.json.Value, a, "{\"a\":[1,2],\"b\":[1,3]}", .{});
+    defer p.deinit();
+    try std.testing.expectError(error.UnsupportedCodec, Codec.parseKrakenJson(a, p.value, .nfc));
 }
