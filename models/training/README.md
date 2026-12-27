@@ -122,3 +122,31 @@ cat scans-val.lst latin-val.lst letters-val.lst > all-val.lst
 This adds 1,200 training, 120 validation and 200 test examples. Keep
 `scans-test.lst` out of checkpoint selection. The [model card](../modern-print.md)
 records the base checkpoint and training commands.
+
+## Small printed fields
+
+Run [documents.py](documents.py) in the working directory used above, after
+rendering the clean and low-resolution Latin sets. The generator reads their
+labels to keep the new splits disjoint. In addition to the previous faces, it
+uses Arial Italic, Courier New Bold, Tahoma, Times New Roman Italic, Arial
+Unicode and Apple Symbols. Use the same Python and Pillow versions.
+
+```sh
+python3 "$source_dir/documents.py"
+(
+  cat documents-train.lst
+  head -n 300 scans-train.lst
+  head -n 100 latin-train.lst
+  head -n 100 letters-train.lst
+) > field-train.lst
+cat documents-val.lst scans-val.lst letters-val.lst latin-val.lst > field-val.lst
+```
+
+This stage simulates a page printed at high resolution, scanned to bilevel
+pixels, then reduced to grayscale. It varies the sampling grid, stroke weight,
+blur, case, font and space above and below the ink. The training split includes
+isolated checked and unchecked boxes rendered at different sizes. Validation
+and test include boxes next to unseen digit sequences. The 2,000 new fields and
+500 examples from earlier stages form the training set. Use the 352 validation
+lines for checkpoint selection. Keep the 240 lines in `documents-test.lst`
+separate for evaluation.
