@@ -131,6 +131,11 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path(path),
             .target = target,
             .optimize = optimize,
+            // Test roots and their imported library must agree on debug metadata.
+            .strip = strip,
+            .unwind_tables = unwind_tables,
+            .error_tracing = error_tracing,
+            .omit_frame_pointer = omit_frame_pointer,
             .imports = &.{.{ .name = "ocr", .module = lib_mod }},
         });
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mod, .filters = test_filters })).step);
