@@ -1,5 +1,4 @@
-//! Pure-Zig UTF-8 NFC & NFD Unicode normalization for Latin, German, and
-//! historical European diacritic scripts (zero ICU dependency).
+//! Canonical normalization and simple lowercase mappings for Unicode 17.
 const std = @import("std");
 
 pub const Form = enum(u8) {
@@ -8,145 +7,42 @@ pub const Form = enum(u8) {
     none = 2,
 };
 
-const Decomp = struct {
-    composed: u21,
-    base: u21,
-    comb: u21,
-};
-
-// Complete canonical composition/decomposition pairs for Latin-1 Supplement &
-// Latin Extended-A/B characters common across German, French, Czech, Polish,
-// Scandinavian, and historical archival corpora.
-const decomp_table = [_]Decomp{
-    // Grave (U+0300)
-    .{ .composed = 0x00C0, .base = 'A', .comb = 0x0300 },
-    .{ .composed = 0x00C8, .base = 'E', .comb = 0x0300 },
-    .{ .composed = 0x00CC, .base = 'I', .comb = 0x0300 },
-    .{ .composed = 0x00D2, .base = 'O', .comb = 0x0300 },
-    .{ .composed = 0x00D9, .base = 'U', .comb = 0x0300 },
-    .{ .composed = 0x00E0, .base = 'a', .comb = 0x0300 },
-    .{ .composed = 0x00E8, .base = 'e', .comb = 0x0300 },
-    .{ .composed = 0x00EC, .base = 'i', .comb = 0x0300 },
-    .{ .composed = 0x00F2, .base = 'o', .comb = 0x0300 },
-    .{ .composed = 0x00F9, .base = 'u', .comb = 0x0300 },
-    // Acute (U+0301)
-    .{ .composed = 0x00C1, .base = 'A', .comb = 0x0301 },
-    .{ .composed = 0x00C9, .base = 'E', .comb = 0x0301 },
-    .{ .composed = 0x00CD, .base = 'I', .comb = 0x0301 },
-    .{ .composed = 0x00D3, .base = 'O', .comb = 0x0301 },
-    .{ .composed = 0x00DA, .base = 'U', .comb = 0x0301 },
-    .{ .composed = 0x00DD, .base = 'Y', .comb = 0x0301 },
-    .{ .composed = 0x00E1, .base = 'a', .comb = 0x0301 },
-    .{ .composed = 0x00E9, .base = 'e', .comb = 0x0301 },
-    .{ .composed = 0x00ED, .base = 'i', .comb = 0x0301 },
-    .{ .composed = 0x00F3, .base = 'o', .comb = 0x0301 },
-    .{ .composed = 0x00FA, .base = 'u', .comb = 0x0301 },
-    .{ .composed = 0x00FD, .base = 'y', .comb = 0x0301 },
-    .{ .composed = 0x0106, .base = 'C', .comb = 0x0301 },
-    .{ .composed = 0x0107, .base = 'c', .comb = 0x0301 },
-    .{ .composed = 0x0143, .base = 'N', .comb = 0x0301 },
-    .{ .composed = 0x0144, .base = 'n', .comb = 0x0301 },
-    .{ .composed = 0x015A, .base = 'S', .comb = 0x0301 },
-    .{ .composed = 0x015B, .base = 's', .comb = 0x0301 },
-    .{ .composed = 0x0179, .base = 'Z', .comb = 0x0301 },
-    .{ .composed = 0x017A, .base = 'z', .comb = 0x0301 },
-    // Circumflex (U+0302)
-    .{ .composed = 0x00C2, .base = 'A', .comb = 0x0302 },
-    .{ .composed = 0x00CA, .base = 'E', .comb = 0x0302 },
-    .{ .composed = 0x00CE, .base = 'I', .comb = 0x0302 },
-    .{ .composed = 0x00D4, .base = 'O', .comb = 0x0302 },
-    .{ .composed = 0x00DB, .base = 'U', .comb = 0x0302 },
-    .{ .composed = 0x00E2, .base = 'a', .comb = 0x0302 },
-    .{ .composed = 0x00EA, .base = 'e', .comb = 0x0302 },
-    .{ .composed = 0x00EE, .base = 'i', .comb = 0x0302 },
-    .{ .composed = 0x00F4, .base = 'o', .comb = 0x0302 },
-    .{ .composed = 0x00FB, .base = 'u', .comb = 0x0302 },
-    // Tilde (U+0303)
-    .{ .composed = 0x00C3, .base = 'A', .comb = 0x0303 },
-    .{ .composed = 0x00D1, .base = 'N', .comb = 0x0303 },
-    .{ .composed = 0x00D5, .base = 'O', .comb = 0x0303 },
-    .{ .composed = 0x00E3, .base = 'a', .comb = 0x0303 },
-    .{ .composed = 0x00F1, .base = 'n', .comb = 0x0303 },
-    .{ .composed = 0x00F5, .base = 'o', .comb = 0x0303 },
-    // Macron (U+0304)
-    .{ .composed = 0x0100, .base = 'A', .comb = 0x0304 },
-    .{ .composed = 0x0101, .base = 'a', .comb = 0x0304 },
-    .{ .composed = 0x0112, .base = 'E', .comb = 0x0304 },
-    .{ .composed = 0x0113, .base = 'e', .comb = 0x0304 },
-    .{ .composed = 0x012A, .base = 'I', .comb = 0x0304 },
-    .{ .composed = 0x012B, .base = 'i', .comb = 0x0304 },
-    .{ .composed = 0x014C, .base = 'O', .comb = 0x0304 },
-    .{ .composed = 0x014D, .base = 'o', .comb = 0x0304 },
-    .{ .composed = 0x016A, .base = 'U', .comb = 0x0304 },
-    .{ .composed = 0x016B, .base = 'u', .comb = 0x0304 },
-    // Diaeresis / Umlaut (U+0308) — critical for German ÄÖÜäöü
-    .{ .composed = 0x00C4, .base = 'A', .comb = 0x0308 },
-    .{ .composed = 0x00CB, .base = 'E', .comb = 0x0308 },
-    .{ .composed = 0x00CF, .base = 'I', .comb = 0x0308 },
-    .{ .composed = 0x00D6, .base = 'O', .comb = 0x0308 },
-    .{ .composed = 0x00DC, .base = 'U', .comb = 0x0308 },
-    .{ .composed = 0x0178, .base = 'Y', .comb = 0x0308 },
-    .{ .composed = 0x00E4, .base = 'a', .comb = 0x0308 },
-    .{ .composed = 0x00EB, .base = 'e', .comb = 0x0308 },
-    .{ .composed = 0x00EF, .base = 'i', .comb = 0x0308 },
-    .{ .composed = 0x00F6, .base = 'o', .comb = 0x0308 },
-    .{ .composed = 0x00FC, .base = 'u', .comb = 0x0308 },
-    .{ .composed = 0x00FF, .base = 'y', .comb = 0x0308 },
-    // Ring above (U+030A)
-    .{ .composed = 0x00C5, .base = 'A', .comb = 0x030A },
-    .{ .composed = 0x00E5, .base = 'a', .comb = 0x030A },
-    .{ .composed = 0x016E, .base = 'U', .comb = 0x030A },
-    .{ .composed = 0x016F, .base = 'u', .comb = 0x030A },
-    // Caron (U+030C)
-    .{ .composed = 0x010C, .base = 'C', .comb = 0x030C },
-    .{ .composed = 0x010D, .base = 'c', .comb = 0x030C },
-    .{ .composed = 0x010E, .base = 'D', .comb = 0x030C },
-    .{ .composed = 0x010F, .base = 'd', .comb = 0x030C },
-    .{ .composed = 0x011A, .base = 'E', .comb = 0x030C },
-    .{ .composed = 0x011B, .base = 'e', .comb = 0x030C },
-    .{ .composed = 0x0147, .base = 'N', .comb = 0x030C },
-    .{ .composed = 0x0148, .base = 'n', .comb = 0x030C },
-    .{ .composed = 0x0158, .base = 'R', .comb = 0x030C },
-    .{ .composed = 0x0159, .base = 'r', .comb = 0x030C },
-    .{ .composed = 0x0160, .base = 'S', .comb = 0x030C },
-    .{ .composed = 0x0161, .base = 's', .comb = 0x030C },
-    .{ .composed = 0x0164, .base = 'T', .comb = 0x030C },
-    .{ .composed = 0x0165, .base = 't', .comb = 0x030C },
-    .{ .composed = 0x017D, .base = 'Z', .comb = 0x030C },
-    .{ .composed = 0x017E, .base = 'z', .comb = 0x030C },
-    // Cedilla (U+0327) & Ogonek (U+0328)
-    .{ .composed = 0x00C7, .base = 'C', .comb = 0x0327 },
-    .{ .composed = 0x00E7, .base = 'c', .comb = 0x0327 },
-    .{ .composed = 0x0104, .base = 'A', .comb = 0x0328 },
-    .{ .composed = 0x0105, .base = 'a', .comb = 0x0328 },
-    .{ .composed = 0x0118, .base = 'E', .comb = 0x0328 },
-    .{ .composed = 0x0119, .base = 'e', .comb = 0x0328 },
-    // Dot above (U+0307)
-    .{ .composed = 0x017B, .base = 'Z', .comb = 0x0307 },
-    .{ .composed = 0x017C, .base = 'z', .comb = 0x0307 },
-};
-
+const data = @import("unicode_data.zig");
+fn lookup(table: []const [2]u64, key: u64) ?u64 {
+    var lo: usize = 0;
+    var hi = table.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (table[mid][0] == key) return table[mid][1];
+        if (table[mid][0] < key) lo = mid + 1 else hi = mid;
+    }
+    return null;
+}
 fn combiningClass(cp: u21) u8 {
-    return switch (cp) {
-        0x0300...0x0314, 0x033E, 0x0342...0x0344 => 230, // Above
-        0x0316...0x0320, 0x0323...0x0326, 0x0329...0x0333 => 220, // Below
-        0x0327, 0x0328 => 202, // Attached below
-        else => 0,
+    if (cp < 0x300) return 0;
+    return @intCast(lookup(&data.classes, cp) orelse 0);
+}
+fn decompose(a: std.mem.Allocator, out: *std.ArrayList(u21), cp: u21) std.mem.Allocator.Error!void {
+    if (cp >= 0xac00 and cp < 0xac00 + 11172) {
+        const idx = cp - 0xac00;
+        try out.append(a, 0x1100 + idx / 588);
+        try out.append(a, 0x1161 + idx % 588 / 28);
+        if (idx % 28 != 0) try out.append(a, 0x11a7 + idx % 28);
+        return;
+    }
+    if (cp >= 128) if (lookup(&data.decompose, cp)) |pair| {
+        try decompose(a, out, @intCast(pair >> 21));
+        const second: u21 = @truncate(pair);
+        if (second != 0) try decompose(a, out, second);
+        return;
     };
+    try out.append(a, cp);
 }
-
-fn lookupDecomp(cp: u21) ?Decomp {
-    for (decomp_table) |entry| {
-        if (entry.composed == cp) return entry;
-    }
-    return null;
-}
-
 fn lookupCompose(base: u21, comb: u21) ?u21 {
-    for (decomp_table) |entry| {
-        if (entry.base == base and entry.comb == comb) return entry.composed;
-    }
-    return null;
+    if (base >= 0x1100 and base < 0x1100 + 19 and comb >= 0x1161 and comb < 0x1161 + 21) return 0xac00 + ((base - 0x1100) * 21 + (comb - 0x1161)) * 28;
+    if (base >= 0xac00 and base < 0xac00 + 11172 and (base - 0xac00) % 28 == 0 and comb > 0x11a7 and comb < 0x11a7 + 28) return base + (comb - 0x11a7);
+    if (comb < 128) return null;
+    return @intCast(lookup(&data.compose, (@as(u64, base) << 21) | comb) orelse return null);
 }
 
 pub fn normalize(allocator: std.mem.Allocator, input: []const u8, form: Form) ![]u8 {
@@ -184,12 +80,7 @@ pub fn normalize(allocator: std.mem.Allocator, input: []const u8, form: Form) ![
         };
         i += len;
 
-        if (lookupDecomp(cp)) |d| {
-            try cps.append(allocator, d.base);
-            try cps.append(allocator, d.comb);
-        } else {
-            try cps.append(allocator, cp);
-        }
+        try decompose(allocator, &cps, cp);
     }
 
     // Step 2: Canonical ordering of combining marks.
@@ -246,19 +137,19 @@ pub fn normalize(allocator: std.mem.Allocator, input: []const u8, form: Form) ![
     return try out.toOwnedSlice(allocator);
 }
 
-/// Lowercase ASCII + common Latin-1/German uppercase letters for case-insensitive metrics.
 pub fn toLowerCodepoint(cp: u21) u21 {
-    if (cp >= 'A' and cp <= 'Z') return cp + 32;
-    if (cp >= 0x00C0 and cp <= 0x00D6) return cp + 32; // À..Ö -> à..ö
-    if (cp >= 0x00D8 and cp <= 0x00DE) return cp + 32; // Ø..Þ -> ø..þ
-    return switch (cp) {
-        0x0178 => 0x00FF,
-        0x010C => 0x010D,
-        0x0160 => 0x0161,
-        0x017D => 0x017E,
-        0x1E9E => 0x00DF, // ẞ -> ß
-        else => cp,
-    };
+    if (cp < 128) return std.ascii.toLower(@intCast(cp));
+    return @intCast(lookup(&data.lower, cp) orelse cp);
+}
+
+test "canonical Hangul and recursive compositions" {
+    const a = std.testing.allocator;
+    const d = try normalize(a, "각Ǻ", .nfd);
+    defer a.free(d);
+    try std.testing.expectEqualStrings("각A\u{030a}\u{0301}", d);
+    const n = try normalize(a, d, .nfc);
+    defer a.free(n);
+    try std.testing.expectEqualStrings("각Ǻ", n);
 }
 
 test "unicode NFC and NFD round-trip German umlauts" {
