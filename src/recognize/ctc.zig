@@ -618,53 +618,7 @@ pub fn decode(
         };
     }
 
-    // Beam search: compute log-softmax `[T, C]` + frame entropy in a single SIMD-accelerated pass
-    // (1 fastExpVec per class instead of 2 libm expf calls!).
-    const log_probs = try allocator.alloc(f32, seq_len * num_classes);
-    defer allocator.free(log_probs);
-    var exp_stack: [256]f32 = undefined;
-    const exp_heap = if (num_classes > exp_stack.len) try allocator.alloc(f32, num_classes) else null;
-    defer if (exp_heap) |eh| allocator.free(eh);
-    const exps = if (exp_heap) |eh| eh else exp_stack[0..num_classes];
-
-    const Vec = gemm.Vec;
-    const VL = gemm.VecLen;
-    var ent_sum: f64 = 0.0;
-    for (0..seq_len) |t| {
-        const dst_row = log_probs[t * num_classes .. (t + 1) * num_classes];
-        var max_v: f32 = -std.math.inf(f32);
-        for (0..num_classes) |c| {
-            const v = logits[c * seq_len + t] * inv_temp;
-            dst_row[c] = v;
-            if (v > max_v) max_v = v;
-        }
-        const mv: Vec = @splat(max_v);
-        var sum_v: Vec = @splat(0.0);
-        var c: usize = 0;
-        while (c + VL <= num_classes) : (c += VL) {
-            const e = gemm.fastExpVec(@as(Vec, dst_row[c..][0..VL].*) - mv);
-            exps[c..][0..VL].* = e;
-            sum_v += e;
-        }
-        var sum_e: f32 = @reduce(.Add, sum_v);
-        while (c < num_classes) : (c += 1) {
-            const e = @exp(dst_row[c] - max_v);
-            exps[c] = e;
-            sum_e += e;
-        }
-        const lse = max_v + @log(sum_e);
-        const inv_sum = 1.0 / sum_e;
-        var frame_ent: f64 = 0.0;
-        for (0..num_classes) |ci| {
-            const lp = dst_row[ci] - lse;
-            dst_row[ci] = lp;
-            const p = exps[ci] * inv_sum;
-            if (p > 1e-8) frame_ent -= @as(f64, p) * @as(f64, lp);
-        }
-        ent_sum += frame_ent / @as(f64, max_ent);
-    }
-    const mean_entropy: f32 = @floatCast(std.math.clamp(ent_sum / @as(f64, @floatFromInt(seq_len)), 0.0, 1.0));
-    return decodePrefixBeam(allocator, log_probs, num_classes, seq_len, codec, mean_entropy, opts);
+    return decodePrefixBeam(allocator, logits, num_classes, seq_len, codec, inv_temp, max_ent, opts);
 }
 
 const Beam = struct {
@@ -686,15 +640,18 @@ const Beam = struct {
 
 fn decodePrefixBeam(
     allocator: std.mem.Allocator,
-    log_probs: []const f32,
+    logits: []const f32,
     num_classes: usize,
     seq_len: usize,
     codec: Codec,
-    entropy: f32,
+    inv_temp: f32,
+    max_ent: f32,
     opts: DecodeOptions,
 ) !DecodedSequence {
-    // Use a dedicated scratch arena for all intermediate beam prefixes/spans/decoded words
-    // so beam expansion incurs zero per-candidate malloc/free overhead!
+    // Retain only the winning prefixes across frame boundaries.
+    var live = std.heap.ArenaAllocator.init(allocator);
+    defer live.deinit();
+    const la = live.allocator();
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const sa = arena.allocator();
@@ -703,7 +660,7 @@ fn decodePrefixBeam(
     const top_k: usize = @min(num_classes, @max(beam_w * 2, 8));
 
     var beams: std.ArrayList(Beam) = .empty;
-    try beams.append(sa, .{
+    try beams.append(la, .{
         .ids = &.{},
         .spans = &.{},
         .p_blank = 0.0,
@@ -712,10 +669,52 @@ fn decodePrefixBeam(
     });
 
     const TopEntry = struct { c: u32, lp: f32 };
-    const top_buf = try sa.alloc(TopEntry, top_k);
+    const top_buf = try allocator.alloc(TopEntry, top_k);
+    defer allocator.free(top_buf);
+    const row = try allocator.alloc(f32, num_classes);
+    defer allocator.free(row);
+    var exp_stack: [256]f32 = undefined;
+    const exp_heap = if (num_classes > exp_stack.len) try allocator.alloc(f32, num_classes) else null;
+    defer if (exp_heap) |eh| allocator.free(eh);
+    const exps = if (exp_heap) |eh| eh else exp_stack[0..num_classes];
 
+    const Vec = gemm.Vec;
+    const VL = gemm.VecLen;
+    var ent_sum: f64 = 0.0;
     for (0..seq_len) |t| {
-        const row = log_probs[t * num_classes .. (t + 1) * num_classes];
+        {
+            const dst_row = row;
+            var max_v: f32 = -std.math.inf(f32);
+            for (0..num_classes) |c| {
+                const v = logits[c * seq_len + t] * inv_temp;
+                dst_row[c] = v;
+                if (v > max_v) max_v = v;
+            }
+            const mv: Vec = @splat(max_v);
+            var sum_v: Vec = @splat(0.0);
+            var c: usize = 0;
+            while (c + VL <= num_classes) : (c += VL) {
+                const e = gemm.fastExpVec(@as(Vec, dst_row[c..][0..VL].*) - mv);
+                exps[c..][0..VL].* = e;
+                sum_v += e;
+            }
+            var sum_e: f32 = @reduce(.Add, sum_v);
+            while (c < num_classes) : (c += 1) {
+                const e = @exp(dst_row[c] - max_v);
+                exps[c] = e;
+                sum_e += e;
+            }
+            const lse = max_v + @log(sum_e);
+            const inv_sum = 1.0 / sum_e;
+            var frame_ent: f64 = 0.0;
+            for (0..num_classes) |ci| {
+                const lp = dst_row[ci] - lse;
+                dst_row[ci] = lp;
+                const p = exps[ci] * inv_sum;
+                if (p > 1e-8) frame_ent -= @as(f64, p) * @as(f64, lp);
+            }
+            ent_sum += frame_ent / @as(f64, max_ent);
+        }
         const t_u32: u32 = @intCast(t);
 
         // Fast blank-frame skip: when blank probability > 98.5% (empty margins / word gaps),
@@ -749,6 +748,8 @@ fn decodePrefixBeam(
             }
         }
 
+        _ = arena.reset(.retain_capacity);
+        var index = std.StringHashMap(usize).init(sa);
         var next_beams: std.ArrayList(Beam) = .empty;
 
         for (beams.items) |beam| {
@@ -758,7 +759,7 @@ fn decodePrefixBeam(
             for (top_buf[0..n_top]) |cand| {
                 const cand_p = @exp(cand.lp);
                 if (cand.c == 0) {
-                    try mergeBeam(sa, &next_beams, beam.ids, beam.spans, p_total + cand.lp, -std.math.inf(f32), beam.lm_score);
+                    try mergeBeam(sa, &index, &next_beams, beam.ids, beam.spans, p_total + cand.lp, -std.math.inf(f32), beam.lm_score);
                 } else if (cand.c == last_id) {
                     // Case A: repeat without intervening blank -> same prefix, extend end_t of last span
                     var same_spans = try sa.dupe(CharSpan, beam.spans);
@@ -766,20 +767,20 @@ fn decodePrefixBeam(
                         same_spans[same_spans.len - 1].end_t = t_u32;
                         same_spans[same_spans.len - 1].prob = @max(same_spans[same_spans.len - 1].prob, cand_p);
                     }
-                    try mergeBeam(sa, &next_beams, beam.ids, same_spans, -std.math.inf(f32), beam.p_non_blank + cand.lp, beam.lm_score);
+                    try mergeBeam(sa, &index, &next_beams, beam.ids, same_spans, -std.math.inf(f32), beam.p_non_blank + cand.lp, beam.lm_score);
 
                     // Case B: extend after blank -> new prefix with repeated char
                     if (beam.p_blank > -1e30) {
                         const ext = try appendId(sa, beam.ids, cand.c);
                         const ext_sp = try appendSpan(sa, beam.spans, .{ .label = cand.c, .start_t = t_u32, .end_t = t_u32, .prob = cand_p });
                         const lm_b = try scoreLexiconExtension(sa, opts.lexicon, codec, ext, cand.c);
-                        try mergeBeam(sa, &next_beams, ext, ext_sp, -std.math.inf(f32), beam.p_blank + cand.lp, beam.lm_score + lm_b);
+                        try mergeBeam(sa, &index, &next_beams, ext, ext_sp, -std.math.inf(f32), beam.p_blank + cand.lp, beam.lm_score + lm_b);
                     }
                 } else {
                     const ext = try appendId(sa, beam.ids, cand.c);
                     const ext_sp = try appendSpan(sa, beam.spans, .{ .label = cand.c, .start_t = t_u32, .end_t = t_u32, .prob = cand_p });
                     const lm_b = try scoreLexiconExtension(sa, opts.lexicon, codec, ext, cand.c);
-                    try mergeBeam(sa, &next_beams, ext, ext_sp, -std.math.inf(f32), p_total + cand.lp, beam.lm_score + lm_b);
+                    try mergeBeam(sa, &index, &next_beams, ext, ext_sp, -std.math.inf(f32), p_total + cand.lp, beam.lm_score + lm_b);
                 }
             }
         }
@@ -794,7 +795,20 @@ fn decodePrefixBeam(
         if (next_beams.items.len > beam_w) {
             next_beams.shrinkRetainingCapacity(beam_w);
         }
-        beams = next_beams;
+        // A blank or repeated symbol can borrow the previous live prefix.
+        // Copy survivors before releasing that storage.
+        var survivors = std.heap.ArenaAllocator.init(allocator);
+        errdefer survivors.deinit();
+        const keep = survivors.allocator();
+        beams = .empty;
+        for (next_beams.items) |candidate| {
+            var b = candidate;
+            b.ids = try keep.dupe(u32, candidate.ids);
+            b.spans = try keep.dupe(CharSpan, candidate.spans);
+            try beams.append(keep, b);
+        }
+        live.deinit();
+        live = survivors;
     }
 
     // Apply end-of-line complete-word lexicon bonus so the final word on the line
@@ -814,12 +828,13 @@ fn decodePrefixBeam(
 
     const best = beams.items[0];
     const text = try codec.decode(allocator, best.ids, opts.norm_form);
+    errdefer allocator.free(text);
     const spans = try allocator.dupe(CharSpan, best.spans);
     return .{
         .text = text,
         .spans = spans,
         .confidence = computeConfidence(spans),
-        .entropy = entropy,
+        .entropy = @floatCast(std.math.clamp(ent_sum / @as(f64, @floatFromInt(seq_len)), 0.0, 1.0)),
     };
 }
 
@@ -839,29 +854,31 @@ fn appendSpan(allocator: std.mem.Allocator, spans: []const CharSpan, next_sp: Ch
 
 fn mergeBeam(
     allocator: std.mem.Allocator,
+    index: *std.StringHashMap(usize),
     list: *std.ArrayList(Beam),
-    ids: []const u32,
-    spans: []const CharSpan,
+    ids: []u32,
+    spans: []CharSpan,
     p_b: f32,
     p_nb: f32,
     lm: f32,
 ) !void {
     const new_total = logAddExp(p_b, p_nb);
-    for (list.items) |*existing| {
-        if (std.mem.eql(u32, existing.ids, ids)) {
-            const old_total = logAddExp(existing.p_blank, existing.p_non_blank);
-            existing.p_blank = logAddExp(existing.p_blank, p_b);
-            existing.p_non_blank = logAddExp(existing.p_non_blank, p_nb);
-            if (new_total > old_total) {
-                existing.lm_score = lm;
-                if (existing.spans.len == spans.len) @memcpy(existing.spans, spans);
-            }
-            return;
+    const slot = try index.getOrPut(std.mem.sliceAsBytes(ids));
+    if (slot.found_existing) {
+        const existing = &list.items[slot.value_ptr.*];
+        const old_total = logAddExp(existing.p_blank, existing.p_non_blank);
+        existing.p_blank = logAddExp(existing.p_blank, p_b);
+        existing.p_non_blank = logAddExp(existing.p_non_blank, p_nb);
+        if (new_total > old_total) {
+            existing.lm_score = lm;
+            existing.spans = spans;
         }
+        return;
     }
+    slot.value_ptr.* = list.items.len;
     try list.append(allocator, .{
-        .ids = try allocator.dupe(u32, ids),
-        .spans = try allocator.dupe(CharSpan, spans),
+        .ids = ids,
+        .spans = spans,
         .p_blank = p_b,
         .p_non_blank = p_nb,
         .lm_score = lm,
@@ -984,5 +1001,31 @@ test "prefix beam keeps the winning class at every position when reserving blank
         const result = try decode(a, &logits, logits.len, 1, codec, .{ .beam_width = 2 });
         defer result.deinit(a);
         try std.testing.expectEqualStrings(&.{letter}, result.text);
+    }
+}
+
+test "beam equals exhaustive three-frame CTC including blank-separated repeats" {
+    const a = std.testing.allocator;
+    const codec = try Codec.initFromCorpus(a, &.{"a"}, .nfc);
+    defer codec.deinit(a);
+    for (0..27) |pattern| {
+        var logits: [6]f32 = @splat(0);
+        var weights: [3]f64 = @splat(0);
+        for (0..3) |t| logits[3 + t] = @as(f32, @floatFromInt((pattern / std.math.pow(usize, 3, t)) % 3)) * 2.3 - 2.1;
+        for (0..8) |path| {
+            var last = false;
+            var count: usize = 0;
+            var score: f64 = 1;
+            for (0..3) |t| {
+                const label = path & (@as(usize, 1) << @intCast(t)) != 0;
+                if (label and !last) count += 1;
+                if (label) score *= @exp(logits[3 + t]);
+                last = label;
+            }
+            weights[count] += score;
+        }
+        const dec = try decode(a, &logits, 2, 3, codec, .{ .beam_width = 32 });
+        defer dec.deinit(a);
+        try std.testing.expectEqual(std.mem.indexOfMax(f64, &weights), dec.text.len);
     }
 }
