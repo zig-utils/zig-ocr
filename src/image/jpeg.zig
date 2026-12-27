@@ -58,28 +58,13 @@ const BitReader = struct {
 
     fn ensure(self: *BitReader, n: u5) !void {
         while (self.bits < n) {
-            if (self.pos >= self.data.len) {
-                self.buf <<= 8;
-                self.bits += 8;
-                continue;
-            }
+            if (self.pos >= self.data.len) return error.InvalidImage;
             const b = self.data[self.pos];
             self.pos += 1;
             if (b == 0xFF) {
                 if (self.pos < self.data.len and self.data[self.pos] == 0x00) {
                     self.pos += 1; // stuffed zero byte
-                } else if (self.pos < self.data.len and self.data[self.pos] >= 0xD0 and self.data[self.pos] <= 0xD7) {
-                    // Restart marker handled at MCU boundary
-                    self.pos -= 1;
-                    self.buf <<= 8;
-                    self.bits += 8;
-                    continue;
-                } else {
-                    self.pos -= 1;
-                    self.buf <<= 8;
-                    self.bits += 8;
-                    continue;
-                }
+                } else return error.InvalidImage;
             }
             self.buf = (self.buf << 8) | b;
             self.bits += 8;
@@ -111,6 +96,13 @@ const BitReader = struct {
         return error.InvalidImage;
     }
 
+    fn marker(self: *BitReader, expected: u8) !void {
+        self.alignByte();
+        if (self.pos >= self.data.len or self.data[self.pos] != 0xff) return error.InvalidImage;
+        while (self.pos < self.data.len and self.data[self.pos] == 0xff) self.pos += 1;
+        if (self.pos >= self.data.len or self.data[self.pos] != expected) return error.InvalidImage;
+        self.pos += 1;
+    }
     fn alignByte(self: *BitReader) void {
         self.bits = 0;
         self.buf = 0;
@@ -264,6 +256,7 @@ pub fn decodeGray(allocator: std.mem.Allocator, bytes: []const u8) !Image.GrayIm
                 if (width == 0 or height == 0 or num_comps == 0) return error.InvalidImage;
                 if (seg.len < 1) return error.InvalidImage;
                 const ns = seg[0];
+                if (ns != num_comps) return error.UnsupportedFormat;
                 if (ns == 0 or seg.len < 1 + @as(usize, ns) * 2 + 3) return error.InvalidImage;
                 var scan_map: [4]usize = @splat(0);
                 for (0..ns) |si| {
@@ -303,11 +296,7 @@ pub fn decodeGray(allocator: std.mem.Allocator, bytes: []const u8) !Image.GrayIm
                 for (0..mcus_y) |my| {
                     for (0..mcus_x) |mx| {
                         if (restart_interval > 0 and mcu_idx > 0 and (mcu_idx % restart_interval) == 0) {
-                            br.alignByte();
-                            while (br.pos + 1 < br.data.len and br.data[br.pos] == 0xFF and (br.data[br.pos + 1] >= 0xD0 and br.data[br.pos + 1] <= 0xD7)) {
-                                br.pos += 2;
-                                break;
-                            }
+                            try br.marker(@intCast(0xd0 + (mcu_idx / restart_interval - 1) % 8));
                             for (0..num_comps) |c| comps[c].dc_pred = 0;
                         }
                         mcu_idx += 1;
@@ -371,6 +360,7 @@ pub fn decodeGray(allocator: std.mem.Allocator, bytes: []const u8) !Image.GrayIm
                         }
                     }
                 }
+                try br.marker(0xd9);
                 return out;
             },
             else => {},
@@ -383,4 +373,18 @@ test "JPEG decoder rejects invalid and truncated buffers safely" {
     const a = std.testing.allocator;
     try std.testing.expectError(error.InvalidImage, decodeGray(a, "not a jpeg"));
     try std.testing.expectError(error.InvalidImage, decodeGray(a, &.{ 0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x02 }));
+}
+
+test "JPEG baseline and restart scans require complete entropy and ordered markers" {
+    const a = std.testing.allocator;
+    const basic = @embedFile("fixtures/baseline.jpg");
+    var restarted = @embedFile("fixtures/restart.jpg").*;
+    const img = try decodeGray(a, basic);
+    defer img.deinit(a);
+    const img2 = try decodeGray(a, &restarted);
+    defer img2.deinit(a);
+    try std.testing.expectEqualSlices(u8, img.pixels, img2.pixels);
+    try std.testing.expectError(error.InvalidImage, decodeGray(a, basic[0 .. basic.len - 10]));
+    restarted[std.mem.indexOf(u8, &restarted, &.{ 255, 208 }).? + 1] = 209;
+    try std.testing.expectError(error.InvalidImage, decodeGray(a, &restarted));
 }
