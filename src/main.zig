@@ -62,8 +62,9 @@ fn printUsage(out: anytype) !void {
         \\
         \\COMMANDS:
         \\  read        Recognize text from an image or --batch JSONL using .safetensors / .mlmodel / .traineddata
+        \\              [-o FILE] [--all-pages] [--seg-model PATH] [--format FORMAT] (batch requires JSON)
         \\  preprocess  Clean archival card strips (or nlbin/sauvola) on one image or --batch JSONL
-        \\  segment     Segment page layout into text lines (classical pageseg or neural blla)
+        \\  segment     Segment page layout into text lines (classical pageseg or neural blla with --seg-model PATH)
         \\  train       Train or fine-tune a CRNN+CTC handwriting/print model (replaces ketos train)
         \\  eval        Evaluate CER, WER, and exact match on an evaluation manifest
         \\  models      Inspect, list, convert, quantize (--fp16/--int8), or download models
@@ -92,15 +93,20 @@ fn cmdPreprocess(allocator: std.mem.Allocator, io: std.Io, args: []const []const
             target_height = try std.fmt.parseInt(u32, args[i], 10);
         } else if (std.mem.eql(u8, arg, "--preset") and i + 1 < args.len) {
             i += 1;
-            preset = args[i];
+            preset = switch (try parsePreset(args[i])) {
+                .none => return error.InvalidPreset,
+                .card_strip => "card-strip",
+                else => args[i],
+            };
         } else if (std.mem.eql(u8, arg, "--no-suppress-dots")) {
             suppress_dots = false;
-        } else if (src_path == null) {
+        } else if (std.mem.startsWith(u8, arg, "-")) return error.InvalidArgument else if (src_path == null) {
             src_path = arg;
         } else if (dst_path == null) {
             dst_path = arg;
-        }
+        } else return error.MultipleInputs;
     }
+    if (target_height == 0 or (batch_path != null and src_path != null)) return error.InvalidArgument;
 
     if (batch_path) |bp| {
         const content = try std.Io.Dir.cwd().readFileAlloc(io, bp, allocator, .limited(64 * 1024 * 1024));
@@ -219,13 +225,70 @@ fn loadImagePathOrStdin(allocator: std.mem.Allocator, io: std.Io, path: []const 
     return ocr.image.detect.loadGrayFromFile(allocator, io, path);
 }
 
-fn parseMode(s: []const u8) ocr.segment.types.PageSegMode {
+fn parseMode(s: []const u8) !ocr.segment.types.PageSegMode {
     if (std.ascii.eqlIgnoreCase(s, "line") or std.mem.eql(u8, s, "7")) return .line;
     if (std.ascii.eqlIgnoreCase(s, "column") or std.mem.eql(u8, s, "4")) return .column;
     if (std.ascii.eqlIgnoreCase(s, "block") or std.mem.eql(u8, s, "6")) return .block;
     if (std.ascii.eqlIgnoreCase(s, "sparse") or std.mem.eql(u8, s, "11")) return .sparse;
     if (std.ascii.eqlIgnoreCase(s, "multi")) return .multi;
-    return .auto;
+    if (std.ascii.eqlIgnoreCase(s, "auto") or equal(s, "3")) return .auto;
+    return error.InvalidMode;
+}
+
+fn equal(a: []const u8, b: []const u8) bool {
+    return std.mem.eql(u8, a, b);
+}
+fn parsePreset(s: []const u8) !ocr.recognize.Recognizer.PreprocessPreset {
+    if (equal(s, "card-strip") or equal(s, "card_strip") or equal(s, "cardStrip")) return .card_strip;
+    if (equal(s, "nlbin")) return .nlbin;
+    if (equal(s, "sauvola")) return .sauvola;
+    if (equal(s, "none")) return .none;
+    return error.InvalidPreset;
+}
+fn value(args: []const []const u8, i: *usize) ![]const u8 {
+    i.* += 1;
+    if (i.* >= args.len or args[i.*].len == 0 or std.mem.startsWith(u8, args[i.*], "--")) return error.MissingArgument;
+    return args[i.*];
+}
+const Common = struct {
+    opts: ocr.recognize.Recognizer.ReadOptions = .{},
+    lexicon: ?[]const u8 = null,
+    int8: bool = false,
+    beam_explicit: bool = false,
+
+    fn consume(self: *Common, args: []const []const u8, i: *usize) !bool {
+        const arg = args[i.*];
+        const opts = &self.opts;
+        if (equal(arg, "--mode")) opts.mode = try parseMode(try value(args, i)) else if (equal(arg, "--preprocess")) {
+            opts.preprocess = .card_strip;
+            if (i.* + 1 < args.len and !std.mem.startsWith(u8, args[i.* + 1], "-")) {
+                opts.preprocess = try parsePreset(try value(args, i));
+            }
+        } else if (equal(arg, "--clean-name") or equal(arg, "--clean-form-name")) opts.clean_form_name = true else if (equal(arg, "--beam-width")) {
+            opts.beam_width = try std.fmt.parseInt(u32, try value(args, i), 10);
+            if (opts.beam_width == 0 or opts.beam_width > 32) return error.InvalidBeamWidth;
+            self.beam_explicit = true;
+        } else if (equal(arg, "--lexicon")) {
+            self.lexicon = try value(args, i);
+            if (!self.beam_explicit) opts.beam_width = 5;
+        } else if (equal(arg, "--lexicon-weight")) {
+            opts.lexicon_weight = try std.fmt.parseFloat(f32, try value(args, i));
+            if (!std.math.isFinite(opts.lexicon_weight)) return error.InvalidWeight;
+        } else if (equal(arg, "--height")) {
+            opts.target_height = try std.fmt.parseInt(u32, try value(args, i), 10);
+            if (opts.target_height == 0) return error.InvalidHeight;
+        } else if (equal(arg, "--threads")) opts.threads = try std.fmt.parseInt(u32, try value(args, i), 10) else if (equal(arg, "--int8")) self.int8 = true else if (equal(arg, "--tta")) opts.tta = true else if (equal(arg, "--deskew")) opts.auto_deskew = true else return false;
+        return true;
+    }
+};
+
+fn distinct(io: std.Io, input: []const u8, output: []const u8) !void {
+    if (equal(input, output)) return error.OutputCollision;
+    const dest = std.Io.Dir.cwd().statFile(io, output, .{}) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    if (!equal(input, "-") and (try std.Io.Dir.cwd().statFile(io, input, .{})).inode == dest.inode) return error.OutputCollision;
 }
 
 fn cmdRead(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, out: anytype) !void {
@@ -233,9 +296,11 @@ fn cmdRead(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
     defer model_paths.deinit(allocator);
     var batch_path: ?[]const u8 = null;
     var image_path: ?[]const u8 = null;
-    var lexicon_path: ?[]const u8 = null;
+    var common = Common{};
+    var seg_path: ?[]const u8 = null;
+    var out_file_path: ?[]const u8 = null;
+    var all_pages = false;
     var format: ocr.formats.Format = .json;
-    var opts = ocr.recognize.Recognizer.ReadOptions{ .mode = .line };
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -246,50 +311,22 @@ fn cmdRead(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
         } else if (std.mem.eql(u8, arg, "--batch") and i + 1 < args.len) {
             i += 1;
             batch_path = args[i];
-        } else if (std.mem.eql(u8, arg, "--mode") and i + 1 < args.len) {
-            i += 1;
-            opts.mode = parseMode(args[i]);
-        } else if (std.mem.eql(u8, arg, "--preprocess")) {
-            if (i + 1 < args.len and !std.mem.startsWith(u8, args[i + 1], "-") and
-                (std.mem.eql(u8, args[i + 1], "card-strip") or std.mem.eql(u8, args[i + 1], "nlbin") or std.mem.eql(u8, args[i + 1], "sauvola") or std.mem.eql(u8, args[i + 1], "none")))
-            {
-                i += 1;
-                if (std.mem.eql(u8, args[i], "card-strip")) opts.preprocess = .card_strip else if (std.mem.eql(u8, args[i], "nlbin")) opts.preprocess = .nlbin else if (std.mem.eql(u8, args[i], "sauvola")) opts.preprocess = .sauvola else opts.preprocess = .none;
-            } else {
-                opts.preprocess = .card_strip;
-            }
-        } else if (std.mem.eql(u8, arg, "--clean-name")) {
-            opts.clean_form_name = true;
-        } else if (std.mem.eql(u8, arg, "--beam-width") and i + 1 < args.len) {
-            i += 1;
-            opts.beam_width = try std.fmt.parseInt(u32, args[i], 10);
-        } else if (std.mem.eql(u8, arg, "--height") and i + 1 < args.len) {
-            i += 1;
-            opts.target_height = try std.fmt.parseInt(u32, args[i], 10);
-        } else if (std.mem.eql(u8, arg, "--lexicon") and i + 1 < args.len) {
-            i += 1;
-            lexicon_path = args[i];
-        } else if (std.mem.eql(u8, arg, "--lexicon-weight") and i + 1 < args.len) {
-            i += 1;
-            opts.lexicon_weight = try std.fmt.parseFloat(f32, args[i]);
-        } else if (std.mem.eql(u8, arg, "--threads") and i + 1 < args.len) {
-            i += 1;
-            opts.threads = try std.fmt.parseInt(u32, args[i], 10);
-        } else if (std.mem.eql(u8, arg, "--deskew")) {
-            opts.auto_deskew = true;
-        } else if (std.mem.eql(u8, arg, "--tta")) {
-            opts.tta = true;
-        } else if (std.mem.eql(u8, arg, "--int8")) {
-            // Quantize loaded models in-memory to per-row INT8 for faster inference
-            opts.target_height = opts.target_height; // marker handled below
-        } else if ((std.mem.eql(u8, arg, "-f") or std.mem.eql(u8, arg, "--format")) and i + 1 < args.len) {
-            i += 1;
-            format = ocr.formats.Format.parse(args[i]) orelse .json;
-        } else if (std.mem.eql(u8, arg, "-") or !std.mem.startsWith(u8, arg, "-")) {
+        } else if (equal(arg, "-o") or equal(arg, "--output")) {
+            if (out_file_path != null) return error.DuplicateOutput;
+            out_file_path = try value(args, &i);
+        } else if (equal(arg, "--all-pages")) all_pages = true else if (equal(arg, "--seg-model")) seg_path = try value(args, &i) else if (equal(arg, "-f") or equal(arg, "--format")) format = ocr.formats.Format.parse(try value(args, &i)) orelse return error.InvalidFormat else if (try common.consume(args, &i)) continue else if (equal(arg, "-") or !std.mem.startsWith(u8, arg, "-")) {
+            if (image_path != null) return error.MultipleInputs;
             image_path = arg;
-        }
+        } else return error.InvalidArgument;
     }
-
+    var opts = common.opts;
+    if (batch_path != null and (image_path != null or all_pages or format != .json)) return error.InvalidBatchOptions;
+    if (out_file_path) |dest| {
+        if (image_path orelse batch_path) |input| try distinct(io, input, dest);
+        for (model_paths.items) |model| try distinct(io, model, dest);
+        if (common.lexicon) |lp| try distinct(io, lp, dest);
+        if (seg_path) |sp| try distinct(io, sp, dest);
+    }
     if (model_paths.items.len == 0 or (image_path == null and batch_path == null)) {
         std.debug.print("Usage: ocr read (<image> | - | --batch jobs.jsonl) -m <model> [--mode line|column|block|sparse|multi] [--preprocess] [--clean-name] [--beam-width N] [--format text|md|csv|json|tsv|hocr|alto|pagexml]\n", .{});
         std.process.exit(2);
@@ -304,35 +341,25 @@ fn cmdRead(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
     }
     const model_ptrs = try allocator.alloc(*const ocr.model.Network.Network, model_paths.items.len);
     defer allocator.free(model_ptrs);
-    const quantize_runtime = blk: {
-        for (args) |a| if (std.mem.eql(u8, a, "--int8")) break :blk true;
-        break :blk false;
-    };
-    const out_file_path: ?[]const u8 = blk: {
-        var ai: usize = 0;
-        while (ai + 1 < args.len) : (ai += 1) {
-            if (std.mem.eql(u8, args[ai], "-o") or std.mem.eql(u8, args[ai], "--output")) break :blk args[ai + 1];
-        }
-        break :blk null;
-    };
-    const all_pages = blk: {
-        for (args) |a| if (std.mem.eql(u8, a, "--all-pages")) break :blk true;
-        break :blk false;
-    };
-
+    var segmentation = if (seg_path) |path| try ocr.model.hub.loadFromFile(allocator, io, path) else null;
+    defer if (segmentation) |*net| net.deinit(allocator);
+    if (segmentation) |*net| {
+        opts.seg_model = net;
+        if (opts.mode == .line) opts.mode = .auto;
+    }
     for (model_paths.items, 0..) |mp, idx| {
         loaded_models[idx] = try ocr.model.hub.loadFromFile(allocator, io, mp);
-        if (quantize_runtime) {
+        loaded_count += 1;
+        if (common.int8) {
             try loaded_models[idx].quantizeInt8(allocator);
             loaded_models[idx].dropRedundantFp32Weights(allocator);
         }
-        loaded_count += 1;
         model_ptrs[idx] = &loaded_models[idx];
     }
 
     var lexicon: ?ocr.recognize.ctc.Lexicon = null;
     defer if (lexicon) |*l| l.deinit(allocator);
-    if (lexicon_path) |lp| {
+    if (common.lexicon) |lp| {
         const ltxt = try std.Io.Dir.cwd().readFileAlloc(io, lp, allocator, .limited(32 * 1024 * 1024));
         defer allocator.free(ltxt);
         lexicon = try ocr.recognize.ctc.Lexicon.loadFromText(allocator, ltxt);
@@ -506,16 +533,20 @@ fn cmdSegment(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
     var img_path: ?[]const u8 = null;
     var mode: ocr.segment.types.PageSegMode = .auto;
     var auto_deskew = false;
+    var seg_path: ?[]const u8 = null;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         if (std.mem.eql(u8, args[i], "--mode") and i + 1 < args.len) {
             i += 1;
-            mode = parseMode(args[i]);
+            mode = try parseMode(args[i]);
+        } else if (equal(args[i], "--seg-model")) {
+            seg_path = try value(args, &i);
         } else if (std.mem.eql(u8, args[i], "--deskew")) {
             auto_deskew = true;
         } else if (std.mem.eql(u8, args[i], "-") or !std.mem.startsWith(u8, args[i], "-")) {
+            if (img_path != null) return error.MultipleInputs;
             img_path = args[i];
-        }
+        } else return error.InvalidArgument;
     }
     if (img_path == null) {
         std.debug.print("Usage: ocr segment (<image> | -) [--mode auto|block|column|sparse] [--deskew]\n", .{});
@@ -523,9 +554,16 @@ fn cmdSegment(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
     }
     const img = try loadImagePathOrStdin(allocator, io, img_path.?);
     defer img.deinit(allocator);
-    const seg = try ocr.segment.pageseg.segment(allocator, img, .{ .mode = mode, .auto_deskew = auto_deskew });
+    const aligned = try ocr.segment.pageseg.prepareDeskew(allocator, img, auto_deskew and (mode != .line or seg_path != null));
+    defer aligned.deinit(allocator);
+    const seg = if (seg_path) |path| blk: {
+        var net = try ocr.model.hub.loadFromFile(allocator, io, path);
+        defer net.deinit(allocator);
+        break :blk try ocr.segment.blla.segmentWithModel(allocator, &net, aligned.image, 0.3);
+    } else try ocr.segment.pageseg.segment(allocator, aligned.image, .{ .mode = mode });
     defer seg.deinit(allocator);
-    try out.print("{{\"width\":{d},\"height\":{d},\"lines\":[", .{ seg.width, seg.height });
+    for (seg.lines) |*line| line.bbox = aligned.sourceBox(line.bbox);
+    try out.print("{{\"width\":{d},\"height\":{d},\"segmentation_fallback\":{},\"lines\":[", .{ seg.width, seg.height, seg.neural_fallback });
     for (seg.lines, 0..) |l, idx| {
         if (idx > 0) try out.writeAll(",");
         try out.print("{{\"id\":{d},\"bbox\":[{d},{d},{d},{d}]}}", .{ l.id, l.bbox.x, l.bbox.y, l.bbox.w, l.bbox.h });
@@ -556,7 +594,7 @@ fn cmdTrain(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, 
             cfg.base_model_path = args[i];
         } else if (std.mem.eql(u8, arg, "--resize") and i + 1 < args.len) {
             i += 1;
-            if (std.mem.eql(u8, args[i], "both")) cfg.resize_mode = .both else if (std.mem.eql(u8, args[i], "new")) cfg.resize_mode = .new else cfg.resize_mode = .@"union";
+            if (std.mem.eql(u8, args[i], "both")) cfg.resize_mode = .both else if (std.mem.eql(u8, args[i], "new")) cfg.resize_mode = .new else if (equal(args[i], "union")) cfg.resize_mode = .@"union" else return error.InvalidResize;
         } else if (std.mem.eql(u8, arg, "--freeze-backbone") and i + 1 < args.len) {
             i += 1;
             cfg.freeze_backbone_steps = try std.fmt.parseInt(usize, args[i], 10);
@@ -580,7 +618,7 @@ fn cmdTrain(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, 
             cfg.warmup_steps = try std.fmt.parseInt(usize, args[i], 10);
         } else if (std.mem.eql(u8, arg, "--schedule") and i + 1 < args.len) {
             i += 1;
-            cfg.schedule = if (std.mem.eql(u8, args[i], "constant")) .constant else .cosine;
+            cfg.schedule = if (std.mem.eql(u8, args[i], "constant")) .constant else if (equal(args[i], "cosine")) .cosine else return error.InvalidSchedule;
         } else if (std.mem.eql(u8, arg, "--ema") and i + 1 < args.len) {
             i += 1;
             cfg.ema_decay = try std.fmt.parseFloat(f32, args[i]);
@@ -638,10 +676,8 @@ fn cmdEval(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
     var model_paths: std.ArrayList([]const u8) = .empty;
     defer model_paths.deinit(allocator);
     var eval_manifest: ?[]const u8 = null;
-    var lexicon_path: ?[]const u8 = null;
-    var use_int8 = false;
+    var common = Common{};
     var manifest_opts = ocr.train.Trainer.ManifestOptions{ .lazy = true };
-    var read_opts = ocr.recognize.Recognizer.ReadOptions{ .mode = .line };
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -652,32 +688,9 @@ fn cmdEval(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
         } else if ((std.mem.eql(u8, arg, "-e") or std.mem.eql(u8, arg, "--eval")) and i + 1 < args.len) {
             i += 1;
             eval_manifest = args[i];
-        } else if (std.mem.eql(u8, arg, "--preprocess") and i + 1 < args.len) {
-            i += 1;
-            if (std.mem.eql(u8, args[i], "card-strip") or std.mem.eql(u8, args[i], "card_strip")) read_opts.preprocess = .card_strip else if (std.mem.eql(u8, args[i], "nlbin")) read_opts.preprocess = .nlbin else if (std.mem.eql(u8, args[i], "sauvola")) read_opts.preprocess = .sauvola else read_opts.preprocess = .none;
-        } else if (std.mem.eql(u8, arg, "--clean-form-name")) {
-            read_opts.clean_form_name = true;
-        } else if (std.mem.eql(u8, arg, "--beam-width") and i + 1 < args.len) {
-            i += 1;
-            read_opts.beam_width = try std.fmt.parseInt(u32, args[i], 10);
-        } else if (std.mem.eql(u8, arg, "--lexicon") and i + 1 < args.len) {
-            i += 1;
-            lexicon_path = args[i];
-            if (read_opts.beam_width <= 1) read_opts.beam_width = 5;
-        } else if (std.mem.eql(u8, arg, "--lexicon-weight") and i + 1 < args.len) {
-            i += 1;
-            read_opts.lexicon_weight = try std.fmt.parseFloat(f32, args[i]);
-        } else if (std.mem.eql(u8, arg, "--int8")) {
-            use_int8 = true;
-        } else if (std.mem.eql(u8, arg, "--tta")) {
-            read_opts.tta = true;
-        } else if (std.mem.eql(u8, arg, "--manifest-relative")) {
-            manifest_opts.relative_to_manifest = true;
-        } else if (std.mem.eql(u8, arg, "--threads") and i + 1 < args.len) {
-            i += 1;
-            read_opts.threads = try std.fmt.parseInt(u32, args[i], 10);
-        } else return error.InvalidArgument;
+        } else if (equal(arg, "--manifest-relative")) manifest_opts.relative_to_manifest = true else if (!try common.consume(args, &i)) return error.InvalidArgument;
     }
+    var read_opts = common.opts;
     if (model_paths.items.len == 0 or eval_manifest == null) {
         std.debug.print("Usage: ocr eval -m <model> [-m <model2>] -e <evaluation.lst> [--preprocess card-strip] [--clean-form-name] [--lexicon <words.txt>] [--beam-width 5] [--int8]\n", .{});
         std.process.exit(2);
@@ -691,11 +704,11 @@ fn cmdEval(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
     }
     for (model_paths.items, 0..) |mp, idx| {
         nets[idx] = try ocr.model.hub.loadFromFile(allocator, io, mp);
-        if (use_int8) {
+        loaded += 1;
+        if (common.int8) {
             try nets[idx].quantizeInt8(allocator);
             nets[idx].dropRedundantFp32Weights(allocator);
         }
-        loaded += 1;
     }
     const ptrs = try allocator.alloc(*const ocr.model.Network.Network, nets.len);
     defer allocator.free(ptrs);
@@ -703,7 +716,7 @@ fn cmdEval(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
 
     var lex_opt: ?ocr.recognize.ctc.Lexicon = null;
     defer if (lex_opt) |*l| l.deinit(allocator);
-    if (lexicon_path) |lp| {
+    if (common.lexicon) |lp| {
         const lbytes = try std.Io.Dir.cwd().readFileAlloc(io, lp, allocator, .limited(32 * 1024 * 1024));
         defer allocator.free(lbytes);
         lex_opt = try ocr.recognize.ctc.Lexicon.loadFromText(allocator, lbytes);
@@ -940,9 +953,19 @@ fn cmdBench(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, 
 }
 
 test "parseMode maps Tesseract PSM and named modes" {
-    try std.testing.expectEqual(ocr.segment.types.PageSegMode.line, parseMode("7"));
-    try std.testing.expectEqual(ocr.segment.types.PageSegMode.column, parseMode("4"));
-    try std.testing.expectEqual(ocr.segment.types.PageSegMode.block, parseMode("6"));
-    try std.testing.expectEqual(ocr.segment.types.PageSegMode.sparse, parseMode("11"));
-    try std.testing.expectEqual(ocr.segment.types.PageSegMode.multi, parseMode("multi"));
+    try std.testing.expectEqual(ocr.segment.types.PageSegMode.line, try parseMode("7"));
+    try std.testing.expectEqual(ocr.segment.types.PageSegMode.column, try parseMode("4"));
+    try std.testing.expectEqual(ocr.segment.types.PageSegMode.block, try parseMode("6"));
+    try std.testing.expectEqual(ocr.segment.types.PageSegMode.sparse, try parseMode("11"));
+    try std.testing.expectEqual(ocr.segment.types.PageSegMode.multi, try parseMode("multi"));
+}
+
+test "common parsing preserves explicit greedy and rejects unknown modes" {
+    for ([_][]const []const u8{ &.{ "--beam-width", "1", "--lexicon", "words" }, &.{ "--lexicon", "words", "--beam-width", "1" } }) |args| {
+        var opts = Common{};
+        var i: usize = 0;
+        while (i < args.len) : (i += 1) try std.testing.expect(try opts.consume(args, &i));
+        try std.testing.expectEqual(1, opts.opts.beam_width);
+    }
+    try std.testing.expectError(error.InvalidMode, parseMode("typo"));
 }
