@@ -39,8 +39,13 @@ under `$work/fonts/`. These are Meltho fonts by Beth Mardutho, The Syriac Instit
 The renderer registers them for its process only. It also uses the macOS Noto Sans
 Syriac Regular font. The corpus contains random letter sequences, spaces and
 periods. Varying character width, stroke thickness and word spacing gives the
-network examples of gaps within and between words. The second set balances
-single, doubled and tripled letters across the alphabet in varying positions.
+network examples of gaps within and between words. The renderer paints
+the black letters first and uses antialiased white outlines for thinning.
+This preserves fractional ink coverage on fine strokes and periods.
+Width, weight and spacing draw from a private random sequence seeded with
+42 at the start of each file. Run the renderer on the whole TSV in order.
+
+The second set balances single, doubled and tripled letters across the alphabet in varying positions.
 The two `faces` sets use equal numbers of samples from all three fonts for
 a second training stage.
 
@@ -72,5 +77,28 @@ sets keep training and validation separate.
 for split in train val; do
   cat book-"$split".lst clusters-"$split".lst faces-words-"$split".lst \
     faces-short-"$split".lst contexts-"$split".lst neighbors-"$split".lst > syriac-"$split".lst
+done
+```
+
+## Compare renderer versions
+
+To reproduce the earlier training images, reuse the same lists and fonts
+in a separate directory. Older versions rasterized the white outline as
+a binary mask. That could erase small marks, including the final period
+on `contexts-test-24`. Keep the two versions in their respective splits.
+
+```sh
+mkdir original
+git -C "$source_dir" show 25eaa40:models/training/render.m > original/render.m
+clang -fobjc-arc -framework CoreText -framework AppKit original/render.m -o original/render
+ln -s ../fonts original/fonts
+(
+  cd original
+  for group in book clusters faces-words faces-short contexts neighbors; do
+    ./render "../$group.tsv"
+  done
+)
+for split in train val; do
+  sed 's,^,original/,' "syriac-$split.lst" > "original-$split.lst"
 done
 ```

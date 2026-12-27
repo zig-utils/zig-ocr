@@ -11,7 +11,7 @@ static NSImage *canvas(NSSize size, double stretch, int margin) {
     return image;
 }
 
-static NSImage *render(NSString *text, NSFont *font, BOOL syriac) {
+static NSImage *render(NSString *text, NSFont *font, BOOL syriac, unsigned *seed) {
     NSPoint origin = NSMakePoint(5, 0);
     NSDictionary *attrs = @{NSFontAttributeName:font, NSForegroundColorAttributeName:NSColor.blackColor};
     if (!syriac) {
@@ -21,9 +21,9 @@ static NSImage *render(NSString *text, NSFont *font, BOOL syriac) {
         return image;
     }
 
-    // Vary width, spacing and ink thickness on the bilevel Syriac lines.
-    double stretch = 0.92 + 0.025 * (rand() % 10);
-    double thin = -0.2 + 0.25 * (rand() % 10);
+    // Vary width, spacing and ink thickness on the Syriac lines.
+    double stretch = 0.92 + 0.025 * (rand_r(seed) % 10);
+    double thin = -0.2 + 0.25 * (rand_r(seed) % 10);
     NSMutableAttributedString *line = [[NSMutableAttributedString alloc] initWithString:text
                                                                             attributes:attrs];
     NSRange all = NSMakeRange(0, text.length);
@@ -31,7 +31,7 @@ static NSImage *render(NSString *text, NSFont *font, BOOL syriac) {
                           NSStrokeColorAttributeName:NSColor.whiteColor} range:all];
     for (NSUInteger i = 0; i < text.length; ++i) {
         if ([text characterAtIndex:i] == ' ') {
-            [line addAttribute:NSKernAttributeName value:@(font.pointSize * 0.045 * (rand() % 6))
+            [line addAttribute:NSKernAttributeName value:@(font.pointSize * 0.045 * (rand_r(seed) % 6))
                          range:NSMakeRange(i, 1)];
         }
     }
@@ -42,6 +42,9 @@ static NSImage *render(NSString *text, NSFont *font, BOOL syriac) {
     CGContextSetShouldAntialias(context, false);
     [line drawAtPoint:origin];
     if (thin > 0) {
+        // The white outline can cover every pixel center of a small dot.
+        // Blend its edge coverage so partial strokes still contribute ink.
+        CGContextSetShouldAntialias(context, true);
         [line addAttribute:NSStrokeWidthAttributeName value:@(thin) range:all];
         [line drawAtPoint:origin];
     }
@@ -56,7 +59,9 @@ int main(int argc, char **argv) {
             return 1;
         }
         [NSApplication sharedApplication];
-        srand(42);
+        // Framework calls may consume the process-wide rand() stream.
+        // Keep augmentation independent of font registration and drawing.
+        unsigned seed = 42;
         for (NSString *file in @[@"fonts/SyrCOMEdessa.otf", @"fonts/SyrCOMTalada.otf"]) {
             NSURL *url = [NSURL fileURLWithPath:file];
             CTFontManagerRegisterFontsForURL((__bridge CFURLRef)url, kCTFontManagerScopeProcess, NULL);
@@ -85,7 +90,7 @@ int main(int argc, char **argv) {
                     return 1;
                 }
                 NSImage *image = render(text, font, [face hasPrefix:@"Estrangelo"] ||
-                                                    [face hasPrefix:@"NotoSansSyriac"]);
+                                                    [face hasPrefix:@"NotoSansSyriac"], &seed);
                 NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:image.TIFFRepresentation];
                 NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
                 if (![png writeToFile:[name stringByAppendingString:@".png"] options:NSDataWritingAtomic error:&error] ||
