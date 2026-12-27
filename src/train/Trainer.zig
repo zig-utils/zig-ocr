@@ -324,7 +324,7 @@ pub fn evaluateModelsWithOptions(
         }
     } else {
         var next_idx = std.atomic.Value(usize).init(0);
-        var failed = std.atomic.Value(bool).init(false);
+        var failed = @import("../worker_error.zig"){};
         var inner_opts = read_opts;
         inner_opts.threads = 1; // avoid oversubscription when evaluating samples in parallel
 
@@ -335,20 +335,20 @@ pub fn evaluateModelsWithOptions(
             opts: Recognizer.ReadOptions,
             preds: []?[]u8,
             next_idx: *std.atomic.Value(usize),
-            failed: *std.atomic.Value(bool),
+            failed: *@import("../worker_error.zig"),
 
             fn run(ctx: *@This()) void {
                 while (true) {
-                    if (ctx.failed.load(.acquire)) return;
+                    if (ctx.failed.stopped()) return;
                     const idx = ctx.next_idx.fetchAdd(1, .monotonic);
                     if (idx >= ctx.samples.len) return;
-                    const reading = Recognizer.recognizeImage(ctx.allocator, ctx.models, ctx.samples[idx].image, ctx.opts) catch {
-                        ctx.failed.store(true, .release);
+                    const reading = Recognizer.recognizeImage(ctx.allocator, ctx.models, ctx.samples[idx].image, ctx.opts) catch |err| {
+                        ctx.failed.record(idx, err);
                         return;
                     };
                     defer reading.deinit(ctx.allocator);
-                    ctx.preds[idx] = ctx.allocator.dupe(u8, reading.text) catch {
-                        ctx.failed.store(true, .release);
+                    ctx.preds[idx] = ctx.allocator.dupe(u8, reading.text) catch |err| {
+                        ctx.failed.record(idx, err);
                         return;
                     };
                 }
@@ -373,7 +373,7 @@ pub fn evaluateModelsWithOptions(
         }
         Ctx.run(&ctx);
         for (threads[0..spawned]) |th| th.join();
-        if (failed.load(.acquire)) return error.OutOfMemory;
+        try failed.check();
     }
 
     for (samples, 0..) |s, i| {

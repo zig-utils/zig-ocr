@@ -1091,7 +1091,7 @@ pub fn recognizeImage(
     } else {
         // Multi-threaded line-level parallel recognition!
         var next_idx = std.atomic.Value(usize).init(0);
-        var failed = std.atomic.Value(bool).init(false);
+        var failed = @import("../worker_error.zig"){};
 
         const WorkerCtx = struct {
             allocator: std.mem.Allocator,
@@ -1101,40 +1101,40 @@ pub fn recognizeImage(
             opts: ReadOptions,
             out: []?LineReading,
             next_idx: *std.atomic.Value(usize),
-            failed: *std.atomic.Value(bool),
+            failed: *@import("../worker_error.zig"),
 
             fn run(ctx: *@This()) void {
                 while (true) {
-                    if (ctx.failed.load(.acquire)) return;
+                    if (ctx.failed.stopped()) return;
                     const idx = ctx.next_idx.fetchAdd(1, .monotonic);
                     if (idx >= ctx.lines.len) return;
                     const line = ctx.lines[idx];
                     const cropped = if (line.baseline) |bl|
-                        dewarp.dewarpBaseline(ctx.allocator, ctx.work, bl, @as(f32, @floatFromInt(line.bbox.h)) * 0.72, @as(f32, @floatFromInt(line.bbox.h)) * 0.28, ctx.opts.target_height) catch {
-                            ctx.failed.store(true, .release);
+                        dewarp.dewarpBaseline(ctx.allocator, ctx.work, bl, @as(f32, @floatFromInt(line.bbox.h)) * 0.72, @as(f32, @floatFromInt(line.bbox.h)) * 0.28, ctx.opts.target_height) catch |err| {
+                            ctx.failed.record(idx, err);
                             return;
                         }
                     else
-                        ctx.work.crop(ctx.allocator, line.bbox.x, line.bbox.y, line.bbox.w, line.bbox.h) catch {
-                            ctx.failed.store(true, .release);
+                        ctx.work.crop(ctx.allocator, line.bbox.x, line.bbox.y, line.bbox.w, line.bbox.h) catch |err| {
+                            ctx.failed.record(idx, err);
                             return;
                         };
                     defer cropped.deinit(ctx.allocator);
                     if (ctx.opts.mode != .line and ctx.opts.preprocess == .none) {
-                        const cleaned_opt = card_strip.cleanSegmentedPageLine(ctx.allocator, cropped) catch {
-                            ctx.failed.store(true, .release);
+                        const cleaned_opt = card_strip.cleanSegmentedPageLine(ctx.allocator, cropped) catch |err| {
+                            ctx.failed.record(idx, err);
                             return;
                         };
                         if (cleaned_opt) |cl| {
                             defer cl.deinit(ctx.allocator);
-                            ctx.out[idx] = recognizeLine(ctx.allocator, ctx.models, cl, line.bbox, @intCast(idx), ctx.opts) catch {
-                                ctx.failed.store(true, .release);
+                            ctx.out[idx] = recognizeLine(ctx.allocator, ctx.models, cl, line.bbox, @intCast(idx), ctx.opts) catch |err| {
+                                ctx.failed.record(idx, err);
                                 return;
                             };
                         }
                     } else {
-                        ctx.out[idx] = recognizeLine(ctx.allocator, ctx.models, cropped, line.bbox, @intCast(idx), ctx.opts) catch {
-                            ctx.failed.store(true, .release);
+                        ctx.out[idx] = recognizeLine(ctx.allocator, ctx.models, cropped, line.bbox, @intCast(idx), ctx.opts) catch |err| {
+                            ctx.failed.record(idx, err);
                             return;
                         };
                     }
@@ -1165,7 +1165,7 @@ pub fn recognizeImage(
         // Main thread also participates as a worker.
         WorkerCtx.run(&ctx);
         for (threads[0..spawned]) |th| th.join();
-        if (failed.load(.acquire)) return error.OutOfMemory;
+        try failed.check();
     }
 
     var final_lines_list: std.ArrayList(LineReading) = .empty;
