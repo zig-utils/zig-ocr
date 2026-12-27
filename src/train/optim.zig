@@ -32,18 +32,32 @@ pub const AdamW = struct {
     step_count: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator, params: []ParamSlice, cfg: Config) !AdamW {
+        // Ownership of params transfers on entry, including failed initialization.
+        errdefer allocator.free(params);
         const m = try allocator.alloc([]f32, params.len);
         errdefer allocator.free(m);
         const v = try allocator.alloc([]f32, params.len);
         errdefer allocator.free(v);
         const ema: ?[][]f32 = if (cfg.ema_decay > 0.0) try allocator.alloc([]f32, params.len) else null;
 
+        var initialized: usize = 0;
+        errdefer {
+            for (m[0..initialized]) |row| allocator.free(row);
+            for (v[0..initialized]) |row| allocator.free(row);
+            if (ema) |e| {
+                for (e[0..initialized]) |row| allocator.free(row);
+                allocator.free(e);
+            }
+        }
         for (params, 0..) |p, i| {
             m[i] = try allocator.alloc(f32, p.data.len);
+            errdefer allocator.free(m[i]);
             @memset(m[i], 0.0);
             v[i] = try allocator.alloc(f32, p.data.len);
+            errdefer allocator.free(v[i]);
             @memset(v[i], 0.0);
             if (ema) |e| e[i] = try allocator.dupe(f32, p.data);
+            initialized += 1;
         }
         return .{ .cfg = cfg, .params = params, .m = m, .v = v, .ema = ema };
     }
@@ -79,8 +93,8 @@ pub const AdamW = struct {
 
     /// Perform one AdamW parameter update (scaling accumulated gradients by `inv_batch`).
     pub fn step(self: *AdamW, inv_batch: f32) f32 {
-        self.step_count += 1;
         const lr = self.currentLr();
+        self.step_count += 1;
         const freeze_backbone = self.step_count <= self.cfg.freeze_backbone_steps;
 
         // 1. Global L2 norm for gradient clipping.
@@ -98,9 +112,8 @@ pub const AdamW = struct {
         else
             1.0;
 
-        const t_f: f64 = @floatFromInt(self.step_count);
-        const bc1: f32 = @floatCast(1.0 - std.math.pow(f64, self.cfg.beta1, t_f));
-        const bc2: f32 = @floatCast(1.0 - std.math.pow(f64, self.cfg.beta2, t_f));
+        const head = corrections(self.cfg, self.step_count);
+        const backbone = corrections(self.cfg, @max(1, self.step_count -| self.cfg.freeze_backbone_steps));
         const Vec = gemm.Vec;
         const VL = gemm.VecLen;
         const scale_g_v: Vec = @splat(inv_batch * clip_scale);
@@ -108,13 +121,16 @@ pub const AdamW = struct {
         const om_b1_v: Vec = @splat(1.0 - self.cfg.beta1);
         const b2_v: Vec = @splat(self.cfg.beta2);
         const om_b2_v: Vec = @splat(1.0 - self.cfg.beta2);
-        const inv_bc1_v: Vec = @splat(1.0 / bc1);
-        const inv_bc2_v: Vec = @splat(1.0 / bc2);
         const lr_v: Vec = @splat(lr);
         const eps_v: Vec = @splat(self.cfg.eps);
 
         for (self.params, 0..) |p, pi| {
             if (freeze_backbone and !p.is_head) continue;
+            const bc = if (p.is_head) head else backbone;
+            const bc1 = bc[0];
+            const bc2 = bc[1];
+            const inv_bc1_v: Vec = @splat(1.0 / bc1);
+            const inv_bc2_v: Vec = @splat(1.0 / bc2);
             const m_s = self.m[pi];
             const v_s = self.v[pi];
             const wd = if (p.decay) self.cfg.weight_decay else 0.0;
@@ -175,3 +191,26 @@ pub const AdamW = struct {
         }
     }
 };
+
+fn corrections(cfg: Config, steps: usize) [2]f32 {
+    const t: f64 = @floatFromInt(steps);
+    return .{ @floatCast(1.0 - std.math.pow(f64, cfg.beta1, t)), @floatCast(1.0 - std.math.pow(f64, cfg.beta2, t)) };
+}
+
+fn exerciseAdam(a: std.mem.Allocator) !void {
+    var w: [2]f32 = @splat(1);
+    var g: [2]f32 = @splat(1);
+    const p = try a.alloc(ParamSlice, 2);
+    for (p, 0..) |*param, i| param.* = .{ .data = w[i..][0..1], .grad = g[i..][0..1], .decay = false, .is_head = i == 1 };
+    var opt = try AdamW.init(a, p, .{ .lr = 0.01, .warmup_steps = 10, .total_steps = 11, .ema_decay = 0.9, .freeze_backbone_steps = 9 });
+    defer opt.deinit(a);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.001), opt.step(1), 1e-7);
+    for (1..9) |_| _ = opt.step(1);
+    try std.testing.expectEqual(@as(f32, 1), w[0]);
+    try std.testing.expectEqual(@as(f32, 0.01), opt.step(1));
+    try std.testing.expectApproxEqAbs(@as(f32, 0.99), w[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0002), opt.step(1), 1e-7);
+}
+test "AdamW warmup, independent backbone clock and allocation failures" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, exerciseAdam, .{});
+}
