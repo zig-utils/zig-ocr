@@ -51,6 +51,41 @@ bun test ts                             # Bun FFI binding tests
 bun scripts/check-pin.ts                # Toolchain & version pin check
 ```
 
+## Recognition and batch output
+
+Read and evaluation share the mode, preprocessing, normalization, thread, lexicon, and beam settings. A lexicon selects beam width 5 by default. An explicit `--beam-width` from 1 to 32 takes precedence in either order. Use `--normalization nfc|nfd|none` to control the form of decoded text and words. Both `--clean-name` and `--clean-form-name` enable form cleanup. JSON keeps the original reading in `raw_text` even for lines removed by cleanup.
+
+Use `--seg-model PATH` on `read` or `segment` for neural baseline detection. When no usable ridges are found, the engine runs automatic classical segmentation and sets `segmentation_fallback` in JSON. With `--deskew`, the segmenter and recognizer share the rotated page. The engine maps the boxes back to the page before rotation.
+
+```sh
+ocr read archive.tif -m model.safetensors --all-pages -f alto -o archive.xml
+ocr read archive.tif -m model.safetensors --all-pages -f pagexml -o 'page-{page}.xml'
+ocr read --batch pages.jsonl -m model.safetensors --threads 4 -o readings.json
+ocr preprocess --batch crops.jsonl --preset sauvola
+```
+
+For TIFF input, `--all-pages` writes a JSON array, one TSV or CSV table with one-based page numbers, or one hOCR or ALTO document. Multipage PAGE XML needs the `{page}` filename placeholder. Other image types retain single-image output, including when piped through stdin.
+
+Each nonblank JSONL input line supplies `{"path":"scan.png"}` for recognition or `{"src":"scan.png","dst":"clean.png"}` for preprocessing. Recognition batches require JSON output. The ordered `results` array includes a zero-based `index` and one-based source `line` for each job, including invalid jobs. Records at or above the 1 MiB reader capacity return `RecordTooLong`. At most two jobs per worker are buffered, with a maximum of 32 batch workers. Rejected strips report `ok=false` and `rejected_sliver=true` in recognition JSON. Bun exposes `rejectedSliver`. File batches in the v1 ABI use newline separators, so Bun rejects empty paths and paths containing CR, LF or NUL.
+
+## Models and training
+
+Use `ocr models get URL --sha256 HEX -o models` to check an expected SHA-256 digest for one download. Downloads are limited to 512 MiB and must load as models before installation. Missing parameters, incompatible tensor dimensions and ambiguous names are errors. The codec supports a single ID per label. Kraken or Tesseract mappings that require sequences return `UnsupportedCodec`.
+
+Training requires `-o PREFIX` and saves `PREFIX_best.safetensors`. Both the returned network and the checkpoint contain the parameters that earned the best validation CER, including EMA when enabled. Validation labels never extend the training vocabulary. Use `--manifest-relative` on `train` and `eval` to resolve image paths from the manifest directory. The default base is the working directory. A sibling `.gt.txt` file supplies the transcription. The CLI caches targets and loads pixels as workers need them.
+
+## Validation and measurements
+
+Run `python3 tests/cli.py` after building the CLI. The test uses `xmllint` and checks the hashes of the [ALTO 4.4](https://www.loc.gov/standards/alto/v4/alto-4-4.xsd), [XLink](https://www.loc.gov/standards/mets/xlink.xsd) and [PAGE 2019](https://www.primaresearch.org/schema/PAGE/gts/pagecontent/2019-07-15/pagecontent.xsd) schemas. For offline checks set `OCR_SCHEMA_DIR` to a directory containing the original files named `alto.xsd`, `xlink.xsd` and `page.xsd`.
+
+```sh
+zig build -Doptimize=fast
+zig build bench -- zig-out/bench.json
+python3 bench/report.py zig-out/bench.json zig-out/bin/ocr
+```
+
+The benchmark suite measures kernels, a BiLSTM, CTC, and generated three-line pages. The companion `.pipeline.jsonl` records requested peak heap bytes during inference separately from resident model weights, plus single-run latency and text agreement. The synthetic models make comparisons repeatable. Use a labeled evaluation manifest for recognition accuracy. On Linux and macOS the report script adds a beam-memory chart and ordered batch timings with a large first page. CI keeps these measurements by commit on Ubuntu 24.04.
+
 ## License
 
 MIT
