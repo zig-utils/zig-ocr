@@ -27,16 +27,19 @@ pub fn ctcLossAndGrad(
     dlogits: []f32,
 ) !f32 {
     @memset(dlogits, 0.0);
-    if (seq_len == 0 or num_classes == 0) return 0.0;
+    if (num_classes == 0 or dlogits.len != logits.len or logits.len != try std.math.mul(usize, seq_len, num_classes)) return error.InvalidArgument;
+    if (seq_len == 0) return if (targets.len == 0) 0 else error.ImpossibleAlignment;
+    for (targets) |id| if (id == 0 or id >= num_classes) return error.InvalidCodec;
+    for (logits) |v| if (!std.math.isFinite(v)) return error.NonFiniteLoss;
 
     // Extended sequence `ext` of length S = 2*U + 1: [blank, y_0, blank, y_1, ..., blank]
     const S = 2 * targets.len + 1;
     // If sequence is too short to spell target (including repeated-label blanks), skip safely.
     var min_t: usize = targets.len;
-    for (1..targets.len) |i| {
+    for (@min(1, targets.len)..targets.len) |i| {
         if (targets[i] == targets[i - 1]) min_t += 1;
     }
-    if (seq_len < @max(1, min_t)) return 0.0;
+    if (seq_len < min_t) return error.ImpossibleAlignment;
 
     const ext = try allocator.alloc(u32, S);
     defer allocator.free(ext);
@@ -55,6 +58,16 @@ pub fn ctcLossAndGrad(
         for (0..num_classes) |c| sum_e += @exp(logits[c * seq_len + t] - max_v);
         const lse = max_v + @log(sum_e);
         for (0..num_classes) |c| log_p[t * num_classes + c] = logits[c * seq_len + t] - lse;
+    }
+
+    if (targets.len == 0) {
+        var loss: f32 = 0;
+        for (0..seq_len) |t| {
+            loss -= log_p[t * num_classes];
+            for (0..num_classes) |c| dlogits[c * seq_len + t] = @exp(log_p[t * num_classes + c]) - @as(f32, if (c == 0) 1 else 0);
+        }
+        if (!std.math.isFinite(loss)) return error.NonFiniteLoss;
+        return loss;
     }
 
     // 2. Forward pass alpha[T, S]
@@ -85,7 +98,7 @@ pub fn ctcLossAndGrad(
 
     const last_row = alpha[(seq_len - 1) * S .. seq_len * S];
     const log_z = if (S > 1) logAdd(last_row[S - 1], last_row[S - 2]) else last_row[0];
-    if (!std.math.isFinite(log_z)) return 0.0;
+    if (!std.math.isFinite(log_z)) return error.NonFiniteLoss;
 
     // 3. Backward pass beta[T, S]
     const beta = try allocator.alloc(f32, seq_len * S);
@@ -168,4 +181,14 @@ test "log-space CTC loss analytical gradient matches central finite differences"
         const num = (lp - lm) / (2.0 * eps);
         try std.testing.expectApproxEqAbs(num, dlogits[i], 3e-3);
     }
+}
+
+test "CTC blank-only, impossible alignment and nonfinite loss are distinct" {
+    const a = std.testing.allocator;
+    var g: [4]f32 = undefined;
+    const loss = try ctcLossAndGrad(a, &.{ 0, 0, 0, 0 }, 2, 2, &.{}, &g);
+    try std.testing.expectApproxEqAbs(@as(f32, 2 * @log(2.0)), loss, 1e-6);
+    try std.testing.expectEqualSlices(f32, &.{ -0.5, -0.5, 0.5, 0.5 }, &g);
+    try std.testing.expectError(error.ImpossibleAlignment, ctcLossAndGrad(a, &.{ 0, 0, 0, 0 }, 2, 2, &.{ 1, 1 }, &g));
+    try std.testing.expectError(error.NonFiniteLoss, ctcLossAndGrad(a, &.{ 0, 0, 0, std.math.nan(f32) }, 2, 2, &.{1}, &g));
 }

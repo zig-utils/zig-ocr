@@ -50,6 +50,15 @@ pub const TrainConfig = struct {
     seed: u64 = 42,
     output_prefix: ?[]const u8 = null,
     quiet: bool = false,
+    threads: u32 = 0,
+
+    pub fn validate(self: TrainConfig, io: ?std.Io) !void {
+        if ((self.output_prefix != null or self.base_model_path != null) and io == null) return error.MissingIo;
+        if (self.epochs == 0 or self.epochs == std.math.maxInt(usize) or self.batch_size == 0 or self.grad_accum == 0 or
+            !std.math.isFinite(self.lrate) or self.lrate <= 0 or !std.math.isFinite(self.weight_decay) or self.weight_decay < 0 or
+            !std.math.isFinite(self.ema_decay) or self.ema_decay < 0 or self.ema_decay >= 1) return error.InvalidTrainingConfig;
+        _ = std.math.mul(usize, self.batch_size, self.grad_accum) catch return error.InvalidTrainingConfig;
+    }
 };
 
 pub const EpochMetrics = struct {
@@ -117,13 +126,16 @@ pub fn train(
     val_samples: []const Sample,
     cfg: TrainConfig,
 ) !TrainResult {
+    try cfg.validate(io);
     if (train_samples.len == 0) return error.EmptyDataset;
+    const eff_batch = cfg.batch_size * cfg.grad_accum;
+    const steps_per_epoch = 1 + (train_samples.len - 1) / eff_batch;
+    const total_steps = std.math.mul(usize, steps_per_epoch, cfg.epochs) catch return error.InvalidTrainingConfig;
 
     // 1. Collect corpus texts and build target codec.
-    const all_texts = try allocator.alloc([]const u8, train_samples.len + val_samples.len);
+    const all_texts = try allocator.alloc([]const u8, train_samples.len);
     defer allocator.free(all_texts);
     for (train_samples, 0..) |s, i| all_texts[i] = s.text;
-    for (val_samples, 0..) |s, i| all_texts[train_samples.len + i] = s.text;
     const corpus_codec = try Codec.initFromCorpus(allocator, all_texts, .nfc);
 
     // 2. Initialize from scratch or load `--base` model and resize CTC head (`--resize union`).
@@ -131,9 +143,14 @@ pub fn train(
     if (cfg.base_model_path) |bpath| {
         defer corpus_codec.deinit(allocator);
         net = try hub.loadFromFile(allocator, io.?, bpath);
+        errdefer net.deinit(allocator);
         try net.resizeOutputHead(allocator, corpus_codec, cfg.resize_mode, cfg.seed);
     } else {
-        net = try Network.initFromVgsl(allocator, cfg.vgsl_spec, corpus_codec, cfg.seed);
+        net = Network.initFromVgsl(allocator, cfg.vgsl_spec, corpus_codec, cfg.seed) catch |err| {
+            corpus_codec.deinit(allocator);
+            return err;
+        };
+        errdefer net.deinit(allocator);
         // Ensure output linear head matches corpus codec classes.
         const dummy = try net.codec.clone(allocator);
         defer dummy.deinit(allocator);
@@ -145,19 +162,45 @@ pub fn train(
     }
     errdefer net.deinit(allocator);
 
-    const eff_batch = @max(1, cfg.batch_size * @max(1, cfg.grad_accum));
-    const steps_per_epoch = @max(1, (train_samples.len + eff_batch - 1) / eff_batch);
+    if (val_samples.len > 0) {
+        const validation = try allocator.alloc([]const u8, val_samples.len);
+        defer allocator.free(validation);
+        for (val_samples, 0..) |sample, i| validation[i] = sample.text;
+        const val_codec = try Codec.initFromCorpus(allocator, validation, .nfc);
+        defer val_codec.deinit(allocator);
+        for (val_codec.labels[1..]) |label| {
+            const ids = try net.codec.encode(allocator, label);
+            defer allocator.free(ids);
+            if (ids.len == 0 and !cfg.quiet) std.debug.print("Unseen validation label {s}\n", .{label});
+        }
+    }
+    const targets = try allocator.alloc([]u32, train_samples.len);
+    var encoded: usize = 0;
+    defer {
+        for (targets[0..encoded]) |ids| allocator.free(ids);
+        allocator.free(targets);
+    }
+    for (train_samples, 0..) |sample, i| {
+        targets[i] = try net.codec.encode(allocator, sample.text);
+        encoded += 1;
+    }
     const params = try net.collectParams(allocator);
     var opt = try optim.AdamW.init(allocator, params, .{
         .lr = cfg.lrate,
         .weight_decay = cfg.weight_decay,
         .warmup_steps = cfg.warmup_steps,
-        .total_steps = steps_per_epoch * cfg.epochs,
+        .total_steps = total_steps,
         .schedule = cfg.schedule,
         .ema_decay = cfg.ema_decay,
         .freeze_backbone_steps = cfg.freeze_backbone_steps,
     });
     defer opt.deinit(allocator);
+
+    // Snapshot the parameters that actually achieved the reported validation score, including EMA.
+    var count: usize = 0;
+    for (params) |p| count += p.data.len;
+    const best = try allocator.alloc(f32, count);
+    defer allocator.free(best);
 
     const order = try allocator.alloc(usize, train_samples.len);
     defer allocator.free(order);
@@ -185,15 +228,15 @@ pub fn train(
 
         var loss_sum: f64 = 0.0;
         var loss_cnt: usize = 0;
+        var impossible: usize = 0;
+        var nonfinite: usize = 0;
         var accum_count: usize = 0;
         var last_lr: f32 = cfg.lrate;
         net.zeroGrads();
 
         for (order) |idx| {
             const sample = train_samples[idx];
-            const target_ids = try net.codec.encode(allocator, sample.text);
-            defer allocator.free(target_ids);
-            if (target_ids.len == 0) continue;
+            const target_ids = targets[idx];
 
             var aug_img: ?Image.GrayImage = null;
             defer if (aug_img) |im| im.deinit(allocator);
@@ -205,7 +248,7 @@ pub fn train(
             const input = try Recognizer.lineToInputTensor(allocator, &net, use_img);
             defer input.deinit(allocator);
 
-            const fwd = try net.forward(allocator, input, rng);
+            const fwd = try net.forwardWithOptions(allocator, input, rng, .{ .parallel_bidir = cfg.threads > 1 });
             defer fwd.logits.deinit(allocator);
             defer fwd.cache.?.deinit(allocator);
             try net.validateRecognition(fwd.logits);
@@ -213,16 +256,25 @@ pub fn train(
             var dlogits = try @import("../tensor/Tensor.zig").Tensor.initZero(allocator, fwd.logits.shape);
             defer dlogits.deinit(allocator);
 
-            const loss = try ctc_loss.ctcLossAndGrad(
+            const loss = ctc_loss.ctcLossAndGrad(
                 allocator,
                 fwd.logits.data,
                 fwd.logits.shape.c,
                 fwd.logits.shape.w,
                 target_ids,
                 dlogits.data,
-            );
-
-            if (std.math.isFinite(loss) and loss > 0.0) {
+            ) catch |err| switch (err) {
+                error.ImpossibleAlignment => {
+                    impossible += 1;
+                    continue;
+                },
+                error.NonFiniteLoss => {
+                    nonfinite += 1;
+                    continue;
+                },
+                else => return err,
+            };
+            {
                 const dx = try net.backward(allocator, dlogits, fwd.cache.?);
                 dx.deinit(allocator);
                 loss_sum += loss;
@@ -236,6 +288,8 @@ pub fn train(
                 accum_count = 0;
             }
         }
+        if (!cfg.quiet and impossible + nonfinite > 0) std.debug.print("Skipped {d} impossible alignments and {d} nonfinite losses\n", .{ impossible, nonfinite });
+        if (loss_cnt == 0) return error.NoUsableUpdates;
         if (accum_count > 0) {
             last_lr = opt.step(1.0 / @as(f32, @floatFromInt(accum_count)));
             net.zeroGrads();
@@ -244,17 +298,21 @@ pub fn train(
         // Evaluate on validation set (using EMA shadow weights if enabled).
         const eval_set = if (val_samples.len > 0) val_samples else train_samples;
         if (opt.ema != null) opt.swapEma();
-        const val_summary = try evaluateModel(allocator, &net, eval_set);
+        const val_summary = try evaluateModelsWithOptions(allocator, &.{&net}, eval_set, .{ .threads = cfg.threads });
 
         const improved = val_summary.cer < best_cer - 1e-5;
         if (improved) {
+            var offset: usize = 0;
+            for (params) |p| {
+                @memcpy(best[offset..][0..p.data.len], p.data);
+                offset += p.data.len;
+            }
             best_cer = val_summary.cer;
             best_epoch = epoch;
             stale_epochs = 0;
             if (cfg.output_prefix) |prefix| {
                 if (io) |io_ctx| {
-                    if (best_path) |old| allocator.free(old);
-                    best_path = try std.fmt.allocPrint(allocator, "{s}_best.safetensors", .{prefix});
+                    if (best_path == null) best_path = try std.fmt.allocPrint(allocator, "{s}_best.safetensors", .{prefix});
                     try hub.saveSafetensorsToFile(allocator, io_ctx, best_path.?, net, false);
                 }
             }
@@ -280,8 +338,12 @@ pub fn train(
         if (cfg.lag > 0 and stale_epochs >= cfg.lag and epoch >= 4) break;
     }
 
-    // Leave EMA weights installed if enabled.
-    if (opt.ema != null) opt.swapEma();
+    if (best_epoch == 0) return error.NoUsableUpdates;
+    var offset: usize = 0;
+    for (params) |p| {
+        @memcpy(p.data, best[offset..][0..p.data.len]);
+        offset += p.data.len;
+    }
 
     return .{
         .model = net,
@@ -303,6 +365,7 @@ pub fn evaluateModelsWithOptions(
     samples: []const Sample,
     read_opts: Recognizer.ReadOptions,
 ) !eval.EvalSummary {
+    if (samples.len == 0) return error.EmptyDataset;
     const pairs = try allocator.alloc(eval.EvalPair, samples.len);
     defer allocator.free(pairs);
     const preds = try allocator.alloc(?[]u8, samples.len);
@@ -459,4 +522,11 @@ test "end-to-end synthetic German HTR training converges and saves/reloads safet
 
     const s_eval = try evaluateModel(a, &reloaded, samples);
     try std.testing.expect(s_eval.cer < 0.25);
+}
+
+test "training rejects invalid configuration before loading a model" {
+    try std.testing.expectError(error.MissingIo, (TrainConfig{ .base_model_path = "model" }).validate(null));
+    try std.testing.expectError(error.InvalidTrainingConfig, (TrainConfig{ .epochs = 0 }).validate(null));
+    try std.testing.expectError(error.InvalidTrainingConfig, (TrainConfig{ .ema_decay = 1 }).validate(null));
+    try std.testing.expectError(error.InvalidTrainingConfig, (TrainConfig{ .grad_accum = 2, .batch_size = std.math.maxInt(usize) }).validate(null));
 }
