@@ -63,7 +63,7 @@ def generate(name, seed, make, counts, seen):
                     while label in seen:
                         label = make(rng, i)
                     seen.add(label)
-                    if make is syriac:
+                    if make in (syriac, clusters):
                         face = rng.choices(["EstrangeloEdessa", "EstrangeloTalada",
                                             "NotoSansSyriac-Regular"], [60, 15, 25])[0]
                         size = rng.choice([32, 40, 46, 54])
@@ -75,8 +75,23 @@ def generate(name, seed, make, counts, seen):
                     print(base + ".png", file=images)
 
 
+def clusters(rng, i):
+    words = []
+    count = rng.randint(3, 5)
+    position = rng.randrange(count)
+    for j in range(count):
+        if j == position:
+            # Cover each letter alone, doubled and tripled in varying word positions.
+            word = SYRIAC[i % len(SYRIAC)] * (1 + i // len(SYRIAC) % 3)
+        else:
+            word = "".join(rng.choices(SYRIAC, k=rng.randint(1, 5)))
+        words.append(word + ("." if rng.random() < 0.09 else ""))
+    return " ".join(words)
+
+
 if __name__ == "__main__":
     seen = set()
     generate("latin", 81342, phrase, (180, 24, 40), seen)
     generate("letters", 7291, letters, (192, 48, 80), seen)
     generate("book", 36810, syriac, (700, 42, 90), seen)
+    generate("clusters", 9721, clusters, (1092, 78, 156), seen)
