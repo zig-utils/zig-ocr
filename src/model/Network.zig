@@ -176,6 +176,16 @@ pub const Network = struct {
     codec: Codec,
     layers: []Layer,
 
+    /// Tesseract runs the recurrent layers over the scaled line itself.
+    /// White context outside the first convolution must not add timesteps.
+    pub fn setTesseractInput(self: *Network) void {
+        self.norm_mode = .tesseract_signed;
+        self.pad = 0;
+        if (self.layers.len > 0 and self.layers[0] == .conv2d) {
+            self.layers[0].conv2d.spec.pad_value = 1.0;
+        }
+    }
+
     pub fn initFromVgsl(allocator: std.mem.Allocator, spec_str: []const u8, codec: Codec, seed: u64) !Network {
         const parsed = try vgsl.parse(allocator, spec_str);
         defer parsed.deinit(allocator);

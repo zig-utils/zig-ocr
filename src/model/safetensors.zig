@@ -183,11 +183,12 @@ pub fn loadFromBytes(allocator: std.mem.Allocator, bytes: []const u8) !Network {
     errdefer net.deinit(allocator);
     try net.bindImportedCodec(allocator);
     net.seg_type = seg_type;
-    net.norm_mode = norm_mode;
     net.one_channel_mode = one_channel_mode;
-    net.pad = pad;
-    if (norm_mode == .tesseract_signed and net.layers.len > 0 and net.layers[0] == .conv2d) {
-        net.layers[0].conv2d.spec.pad_value = 1.0;
+    // hyper_params.pad describes Kraken inputs. Older Tesseract conversions
+    // inherited that default even though their line transform has no margin.
+    switch (norm_mode) {
+        .kraken_invert => net.pad = pad,
+        .tesseract_signed => net.setTesseractInput(),
     }
 
     // Populate tensor weights by matching Kraken `<prefix>.nn.<layer>.<param>` (or `nn.<layer>.<param>`).
@@ -674,4 +675,39 @@ test "Kraken validates every ID against the CTC head and retains spare classes" 
             try std.testing.expectEqualSlices(u32, &.{ 1, 2 }, ids);
         }
     }
+}
+
+test "Tesseract uses the scaled line width even in older safetensors with Kraken padding" {
+    const a = std.testing.allocator;
+    const Recognizer = @import("../recognize/Recognizer.zig");
+    const img = try @import("../image/Image.zig").GrayImage.initFill(a, 19, 1, 255);
+    defer img.deinit(a);
+    var tess = try @import("traineddata.zig").loadFromBytes(a, @embedFile("fixtures/letter.traineddata"));
+    defer tess.deinit(a);
+    try std.testing.expectEqual(0, tess.pad);
+
+    // Earlier exports wrote the default Kraken margin into hyper_params.
+    tess.pad = 16;
+    const bytes = try saveToBytes(a, tess, false);
+    defer a.free(bytes);
+    var imported = try loadFromBytes(a, bytes);
+    defer imported.deinit(a);
+    try std.testing.expectEqual(0, imported.pad);
+    const signed = try Recognizer.lineToInputTensorDetailed(a, &imported, img);
+    defer signed.tensor.deinit(a);
+    try std.testing.expectEqual(0, signed.pad_px);
+    try std.testing.expectEqual(19, signed.tensor.shape.w);
+
+    var kraken = try loadFromBytes(a, @embedFile("fixtures/letter.safetensors"));
+    defer kraken.deinit(a);
+    try std.testing.expectEqual(16, kraken.pad);
+    kraken.pad = 7;
+    const custom = try saveToBytes(a, kraken, false);
+    defer a.free(custom);
+    var reloaded = try loadFromBytes(a, custom);
+    defer reloaded.deinit(a);
+    const padded = try Recognizer.lineToInputTensorDetailed(a, &reloaded, img);
+    defer padded.tensor.deinit(a);
+    try std.testing.expectEqual(7, padded.pad_px);
+    try std.testing.expectEqual(33, padded.tensor.shape.w);
 }

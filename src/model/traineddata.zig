@@ -451,7 +451,7 @@ fn deserializeTessNetwork(allocator: std.mem.Allocator, fp: *TFile, info: *TessI
             }
             try info.layers.append(allocator, .{ .conv2d = .{
                 .name = try std.fmt.allocPrint(allocator, "C_{d}", .{info.layers.items.len}),
-                .spec = .{ .in_c = conv_in_c, .out_c = out_c, .kh = kh, .kw = kw, .pad_value = if (info.layers.items.len == 0) 1.0 else 0.0, .act = act },
+                .spec = .{ .in_c = conv_in_c, .out_c = out_c, .kh = kh, .kw = kw, .act = act },
                 .transposed = false,
                 .weight = weight,
                 .bias = bias,
@@ -631,18 +631,18 @@ pub fn loadFromBytes(allocator: std.mem.Allocator, bytes: []const u8) !Network {
         }
     } else |_| {}
 
-    return .{
+    var net = Network{
         .vgsl_spec = vgsl_spec,
         .input_height = info.input_height,
         .input_width = 0,
         .input_channels = info.input_channels,
         .seg_type = .bbox,
         .one_channel_mode = 'L',
-        .pad = 16,
-        .norm_mode = .tesseract_signed,
         .codec = codec,
         .layers = layers_slice,
     };
+    net.setTesseractInput();
+    return net;
 }
 
 test "traineddata Archive parser extracts TESSDATA_LSTM and TESSDATA_LSTM_UNICHARSET cleanly" {
