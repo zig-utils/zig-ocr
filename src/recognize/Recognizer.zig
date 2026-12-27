@@ -825,34 +825,50 @@ fn recognitionView(tmp: std.mem.Allocator, net: *const Network, src: Image.GrayI
     const paper: i16 = if (light > dark) hi else lo;
     var first = src.width;
     var end: u32 = 0;
+    var top = src.height;
+    var bottom: u32 = 0;
     for (0..src.height) |y| {
-        const row = src.row(@intCast(y));
-        for (row[0..first], 0..) |px, x| {
-            if (@abs(paper - px) > tolerance) {
-                first = @intCast(x);
-                break;
+        for (src.row(@intCast(y)), 0..) |px, x| {
+            const contrast = @abs(paper - px);
+            if (contrast <= tolerance) continue;
+            first = @min(first, @as(u32, @intCast(x)));
+            end = @max(end, @as(u32, @intCast(x + 1)));
+            // Measure the stroke band at half contrast. Faint antialiasing
+            // affects the crop bounds but does not consume vertical context.
+            if (2 * contrast > hi - lo) {
+                top = @min(top, @as(u32, @intCast(y)));
+                bottom = @intCast(y + 1);
             }
         }
-        var x = src.width;
-        while (x > end) : (x -= 1) {
-            const px = row[x - 1];
-            if (@abs(paper - px) > tolerance) {
-                end = x;
-                break;
-            }
-        }
-        if (first == 0 and end == src.width) return original;
     }
-    const margin: u32 = @intCast(@max(1, (stride * src.height + target_h / 2) / target_h));
+    if (first >= end or top >= bottom) return original;
+
+    // The vertical LSTM summarizes the entire column. Leave room above
+    // ascenders and below descenders without clipping any input rows.
+    // A fifth of the stroke height per edge limits ink to about 5/7 of
+    // the input, the median coverage observed on development forms.
+    // Bound the extra rows before allocating even for a maximum-size crop.
+    const context = @max(1, (bottom - top + 2) / 5);
+    const max_rows = @min(Image.max_image_dim, Image.max_image_pixels / src.width);
+    const budget: u32 = @intCast(max_rows -| src.height);
+    const above = @min(context -| top, budget / 2);
+    const below = @min(context -| (src.height - bottom), budget - above);
+    const height = src.height + above + below;
+    const margin: u32 = @intCast(@max(1, (stride * height + target_h / 2) / target_h));
     const left = first -| margin;
     const right = @min(src.width, end + margin);
-    if (right <= left or right - left == src.width) return original;
+    if (right - left == src.width and height == src.height) return original;
     var mapped = box;
     const x0 = @as(u64, left) * box.w / src.width;
     const x1 = (@as(u64, right) * box.w + src.width - 1) / src.width;
     mapped.x +|= @intCast(x0);
     mapped.w = @intCast(x1 - x0);
-    return .{ .image = try src.crop(tmp, left, 0, right - left, src.height), .box = mapped };
+    var view = try Image.GrayImage.initFill(tmp, right - left, height, @intCast(paper));
+    for (0..src.height) |y| {
+        const row: u32 = @intCast(y);
+        @memcpy(view.rowMut(above + row), src.row(row)[left..right]);
+    }
+    return .{ .image = view, .box = mapped };
 }
 
 fn recognizeLineWithSoft(
@@ -1990,4 +2006,33 @@ test "recognition view keeps isolated punctuation and maps asymmetric paper marg
     }
     net.norm_mode = .kraken_invert;
     try std.testing.expectEqual(box, (try recognitionView(a, &net, image, box)).box);
+}
+
+test "Tesseract restores only missing vertical context without moving page coordinates" {
+    const a = std.testing.allocator;
+    const codec = try @import("../model/codec.zig").Codec.initFromCorpus(a, &.{"a"}, .nfc);
+    var net = try Network.initFromVgsl(a, "[1,36,0,1 Cr3,3,1 Mp3,3 O1c2]", codec, 1);
+    defer net.deinit(a);
+    net.setTesseractInput();
+    const box: seg_types.BBox = .{ .x = 11, .y = 17, .w = 12, .h = 13 };
+    var image = try Image.GrayImage.initFill(a, 12, 13, 220);
+    defer image.deinit(a);
+    for (0..10) |y| {
+        const row = image.rowMut(@intCast(y));
+        row[1] = 30;
+        row[10] = 30;
+    }
+    // Keep even a faint disconnected mark in the existing lower margin.
+    image.rowMut(12)[6] = 195;
+    for (0..2) |_| {
+        const view = try recognitionView(a, &net, image, box);
+        defer view.image.deinit(a);
+        try std.testing.expectEqual(box, view.box);
+        try std.testing.expectEqual(15, view.image.height);
+        try std.testing.expect(std.mem.allEqual(u8, view.image.pixels[0..24], image.pixels[0]));
+        try std.testing.expectEqualSlices(u8, image.pixels, view.image.pixels[24..]);
+        const again = try recognitionView(a, &net, view.image, box);
+        try std.testing.expectEqual(view.image.pixels.ptr, again.image.pixels.ptr);
+        for (image.pixels) |*px| px.* = 255 - px.*;
+    }
 }
