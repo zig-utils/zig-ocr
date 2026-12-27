@@ -141,6 +141,9 @@ def check_kraken_transcriptions():
     # deliberate spaces and uninterrupted digit sequences.
     cases.extend((fixtures / f"thermal-test-{i}", "modern-print")
                  for i in (24, 40, 65, 110, 163))
+    # Polytonic marks, beta and zeta exercise the extended NFD alphabet
+    # and the final sample switches from Greek to Latin within one line.
+    cases.extend((fixtures / f"antiqua-test-{i}", "antiqua") for i in (14, 17, 23, 71))
     # The tiny final dot on book-test-36 and the repeated letters on
     # clusters-test-112 exercise reductions at different scales.
     cases.extend((fixtures / name, "estrangela") for name in (
