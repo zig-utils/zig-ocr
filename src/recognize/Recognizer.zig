@@ -163,15 +163,63 @@ fn scaleLine(a: std.mem.Allocator, net: *const Network, work: Image.GrayImage, l
     return work.resizeLanczos3(a, target_w, target_h);
 }
 
+// Kraken expects dark ink on white paper. Measure the unpadded crop before
+// resizing or center normalization. Once white padding has been added, a
+// dark background is indistinguishable from a wide stroke at the boundary.
+fn krakenPaper(a: std.mem.Allocator, image: Image.GrayImage) !?Image.GrayImage {
+    const w = image.width;
+    const h = image.height;
+    if (w < 3 or h < 3) return null;
+    const limits = std.mem.minMax(u8, image.pixels);
+    const lo: u16 = limits[0];
+    const hi: u16 = limits[1];
+    if (lo == hi) {
+        if (hi == 255) return null;
+        return try Image.GrayImage.initFill(a, w, h, 255);
+    }
+
+    // A single quantization step can be paper noise. Do not turn it
+    // into a full-range binary mask.
+    if (hi - lo == 1) return null;
+
+    // Require agreement across all four margins. A rule along one edge
+    // or an ambiguous tight crop does not establish reverse polarity.
+    var edges: [4]i64 = @splat(0);
+    const mid: i64 = lo + hi;
+    for (image.row(0), image.row(h - 1)) |top, bottom| {
+        edges[0] += 2 * @as(i64, top) - mid;
+        edges[1] += 2 * @as(i64, bottom) - mid;
+    }
+    for (0..h) |y| {
+        edges[2] += 2 * @as(i64, image.pixels[y * w]) - mid;
+        edges[3] += 2 * @as(i64, image.pixels[y * w + w - 1]) - mid;
+    }
+    const reverse = std.mem.max(i64, &edges) < 0;
+    if (!reverse and (std.mem.min(i64, &edges) <= 0 or (lo == 0 and hi == 255))) return null;
+
+    const range = hi - lo;
+    var lut: [256]u8 = undefined;
+    for (lo..hi + 1) |level| {
+        const light = if (reverse) hi - level else level - lo;
+        lut[level] = @intCast((light * 255 + range / 2) / range);
+    }
+    const out = try Image.GrayImage.init(a, w, h);
+    for (out.pixels, image.pixels) |*dst, src| dst.* = lut[src];
+    return out;
+}
+
 /// Prepare a cropped line image as a `[1, C, H, W]` tensor matching the network's exact training transform,
 /// also returning `scaled_w` and `pad_px` so CTC word bounding boxes map back with pixel precision.
 pub fn lineToInputTensorDetailed(allocator: std.mem.Allocator, net: *const Network, line_img: Image.GrayImage) !LineTensorInfo {
-    const bin_opt: ?Image.GrayImage = if (net.one_channel_mode == '1' and !isBitonal(line_img))
-        try binarize.nlbin(allocator, line_img, .{})
+    const paper = if (net.norm_mode == .kraken_invert) try krakenPaper(allocator, line_img) else null;
+    defer if (paper) |p| p.deinit(allocator);
+    const source = paper orelse line_img;
+    const bin_opt: ?Image.GrayImage = if (net.one_channel_mode == '1' and !isBitonal(source))
+        try binarize.nlbin(allocator, source, .{})
     else
         null;
     defer if (bin_opt) |b| b.deinit(allocator);
-    const work = if (bin_opt) |b| b else line_img;
+    const work = bin_opt orelse source;
 
     const legacy_1d = (net.input_height == 1 and net.input_channels > 3);
     const scaled = try scaleLine(allocator, net, work, legacy_1d);
@@ -1602,6 +1650,46 @@ test "project multi-ID tokens and their separators as indivisible intervals" {
     try std.testing.expectEqualStrings("C", words[1].text);
     try std.testing.expectEqual(40, words[1].bbox.x);
     try std.testing.expectEqual(75, words[1].conf);
+}
+
+test "Kraken measures ink contrast and polarity before adding white padding" {
+    const a = std.testing.allocator;
+    const codec = try @import("../model/codec.zig").Codec.initFromCorpus(a, &.{"a"}, .nfc);
+    var net = try Network.initFromVgsl(a, "[1,5,0,1 O1c2]", codec, 1);
+    defer net.deinit(a);
+    net.seg_type = .baselines;
+    net.pad = 2;
+
+    for ([_][2]u8{ .{ 255, 0 }, .{ 0, 255 }, .{ 100, 50 }, .{ 130, 180 } }) |levels| {
+        var image = try Image.GrayImage.initFill(a, 7, 5, levels[0]);
+        defer image.deinit(a);
+        for (1..4) |y| image.rowMut(@intCast(y))[3] = levels[1];
+        image.rowMut(2)[4] = @intCast((@as(u16, levels[0]) + levels[1]) / 2);
+        const input = try lineToInputTensor(a, &net, image);
+        defer input.deinit(a);
+        try std.testing.expectEqual(11, input.shape.w);
+        for (input.data, 0..) |value, i| {
+            const x = i % 11;
+            const y = i / 11;
+            const expected: f32 = if (x == 5 and y > 0 and y < 4) 1 else if (x == 6 and y == 2) 0.5 else 0;
+            try std.testing.expectApproxEqAbs(expected, value, 1.0 / 255.0);
+        }
+        try std.testing.expectEqual(levels[0], image.pixels[0]);
+        try std.testing.expectEqual(levels[1], image.row(2)[3]);
+    }
+}
+
+test "Kraken skips ambiguous margins and preserves uniform paper as blank" {
+    const a = std.testing.allocator;
+    var image = try Image.GrayImage.initFill(a, 7, 5, 72);
+    defer image.deinit(a);
+    const paper = (try krakenPaper(a, image)).?;
+    defer paper.deinit(a);
+    for (paper.pixels) |value| try std.testing.expectEqual(255, value);
+    image.rowMut(2)[3] = 71;
+    try std.testing.expect(try krakenPaper(a, image) == null);
+    @memset(image.rowMut(0), 240);
+    try std.testing.expect(try krakenPaper(a, image) == null);
 }
 
 test "Tesseract normalizes faded strokes from center-line extrema for both input layouts" {
