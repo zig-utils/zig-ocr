@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.8.16 (2026-12-27)
+
+[Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.15...v0.8.16)
+
+- Recover faint fixed-pitch stamps with a separate contrast pass. Preserve the original ink levels for recognition and prioritize strong bands.
+
 ## v0.8.15 (2026-12-27)
 
 [Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.14...v0.8.15)
