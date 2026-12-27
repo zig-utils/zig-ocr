@@ -855,6 +855,13 @@ fn recognitionView(tmp: std.mem.Allocator, net: *const Network, src: Image.GrayI
     return view;
 }
 
+fn solidColumn(src: Image.GrayImage, x: u32, paper: i16, range: u8) bool {
+    for (0..src.height) |y| {
+        if (2 * @abs(paper - src.row(@intCast(y))[x]) <= range) return false;
+    }
+    return true;
+}
+
 // A run of paper at either end becomes extra recurrent timesteps, even
 // though it contains no glyphs. Keep a pooling stride of context around
 // the ink. The input and its page coordinates must describe the same crop.
@@ -886,25 +893,58 @@ fn cropLine(tmp: std.mem.Allocator, net: *const Network, src: Image.GrayImage, b
     }
     if (light == dark) return original;
     const paper: i16 = if (light > dark) hi else lo;
+    // A table border along an edge occupies that entire column.
+    // Measure the text between vertical rules while retaining the original
+    // pixels and their horizontal positions for recognition.
+    var left_edge: u32 = 0;
+    var right_edge = src.width;
+    while (left_edge < right_edge and solidColumn(src, left_edge, paper, hi - lo)) left_edge += 1;
+    while (right_edge > left_edge and solidColumn(src, right_edge - 1, paper, hi - lo)) right_edge -= 1;
+
     var first = src.width;
     var end: u32 = 0;
     var top = src.height;
     var bottom: u32 = 0;
+    var text_top = src.height;
+    var text_bottom: u32 = 0;
+    var peak_runs: u32 = 0;
     for (0..src.height) |y| {
+        var runs: u32 = 0;
+        var in_stroke = false;
+        var coverage: u32 = 0;
         for (src.row(@intCast(y)), 0..) |px, x| {
             const contrast = @abs(paper - px);
-            if (contrast <= tolerance) continue;
-            first = @min(first, @as(u32, @intCast(x)));
-            end = @max(end, @as(u32, @intCast(x + 1)));
-            // Measure the stroke band at half contrast. Faint antialiasing
-            // affects the crop bounds but does not consume vertical context.
-            if (2 * contrast > hi - lo) {
+            if (contrast > tolerance) {
+                first = @min(first, @as(u32, @intCast(x)));
+                end = @max(end, @as(u32, @intCast(x + 1)));
+            }
+            // Faint antialiasing affects the crop bounds but does not
+            // count as a stroke when measuring letter height.
+            const ink = 2 * contrast > hi - lo;
+            if (ink) {
                 top = @min(top, @as(u32, @intCast(y)));
                 bottom = @intCast(y + 1);
             }
+            if (x < left_edge or x >= right_edge) continue;
+            if (ink and !in_stroke) runs += 1;
+            if (ink) coverage += 1;
+            in_stroke = ink;
+        }
+        if (coverage > 0 and coverage < right_edge - left_edge) {
+            peak_runs = @max(peak_runs, runs);
+            text_top = @min(text_top, @as(u32, @intCast(y)));
+            text_bottom = @intCast(y + 1);
         }
     }
     if (first >= end or top >= bottom) return original;
+
+    // Exclude unbroken rules only from the height estimate. Require
+    // separate strokes elsewhere so that a lone dash or a crossbar in
+    // a single character still contributes its full height.
+    if (peak_runs >= 4) {
+        top = text_top;
+        bottom = text_bottom;
+    }
 
     // The vertical LSTM summarizes the entire column. Leave room above
     // ascenders and below descenders without clipping any input rows.
@@ -2162,4 +2202,39 @@ test "scan levels leave sparse punctuation and clean antialiasing unmodified" {
     @memset(image.rowMut(10), 73);
     image.rowMut(11)[9] = 173;
     try std.testing.expect(try scanLevels(a, image) == null);
+}
+
+test "a form rule cannot enlarge the stroke band or displace the page box" {
+    const a = std.testing.allocator;
+    const codec = try @import("../model/codec.zig").Codec.initFromCorpus(a, &.{"a"}, .nfc);
+    var net = try Network.initFromVgsl(a, "[1,36,0,1 Cr3,3,1 Mp3,3 O1c2]", codec, 1);
+    defer net.deinit(a);
+    net.setTesseractInput();
+    const box: seg_types.BBox = .{ .x = 32, .y = 71, .w = 30, .h = 18 };
+    var image = try Image.GrayImage.initFill(a, box.w, box.h, 255);
+    defer image.deinit(a);
+    for (4..14) |y| {
+        const row = image.rowMut(@intCast(y));
+        for (0..6) |i| row[2 + 5 * i] = 0;
+    }
+    @memset(image.rowMut(17), 0);
+    for (0..2) |_| {
+        const view = try recognitionView(a, &net, image, box);
+        try std.testing.expectEqual(box, view.box);
+        try std.testing.expectEqual(image.pixels.ptr, view.image.pixels.ptr);
+        for (image.pixels) |*px| px.* = 255 - px.*;
+    }
+    // A vertical border can also span both otherwise empty margins.
+    @memset(image.rowMut(17), 255);
+    for (0..image.height) |y| image.rowMut(@intCast(y))[0] = 0;
+    const framed = try recognitionView(a, &net, image, box);
+    try std.testing.expectEqual(image.height, framed.image.height);
+    try std.testing.expectEqualSlices(u8, image.pixels, framed.image.pixels);
+    @memset(image.rowMut(17), 0);
+    // An isolated dash has no supporting text band.
+    @memset(image.pixels[0 .. box.w * 17], 255);
+    const dash = try recognitionView(a, &net, image, box);
+    defer dash.image.deinit(a);
+    try std.testing.expectEqual(box.h + 1, dash.image.height);
+    try std.testing.expectEqualSlices(u8, image.row(17), dash.image.row(17));
 }
