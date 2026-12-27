@@ -3,6 +3,7 @@ import csv
 import hashlib
 import io
 import json
+from itertools import product
 import os
 from pathlib import Path
 import struct
@@ -95,6 +96,35 @@ def write_tesseract(path, rows, tokens, *, integer=False):
         offsets[index] = 196 + len(payload)
         payload += data
     path.write_bytes(struct.pack("<i24q", 24, *offsets) + payload)
+
+
+def check_kraken_corpora(folder):
+    # Verify the training design without installing fonts or rendering on CI.
+    data = folder / "corpora"
+    data.mkdir()
+    subprocess.run([sys.executable, Path("models/training/generate.py").resolve()],
+                   cwd=data, check=True)
+    labels, runs, pairs = set(), set(), set()
+    for table in data.glob("*.tsv"):
+        for row in table.read_text(encoding="utf-8").splitlines():
+            name, face, _, text = row.split("\t")
+            assert text not in labels, (name, text)
+            labels.add(text)
+            words = text.replace(".", "").split()
+            if name.startswith("contexts-train-"):
+                runs.add((face, "first", words[0]))
+                runs.add((face, "last", words[-1]))
+                runs.update((face, "middle", word) for word in words[1:-1])
+            if name.startswith("neighbors-train-"):
+                pairs.update((face, a, b) for a, b in zip(words, words[1:]))
+
+    letters = "ܐܕܗܘܝܟܠܡܢܣܦܪܬ"
+    fonts = ("EstrangeloEdessa", "EstrangeloTalada", "NotoSansSyriac-Regular")
+    for face, letter, n in product(fonts, letters, range(1, 4)):
+        for position in ("first", "middle", "last"):
+            assert (face, position, letter * n) in runs, (face, position, letter, n)
+    missing = set(product(fonts, letters, letters)) - pairs
+    assert not missing, missing
 
 
 def check_kraken_transcriptions():
@@ -272,6 +302,7 @@ with tempfile.TemporaryDirectory() as tmp:
     schemas(folder)
     check_sequences(folder)
     check_training_normalization(folder)
+    check_kraken_corpora(folder)
     check_kraken_transcriptions()
     check_line_boundaries(folder)
     check_faded_line(folder)
