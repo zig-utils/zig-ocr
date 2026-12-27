@@ -72,9 +72,36 @@ Each nonblank JSONL input line supplies `{"path":"scan.png"}` for recognition or
 
 Use `ocr models get URL --sha256 HEX -o models` to check an expected SHA-256 digest for one download. Downloads are limited to 512 MiB and must load as models before installation. Missing parameters, incompatible tensor dimensions and ambiguous names are errors.
 
+### Kraken line checkpoints
+
+The repository includes two opt-in FP16 models. Choose the checkpoint for the
+line you are reading. The CLI uses the model supplied with `-m`.
+
+| Model | Intended use |
+| --- | --- |
+| [Modern print](models/modern-print.md) | Modern Latin letters, dates and numbers, adapted from Gallicorpora+ |
+| [Estrangela](models/estrangela.md) | Unpointed Syriac print using the 13 letters listed in the model card, spaces and periods |
+
+```sh
+zig-out/bin/ocr read tests/fixtures/kraken/date.png -m models/modern-print.safetensors --mode line -f text
+zig-out/bin/ocr read tests/fixtures/kraken/book-test-0.png -m models/estrangela.safetensors --mode line -f text
+```
+
+Each model card includes its training recipe, scope and evaluation results.
+The CLI tests exercise both raw and final transcripts with greedy and beam
+decoding. To include the scanned Syriac line, set `KRAKEN_TEST_RESOURCES`
+to a local copy of [Kraken's test resources](https://github.com/mittagessen/kraken/tree/fafc2c5a9af7dc5b3911fc2af62df475cc29969a/tests/resources)
+containing `000236.png` and `000236.gt.txt` when running `python3 tests/cli.py`.
+
 ### Line preparation
 
-Kraken input dimensions follow the [image transforms](https://github.com/mittagessen/kraken/blob/main/kraken/lib/dataset/utils.py). With one dimension fixed, the other scales proportionally and the model's horizontal padding defaults to 16 pixels per side. A model with both dimensions fixed or both dynamic receives no extra columns. Single-channel box models with a fixed height above one pixel and a dynamic width use [center normalization](https://github.com/mittagessen/kraken/blob/main/kraken/lib/lineest.py). Baseline models use proportional scaling for variable-width lines.
+Before resizing or adding white padding, the Kraken line transform measures
+the intensity range and checks the four margins of the crop. If all agree on
+the paper polarity, it maps dark or light ink onto white paper and stretches
+the contrast. It leaves ambiguous margins and single-level differences alone.
+This transform is shared by training and inference.
+
+Kraken input dimensions follow the [image transforms](https://github.com/mittagessen/kraken/blob/main/kraken/lib/dataset/utils.py). With one dimension fixed, the other scales proportionally and the model's horizontal padding defaults to 16 pixels per side. A model with both dimensions fixed or both dynamic receives no extra columns. Single-channel box models with a fixed height above one pixel and a dynamic width use [center normalization](https://github.com/mittagessen/kraken/blob/main/kraken/lib/lineest.py). The box transform uses Otsu's threshold to measure ink position and spread, then samples the original grayscale pixels. Baseline models use proportional scaling for variable-width lines.
 
 Tesseract models use the [scaled line width and center-row contrast estimate](https://github.com/tesseract-ocr/tesseract/blob/main/src/lstm/networkio.cpp). When the mean winning probability on nonblank frames is below 0.7, recognition also evaluates the [opposite polarity](https://github.com/tesseract-ocr/tesseract/blob/main/src/lstm/lstmrecognizer.cpp). The engine also checks both polarities when all four margins are dark. The higher-scoring output goes to CTC decoding. This can add a second inference pass.
 
@@ -89,6 +116,11 @@ The engine infers the base direction from the first strong token. Mixed lines wi
 ### Multi-ID codecs
 
 Kraken safetensors and CoreML models accept a bare text-to-ID map or a wrapped `c2l` map. For example, `{"c2l":{"ch":[1,2],"x":[1,1]," ":[3]}}` encodes `chx` as `[1,2,1,1]`. Encoding takes the longest matching text token. Zero is the CTC blank. Codes may share initial IDs, but each complete Kraken code must be unique and cannot prefix another code. See the [Kraken codec](https://github.com/mittagessen/kraken/blob/main/kraken/lib/codec.py).
+
+Kraken imports preserve NFC, NFD and explicitly disabled normalization in
+`hyper_params.normalization`. Transfer training applies the base model's
+normalization before collecting labels. Native Kraken exports record that
+setting alongside a bare token map and explicit VGSL layer names.
 
 Tesseract traineddata models use the [LSTM recoder](https://github.com/tesseract-ocr/tesseract/blob/main/src/ccutil/unicharcompress.cpp). Loading moves the blank to row zero and remaps every component. For overlapping codes, the decoder covers as many IDs as possible, then prefers fewer tokens and the longest leftmost match. If several unichars share an identical code, the last entry supplies its reading. `ocr models convert` preserves these rules in safetensors with the `tesseract_recoder` flag alongside `c2l`. The `num_classes` field preserves unused trailing output rows. Only mapped classes and the blank can win a frame. Reserved rows still contribute to the probability distribution used for confidence.
 
@@ -114,4 +146,4 @@ The benchmark suite measures kernels, a BiLSTM, CTC, and generated three-line pa
 
 ## License
 
-MIT
+The code is licensed under MIT. The [modern print checkpoint](models/modern-print.md) is licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
