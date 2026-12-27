@@ -198,3 +198,31 @@ The 1,152 new training lines and 1,012 examples from prior stages give
 2,164 training pairs. Select the checkpoint on 472 validation pairs.
 The 200 lines in `thermal-test.lst` are separate. The generator excludes
 transcriptions from earlier stages and rejects repeats across splits.
+
+## Greek and Latin print
+
+Run [antiqua.py](antiqua.py) after the Latin stages through thermal print.
+It draws mixed lines using Times New Roman (regular, italic and bold)
+and Arial at 96 pixels, then resamples and thresholds each image on a
+separate scan grid. The Greek samples mix common words with random
+letter sequences to expose rare characters and combining marks. One in
+four lines uses only Latin text. The generator reads earlier labels to
+avoid repeats. It uses no transcriptions or pixels from the scan benchmark.
+
+```sh
+python3 "$source_dir/antiqua.py"
+(
+  cat antiqua-train.lst
+  head -n 240 thermal-train.lst
+  head -n 300 documents-train.lst
+  head -n 160 scans-train.lst
+  head -n 120 glyphs-train.lst
+  cat letters-train.lst latin-train.lst
+) > mixed.lst
+cat antiqua-val.lst thermal-val.lst documents-val.lst scans-val.lst \
+  letters-val.lst latin-val.lst > valid.lst
+```
+
+This combines 1,536 new lines and 1,192 earlier training examples.
+Use the 632 validation lines for checkpoint selection. Reserve the
+240 lines in `antiqua-test.lst` for evaluation.
