@@ -193,18 +193,9 @@ fn krakenPaper(a: std.mem.Allocator, image: Image.GrayImage) !?Image.GrayImage {
 
     // Require agreement across all four margins. A rule along one edge
     // or an ambiguous tight crop does not establish reverse polarity.
-    var edges: [4]i64 = @splat(0);
-    const mid: i64 = lo + hi;
-    for (image.row(0), image.row(h - 1)) |top, bottom| {
-        edges[0] += 2 * @as(i64, top) - mid;
-        edges[1] += 2 * @as(i64, bottom) - mid;
-    }
-    for (0..h) |y| {
-        edges[2] += 2 * @as(i64, image.pixels[y * w]) - mid;
-        edges[3] += 2 * @as(i64, image.pixels[y * w + w - 1]) - mid;
-    }
-    const reverse = std.mem.max(i64, &edges) < 0;
-    if (!reverse and (std.mem.min(i64, &edges) <= 0 or (lo == 0 and hi == 255))) return null;
+    const paper = edgePaper(image, @intCast(lo), @intCast(hi)) orelse return null;
+    const reverse = paper == lo;
+    if (!reverse and lo == 0 and hi == 255) return null;
 
     const range = hi - lo;
     var lut: [256]u8 = undefined;
@@ -855,6 +846,26 @@ fn recognitionView(tmp: std.mem.Allocator, net: *const Network, src: Image.GrayI
     return view;
 }
 
+// The larger intensity cluster can be ink in a tight crop of bold type.
+// Trust the margin when each side independently lies on the same side of
+// the intensity midpoint. A table rule can make the sides disagree.
+fn edgePaper(src: Image.GrayImage, lo: u8, hi: u8) ?u8 {
+    var sides: [4]i64 = @splat(0);
+    const mid = @as(i64, lo) + hi;
+    for (src.row(0), src.row(src.height - 1)) |top, bottom| {
+        sides[0] += 2 * @as(i64, top) - mid;
+        sides[1] += 2 * @as(i64, bottom) - mid;
+    }
+    for (0..src.height) |y| {
+        const row = src.row(@intCast(y));
+        sides[2] += 2 * @as(i64, row[0]) - mid;
+        sides[3] += 2 * @as(i64, row[src.width - 1]) - mid;
+    }
+    if (std.mem.min(i64, &sides) > 0) return hi;
+    if (std.mem.max(i64, &sides) < 0) return lo;
+    return null;
+}
+
 fn solidColumn(src: Image.GrayImage, x: u32, paper: i16, range: u8) bool {
     for (0..src.height) |y| {
         if (2 * @abs(paper - src.row(@intCast(y))[x]) <= range) return false;
@@ -891,8 +902,10 @@ fn cropLine(tmp: std.mem.Allocator, net: *const Network, src: Image.GrayImage, b
         light += @intFromBool(px >= hi - tolerance);
         dark += @intFromBool(px <= lo + tolerance);
     }
-    if (light == dark) return original;
-    const paper: i16 = if (light > dark) hi else lo;
+    const paper: i16 = edgePaper(src, lo, hi) orelse blk: {
+        if (light == dark) return original;
+        break :blk if (light > dark) hi else lo;
+    };
     // A table border along an edge occupies that entire column.
     // Measure the text between vertical rules while retaining the original
     // pixels and their horizontal positions for recognition.
@@ -2237,4 +2250,32 @@ test "a form rule cannot enlarge the stroke band or displace the page box" {
     defer dash.image.deinit(a);
     try std.testing.expectEqual(box.h + 1, dash.image.height);
     try std.testing.expectEqualSlices(u8, image.row(17), dash.image.row(17));
+}
+
+test "solid margins determine paper polarity around dense bold type" {
+    const a = std.testing.allocator;
+    const codec = try @import("../model/codec.zig").Codec.initFromCorpus(a, &.{"a"}, .nfc);
+    var net = try Network.initFromVgsl(a, "[1,36,0,1 Cr3,3,1 Mp3,3 O1c2]", codec, 1);
+    defer net.deinit(a);
+    net.setTesseractInput();
+    var image = try Image.GrayImage.initFill(a, 25, 12, 255);
+    defer image.deinit(a);
+    const box: seg_types.BBox = .{ .x = 0, .y = 0, .w = image.width, .h = image.height };
+    // 180 ink pixels and 120 paper pixels. The four edge rows and
+    // columns consist exclusively of paper, in either polarity.
+    for (1..11) |y| {
+        const row = image.rowMut(@intCast(y));
+        for (0..6) |x| @memset(row[1 + 4 * x ..][0..3], 0);
+    }
+    for ([_]u8{ 255, 0 }) |paper| {
+        try std.testing.expectEqual(paper, edgePaper(image, 0, 255).?);
+        const view = try recognitionView(a, &net, image, box);
+        defer view.image.deinit(a);
+        try std.testing.expectEqual(14, view.image.height);
+        try std.testing.expect(std.mem.allEqual(u8, view.image.row(0), paper));
+        try std.testing.expectEqualSlices(u8, image.pixels, view.image.pixels[25..325]);
+        for (image.pixels) |*px| px.* = 255 - px.*;
+    }
+    @memset(image.rowMut(0), 0);
+    try std.testing.expect(edgePaper(image, 0, 255) == null);
 }
