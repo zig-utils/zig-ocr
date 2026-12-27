@@ -55,25 +55,62 @@ def sequence_models(folder):
     core = folder / "sequence.mlmodel"
     core.write_bytes(b"\x08\x01" + field(2, field(100, metadata)) + field(500, field(1, layer)))
 
+    tess = folder / "sequence.traineddata"
+    write_tesseract(tess, [(0, -12), (-24, 0), (-12, 6), (0, 0)], {"ch": [1, 2], "x": [1, 1]})
+    return mapping, (safe, core, tess)
+
+
+def write_tesseract(path, rows, tokens):
+    # A one-pixel-high signed grayscale classifier. Class zero is space,
+    # the final row is blank, and other tokens can span multiple classes.
     def network(kind, outputs):
         return struct.pack("<BBBiiiiI", kind, 0, 0, 0, 1, outputs, 0, 0)
 
-    lstm = network(9, 4) + struct.pack("<I", 2) + network(1, 1) + struct.pack("<5i", 1, 1, 0, 1, 0)
-    lstm += network(22, 4) + struct.pack("<BIIf8f", 128, 4, 2, 0, 0, -12, -24, 0, -12, 6, 0, 0)
-    spec = b"[1,1,0,1 O1c4]"
-    lstm += struct.pack("<I", len(spec)) + spec + struct.pack("<4i", 0, 0, 0, 3)
-    unicharset = b"3\nNULL 0\nch 1\nx 1\n"
-    recoder = struct.pack("<I", 3)
-    for ids in ([0], [1, 2], [1, 1]):
+    classes = len(rows)
+    lstm = network(9, classes) + struct.pack("<I", 2) + network(1, 1) + struct.pack("<5i", 1, 1, 0, 1, 0)
+    lstm += network(22, classes) + struct.pack("<BIIf", 128, classes, 2, 0)
+    lstm += b"".join(struct.pack("<ff", weight, bias) for weight, bias in rows)
+    spec = f"[1,1,0,1 O1c{classes}]".encode()
+    lstm += struct.pack("<I", len(spec)) + spec + struct.pack("<4i", 0, 0, 0, classes - 1)
+    unicharset = f"{len(tokens) + 1}\nNULL 0\n".encode()
+    unicharset += b"".join(f"{token} 1\n".encode() for token in tokens)
+    recoder = struct.pack("<I", len(tokens) + 1)
+    for ids in ([0], *tokens.values()):
         recoder += struct.pack("<BI" + "i" * len(ids), 1, len(ids), *ids)
     offsets = [-1] * 24
     payload = b""
     for index, data in [(17, lstm), (21, unicharset), (22, recoder), (23, b"5.5.0")]:
         offsets[index] = 196 + len(payload)
         payload += data
-    tess = folder / "sequence.traineddata"
-    tess.write_bytes(struct.pack("<i24q", 24, *offsets) + payload)
-    return mapping, (safe, core, tess)
+    path.write_bytes(struct.pack("<i24q", 24, *offsets) + payload)
+
+
+def check_line_boundaries(folder):
+    # Every synthetic white column scores as punctuation. Any added border
+    # therefore changes the CTC path. A real final mark has a weak but
+    # winning score, so trimming uncertain punctuation would fail too.
+    base = folder / "edges.traineddata"
+    converted = folder / "edges.safetensors"
+    line = folder / "edges.pgm"
+    rows = [(0, -12), (-36, 0), (-24, 6), (12, -6), (0, 0)]
+    body = bytes([0] * 4 + [128] * 4)
+    for mark in ("、", "，", "."):
+        write_tesseract(base, rows, {"中": [1, 2], mark: [3]})
+        cli("models", "convert", base, converted)
+        weak = bytes([195])
+        for pixels, expected in [(body, "中"), (body + weak, "中" + mark), (weak + body, mark + "中")]:
+            line.write_bytes(f"P5\n{len(pixels)} 1\n255\n".encode() + pixels)
+            for model_path in (base, converted):
+                for beam in ("1", "5"):
+                    doc = json.loads(cli("read", line, "-m", model_path, "--beam-width", beam))
+                    reading, = doc["lines"]
+                    word, = reading["words"]
+                    assert doc["text"] == doc["raw_text"] == expected, doc
+                    assert reading["text"] == reading["raw_text"] == word["text"] == expected, doc
+                    assert (word["left"], word["width"]) == (0, len(pixels)), word
+                    assert word["conf"] == reading["confidence"]
+                    if expected != "中":
+                        assert word["conf"] < 90, word
 
 
 def read_mapping(path):
@@ -151,6 +188,7 @@ with tempfile.TemporaryDirectory() as tmp:
     folder = Path(tmp)
     schemas(folder)
     check_sequences(folder)
+    check_line_boundaries(folder)
 
     def validate(name, path):
         subprocess.run(["xmllint", "--nonet", "--noout", "--schema", folder / (name + ".xsd"), path], check=True)
