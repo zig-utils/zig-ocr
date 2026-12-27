@@ -134,6 +134,9 @@ def check_kraken_transcriptions():
     # Held-out bilevel and grayscale samples include a decimal, punctuation,
     # and a slash absent from the first-stage classifier.
     cases.extend((fixtures / f"scans-test-{i}", "modern-print") for i in (4, 16, 27, 41))
+    # Every newly trained field symbol must survive both greedy and beam decoding.
+    cases.extend((fixtures / f"documents-test-{i}", "modern-print")
+                 for i in (0, 4, 9, 14, 36, 44, 48))
     # The tiny final dot on book-test-36 and the repeated letters on
     # clusters-test-112 exercise reductions at different scales.
     cases.extend((fixtures / name, "estrangela") for name in (

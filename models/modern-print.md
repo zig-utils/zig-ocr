@@ -2,7 +2,7 @@
 
 Use this FP16 checkpoint on cropped, horizontal lines of modern Latin print.
 The training examples cover upper and lowercase ASCII letters, spaces, digits,
-decimal prices, separators and punctuation on clean and low-resolution lines.
+decimal prices, separators, punctuation and checkboxes on clean and low-resolution lines.
 For historical French or other writing systems, evaluate an appropriate model on
 your own material. The inherited alphabet alone does not establish accuracy.
 
@@ -20,8 +20,10 @@ Retain attribution and indicate modifications when redistributing it.
 
 The base was Kraken's [Gallicorpora+_best.safetensors](https://github.com/mittagessen/kraken/blob/fafc2c5a9af7dc5b3911fc2af62df475cc29969a/tests/resources/Gallicorpora%2B_best.safetensors).
 Changes include expanding the classifier from 161 to 163 classes to encode
-`W` and `w`, then to 164 to include `/`. Both adaptation stages fine-tuned
-the network on synthetic modern print and converted the selected weights to FP16.
+`W` and `w`, then to 164 to include `/`. The field adaptation adds
+`$`, `%`, `+`, `=`, `@`, `☐` and `☑`, bringing the total to 171 classes.
+All stages fine-tuned the network on synthetic modern print and converted
+the selected weights to FP16.
 
 ## Training
 
@@ -58,6 +60,30 @@ for split in latin letters scans; do
 done
 ```
 
+### Forms and isolated characters
+
+Prepare the [small fields and isolated glyphs](training/README.md#small-printed-fields).
+Start with the FP16 model from [bf73959](https://github.com/zig-utils/zig-ocr/tree/bf73959/models)
+as `scan-print.safetensors`. Training on 2,500 lines reached 2.48% CER at
+epoch 3 on the 352 validation lines. One more epoch on 1,514 examples with
+an exponential moving average of the weights reached 2.26% on that split.
+
+```sh
+echo '566271e06f0e74ff2aac4278cf96383cf15d7adf604d7dfa3aa5ede3cd85c5f8  scan-print.safetensors' | shasum -a 256 -c -
+"$ocr" train --base scan-print.safetensors -t field-train.lst -e field-val.lst \
+  -o field --epochs 3 --warmup 32 --lrate 0.00013 --threads 3
+"$ocr" models convert field_best.safetensors fields.safetensors --fp16
+"$ocr" train --base fields.safetensors -t symbol-train.lst -e field-val.lst \
+  -o glyphs --epochs 1 --warmup 20 --lrate 0.000055 --ema 0.998 --threads 3
+"$ocr" models convert glyphs_best.safetensors field-print.safetensors --fp16
+for split in latin letters scans documents; do
+  "$ocr" eval -m field-print.safetensors -e "$split-test.lst" --threads 2
+done
+```
+
+The distributed FP16 file has SHA-256
+`efca47d7afce17786ffd9f3bc31e0d8cf1d0cfe3408528df3ba128f194428fd7`.
+
 ## Evaluation
 
 The first stage used greedy decoding on held-out synthetic text using the
@@ -74,3 +100,13 @@ On 200 additional held-out low-resolution examples, exact matches rose from
 61 to 181 and CER fell from 20.77% to 3.04%. The generated examples share
 font families and rendering code with training. For document results and
 limitations see the [real-scan benchmark](../bench/scans.md).
+
+The field and glyph stages improved small fields most. One random-letter
+line that the previous model read correctly now has a substitution.
+
+| Synthetic test set | Scan model exact | Scan CER | Current exact | Current CER |
+| --- | ---: | ---: | ---: | ---: |
+| Phrases and numbers | 40/40 | 0.00% | 40/40 | 0.00% |
+| Random letter sequences | 80/80 | 0.00% | 79/80 | 0.12% |
+| Low-resolution lines | 181/200 | 3.04% | 183/200 | 2.91% |
+| Small fields | 125/240 | 10.48% | 222/240 | 1.79% |
