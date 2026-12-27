@@ -737,6 +737,56 @@ pub fn recognizeLine(
     return recognizeLineWithSoft(allocator, models, line_img, null, null, bbox, line_idx, opts);
 }
 
+// A clipped Name: can decode as a word that the lexicon would expand
+// into a plausible given name. Keep the original pixels and raw reading.
+// Drop only a short token that both the decoder and view fusion kept at
+// the left margin and that the source image confirms ends in a colon.
+fn formValueOffset(img: Image.GrayImage, raw: []const u8, fused: []const u8, lex: ?*const ctc.Lexicon) usize {
+    var tokens = std.mem.tokenizeScalar(u8, fused, ' ');
+    const prefix = tokens.next() orelse return 0;
+    const family = tokens.next() orelse return 0;
+    const given = tokens.next() orelse return 0;
+    if (family.len < 3 or given.len < 3) return 0;
+    if (!std.mem.startsWith(u8, raw, prefix) or raw.len == prefix.len or raw[prefix.len] != ' ') return 0;
+    const head = std.mem.trimEnd(u8, prefix, ":;");
+    if (head.len != 3 and head.len != 4) return 0;
+    if (lex) |l| if (l.hasExactWord(head)) return 0;
+
+    // The Fraktur initial is often misread, as is the m in "ame".
+    // A colon touching the preceding e can also decode as a trailing s.
+    for (head) |ch| if (!std.ascii.isAlphabetic(ch)) return 0;
+    const resembles_label = if (head.len == 4)
+        std.ascii.eqlIgnoreCase(head[1..], "ame")
+    else
+        std.ascii.eqlIgnoreCase(head[1..], "me") or std.ascii.eqlIgnoreCase(head, "ane") or std.ascii.eqlIgnoreCase(head, "mes");
+    if (!resembles_label or !card_strip.hasPrintedLabel(img)) return 0;
+    return prefix.len + 1;
+}
+
+test "form label requires visual and decoder agreement without discarding a known name or title" {
+    const a = std.testing.allocator;
+    var img = try Image.GrayImage.initFill(a, 1000, 200, 244);
+    defer img.deinit(a);
+    const line = "Ane Heller Judith";
+    try std.testing.expectEqual(0, formValueOffset(img, line, line, null));
+    for (100..122) |y| {
+        const row = img.rowMut(@intCast(y));
+        @memset(row[0..11], 40);
+        @memset(row[45..55], 40);
+        if (y < 108 or y >= 114) @memset(row[60..68], 40);
+    }
+    for ([_][]const u8{ line, "Rame: Heller Judith", "mes Heller Judith", "Ume Heller Judith" }) |s| {
+        const offset = formValueOffset(img, s, s, null);
+        try std.testing.expectEqualStrings("Heller Judith", s[offset..]);
+    }
+    var lex = try ctc.Lexicon.loadFromText(a, "Ane\nHeller\nJudith");
+    defer lex.deinit(a);
+    try std.testing.expectEqual(0, formValueOffset(img, line, line, &lex));
+    try std.testing.expectEqual(0, formValueOffset(img, "Anne Heller Judith", line, null));
+    for ([_][]const u8{ "Ane Heller", "Anne Heller Judith", "Dr. Heller Judith", "von Heller Judith", "Mei Heller Judith", "Amy Heller Judith", "A. Heller Judith" }) |s|
+        try std.testing.expectEqual(0, formValueOffset(img, s, s, null));
+}
+
 fn recognizeLineWithSoft(
     allocator: std.mem.Allocator,
     models: []const *const Network,
@@ -1127,12 +1177,20 @@ fn recognizeLineWithSoft(
         break :blk try fuseCandidateTokens(allocator, sa, cleaned_base, dec.confidence, alt_cleans.items, alt_confs.items, opts.lexicon);
     } else cleaned_base;
 
+    const offset = if (opts.clean_form_name and opts.mode == .line and soft_src_img != null and
+        words.len >= 3 and words[0].bbox.x -| bbox.x < bbox.w / 8 and words[0].bbox.w < bbox.w / 5)
+        formValueOffset(soft_src_img.?, raw_text, fused_base, opts.lexicon)
+    else
+        0;
     // Apply OCR visual-confusion-weighted lexicon reranking when a lexicon is active!
     const clean_text = if (opts.lexicon) |lex| blk: {
         defer allocator.free(fused_base);
-        const corrected = try lex.correctText(allocator, fused_base);
+        const corrected = try lex.correctText(allocator, fused_base[offset..]);
         defer allocator.free(corrected);
         break :blk try unicode.normalize(allocator, corrected, opts.norm_form);
+    } else if (offset != 0) blk: {
+        defer allocator.free(fused_base);
+        break :blk try allocator.dupe(u8, fused_base[offset..]);
     } else fused_base;
     errdefer allocator.free(clean_text);
 
