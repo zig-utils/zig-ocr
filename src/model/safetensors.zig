@@ -124,6 +124,7 @@ pub fn loadFromBytes(allocator: std.mem.Allocator, bytes: []const u8) !Network {
     var vgsl_spec: ?[]const u8 = hdr.vgsl;
     var seg_type: SegType = .bbox;
     var norm_mode: @import("Network.zig").InputNormMode = .kraken_invert;
+    var int_input = false;
     var one_channel_mode: u8 = 'L';
     var pad: usize = 16;
     var codec: ?Codec = null;
@@ -149,6 +150,7 @@ pub fn loadFromBytes(allocator: std.mem.Allocator, bytes: []const u8) !Network {
             };
             if (mobj.get("norm_mode")) |nm| if (nm == .string and std.mem.eql(u8, nm.string, "tesseract_signed")) {
                 norm_mode = .tesseract_signed;
+                if (mobj.get("tesseract_int_input")) |value| int_input = value == .bool and value.bool;
             };
             if (mobj.get("one_channel_mode")) |ocm| if (ocm == .string and ocm.string.len > 0) {
                 one_channel_mode = ocm.string[0];
@@ -183,6 +185,7 @@ pub fn loadFromBytes(allocator: std.mem.Allocator, bytes: []const u8) !Network {
     errdefer net.deinit(allocator);
     try net.bindImportedCodec(allocator);
     net.seg_type = seg_type;
+    net.tesseract_int_input = int_input;
     net.one_channel_mode = one_channel_mode;
     // hyper_params.pad describes Kraken inputs. Older Tesseract conversions
     // inherited that default even though their line transform has no margin.
@@ -500,8 +503,8 @@ pub fn saveToBytesWithDtype(allocator: std.mem.Allocator, net: Network, dtype: S
 
     const kraken_meta = try std.fmt.allocPrint(
         allocator,
-        "{{\"{s}\":{{\"_kraken_min_version\":\"5.0.0\",\"_tasks\":[\"recognition\"],\"_model\":\"TorchVGSLModel\",\"vgsl\":\"{s}\",\"seg_type\":\"{s}\",\"norm_mode\":\"{s}\",\"one_channel_mode\":\"{c}\",\"hyper_params\":{{\"pad\":{d},\"normalization\":\"NFC\"}},\"codec\":{s}}}}}",
-        .{ uuid, net.vgsl_spec, seg_str, norm_str, net.one_channel_mode, net.pad, codec_json },
+        "{{\"{s}\":{{\"_kraken_min_version\":\"5.0.0\",\"_tasks\":[\"recognition\"],\"_model\":\"TorchVGSLModel\",\"vgsl\":\"{s}\",\"seg_type\":\"{s}\",\"norm_mode\":\"{s}\",\"tesseract_int_input\":{},\"one_channel_mode\":\"{c}\",\"hyper_params\":{{\"pad\":{d},\"normalization\":\"NFC\"}},\"codec\":{s}}}}}",
+        .{ uuid, net.vgsl_spec, seg_str, norm_str, net.tesseract_int_input, net.one_channel_mode, net.pad, codec_json },
     );
     defer allocator.free(kraken_meta);
 

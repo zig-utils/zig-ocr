@@ -129,6 +129,7 @@ const TFile = struct {
 };
 
 const TessWeightMatrix = struct {
+    int_mode: bool = false,
     rows: usize,
     cols: usize, // includes bias column at `cols - 1`
     data: []f32, // unpacked row-major [rows, cols]
@@ -175,7 +176,7 @@ fn deserializeWeightMatrix(allocator: std.mem.Allocator, fp: *TFile, is_training
                 out[r * dim2 + c] = @as(f32, @floatFromInt(q)) * s;
             }
         }
-        return .{ .rows = dim1, .cols = dim2, .data = out };
+        return .{ .int_mode = true, .rows = dim1, .cols = dim2, .data = out };
     } else {
         const dim1 = try fp.readU32();
         const dim2 = try fp.readU32();
@@ -217,6 +218,7 @@ fn splitWeightAndBias(mat: TessWeightMatrix, dst_w: []f32, dst_b: []f32) !void {
 }
 
 const TessInfo = struct {
+    int_input: ?bool = null,
     input_height: usize = 48,
     input_channels: usize = 1,
     layers: std.ArrayList(Layer) = .empty,
@@ -378,6 +380,7 @@ fn deserializeTessNetwork(allocator: std.mem.Allocator, fp: *TFile, info: *TessI
         defer for (&gates) |*g| if (g.*) |m| m.deinit(allocator);
         for (0..num_gates) |gi| {
             gates[gi] = try deserializeWeightMatrix(allocator, fp, is_training_ckpt);
+            if (info.int_input == null) info.int_input = gates[gi].?.int_mode;
         }
 
         var lw = try rnn.LstmWeights.init(allocator, in_dim, hid);
@@ -415,6 +418,7 @@ fn deserializeTessNetwork(allocator: std.mem.Allocator, fp: *TFile, info: *TessI
         std.mem.eql(u8, type_name, "SoftmaxNoCTC"))
     {
         const mat = try deserializeWeightMatrix(allocator, fp, is_training_ckpt);
+        if (info.int_input == null) info.int_input = mat.int_mode;
         defer mat.deinit(allocator);
         const out_c: usize = mat.rows;
         const in_c: usize = if (mat.cols > 0) mat.cols - 1 else 1;
@@ -642,6 +646,7 @@ pub fn loadFromBytes(allocator: std.mem.Allocator, bytes: []const u8) !Network {
         .layers = layers_slice,
     };
     net.setTesseractInput();
+    net.tesseract_int_input = info.int_input orelse false;
     return net;
 }
 

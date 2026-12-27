@@ -18,7 +18,7 @@ pub const SegType = enum {
 
 pub const InputNormMode = enum {
     kraken_invert, // [0, 1] then max(x) - x (Kraken .safetensors & .mlmodel)
-    tesseract_signed, // (x / 127.5) - 1.0 (Tesseract .traineddata)
+    tesseract_signed, // line-adaptive signed contrast (Tesseract .traineddata)
 };
 
 pub const Layer = union(enum) {
@@ -173,6 +173,7 @@ pub const Network = struct {
     one_channel_mode: u8 = 'L', // 'L' grayscale or '1' binary
     pad: usize = 16,
     norm_mode: InputNormMode = .kraken_invert,
+    tesseract_int_input: bool = false,
     codec: Codec,
     layers: []Layer,
 

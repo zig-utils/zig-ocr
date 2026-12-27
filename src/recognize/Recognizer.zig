@@ -86,6 +86,53 @@ pub const LineTensorInfo = struct {
     pad_px: u32,
 };
 
+const IntensitySamples = struct {
+    bins: [256]u32 = @splat(0),
+    count: u32 = 0,
+
+    fn add(self: *@This(), value: u8) void {
+        self.bins[value] += 1;
+        self.count += 1;
+    }
+
+    // Interpolate within the selected bin as in Tesseract STATS::ile.
+    fn quantile(self: *const @This(), fraction: f64) f32 {
+        var remaining = @max(1.0, fraction * @as(f64, @floatFromInt(self.count)));
+        for (self.bins, 0..) |n, i| {
+            const size: f64 = @floatFromInt(n);
+            if (remaining <= size) return @floatCast(@as(f64, @floatFromInt(i)) + remaining / size);
+            remaining -= size;
+        }
+        unreachable;
+    }
+};
+
+fn signedPixels(image: Image.GrayImage, dest: []f32, int_mode: bool) void {
+    // The middle scanline crosses the strokes without sampling the margins.
+    // Count both edges of a plateau, excluding flat interiors.
+    const row = image.row(image.height / 2);
+    var minima: IntensitySamples = .{};
+    var maxima: IntensitySamples = .{};
+    var x: usize = 1;
+    while (x + 1 < row.len) : (x += 1) {
+        const lo = @min(row[x - 1], row[x + 1]);
+        const hi = @max(row[x - 1], row[x + 1]);
+        if (row[x] <= lo and row[x] < hi) minima.add(row[x]);
+        if (row[x] >= hi and row[x] > lo) maxima.add(row[x]);
+    }
+    if (minima.count == 0) minima.add(0);
+    if (maxima.count == 0) maxima.add(255);
+    const black = minima.quantile(0.25);
+    const half_range = (maxima.quantile(0.75) - black) / 2;
+    const contrast = if (half_range > 0) half_range else 1;
+    var lut: [256]f32 = undefined;
+    for (&lut, 0..) |*value, i| {
+        const signed = (@as(f32, @floatFromInt(i)) - black) / contrast - 1;
+        value.* = if (int_mode) std.math.clamp(@round(128 * signed), -127, 127) / 127 else signed;
+    }
+    for (image.pixels, dest) |px, *v| v.* = lut[px];
+}
+
 /// Prepare a cropped line image as a `[1, C, H, W]` tensor matching the network's exact training transform,
 /// also returning `scaled_w` and `pad_px` so CTC word bounding boxes map back with pixel precision.
 pub fn lineToInputTensorDetailed(allocator: std.mem.Allocator, net: *const Network, line_img: Image.GrayImage) !LineTensorInfo {
@@ -122,15 +169,7 @@ pub fn lineToInputTensorDetailed(allocator: std.mem.Allocator, net: *const Netwo
     const w: usize = padded.width;
     const h: usize = padded.height;
 
-    if (legacy_1d) {
-        const t = try Tensor.init(allocator, .{ .n = 1, .c = h, .h = 1, .w = w });
-        const norm = try padded.toFloatNormalized(allocator, net.norm_mode == .kraken_invert);
-        defer allocator.free(norm);
-        @memcpy(t.data, norm);
-        return .{ .tensor = t, .scaled_w = scaled_w, .pad_px = pad_px };
-    }
-
-    var t = try Tensor.init(allocator, .{ .n = 1, .c = 1, .h = h, .w = w });
+    var t = try Tensor.init(allocator, .{ .n = 1, .c = if (legacy_1d) h else 1, .h = if (legacy_1d) 1 else h, .w = w });
     switch (net.norm_mode) {
         .kraken_invert => {
             var max_u8: u8 = 0;
@@ -156,19 +195,7 @@ pub fn lineToInputTensorDetailed(allocator: std.mem.Allocator, net: *const Netwo
                 t.data[i] = max_f - @as(f32, @floatFromInt(padded.pixels[i])) * (1.0 / 255.0);
             }
         },
-        .tesseract_signed => {
-            const scale_v: @Vector(8, f32) = @splat(1.0 / 127.5);
-            const off_v: @Vector(8, f32) = @splat(-1.0);
-            var i: usize = 0;
-            while (i + 8 <= padded.pixels.len) : (i += 8) {
-                const pv: @Vector(8, u8) = padded.pixels[i..][0..8].*;
-                const fv: @Vector(8, f32) = @floatFromInt(pv);
-                t.data[i..][0..8].* = fv * scale_v + off_v;
-            }
-            while (i < padded.pixels.len) : (i += 1) {
-                t.data[i] = (@as(f32, @floatFromInt(padded.pixels[i])) * (1.0 / 127.5)) - 1.0;
-            }
-        },
+        .tesseract_signed => signedPixels(padded, t.data, net.tesseract_int_input),
     }
     return .{ .tensor = t, .scaled_w = scaled_w, .pad_px = pad_px };
 }
@@ -1302,4 +1329,25 @@ test "project multi-ID tokens and their separators as indivisible intervals" {
     try std.testing.expectEqualStrings("C", words[1].text);
     try std.testing.expectEqual(40, words[1].bbox.x);
     try std.testing.expectEqual(75, words[1].conf);
+}
+
+test "Tesseract normalizes faded strokes from center-line extrema for both input layouts" {
+    const a = std.testing.allocator;
+    var img = try Image.GrayImage.initFill(a, 9, 4, 255);
+    defer img.deinit(a);
+    @memcpy(img.rowMut(2), &[_]u8{ 200, 160, 160, 200, 200, 160, 160, 200, 200 });
+    for ([_][]const u8{ "[1,4,0,1 O1c2]", "[1,1,0,4 O1c2]" }, 0..) |spec, i| {
+        const codec = try @import("../model/codec.zig").Codec.initFromCorpus(a, &.{"a"}, .nfc);
+        var net = try Network.initFromVgsl(a, spec, codec, 1);
+        defer net.deinit(a);
+        net.setTesseractInput();
+        net.tesseract_int_input = i == 1;
+        const t = try lineToInputTensor(a, &net, img);
+        defer t.deinit(a);
+        try std.testing.expect(t.data[19] <= -1 and t.data[21] > 0.9);
+        if (i == 1) {
+            try std.testing.expectEqual(4, t.shape.c);
+            try std.testing.expectEqual(1.0, t.data[0]);
+        } else try std.testing.expect(t.data[0] > 1);
+    }
 }

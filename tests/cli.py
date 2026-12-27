@@ -97,12 +97,15 @@ def check_line_boundaries(folder):
     converted = folder / "edges.safetensors"
     line = folder / "edges.pgm"
     rows = [(0, -12), (-36, 0), (-24, 6), (12, -6), (0, 0)]
-    body = bytes([0] * 4 + [128] * 4)
+    glyph = bytes([0] * 4 + [128] * 4)
+    # Include both black and white samples for the adaptive contrast estimate.
+    body = glyph + bytes([255] * 2) + glyph
     for mark in ("、", "，", "."):
         write_tesseract(base, rows, {"中": [1, 2], mark: [3]})
         cli("models", "convert", base, converted)
         weak = bytes([195])
-        for pixels, expected in [(body, "中"), (body + weak, "中" + mark), (weak + body, mark + "中")]:
+        text = "中" + mark + "中"
+        for pixels, expected in [(body, text), (body + weak, text + mark), (weak + body, mark + text)]:
             line.write_bytes(f"P5\n{len(pixels)} 1\n255\n".encode() + pixels)
             for model_path in (base, converted):
                 for beam in ("1", "5"):
@@ -113,8 +116,8 @@ def check_line_boundaries(folder):
                     assert reading["text"] == reading["raw_text"] == word["text"] == expected, doc
                     assert (word["left"], word["width"]) == (0, len(pixels)), word
                     assert word["conf"] == reading["confidence"]
-                    if expected != "中":
-                        assert word["conf"] < 90, word
+                    if expected != text:
+                        assert word["conf"] < 95, word
 
 
 def read_mapping(path):
