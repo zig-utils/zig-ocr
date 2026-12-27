@@ -152,7 +152,7 @@ fn scaleLine(a: std.mem.Allocator, net: *const Network, work: Image.GrayImage, l
         // native size and above, following the pixScale filter selection.
         if (10 * h < 7 * work.height) return work.reduceArea(a, new_w, target_h);
         if (h == work.height) return work.clone(a);
-        return work.resizeBilinear(a, new_w, target_h);
+        return @import("tesseract_scale.zig").linear(a, work, new_w, target_h);
     }
 
     if (w == 0 and h > 1 and net.seg_type == .bbox and (net.input_channels == 1 or legacy_1d))
