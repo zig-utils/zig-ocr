@@ -166,8 +166,9 @@ pub const Lexicon = struct {
             existing.* = @max(existing.*, weight);
             return null;
         }
+        try owned.ensureUnusedCapacity(allocator, 1);
         const dup = try allocator.dupe(u8, w);
-        try owned.append(allocator, dup);
+        owned.appendAssumeCapacity(dup);
         try words.put(dup, weight);
         var i: usize = 0;
         while (i < dup.len) {
@@ -1077,4 +1078,26 @@ test "length buckets preserve surname ranking and input order" {
     for ([_]usize{ 0, 1, 3 }) |i| try std.testing.expectEqual(i, it.next().?);
     try std.testing.expect(it.next() == null);
     try std.testing.expect((try lex.correctWord(a, "Me?er")) == null);
+}
+
+test "streaming beam handles a 1025-label vocabulary and agrees with greedy entropy" {
+    const a = std.testing.allocator;
+    const labels = try a.alloc([]u8, 1025);
+    defer a.free(labels);
+    @memset(labels, @constCast("x"));
+    labels[0] = @constCast("");
+    labels[1024] = @constCast("ü");
+    const codec = Codec{ .labels = labels, .norm_form = .nfc };
+    const data = try a.alloc(f32, 1025 * 3);
+    defer a.free(data);
+    @memset(data, -12);
+    data[1024 * 3] = 4;
+    data[1] = 4;
+    data[1024 * 3 + 2] = 4;
+    const greedy = try decode(a, data, 1025, 3, codec, .{});
+    defer greedy.deinit(a);
+    const beam = try decode(a, data, 1025, 3, codec, .{ .beam_width = 5 });
+    defer beam.deinit(a);
+    try std.testing.expectEqualStrings("üü", beam.text);
+    try std.testing.expectApproxEqAbs(greedy.entropy, beam.entropy, 1e-6);
 }

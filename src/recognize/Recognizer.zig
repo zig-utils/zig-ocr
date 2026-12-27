@@ -1345,3 +1345,23 @@ test "deskew preserves both ends of long text in source space across worker coun
         }
     }
 }
+
+test "spatial consensus retains uncorrected surname and normalizes corrected boxes" {
+    const a = std.testing.allocator;
+    const codec = try @import("../model/codec.zig").Codec.initFromAlphabet(a, &.{"Mü1ler"}, .nfc);
+    var net = try Network.initFromVgsl(a, "[1,1,0,1 O1c2]", codec, 1);
+    defer net.deinit(a);
+    const head = net.layers[0].linear;
+    @memset(head.weight, 0);
+    head.bias[0] = 0;
+    head.bias[1] = 1;
+    const img = try Image.GrayImage.initFill(a, 64, 16, 0);
+    defer img.deinit(a);
+    var lex = try ctc.Lexicon.loadFromText(a, "Müller\nMeier\n");
+    defer lex.deinit(a);
+    const result = try recognizeLine(a, &.{ &net, &net }, img, .{ .x = 20, .y = 8, .w = 64, .h = 16 }, 0, .{ .mode = .block, .lexicon = &lex, .norm_form = .nfd, .threads = 1 });
+    defer result.deinit(a);
+    try std.testing.expectEqualStrings("Mu\u{308}1ler", result.raw_text);
+    try std.testing.expectEqualStrings("Mu\u{308}ller", result.text);
+    try std.testing.expectEqualStrings(result.text, result.words[0].text);
+}
