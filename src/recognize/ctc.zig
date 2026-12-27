@@ -801,6 +801,14 @@ fn decodePrefixBeam(
             }
         }
 
+        // Score completed words while all final extensions are still live.
+        // Waiting until after the last prune loses candidates near the cutoff.
+        if (remaining == 0) {
+            if (opts.lexicon) |lex| {
+                for (next_beams.items) |*b| b.lm_score += try scoreFinalWord(sa, lex, codec, b.ids);
+            }
+        }
+
         const Ctx = struct { lm_w: f32 };
         std.mem.sort(Beam, next_beams.items, Ctx{ .lm_w = opts.lexicon_weight }, struct {
             fn gt(ctx: Ctx, a: Beam, b: Beam) bool {
@@ -826,21 +834,6 @@ fn decodePrefixBeam(
         }
         live.deinit();
         live = survivors;
-    }
-
-    // Apply end-of-line complete-word lexicon bonus so the final word on the line
-    // (or single-word surname crops!) receives full lexicon scoring!
-    if (opts.lexicon) |lex| {
-        for (beams.items) |*b| {
-            const final_b = try scoreFinalWord(sa, lex, codec, b.ids);
-            b.lm_score += final_b;
-        }
-        const Ctx = struct { lm_w: f32 };
-        std.mem.sort(Beam, beams.items, Ctx{ .lm_w = opts.lexicon_weight }, struct {
-            fn gt(ctx: Ctx, a: Beam, b: Beam) bool {
-                return a.totalScore(ctx.lm_w) > b.totalScore(ctx.lm_w);
-            }
-        }.gt);
     }
 
     const best = beams.items[0];
@@ -1297,4 +1290,15 @@ test "prefix probability includes weak evidence in a mostly blank frame" {
     const result = try decode(a, &logits, 2, 2, codec, .{ .beam_width = 2 });
     defer result.deinit(a);
     try std.testing.expectEqualStrings("a", result.text);
+}
+
+test "complete final word participates in pruning the last frame" {
+    const a = std.testing.allocator;
+    const codec = try Codec.initFromCorpus(a, &.{"abc"}, .nfc);
+    defer codec.deinit(a);
+    var lex = try Lexicon.loadFromText(a, "c\n");
+    defer lex.deinit(a);
+    const result = try decode(a, &.{ -4, 2, 1.9, 1.8 }, 4, 1, codec, .{ .beam_width = 2, .lexicon = &lex });
+    defer result.deinit(a);
+    try std.testing.expectEqualStrings("c", result.text);
 }
