@@ -454,3 +454,16 @@ test "CoreML rejects incorrect gate partitions even when total size matches" {
     try copy4(&dst, &.{1}, &.{2}, &.{3}, &.{4});
     try std.testing.expectError(error.InvalidModel, copy4(&dst, &.{ 1, 2 }, &.{}, &.{3}, &.{4}));
 }
+
+test "CoreML named linear and recurrent parameters must be complete" {
+    const a = std.testing.allocator;
+    const bytes = @embedFile("fixtures/letter.mlmodel");
+    var net = try loadFromBytes(a, bytes);
+    defer net.deinit(a);
+    try std.testing.expectEqual(10, net.layers[1].linear.bias[1]);
+    const wrong = try a.dupe(u8, bytes);
+    defer a.free(wrong);
+    wrong[std.mem.indexOf(u8, wrong, "head_lin").?] = 'X';
+    try std.testing.expectError(error.InvalidModel, loadFromBytes(a, wrong));
+    try std.testing.expectError(error.InvalidModel, loadFromBytes(a, @embedFile("fixtures/gate-mismatch.mlmodel")));
+}
