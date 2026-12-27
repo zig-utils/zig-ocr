@@ -48,12 +48,16 @@ def sequence_models(folder):
     def field(tag, payload):
         return varint(tag * 8 + 2) + varint(len(payload)) + payload
 
+    core_spec = "[1,1,0,1 Cr{ink}1,1,1 S{flatten}1(1x0)1,3 O{head}1c4]"
     metadata = b"".join(field(100, field(1, key.encode()) + field(2, val.encode()))
-                        for key, val in meta["__metadata__"].items())
-    linear = field(10, field(1, weights)) + field(11, field(1, biases))
-    layer = field(1, b"head_lin") + field(140, linear)
+                        for key, val in {"vgsl": core_spec, "codec": codec}.items())
+    conv = field(90, field(1, struct.pack("<f", 1))) + field(91, field(1, struct.pack("<f", 0)))
+    layers = field(1, field(1, b"ink_conv") + field(100, conv))
+    layers += field(1, field(1, b"flatten") + field(500, field(10, b"reshape")))
+    linear = field(20, field(1, weights)) + field(21, field(1, biases))
+    layers += field(1, field(1, b"head_lin") + field(140, linear))
     core = folder / "sequence.mlmodel"
-    core.write_bytes(b"\x08\x01" + field(2, field(100, metadata)) + field(500, field(1, layer)))
+    core.write_bytes(b"\x08\x01" + field(2, field(100, metadata)) + field(500, layers))
 
     tess = folder / "sequence.traineddata"
     write_tesseract(tess, [(0, -12), (-24, 0), (-12, 6), (0, 0)], {"ch": [1, 2], "x": [1, 1]})
