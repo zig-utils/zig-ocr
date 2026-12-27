@@ -220,6 +220,7 @@ fn parseToken(allocator: std.mem.Allocator, tok: []const u8, idx: usize) !struct
         const part_b = std.fmt.parseInt(usize, rest[x_p + 1 .. close_p], 10) catch return error.InvalidVgsl;
         const hi = std.fmt.parseInt(u8, rest[close_p + 1 .. comma], 10) catch return error.InvalidVgsl;
         const lo = std.fmt.parseInt(u8, rest[comma + 1 ..], 10) catch return error.InvalidVgsl;
+        if (src_dim != 1 or part_a != 1 or hi != 1 or lo != 3) return error.UnsupportedLayer;
         return .{ .spec = .{ .reshape = .{ .name = name, .src_dim = src_dim, .part_a = part_a, .part_b = part_b, .hi = hi, .lo = lo } }, .owned_name = name };
     }
 
@@ -257,7 +258,7 @@ fn parseToken(allocator: std.mem.Allocator, tok: []const u8, idx: usize) !struct
             nums[count] = std.fmt.parseInt(usize, seg, 10) catch return error.InvalidVgsl;
             count += 1;
         }
-        if (count < 3 or nums[0] == 0 or nums[1] == 0 or nums[2] == 0 or nums[3] == 0 or nums[4] == 0) return error.InvalidVgsl;
+        if (count == 4 or count == 6 or nums[5] == 0 or nums[6] == 0 or count < 3 or nums[0] == 0 or nums[1] == 0 or nums[2] == 0 or nums[3] == 0 or nums[4] == 0) return error.InvalidVgsl;
         return .{
             .spec = .{ .conv2d = .{
                 .name = parts.name,
@@ -311,9 +312,10 @@ fn parseToken(allocator: std.mem.Allocator, tok: []const u8, idx: usize) !struct
         var dim: u8 = 1;
         if (parts.args.len > 0) {
             var nit = std.mem.splitScalar(u8, parts.args, ',');
-            if (nit.next()) |s| p = std.fmt.parseFloat(f32, s) catch 0.5;
-            if (nit.next()) |s| dim = std.fmt.parseInt(u8, s, 10) catch 1;
+            if (nit.next()) |s| p = std.fmt.parseFloat(f32, s) catch return error.InvalidVgsl;
+            if (nit.next()) |s| dim = std.fmt.parseInt(u8, s, 10) catch return error.InvalidVgsl;
         }
+        if (!std.math.isFinite(p) or p < 0 or p >= 1 or (dim != 1 and dim != 2)) return error.InvalidVgsl;
         return .{ .spec = .{ .dropout = .{ .name = parts.name, .p = p, .dim = dim } }, .owned_name = parts.name };
     }
 

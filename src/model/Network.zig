@@ -258,6 +258,7 @@ pub const Network = struct {
                     } });
                 },
                 .reshape => |r| {
+                    if (r.part_b != 0 and r.part_b != cur_h) return error.UnsupportedLayer;
                     try layers.append(allocator, .{ .reshape = .{
                         .name = try allocator.dupe(u8, r.name),
                         .collapse_height_to_channels = true,
@@ -776,10 +777,13 @@ pub const Network = struct {
                         const mask = try allocator.alloc(f32, cur.data.len);
                         const scale = 1.0 / (1.0 - d.p);
                         const rng = train_rng.?;
-                        for (cur.data, 0..) |*v, i| {
+                        const group = if (d.dim == 2) cur.shape.h * cur.shape.w else 1;
+                        var offset: usize = 0;
+                        while (offset < cur.data.len) {
                             const keep: f32 = if (rng.float(f32) >= d.p) scale else 0.0;
-                            mask[i] = keep;
-                            v.* *= keep;
+                            @memset(mask[offset..][0..group], keep);
+                            for (cur.data[offset..][0..group]) |*v| v.* *= keep;
+                            offset += group;
                         }
                         caches.?[li] = .{ .dropout = .{ .mask = mask } };
                     }
@@ -916,7 +920,8 @@ pub const Network = struct {
                 },
                 .conv2d => |*c| {
                     const cc = cache.items[li].conv2d;
-                    const dx = try ops.conv2dBackward(allocator, cc.x, cc.y, grad, c.weight, c.spec, c.dweight, c.dbias);
+                    const backwardFn = if (c.transposed) &ops.convTranspose2dBackward else &ops.conv2dBackward;
+                    const dx = try backwardFn(allocator, cc.x, cc.y, grad, c.weight, c.spec, c.dweight, c.dbias);
                     grad.deinit(allocator);
                     grad = dx;
                 },
@@ -1013,4 +1018,22 @@ test "Network lazy gradients, compact INT8 drop/reconstruct, and parallel BiLSTM
     try std.testing.expect(!net.isQuantized());
     try std.testing.expect(net.layers[3].lstm.bwd.?.w_ih_q8 == null);
     try std.testing.expect(net.layers[0].conv2d.dweight.len > 0);
+}
+
+test "VGSL reshape and spatial dropout preserve channel order and shared masks" {
+    const a = std.testing.allocator;
+    var n = try Network.initFromVgsl(a, "[1,2,0,2 Do0.5,2 S1(1x2)1,3]", try Codec.initFromAlphabet(a, &.{}, .nfc), 1);
+    defer n.deinit(a);
+    const x = try Tensor.init(a, .{ .n = 1, .c = 2, .h = 2, .w = 2 });
+    defer x.deinit(a);
+    @memcpy(x.data, &[_]f32{ 1, 2, 3, 4, 5, 6, 7, 8 });
+    const out = try n.forward(a, x, null);
+    defer out.logits.deinit(a);
+    try std.testing.expectEqualSlices(f32, &.{ 1, 2, 5, 6, 3, 4, 7, 8 }, out.logits.data);
+    var rng = std.Random.DefaultPrng.init(8);
+    const train = try n.forward(a, x, rng.random());
+    defer train.logits.deinit(a);
+    defer train.cache.?.deinit(a);
+    const mask = train.cache.?.items[0].dropout.mask;
+    for (mask, 0..) |v, i| try std.testing.expectEqual(mask[i / 4 * 4], v);
 }
