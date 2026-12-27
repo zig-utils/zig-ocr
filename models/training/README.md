@@ -150,3 +150,25 @@ and test include boxes next to unseen digit sequences. The 2,000 new fields and
 500 examples from earlier stages form the training set. Use the 352 validation
 lines for checkpoint selection. Keep the 240 lines in `documents-test.lst`
 separate for evaluation.
+
+## Isolated glyphs
+
+Short fields also occur as a single mark. [glyphs.py](glyphs.py) renders
+582 examples using the fonts from the previous stage. It uses both tight
+crops and line-height boxes so the model sees the relative position of a
+period, comma or dash. Each letter and digit appears five times and each
+punctuation mark or form symbol appears 17 times.
+
+Run these commands after generating the small fields. The remaining 932
+training examples preserve exposure to words and longer sequences. Reuse
+the field validation split. None of the isolated labels occur in validation
+or in the four synthetic test splits.
+
+```sh
+python3 "$source_dir/glyphs.py"
+(
+  cat glyphs-train.lst letters-train.lst latin-train.lst
+  head -n 200 scans-train.lst
+  tail -n 360 documents-train.lst
+) > symbol-train.lst
+```
