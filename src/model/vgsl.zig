@@ -91,13 +91,13 @@ pub const ParsedVgsl = struct {
 /// Default high-accuracy Kraken-compatible CRNN VGSL spec for archival handwriting & print.
 pub const default_htr_spec = "[1,48,0,1 Cr3,3,32 Do0.1,2 Mp2,2 Cr3,3,64 Do0.1,2 Mp2,2 Cr3,3,64 Do0.1,2 S1(1x0)1,3 Lbx128 Do0.1,2 Lbx128 Do0.1,2 O1c1]";
 
-pub fn parse(allocator: std.mem.Allocator, raw_spec: []const u8) !ParsedVgsl {
+fn tokenize(allocator: std.mem.Allocator, raw_spec: []const u8) !std.ArrayList([]const u8) {
     const trimmed = std.mem.trim(u8, raw_spec, " \t\r\n");
     if (trimmed.len < 4 or trimmed[0] != '[' or trimmed[trimmed.len - 1] != ']') return error.InvalidVgsl;
     const inner = std.mem.trim(u8, trimmed[1 .. trimmed.len - 1], " \t\r\n");
 
     var tokens: std.ArrayList([]const u8) = .empty;
-    defer tokens.deinit(allocator);
+    errdefer tokens.deinit(allocator);
     var it = std.mem.tokenizeAny(u8, inner, " \t\r\n");
     while (it.next()) |raw_tok| {
         // Support BOTH whitespace-separated Kraken VGSL and compact Tesseract VGSL
@@ -117,6 +117,43 @@ pub fn parse(allocator: std.mem.Allocator, raw_spec: []const u8) !ParsedVgsl {
         if (start < raw_tok.len) try tokens.append(allocator, raw_tok[start..]);
     }
     if (tokens.items.len < 2) return error.InvalidVgsl;
+
+    return tokens;
+}
+
+/// Bind the serialized modules to their actual tensor names. Kraken uses
+/// different defaults for unnamed layers (e.g. L_2 instead of Lbx_2).
+pub fn namedSpec(allocator: std.mem.Allocator, raw_spec: []const u8) ![]u8 {
+    var tokens = try tokenize(allocator, raw_spec);
+    defer tokens.deinit(allocator);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.append(allocator, '[');
+    try out.appendSlice(allocator, tokens.items[0]);
+    for (tokens.items[1..], 0..) |tok, idx| {
+        try out.append(allocator, ' ');
+        if (tok[0] != 'O' and (std.mem.indexOfScalar(u8, tok, '{') != null or tok.len == 1)) {
+            try out.appendSlice(allocator, tok);
+            continue;
+        }
+        const layer = try parseToken(allocator, tok, idx);
+        defer allocator.free(layer.owned_name);
+        if (layer.spec == .output) {
+            const head = layer.spec.output;
+            try out.print(allocator, "O{{{s}}}{d}{c}{d}", .{ head.name, head.dim, head.kind, head.classes });
+        } else {
+            var split: usize = 0;
+            while (split < tok.len and std.ascii.isAlphabetic(tok[split])) split += 1;
+            try out.print(allocator, "{s}{{{s}}}{s}", .{ tok[0..split], layer.owned_name, tok[split..] });
+        }
+    }
+    try out.append(allocator, ']');
+    return out.toOwnedSlice(allocator);
+}
+
+pub fn parse(allocator: std.mem.Allocator, raw_spec: []const u8) !ParsedVgsl {
+    var tokens = try tokenize(allocator, raw_spec);
+    defer tokens.deinit(allocator);
 
     // Parse input block `B,H,W,C`
     var dims = std.mem.splitScalar(u8, tokens.items[0], ',');
@@ -395,4 +432,14 @@ test "Kraken decimal dropout names retain their probability" {
     try std.testing.expectEqual(parsed.layers[1].dropout.p, parsed.layers[0].dropout.p);
     try std.testing.expectEqual(2, parsed.layers[0].dropout.dim);
     try std.testing.expectError(error.InvalidVgsl, parse(a, "[1,1,0,1 Do.{name}x,2]"));
+}
+
+test "explicit Kraken module names bind compact specs and legacy output names" {
+    const a = std.testing.allocator;
+    const spec = try namedSpec(a, "[1,40,0,1Cr3,3,16,2,2 Gn4 S1(1x0)1,3 Lbx64 Do.{rate}1,2 O1c{head}16]");
+    defer a.free(spec);
+    try std.testing.expectEqualStrings("[1,40,0,1 Cr{Cr_0}3,3,16,2,2 Gn{Gn_1}4 S{S_2}1(1x0)1,3 Lbx{Lbx_3}64 Do.{rate}1,2 O{head}1c16]", spec);
+    const again = try namedSpec(a, spec);
+    defer a.free(again);
+    try std.testing.expectEqualStrings(spec, again);
 }

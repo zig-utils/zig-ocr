@@ -513,10 +513,15 @@ pub fn saveToBytesWithDtype(allocator: std.mem.Allocator, net: Network, dtype: S
         .nfd => "\"NFD\"",
         .none => "null",
     };
+    const named = if (net.norm_mode == .kraken_invert)
+        try @import("vgsl.zig").namedSpec(allocator, net.vgsl_spec)
+    else
+        null;
+    defer if (named) |spec| allocator.free(spec);
     const kraken_meta = try std.fmt.allocPrint(
         allocator,
         "{{\"{s}\":{{\"_kraken_min_version\":\"5.0.0\",\"_tasks\":[\"recognition\"],\"_model\":\"TorchVGSLModel\",\"vgsl\":\"{s}\",\"seg_type\":\"{s}\",\"norm_mode\":\"{s}\",\"tesseract_int_input\":{},\"one_channel_mode\":\"{c}\",\"hyper_params\":{{\"pad\":{d},\"normalization\":{s}}},\"codec\":{s}}}}}",
-        .{ uuid, net.vgsl_spec, seg_str, norm_str, net.tesseract_int_input, net.one_channel_mode, net.pad, normalization, codec_json },
+        .{ uuid, named orelse net.vgsl_spec, seg_str, norm_str, net.tesseract_int_input, net.one_channel_mode, net.pad, normalization, codec_json },
     );
     defer allocator.free(kraken_meta);
 
