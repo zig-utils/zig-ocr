@@ -19,6 +19,7 @@ London Leipzig Erfurt Bremen Munich Hamburg Salzburg Leipzig Bahnhof Seite Stadt
 Archiv Zeit Januar Hamburg Handel Buch Namen Bitte Schule Daten Frau Vater Beitrag
 """.split()
 FACES = ["system", "system", "system", "Helvetica", "ArialMT"]
+SYRIAC_FACES = ["EstrangeloEdessa", "EstrangeloTalada", "NotoSansSyriac-Regular"]
 SYRIAC = "ܐܕܗܘܝܟܠܡܢܣܦܪܬ"
 
 
@@ -53,7 +54,7 @@ def syriac(rng, i):
     return " ".join(words)
 
 
-def generate(name, seed, make, counts, seen):
+def generate(name, seed, make, counts, seen, *, balanced=False):
     rng = random.Random(seed)
     with open(name + ".tsv", "w", encoding="utf-8") as rows:
         for split, count in zip(["train", "val", "test"], counts):
@@ -64,8 +65,11 @@ def generate(name, seed, make, counts, seen):
                         label = make(rng, i)
                     seen.add(label)
                     if make in (syriac, clusters):
-                        face = rng.choices(["EstrangeloEdessa", "EstrangeloTalada",
-                                            "NotoSansSyriac-Regular"], [60, 15, 25])[0]
+                        # Draw once in both modes so changing the font distribution
+                        # does not change the text or sizes for a given seed.
+                        face = rng.choices(SYRIAC_FACES, [60, 15, 25])[0]
+                        if balanced:
+                            face = SYRIAC_FACES[i % len(SYRIAC_FACES)]
                         size = rng.choice([32, 40, 46, 54])
                     else:
                         face = rng.choice(FACES)
@@ -95,3 +99,5 @@ if __name__ == "__main__":
     generate("letters", 7291, letters, (192, 48, 80), seen)
     generate("book", 36810, syriac, (700, 42, 90), seen)
     generate("clusters", 9721, clusters, (1092, 78, 156), seen)
+    generate("faces-words", 25445, syriac, (720, 60, 120), seen, balanced=True)
+    generate("faces-short", 26082, clusters, (1170, 78, 156), seen, balanced=True)

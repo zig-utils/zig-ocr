@@ -19,16 +19,21 @@ in three typefaces. The scan and its transcription were used only for evaluation
 ## Training
 
 Follow the [data preparation instructions](training/README.md) for Syriac,
-then run these commands in the same shell. The trainer selects the lowest
-validation character error rate (CER) on 120 lines, using 1,792 lines for training.
-This checkpoint came from epoch 6.
+then run these commands in the same shell. Each stage selects the lowest
+validation character error rate (CER). Stage one used 1,792 training lines
+and 120 validation lines, selecting epoch 6. Stage two balanced the typefaces
+on 1,890 additional training lines and 138 validation lines, selecting epoch 1.
 
 ```sh
 "$ocr" train --spec '[1,40,0,1 Cr3,3,16,2,2 Gn4 Cr3,3,32,2,2 Gn8 S1(1x0)1,3 Lbx64 O1c16]' \
   -t train.lst -e val.lst -o full --epochs 9 --warmup 25 --lrate 0.002 --threads 2
-"$ocr" models convert full_best.safetensors estrangela.safetensors --fp16
+"$ocr" train --base full_best.safetensors -t faces-train.lst -e faces-val.lst \
+  -o faces --epochs 5 --warmup 15 --lrate 0.00045 --threads 2
+"$ocr" models convert faces_best.safetensors estrangela.safetensors --fp16
 "$ocr" eval -m estrangela.safetensors -e book-test.lst --threads 2
 "$ocr" eval -m estrangela.safetensors -e clusters-test.lst --threads 2
+"$ocr" eval -m estrangela.safetensors -e faces-words-test.lst --threads 2
+"$ocr" eval -m estrangela.safetensors -e faces-short-test.lst --threads 2
 ```
 
 ## Evaluation
@@ -43,7 +48,17 @@ One additional scan cannot establish accuracy across other books or scripts.
 | estrangela.safetensors | 90/90 | 0.00% | 0.00% | 39/39 |
 
 An earlier model trained on the 700 random lines alone omitted two letters
-in the 90-line test set. Additional training examples cover single, doubled
-and tripled letters across the entire alphabet. On 156 separate test lines
-with this pattern, exact matches rose from 130 to 151 and CER fell from
-1.35% to 0.22%. Errors remain on short and repeated sequences.
+in the 90-line set. Training on single, doubled and tripled letters resolved
+these omissions. Four of five errors on the 156-line stress set were in
+Estrangelo Talada, which comprised only 15% of the font sampling distribution.
+Balancing the typefaces in stage two improved both sets of short sequences.
+
+| Synthetic test set | Stage one exact | Final exact | Final CER |
+| --- | ---: | ---: | ---: |
+| Short and repeated letters | 151/156 | 156/156 | 0.00% |
+| New random words, balanced fonts | 119/120 | 120/120 | 0.00% |
+| New short sequences, balanced fonts | 152/156 | 153/156 | 0.32% |
+
+The first two evaluation sets (90 and 156 lines) informed the training design.
+The two balanced-font test sets were held out for the final comparison.
+All splits have distinct transcriptions.

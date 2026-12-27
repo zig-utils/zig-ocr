@@ -41,10 +41,16 @@ Syriac Regular font. The corpus contains random letter sequences, spaces and
 periods. Varying character width, stroke thickness and word spacing gives the
 network examples of gaps within and between words. The second set balances
 single, doubled and tripled letters across the alphabet in varying positions.
+The last two sets use equal numbers of samples from all three fonts for
+a second training stage.
 
 ```sh
 ./render book.tsv
 ./render clusters.tsv
 cat book-train.lst clusters-train.lst > train.lst
 cat book-val.lst clusters-val.lst > val.lst
+./render faces-words.tsv
+./render faces-short.tsv
+cat faces-words-train.lst faces-short-train.lst > faces-train.lst
+cat faces-words-val.lst faces-short-val.lst > faces-val.lst
 ```
