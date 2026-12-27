@@ -41,7 +41,7 @@ Syriac Regular font. The corpus contains random letter sequences, spaces and
 periods. Varying character width, stroke thickness and word spacing gives the
 network examples of gaps within and between words. The second set balances
 single, doubled and tripled letters across the alphabet in varying positions.
-The last two sets use equal numbers of samples from all three fonts for
+The two `faces` sets use equal numbers of samples from all three fonts for
 a second training stage.
 
 ```sh
@@ -53,4 +53,24 @@ cat book-val.lst clusters-val.lst > val.lst
 ./render faces-short.tsv
 cat faces-words-train.lst faces-short-train.lst > faces-train.lst
 cat faces-words-val.lst faces-short-val.lst > faces-val.lst
+```
+
+## Syriac letter combinations
+
+The `contexts` set covers each letter in runs of one, two and three in each
+font. Each combination appears at both ends of a line and between other words.
+The `neighbors` set covers every ordered pair of adjacent one-letter words in
+each font. Longer words, punctuation and position vary around each pair.
+
+Mix the new training lines with the previous four sets so that the model still
+sees longer joined words and punctuation. The same split names on all six
+sets keep training and validation separate.
+
+```sh
+./render contexts.tsv
+./render neighbors.tsv
+for split in train val; do
+  cat book-"$split".lst clusters-"$split".lst faces-words-"$split".lst \
+    faces-short-"$split".lst contexts-"$split".lst neighbors-"$split".lst > syriac-"$split".lst
+done
 ```

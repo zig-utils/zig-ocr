@@ -1,4 +1,5 @@
 """Make deterministic, disjoint train, validation and evaluation lists for render.m."""
+import itertools
 import random
 import string
 
@@ -54,6 +55,11 @@ def syriac(rng, i):
     return " ".join(words)
 
 
+def write_row(rows, images, base, face, size, label):
+    print(base, face, size, label, file=rows, sep="\t")
+    print(base + ".png", file=images)
+
+
 def generate(name, seed, make, counts, seen, *, balanced=False):
     rng = random.Random(seed)
     with open(name + ".tsv", "w", encoding="utf-8") as rows:
@@ -75,8 +81,7 @@ def generate(name, seed, make, counts, seen, *, balanced=False):
                         face = rng.choice(FACES)
                         size = rng.choice([32, 40, 44, 52, 56, 60])
                     base = f"{name}-{split}-{i}"
-                    print(base, face, size, label, file=rows, sep="\t")
-                    print(base + ".png", file=images)
+                    write_row(rows, images, base, face, size, label)
 
 
 def clusters(rng, i):
@@ -93,6 +98,47 @@ def clusters(rng, i):
     return " ".join(words)
 
 
+def varied_context(rng, cycle, letter, length):
+    """Rotate each repeated letter through both edges and the interior."""
+    words = ["".join(rng.choices(SYRIAC, k=rng.choice([1, 1, 2, 2, 3, 4, 5])))
+             for _ in range(rng.randint(2, 4))]
+    position = (0, len(words), rng.randrange(1, len(words)))[cycle % 3]
+    words.insert(position, letter * length)
+    return " ".join(w + ("." if rng.random() < 0.10 else "") for w in words)
+
+
+def neighbors(rng, _cycle, left, right):
+    """Preserve an ordered pair of adjacent one-letter words in each line."""
+    words = ["".join(rng.choices(SYRIAC, k=rng.choice([1, 1, 2, 3, 4])))
+             for _ in range(rng.randint(2, 3))]
+    pos = rng.randint(0, len(words))
+    words[pos:pos] = [left, right]
+    if rng.random() < 0.5:
+        repeat = rng.choice([i for i in range(len(words)) if i not in (pos, pos + 1)])
+        words[repeat] = rng.choice(SYRIAC) * rng.randint(2, 3)
+    return " ".join(w + ("." if rng.random() < 0.12 else "") for w in words)
+
+
+def generate_cycles(name, seed, make, variants, counts, seen):
+    # Assign the font within the product. Cycling it by row index can couple
+    # each repeated-letter pattern to a single font across the entire split.
+    rng = random.Random(seed)
+    with open(name + ".tsv", "w", encoding="utf-8") as rows:
+        for split, cycles in counts.items():
+            with open(f"{name}-{split}.lst", "w") as images:
+                for cycle in range(cycles):
+                    cases = list(itertools.product(SYRIAC, variants, SYRIAC_FACES))
+                    rng.shuffle(cases)
+                    for i, (letter, variant, face) in enumerate(cases):
+                        label = make(rng, cycle, letter, variant)
+                        while label in seen:
+                            label = make(rng, cycle, letter, variant)
+                        seen.add(label)
+                        base = f"{name}-{split}-{cycle * len(cases) + i}"
+                        size = rng.choice([32, 40, 46, 54])
+                        write_row(rows, images, base, face, size, label)
+
+
 if __name__ == "__main__":
     seen = set()
     generate("latin", 81342, phrase, (180, 24, 40), seen)
@@ -101,3 +147,6 @@ if __name__ == "__main__":
     generate("clusters", 9721, clusters, (1092, 78, 156), seen)
     generate("faces-words", 25445, syriac, (720, 60, 120), seen, balanced=True)
     generate("faces-short", 26082, clusters, (1170, 78, 156), seen, balanced=True)
+    generate_cycles("contexts", 570247, varied_context, range(1, 4),
+                    dict(train=30, val=3, test=3), seen)
+    generate_cycles("neighbors", 791218, neighbors, SYRIAC, dict(train=6, val=1), seen)
