@@ -31,25 +31,27 @@ const Peak = struct {
     step: u32 = 0, // half pixels
     score: f32 = 0,
     count: u32 = 0,
+    faded: bool = false,
 
     fn stronger(_: void, a: Peak, b: Peak) bool {
+        if (a.faded != b.faded) return !a.faded;
         return a.score > b.score;
     }
 };
 
 // The working scale has a nominal pitch of 16 and a cap height of 20.
 // Reward ink in both halves of the line, discount rules running past it.
-fn project(img: GrayImage, y: u32, sums: []f32) void {
+fn project(img: GrayImage, y: u32, sums: []f32, comptime cap: i32) void {
     sums[0] = 0;
     for (0..img.width) |x| {
         var upper: i32 = 0;
         var lower: i32 = 0;
         var outside: i32 = 0;
         for (0..32) |j| {
-            const v: i32 = 225 -| img.pixels[(y + j - 16) * img.width + x];
+            const v: i32 = @min(cap, 225 -| img.pixels[(y + j - 16) * img.width + x]);
             if (j < 6 or j >= 26) outside += v else if (j < 16) upper += v else lower += v;
         }
-        sums[x + 1] = sums[x] + @as(f32, @floatFromInt(upper + lower + @min(upper, lower) - outside)) / 225;
+        sums[x + 1] = sums[x] + @as(f32, @floatFromInt(upper + lower + @min(upper, lower) - outside)) / cap;
     }
 }
 
@@ -108,7 +110,7 @@ fn sample(img: GrayImage, peak: Peak, index: i32) Cell {
     return out;
 }
 
-/// Return up to 16 distinct horizontal bands in score order. Coordinates
+/// Return up to 16 distinct bands ranked by contrast class and score. Coordinates
 /// refer to the input image (left edge and vertical centre). Caller owns slice.
 pub fn detect(a: std.mem.Allocator, img: GrayImage, opts: Options) ![]Run {
     const box = opts.region;
@@ -131,9 +133,24 @@ pub fn detect(a: std.mem.Allocator, img: GrayImage, opts: Options) ![]Run {
     defer peaks.deinit(a);
     var y: u32 = 16;
     while (y + 16 <= h) : (y += 4) {
-        project(working, y, sums);
+        project(working, y, sums, 225);
         const peak = findPeak(sums, y, opts);
-        if (peak.score > 2.8 * @as(f32, @floatFromInt(opts.min_cells))) try peaks.append(a, peak);
+        const span: f32 = @floatFromInt(opts.min_cells);
+        if (peak.score > 2.8 * span) {
+            try peaks.append(a, peak);
+        } else {
+            // Faded ink loses contrast unevenly. Limit the contribution of
+            // dark pixels to distinguish it from the surrounding printed form.
+            project(working, y, sums, 105);
+            var faded = findPeak(sums, y, opts);
+            if (faded.score > 2.5 * span) {
+                // A contrast-enhanced grid may add a band, but it must
+                // never suppress a stronger one on the same baseline.
+                faded.faded = true;
+                faded.score *= 105.0 / 225.0;
+                try peaks.append(a, faded);
+            }
+        }
     }
     std.mem.sort(Peak, peaks.items, {}, Peak.stronger);
     var runs: std.ArrayList(Run) = .empty;
@@ -189,6 +206,29 @@ test "stamps: separate stacked serials and ignore rules at multiple scales" {
             try std.testing.expectEqual(0, r.after[75]);
         }
     }
+}
+
+test "stamps: recover a faded line without displacing a dark one" {
+    const a = std.testing.allocator;
+    var img = try GrayImage.initFill(a, 200, 164, 255);
+    defer img.deinit(a);
+    for (0..7) |i| {
+        for (0..20) |dy| {
+            for (0..7) |dx| {
+                const x: u32 = @intCast(36 + i * 16 + dx);
+                img.set(x, @intCast(34 + dy), 206);
+                img.set(x, @intCast(106 + dy), 26);
+            }
+        }
+    }
+    const runs = try detect(a, img, .{ .region = .{ .x = 0, .y = 0, .w = 200, .h = 164 }, .pitch = 16 });
+    defer a.free(runs);
+    try std.testing.expectEqual(2, runs.len);
+    try std.testing.expect(runs[0].y > 100 and runs[1].y < 60);
+    try std.testing.expect(runs[0].score > runs[1].score);
+    try std.testing.expectEqual(7, runs[1].count);
+    // The classifier still sees the original ink levels.
+    try std.testing.expectEqual(21, runs[1].cells[2][75]);
 }
 
 test "stamps: blank and invalid regions" {
