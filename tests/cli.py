@@ -74,6 +74,14 @@ with tempfile.TemporaryDirectory() as tmp:
     cli("read", img, "-m", model, "--format", "bad", ok=False)
     png = Path("src/image/fixtures/grey.png").read_bytes()
     assert cli("read", "-", "-m", model, data=png) == cli("read", "-", "-m", model, "--all-pages", data=png)
+    # A bare preprocessing flag must leave the following positional image alone.
+    assert cli("read", "--preprocess", img, "-m", model) == cli("read", img, "--preprocess", "card-strip", "-m", model)
+    sliver = folder / "sliver.pgm"
+    sliver.write_bytes(b"P5\n1 1\n255\n\xff")
+    rejected = json.loads(cli("read", sliver, "-m", model, "--preprocess"))
+    assert not rejected["ok"] and rejected["rejected_sliver"]
+    nfd = json.loads(cli("read", img, "-m", special, "--normalization", "nfd"))
+    assert "u\u0308" in nfd["text"] and "u\u0308" in nfd["lines"][0]["words"][0]["text"]
     raw = json.loads(cli("read", img, "-m", "src/model/fixtures/label.safetensors", "--clean-name"))
     assert raw["raw_text"] == "Name:" and not raw["text"]
     for cmd in (["segment", img], ["read", img, "-m", model]):
@@ -89,6 +97,24 @@ with tempfile.TemporaryDirectory() as tmp:
         assert [row["line"] for row in rows] == [1, 3, 4, 5]
         assert [row["ok"] for row in rows] == [False, False, False, True]
         assert all(row["reason"] for row in rows[:-1])
+    jobs.write_text("x" * (1024 * 1024 + 1) + "\n" + json.dumps(dict(path=img)))
+    records = json.loads(cli("read", "--batch", jobs, "-m", model))["results"]
+    assert records[0]["reason"] == "RecordTooLong" and records[1]["text"] == "a"
+    corpus = folder / "source.files"
+    corpus.mkdir()
+    (corpus / "image").write_bytes(Path(img).read_bytes())
+    (corpus / "image.gt.txt").write_text("a")
+    manifest = folder / "samples.lst"
+    manifest.write_text("source.files/image\n" * 3)
+    summary = json.loads(cli("eval", "-m", model, "-e", manifest, "--manifest-relative", "--threads", "2"))
+    assert summary["total"] == 3 and summary["cer"] == 0
+    training = ["train", "-t", manifest, "--manifest-relative", "--epochs", "10", "--lag", "0", "--spec", "[1,1,0,1 O1c2]"]
+    cli(*training, ok=False)
+    cli(*training, "-o", folder / "run", "--schedule", "unknown", ok=False)
+    cli(*training, "-o", folder / "run", "--threads", "2")
+    assert (folder / "run_best.safetensors").exists()
+    manifest.write_text("source.files/missing\n")
+    cli("eval", "-m", model, "-e", manifest, "--manifest-relative", ok=False)
     archive = folder / 'Müller & "A".tif'
     archive.write_bytes(tiff(2))
     args = ["read", archive, "-m", special, "--all-pages"]
