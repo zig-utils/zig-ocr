@@ -158,22 +158,27 @@ pub const GrayImage = struct {
     /// overlap lengths in units of 1/dst_w and 1/dst_h of a source pixel.
     /// The total weight per output is exactly width * height.
     pub fn reduceArea(self: GrayImage, allocator: std.mem.Allocator, dst_w: u32, dst_h: u32) !GrayImage {
-        if (dst_w > self.width or dst_h > self.height) return error.InvalidDimensions;
+        return reduceAreaFrom(self, allocator, dst_w, dst_h);
+    }
+
+    /// Reduce a grayscale source with width, height and at(x, y). A warped
+    /// source can expose its pixels without allocating a rectified image.
+    pub fn reduceAreaFrom(source: anytype, allocator: std.mem.Allocator, dst_w: u32, dst_h: u32) !GrayImage {
+        if (dst_w > source.width or dst_h > source.height) return error.InvalidDimensions;
         var out = try GrayImage.init(allocator, dst_w, dst_h);
-        const area: u64 = @as(u64, self.width) * self.height;
+        const area: u64 = @as(u64, source.width) * source.height;
         for (0..dst_h) |dy| {
-            const top = dy * self.height;
-            const bottom = top + self.height;
+            const top = dy * source.height;
+            const bottom = top + source.height;
             for (out.rowMut(@intCast(dy)), 0..) |*sample, dx| {
-                const left = dx * self.width;
-                const right = left + self.width;
+                const left = dx * source.width;
+                const right = left + source.width;
                 var sum: u64 = 0;
                 for (top / dst_h..(bottom - 1) / dst_h + 1) |sy| {
-                    const row_pixels = self.row(@intCast(sy));
                     const overlap_y = @min(bottom, (sy + 1) * dst_h) - @max(top, sy * dst_h);
                     for (left / dst_w..(right - 1) / dst_w + 1) |sx| {
                         const overlap_x = @min(right, (sx + 1) * dst_w) - @max(left, sx * dst_w);
-                        sum += @as(u64, row_pixels[sx]) * overlap_x * overlap_y;
+                        sum += @as(u64, source.at(@intCast(sx), @intCast(sy))) * overlap_x * overlap_y;
                     }
                 }
                 sample.* = @intCast((sum + area / 2) / area);

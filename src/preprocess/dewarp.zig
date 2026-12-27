@@ -100,10 +100,24 @@ fn measureCenters(a: std.mem.Allocator, img: Image.GrayImage, bg: u8, ink_limit:
     }
 }
 
-fn sample(img: Image.GrayImage, bg: u8, x: usize, y: usize, r: usize) f64 {
-    if (y < r or y - r >= img.height) return @floatFromInt(bg);
-    return @floatFromInt(img.pixels[(y - r) * img.width + x]);
-}
+const RectifiedLine = struct {
+    img: Image.GrayImage,
+    centers: []const usize,
+    width: u32,
+    height: u32,
+    bg: u8,
+
+    pub inline fn at(self: RectifiedLine, x: u32, y: u32) u8 {
+        const sy = self.centers[x] + y;
+        const r = self.height / 2;
+        if (sy < r or sy - r >= self.img.height) return self.bg;
+        return self.img.at(x, @intCast(sy - r));
+    }
+
+    fn sample(self: RectifiedLine, x: usize, y: usize) f64 {
+        return @floatFromInt(self.at(@intCast(x), @intCast(y)));
+    }
+};
 
 /// Kraken CenterNormalizer. Rectify around the smoothed stroke centers
 /// before scaling so the two source columns can have different offsets.
@@ -132,6 +146,18 @@ pub fn centerNormalize(allocator: std.mem.Allocator, img: Image.GrayImage, targe
     }
     const r: usize = @intCast(1 + 4 * deviation / count);
     const width: u32 = @intCast(@max(1, img.width * target_height / (2 * r)));
+    const line: RectifiedLine = .{
+        .img = img,
+        .centers = centers,
+        .width = img.width,
+        .height = @intCast(2 * r),
+        .bg = bg,
+    };
+    // When shrinking, point samples can fall on either side of a small
+    // mark. Integrate the coverage of every rectified source column.
+    if (line.height > target_height)
+        return Image.GrayImage.reduceAreaFrom(line, allocator, width, target_height);
+
     var out = try Image.GrayImage.initFill(allocator, width, target_height, bg);
     const step = @as(f64, @floatFromInt(2 * r)) / @as(f64, @floatFromInt(target_height));
     for (0..target_height) |dy| {
@@ -145,10 +171,8 @@ pub fn centerNormalize(allocator: std.mem.Allocator, img: Image.GrayImage, targe
             const x0: usize = @intFromFloat(sx);
             const x1 = @min(x0 + 1, img.width - 1);
             const fx = sx - @floor(sx);
-            const y0 = centers[x0] + y;
-            const y1 = centers[x1] + y;
-            const left = std.math.lerp(sample(img, bg, x0, y0, r), sample(img, bg, x0, y0 + 1, r), fy);
-            const right = std.math.lerp(sample(img, bg, x1, y1, r), sample(img, bg, x1, y1 + 1, r), fy);
+            const left = std.math.lerp(line.sample(x0, y), line.sample(x0, y + 1), fy);
+            const right = std.math.lerp(line.sample(x1, y), line.sample(x1, y + 1), fy);
             px.* = @intFromFloat(std.math.lerp(left, right, fx));
         }
     }
@@ -281,4 +305,31 @@ test "box geometry ignores paper dithering while preserving grayscale samples" {
     try std.testing.expectEqual(clean.width, noisy.width);
     try std.testing.expectEqual(50, std.mem.min(u8, noisy.pixels));
     for (clean.pixels, noisy.pixels) |p, q| try std.testing.expect(@max(p, q) - @min(p, q) <= 1);
+}
+
+test "Kraken box reduction retains isolated punctuation between sample positions" {
+    const a = std.testing.allocator;
+    var page = try Image.GrayImage.initFill(a, 100, 40, 255);
+    defer page.deinit(a);
+    for (11..29) |y| @memset(page.rowMut(@intCast(y))[22..78], 0);
+
+    // Both marks are narrower than the downsampling step. Moving a mark
+    // inside the same output footprint must not make it disappear.
+    for (0..4) |phase| {
+        page.set(@intCast(phase), 20, 0);
+        page.set(@intCast(99 - phase), 20, 0);
+        const small = try centerNormalize(a, page, 8);
+        defer small.deinit(a);
+        try std.testing.expect(small.width < 25);
+        var left: u32 = 0;
+        var right: u32 = 0;
+        for (0..small.height) |y| {
+            left += 255 - small.at(0, @intCast(y));
+            right += 255 - small.at(small.width - 1, @intCast(y));
+        }
+        try std.testing.expect(left > 0);
+        try std.testing.expectEqual(left, right);
+        page.set(@intCast(phase), 20, 255);
+        page.set(@intCast(99 - phase), 20, 255);
+    }
 }
