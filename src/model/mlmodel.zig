@@ -277,6 +277,7 @@ pub fn loadFromBytes(allocator: std.mem.Allocator, bytes: []const u8) !Network {
         return err;
     };
     errdefer net.deinit(allocator);
+    try net.bindImportedCodec(allocator);
     net.seg_type = seg_type;
     net.one_channel_mode = one_channel_mode;
     net.pad = pad;

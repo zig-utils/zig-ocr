@@ -181,6 +181,7 @@ pub fn loadFromBytes(allocator: std.mem.Allocator, bytes: []const u8) !Network {
         return err;
     };
     errdefer net.deinit(allocator);
+    try net.bindImportedCodec(allocator);
     net.seg_type = seg_type;
     net.norm_mode = norm_mode;
     net.one_channel_mode = one_channel_mode;
@@ -600,7 +601,10 @@ test "safetensors save and reload preserves weights, VGSL, and German codec" {
     bytes[index] = 'X';
     try std.testing.expectError(error.MissingTensor, loadFromBytes(a, bytes));
     try std.testing.expectEqual(net.layers.len, loaded.layers.len);
-    try std.testing.expectEqual(net.codec.numClasses(), loaded.codec.numClasses());
+    // This fixture deliberately has one more output row than mapped classes.
+    try std.testing.expectEqual(net.layers[4].linear.out_c, loaded.codec.numClasses());
+    for (net.codec.labels, 0..) |label, id| try std.testing.expectEqualStrings(label, loaded.codec.labels[id]);
+    try std.testing.expectEqualStrings("", loaded.codec.labels[8]);
     try std.testing.expectEqualSlices(f32, net.layers[0].conv2d.weight, loaded.layers[0].conv2d.weight);
     try std.testing.expectEqualSlices(f32, net.layers[3].lstm.fwd.w_hh, loaded.layers[3].lstm.fwd.w_hh);
     try std.testing.expectEqualSlices(f32, net.layers[4].linear.weight, loaded.layers[4].linear.weight);
@@ -648,5 +652,26 @@ test "resized named heads and mutable quantized models reload" {
         try std.testing.expectEqual(@as(usize, 9), reloaded.layers[1].linear.out_c);
         try std.testing.expectEqualStrings(net.layers[1].linear.name, reloaded.layers[1].linear.name);
         try std.testing.expect(!net.isQuantized());
+    }
+}
+
+test "Kraken validates every ID against the CTC head and retains spare classes" {
+    const a = std.testing.allocator;
+    for ([_]u32{ 2, 4 }) |id| {
+        const codec = try Codec.initFromMappings(a, &.{.{ .text = "ch", .ids = &.{ 1, id } }}, id + 1, .nfc, .kraken);
+        var net = try Network.initFromVgsl(a, "[1,1,0,1 O1c4]", codec, 1);
+        defer net.deinit(a);
+        const bytes = try saveToBytes(a, net, false);
+        defer a.free(bytes);
+        if (id == 4) {
+            try std.testing.expectError(error.InvalidCodec, loadFromBytes(a, bytes));
+        } else {
+            var loaded = try loadFromBytes(a, bytes);
+            defer loaded.deinit(a);
+            try std.testing.expectEqual(4, loaded.codec.numClasses());
+            const ids = try loaded.codec.encode(a, "ch");
+            defer a.free(ids);
+            try std.testing.expectEqualSlices(u32, &.{ 1, 2 }, ids);
+        }
     }
 }

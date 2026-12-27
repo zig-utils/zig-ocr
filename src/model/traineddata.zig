@@ -549,13 +549,13 @@ pub fn loadFromBytes(allocator: std.mem.Allocator, bytes: []const u8) !Network {
 
     // Read trailing LSTMRecognizer metadata:
     // network_str_, training_flags_, training_iteration_, sample_iteration_, null_char_, ...
-    const raw_spec = fp.readString(allocator) catch try std.fmt.allocPrint(allocator, "[1,{d},0,{d}]", .{ info.input_height, info.input_channels });
+    const raw_spec = try fp.readString(allocator);
     defer allocator.free(raw_spec);
 
-    _ = fp.readI32() catch 0; // training_flags_
-    _ = fp.readI32() catch 0; // training_iteration_
-    _ = fp.readI32() catch 0; // sample_iteration_
-    const null_char_i32 = fp.readI32() catch 0;
+    _ = try fp.readI32(); // training_flags_
+    _ = try fp.readI32(); // training_iteration_
+    _ = try fp.readI32(); // sample_iteration_
+    const null_char_i32 = try fp.readI32();
 
     var num_outputs: usize = 0;
     if (info.layers.items.len > 0 and info.layers.items[info.layers.items.len - 1] == .linear) {

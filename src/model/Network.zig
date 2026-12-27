@@ -338,6 +338,22 @@ pub const Network = struct {
         allocator.free(self.layers);
     }
 
+    /// Imported recognition heads can reserve trailing classes that never
+    /// appear in a code. No component may refer beyond the physical head.
+    pub fn bindImportedCodec(self: *Network, a: std.mem.Allocator) !void {
+        const book = self.codec.book orelse return;
+        if (self.layers.len == 0) return;
+        const last = &self.layers[self.layers.len - 1];
+        if (last.* != .linear or !last.linear.is_ctc_head) return;
+        const classes = last.linear.out_c;
+        if (self.codec.numClasses() > classes) return error.InvalidCodec;
+        if (self.codec.numClasses() < classes) {
+            const resized = try Codec.initFromMappings(a, book.entries, classes, self.codec.norm_form, book.kind);
+            self.codec.deinit(a);
+            self.codec = resized;
+        }
+    }
+
     pub fn validateRecognition(self: *const Network, logits: Tensor) !void {
         if (self.layers.len == 0 or logits.shape.n != 1 or logits.shape.h != 1 or logits.shape.w == 0 or logits.shape.c != self.codec.numClasses()) return error.InvalidModel;
         const last = &self.layers[self.layers.len - 1];
