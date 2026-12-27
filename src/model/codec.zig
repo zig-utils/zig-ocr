@@ -48,6 +48,12 @@ pub const Codec = struct {
 
     /// Build a codec from a slice of training transcriptions (extracting every unique UTF-8 codepoint).
     pub fn initFromCorpus(allocator: std.mem.Allocator, texts: []const []const u8, norm_form: unicode.Form) !Codec {
+        return initTransferCorpus(allocator, texts, norm_form, null);
+    }
+
+    /// Match existing tokens before adding unseen codepoints. In particular
+    /// a base token like "ch" must survive a target-only alphabet resize.
+    pub fn initTransferCorpus(allocator: std.mem.Allocator, texts: []const []const u8, norm_form: unicode.Form, base: ?Codec) !Codec {
         var unique: std.ArrayList([]u8) = .empty;
         defer {
             for (unique.items) |s| allocator.free(s);
@@ -61,15 +67,14 @@ pub const Codec = struct {
             defer allocator.free(norm);
             var i: usize = 0;
             while (i < norm.len) {
-                const len = std.unicode.utf8ByteSequenceLength(norm[i]) catch {
-                    i += 1;
-                    continue;
-                };
+                const match = if (base) |b| b.matchText(norm[i..]) else null;
+                const len: usize = if (match) |m| m.len else std.unicode.utf8ByteSequenceLength(norm[i]) catch 1;
                 if (i + len > norm.len) break;
-                const ch = norm[i .. i + len];
+                const ch = if (match) |m| m.text else norm[i .. i + len];
                 i += len;
                 if (!seen.contains(ch)) {
                     const owned = try allocator.dupe(u8, ch);
+                    errdefer allocator.free(owned);
                     try seen.put(owned, {});
                     try unique.append(allocator, owned);
                 }
@@ -81,14 +86,8 @@ pub const Codec = struct {
             }
         }.lt);
 
-        var out: std.ArrayList([]u8) = .empty;
-        errdefer {
-            for (out.items) |s| allocator.free(s);
-            out.deinit(allocator);
-        }
-        try out.append(allocator, try allocator.dupe(u8, ""));
-        for (unique.items) |s| try out.append(allocator, try allocator.dupe(u8, s));
-        return .{ .labels = try out.toOwnedSlice(allocator), .norm_form = norm_form };
+        try unique.insert(allocator, 0, &.{});
+        return .{ .labels = try unique.toOwnedSlice(allocator), .norm_form = norm_form };
     }
 
     /// Parse Kraken `codec` JSON (`{"c2l": {"a": [1], ...}}` or `{"a": [1], ...}`).
@@ -186,6 +185,20 @@ pub const Codec = struct {
         return self.labels.len;
     }
 
+    const Match = struct { text: []const u8, len: usize, index: u32 };
+
+    fn matchText(self: Codec, remaining: []const u8) ?Match {
+        if (self.book) |b| {
+            const m = b.match(remaining) orelse return null;
+            return .{ .text = b.entries[m.index].text, .len = m.len, .index = m.index };
+        }
+        var best: Match = .{ .text = "", .len = 0, .index = 0 };
+        for (self.labels[1..], 1..) |text, id| {
+            if (text.len > best.len and std.mem.startsWith(u8, remaining, text)) best = .{ .text = text, .len = text.len, .index = @intCast(id) };
+        }
+        return if (best.len == 0) null else best;
+    }
+
     /// Encode UTF-8 string into 1-based CTC label IDs (skipping unknown characters cleanly).
     pub fn encode(self: Codec, allocator: std.mem.Allocator, text: []const u8) ![]u32 {
         const norm = try unicode.normalize(allocator, text, self.norm_form);
@@ -196,24 +209,9 @@ pub const Codec = struct {
 
         var i: usize = 0;
         while (i < norm.len) {
-            // Greedy longest match (handles multi-codepoint graphemes as well as single codepoints).
-            var matched_len: usize = 0;
-            var matched_id: u32 = 0;
-            if (self.book) |b| {
-                if (b.match(norm[i..])) |m| {
-                    try out.appendSlice(allocator, b.entries[m.index].ids);
-                    i += m.len;
-                    continue;
-                }
-            } else for (self.labels[1..], 1..) |lbl, id| {
-                if (lbl.len > matched_len and lbl.len <= norm.len - i and std.mem.eql(u8, norm[i .. i + lbl.len], lbl)) {
-                    matched_len = lbl.len;
-                    matched_id = @intCast(id);
-                }
-            }
-            if (matched_len > 0) {
-                try out.append(allocator, matched_id);
-                i += matched_len;
+            if (self.matchText(norm[i..])) |m| {
+                if (self.book) |b| try out.appendSlice(allocator, b.entries[m.index].ids) else try out.append(allocator, m.index);
+                i += m.len;
             } else {
                 const step = std.unicode.utf8ByteSequenceLength(norm[i]) catch 1;
                 i += @min(step, norm.len - i);
@@ -277,62 +275,68 @@ pub const Codec = struct {
         return try out.toOwnedSlice(allocator);
     }
 
-    /// Transfer-learning alphabet resize (`--resize union|both|new`).
-    /// Returns the new Codec AND a remap table `old_for_new[new_id] = ?old_id` so the
-    /// CTC output Linear layer copies pretrained weights for every shared character!
+    fn mappings(self: Codec, a: std.mem.Allocator) ![]const Mapping {
+        if (self.book) |b| return b.entries;
+        const ids = try a.alloc(u32, self.labels.len);
+        var result: std.ArrayList(Mapping) = .empty;
+        for (self.labels[1..], 1..) |text, id| {
+            if (text.len == 0) continue;
+            ids[id] = @intCast(id);
+            try result.append(a, .{ .text = text, .ids = ids[id .. id + 1] });
+        }
+        return result.items;
+    }
+
+    /// Map output rows, not characters. Components shared by several
+    /// tokens are copied once. New classes have no pretrained source.
     pub fn resize(self: Codec, allocator: std.mem.Allocator, target: Codec, mode: ResizeMode) !struct { codec: Codec, old_for_new: []?usize } {
-        var new_labels: std.ArrayList([]u8) = .empty;
-        errdefer {
-            for (new_labels.items) |s| allocator.free(s);
-            new_labels.deinit(allocator);
+        if (mode == .new) {
+            const remap = try allocator.alloc(?usize, target.numClasses());
+            errdefer allocator.free(remap);
+            @memset(remap, null);
+            remap[0] = 0;
+            return .{ .codec = try target.clone(allocator), .old_for_new = remap };
         }
+        var temp = std.heap.ArenaAllocator.init(allocator);
+        defer temp.deinit();
+        const a = temp.allocator();
+        const base = try self.mappings(a);
+        var known = std.StringHashMap([]const u32).init(a);
+        for (base) |entry| try known.put(entry.text, entry.ids);
+        const old_ids = try a.alloc(u32, self.numClasses());
+        const new_ids = try a.alloc(u32, target.numClasses());
+        @memset(old_ids, 0);
+        @memset(new_ids, 0);
+
+        var entries: std.ArrayList(Mapping) = .empty;
         var remap: std.ArrayList(?usize) = .empty;
-        errdefer remap.deinit(allocator);
-
-        // Blank (0) always copies from old blank (0).
-        try new_labels.append(allocator, try allocator.dupe(u8, ""));
-        try remap.append(allocator, 0);
-
-        switch (mode) {
-            .@"union" => {
-                // Keep all base labels at their original indices, append unseen target labels.
-                for (self.labels[1..], 1..) |lbl, old_id| {
-                    try new_labels.append(allocator, try allocator.dupe(u8, lbl));
-                    try remap.append(allocator, old_id);
-                }
-                for (target.labels[1..]) |tlbl| {
-                    if (findLabel(self.labels, tlbl) == null) {
-                        try new_labels.append(allocator, try allocator.dupe(u8, tlbl));
-                        try remap.append(allocator, null);
-                    }
-                }
-            },
-            .both => {
-                for (target.labels[1..]) |tlbl| {
-                    try new_labels.append(allocator, try allocator.dupe(u8, tlbl));
-                    try remap.append(allocator, findLabel(self.labels, tlbl));
-                }
-            },
-            .new => {
-                for (target.labels[1..]) |tlbl| {
-                    try new_labels.append(allocator, try allocator.dupe(u8, tlbl));
-                    try remap.append(allocator, null);
-                }
-            },
+        try remap.append(a, 0);
+        if (mode == .@"union") {
+            try entries.appendSlice(a, base);
+            for (1..self.numClasses()) |id| try remap.append(a, id);
         }
-        return .{
-            .codec = .{ .labels = try new_labels.toOwnedSlice(allocator), .norm_form = target.norm_form },
-            .old_for_new = try remap.toOwnedSlice(allocator),
-        };
+        for (try target.mappings(a)) |entry| {
+            const shared = known.get(entry.text);
+            if (shared != null and mode == .@"union") continue;
+            const source = shared orelse entry.ids;
+            const assigned = if (shared != null) old_ids else new_ids;
+            const ids = try a.alloc(u32, source.len);
+            for (source, ids) |id, *out| {
+                if (assigned[id] == 0) {
+                    if (remap.items.len >= 65536) return error.InvalidCodec;
+                    assigned[id] = @intCast(remap.items.len);
+                    try remap.append(a, if (shared != null) id else null);
+                }
+                out.* = assigned[id];
+            }
+            try entries.append(a, .{ .text = entry.text, .ids = ids });
+        }
+        const tess = (self.book != null and self.book.?.kind == .tesseract) or (target.book != null and target.book.?.kind == .tesseract);
+        const result = try initFromMappings(allocator, entries.items, remap.items.len, target.norm_form, if (tess) .tesseract else .kraken);
+        errdefer result.deinit(allocator);
+        return .{ .codec = result, .old_for_new = try allocator.dupe(?usize, remap.items) };
     }
 };
-
-fn findLabel(labels: []const []u8, needle: []const u8) ?usize {
-    for (labels[1..], 1..) |lbl, id| {
-        if (std.mem.eql(u8, lbl, needle)) return id;
-    }
-    return null;
-}
 
 fn appendJsonString(allocator: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
     try out.append(allocator, '"');
@@ -411,4 +415,37 @@ test "Kraken rejects invalid components, duplicate codes and ambiguous boundarie
         defer p.deinit();
         try std.testing.expectError(error.InvalidCodec, Codec.parseKrakenJson(a, p.value, .nfc));
     }
+}
+
+test "transfer preserves multi-ID tokens, compacts shared components and initializes new rows" {
+    const a = std.testing.allocator;
+    const base = try Codec.initFromMappings(a, &.{
+        .{ .text = "ch", .ids = &.{ 5, 2 } },
+        .{ .text = "x", .ids = &.{ 5, 3, 3 } },
+        .{ .text = "y", .ids = &.{4} },
+    }, 7, .nfc, .kraken);
+    defer base.deinit(a);
+    const target = try Codec.initTransferCorpus(a, &.{"chxz"}, .nfc, base);
+    defer target.deinit(a);
+    const both = try base.resize(a, target, .both);
+    defer both.codec.deinit(a);
+    defer a.free(both.old_for_new);
+    try std.testing.expectEqualSlices(?usize, &.{ 0, 5, 2, 3, null }, both.old_for_new);
+    const ids = try both.codec.encode(a, "chxyz");
+    defer a.free(ids);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 2, 1, 3, 3, 4 }, ids);
+    const all = try base.resize(a, target, .@"union");
+    defer all.codec.deinit(a);
+    defer a.free(all.old_for_new);
+    try std.testing.expectEqualSlices(?usize, &.{ 0, 1, 2, 3, 4, 5, 6, null }, all.old_for_new);
+    const full = try all.codec.encode(a, "chxyz");
+    defer a.free(full);
+    try std.testing.expectEqualSlices(u32, &.{ 5, 2, 5, 3, 3, 4, 7 }, full);
+    const fresh = try target.resize(a, base, .new);
+    defer fresh.codec.deinit(a);
+    defer a.free(fresh.old_for_new);
+    try std.testing.expectEqualSlices(?usize, &.{ 0, null, null, null, null, null, null }, fresh.old_for_new);
+    const reset = try fresh.codec.encode(a, "chx");
+    defer a.free(reset);
+    try std.testing.expectEqualSlices(u32, &.{ 5, 2, 5, 3, 3 }, reset);
 }

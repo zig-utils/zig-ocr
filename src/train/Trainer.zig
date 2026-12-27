@@ -173,16 +173,17 @@ pub fn train(
     const all_texts = try allocator.alloc([]const u8, train_samples.len);
     defer allocator.free(all_texts);
     for (train_samples, 0..) |s, i| all_texts[i] = s.text;
-    const corpus_codec = try Codec.initFromCorpus(allocator, all_texts, .nfc);
 
     // 2. Initialize from scratch or load `--base` model and resize CTC head (`--resize union`).
     var net: Network = undefined;
     if (cfg.base_model_path) |bpath| {
-        defer corpus_codec.deinit(allocator);
         net = try hub.loadFromFile(allocator, io.?, bpath);
         errdefer net.deinit(allocator);
+        const corpus_codec = try Codec.initTransferCorpus(allocator, all_texts, .nfc, if (cfg.resize_mode == .new) null else net.codec);
+        defer corpus_codec.deinit(allocator);
         try net.resizeOutputHead(allocator, corpus_codec, cfg.resize_mode, cfg.seed);
     } else {
+        const corpus_codec = try Codec.initFromCorpus(allocator, all_texts, .nfc);
         net = Network.initFromVgsl(allocator, cfg.vgsl_spec, corpus_codec, cfg.seed) catch |err| {
             corpus_codec.deinit(allocator);
             return err;
@@ -203,7 +204,7 @@ pub fn train(
         const validation = try allocator.alloc([]const u8, val_samples.len);
         defer allocator.free(validation);
         for (val_samples, 0..) |sample, i| validation[i] = sample.text;
-        const val_codec = try Codec.initFromCorpus(allocator, validation, .nfc);
+        const val_codec = try Codec.initTransferCorpus(allocator, validation, .nfc, net.codec);
         defer val_codec.deinit(allocator);
         for (val_codec.labels[1..]) |label| {
             const ids = try net.codec.encode(allocator, label);
