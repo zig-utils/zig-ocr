@@ -93,12 +93,13 @@ Use `ocr models get URL --sha256 HEX -o models` to check an expected SHA-256 dig
 
 See the [real-scan benchmark](bench/scans.md) for recognition results on forms, receipts and historical books.
 
-The repository includes two opt-in FP16 models. Choose the checkpoint for the
+The repository includes three opt-in FP16 models. Choose the checkpoint for the
 line you are reading. The CLI uses the model supplied with `-m`.
 
 | Model | Intended use |
 | --- | --- |
 | [Modern print](models/modern-print.md) | Modern Latin letters, dates and numbers, adapted from Gallicorpora+ |
+| [Antiqua](models/antiqua.md) | Polytonic Greek and Latin print, adapted from modern print |
 | [Estrangela](models/estrangela.md) | Unpointed Syriac print using the 13 letters listed in the model card, spaces and periods |
 
 ```sh
@@ -167,4 +168,4 @@ The benchmark suite measures kernels, a BiLSTM, CTC, and generated three-line pa
 
 ## License
 
-The code is licensed under MIT. The [modern print checkpoint](models/modern-print.md) is licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+The code is licensed under MIT. The [modern print](models/modern-print.md) and [Antiqua](models/antiqua.md) checkpoints are licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
