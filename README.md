@@ -70,7 +70,19 @@ Each nonblank JSONL input line supplies `{"path":"scan.png"}` for recognition or
 
 ## Models and training
 
-Use `ocr models get URL --sha256 HEX -o models` to check an expected SHA-256 digest for one download. Downloads are limited to 512 MiB and must load as models before installation. Missing parameters, incompatible tensor dimensions and ambiguous names are errors. The codec supports a single ID per label. Kraken or Tesseract mappings that require sequences return `UnsupportedCodec`.
+Use `ocr models get URL --sha256 HEX -o models` to check an expected SHA-256 digest for one download. Downloads are limited to 512 MiB and must load as models before installation. Missing parameters, incompatible tensor dimensions and ambiguous names are errors.
+
+### Multi-ID codecs
+
+Kraken safetensors and CoreML models accept a bare text-to-ID map or a wrapped `c2l` map. For example, `{"c2l":{"ch":[1,2],"x":[1,1]," ":[3]}}` encodes `chx` as `[1,2,1,1]`. Encoding takes the longest matching text token. Zero is the CTC blank. Codes may share initial IDs, but each complete Kraken code must be unique and cannot prefix another code. See the [Kraken codec](https://github.com/mittagessen/kraken/blob/main/kraken/lib/codec.py).
+
+Tesseract traineddata models use the [LSTM recoder](https://github.com/tesseract-ocr/tesseract/blob/main/src/ccutil/unicharcompress.cpp). Loading moves the blank to row zero and remaps every component. For overlapping codes, the decoder covers as many IDs as possible, then prefers fewer tokens and the longest leftmost match. If several unichars share an identical code, the last entry supplies its reading. `ocr models convert` preserves these rules in safetensors with the `tesseract_recoder` flag alongside `c2l`. The `num_classes` field preserves unused trailing output rows.
+
+Greedy decoding collapses repeated frames and removes blanks before resolving tokens. Two consecutive identical IDs require a separating blank frame. Incomplete fragments contribute no text or confidence. Beam search tracks valid continuations through blanks and scores complete tokens against the lexicon. Each token spans its first through last component and uses their mean confidence. In Zig, `span.ids(codec)` and `span.text(codec)` expose the complete mapping. `codec.numClasses()` counts network rows including blank.
+
+When fine-tuning, `--resize union` keeps the base codes and adds unseen tokens. `--resize both` keeps tokens used in training and copies each shared output row once. `--resize new` builds a fresh alphabet from training codepoints and retains the blank row.
+
+### Training
 
 Training requires `-o PREFIX` and saves `PREFIX_best.safetensors`. Both the returned network and the checkpoint contain the parameters that earned the best validation CER, including EMA when enabled. Validation labels never extend the training vocabulary. Use `--manifest-relative` on `train` and `eval` to resolve image paths from the manifest directory. The default base is the working directory. A sibling `.gt.txt` file supplies the transcription. The CLI caches targets and loads pixels as workers need them.
 
