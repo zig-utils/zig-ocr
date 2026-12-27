@@ -27,6 +27,33 @@ pub const Format = enum {
     }
 };
 
+/// Write one complete document while retaining only the current rendered page.
+pub const DocumentWriter = struct {
+    out: *std.Io.Writer,
+    format: Format,
+    name: []const u8,
+    count: usize = 0,
+
+    pub fn append(self: *DocumentWriter, a: std.mem.Allocator, page: PageReading, last: bool) !void {
+        self.count += 1;
+        const n = self.count;
+        const data = try switch (self.format) {
+            .csv => fragmentCsv(a, page, n, true),
+            .tsv => fragmentTsv(a, page, n),
+            .hocr => fragmentHocr(a, page, self.name, n, last),
+            .alto => fragmentAlto(a, page, self.name, n, last),
+            .pagexml => if (n == 1 and last) renderPageXml(a, page, self.name) else return error.PageXmlNeedsOutputTemplate,
+            .json, .markdown, .text => render(a, page, self.name, self.format),
+        };
+        defer a.free(data);
+        if (self.format == .json) try self.out.writeAll(if (n == 1) "[" else ",");
+        if (n > 1 and (self.format == .text or self.format == .markdown)) try self.out.writeAll("\n\n");
+        try self.out.writeAll(data);
+        if (last and self.format == .json) try self.out.writeAll("]\n");
+        try self.out.flush();
+    }
+};
+
 pub fn render(allocator: std.mem.Allocator, page: PageReading, image_name: []const u8, format: Format) ![]u8 {
     return switch (format) {
         .text => allocator.dupe(u8, page.text),
@@ -68,11 +95,16 @@ pub fn renderMarkdown(allocator: std.mem.Allocator, page: PageReading, image_nam
 
 /// RFC 4180 CSV word table (`line,word,left,top,width,height,conf,text`).
 pub fn renderCsv(allocator: std.mem.Allocator, page: PageReading) ![]u8 {
+    return fragmentCsv(allocator, page, 1, false);
+}
+fn fragmentCsv(allocator: std.mem.Allocator, page: PageReading, number: usize, multi: bool) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    try out.appendSlice(allocator, "line,word,left,top,width,height,conf,text\n");
+    if (number == 1 and multi) try out.appendSlice(allocator, "page,");
+    if (number == 1) try out.appendSlice(allocator, "line,word,left,top,width,height,conf,text\n");
     for (page.lines, 1..) |line, lnum| {
         for (line.words, 1..) |w, wnum| {
+            if (multi) try out.print(allocator, "{d},", .{number});
             try out.print(allocator, "{d},{d},{d},{d},{d},{d},{d},", .{
                 lnum, wnum, w.bbox.x, w.bbox.y, w.bbox.w, w.bbox.h, w.conf,
             });
@@ -104,19 +136,27 @@ fn appendCsvField(allocator: std.mem.Allocator, out: *std.ArrayList(u8), s: []co
 
 /// Exact 12-column Tesseract-compatible TSV (`level page_num block_num par_num line_num word_num left top width height conf text`).
 pub fn renderTsv(allocator: std.mem.Allocator, page: PageReading) ![]u8 {
+    return fragmentTsv(allocator, page, 1);
+}
+fn fragmentTsv(allocator: std.mem.Allocator, page: PageReading, number: usize) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    try out.appendSlice(allocator, "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n");
-    try out.print(allocator, "1\t1\t0\t0\t0\t0\t0\t0\t{d}\t{d}\t-1\t\n", .{ page.width, page.height });
+    if (number == 1) try out.appendSlice(allocator, "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n");
+    try out.print(allocator, "1\t{d}\t0\t0\t0\t0\t0\t0\t{d}\t{d}\t-1\t\n", .{ number, page.width, page.height });
 
     for (page.lines, 1..) |line, lnum| {
-        try out.print(allocator, "4\t1\t1\t1\t{d}\t0\t{d}\t{d}\t{d}\t{d}\t-1\t\n", .{
-            lnum, line.bbox.x, line.bbox.y, line.bbox.w, line.bbox.h,
+        try out.print(allocator, "4\t{d}\t1\t1\t{d}\t0\t{d}\t{d}\t{d}\t{d}\t-1\t\n", .{
+            number, lnum, line.bbox.x, line.bbox.y, line.bbox.w, line.bbox.h,
         });
         for (line.words, 1..) |w, wnum| {
-            try out.print(allocator, "5\t1\t1\t1\t{d}\t{d}\t{d}\t{d}\t{d}\t{d}\t{d}\t{s}\n", .{
-                lnum, wnum, w.bbox.x, w.bbox.y, w.bbox.w, w.bbox.h, w.conf, w.text,
+            try out.print(allocator, "5\t{d}\t1\t1\t{d}\t{d}\t{d}\t{d}\t{d}\t{d}\t{d}\t", .{
+                number, lnum, wnum, w.bbox.x, w.bbox.y, w.bbox.w, w.bbox.h, w.conf,
             });
+            for (w.text) |ch| try out.append(allocator, switch (ch) {
+                '\t', '\r', '\n' => ' ',
+                else => ch,
+            });
+            try out.append(allocator, '\n');
         }
     }
     return try out.toOwnedSlice(allocator);
@@ -125,7 +165,7 @@ pub fn renderTsv(allocator: std.mem.Allocator, page: PageReading) ![]u8 {
 pub fn renderJson(allocator: std.mem.Allocator, page: PageReading, image_name: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    try out.appendSlice(allocator, "{\"image\":");
+    try out.print(allocator, "{{\"ok\":{},\"rejected_sliver\":{},\"segmentation_fallback\":{},\"image\":", .{ !page.rejected_sliver, page.rejected_sliver, page.segmentation_fallback });
     try appendJsonStr(allocator, &out, image_name);
     try out.print(allocator, ",\"width\":{d},\"height\":{d},\"confidence\":{d},\"entropy\":{d:.4},\"text\":", .{
         page.width, page.height, page.confidence, page.entropy,
@@ -140,6 +180,8 @@ pub fn renderJson(allocator: std.mem.Allocator, page: PageReading, image_name: [
             line.line_idx, line.bbox.x, line.bbox.y, line.bbox.w, line.bbox.h, line.confidence, line.entropy,
         });
         try appendJsonStr(allocator, &out, line.text);
+        try out.appendSlice(allocator, ",\"raw_text\":");
+        try appendJsonStr(allocator, &out, line.raw_text);
         try out.appendSlice(allocator, ",\"words\":[");
         for (line.words, 0..) |w, wi| {
             if (wi > 0) try out.append(allocator, ',');
@@ -156,15 +198,18 @@ pub fn renderJson(allocator: std.mem.Allocator, page: PageReading, image_name: [
 }
 
 pub fn renderHocr(allocator: std.mem.Allocator, page: PageReading, image_name: []const u8) ![]u8 {
+    return fragmentHocr(allocator, page, image_name, 1, true);
+}
+fn fragmentHocr(allocator: std.mem.Allocator, page: PageReading, image_name: []const u8, number: usize, last: bool) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    try out.appendSlice(allocator, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Transitional//EN\" \"http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd\">\n<html xmlns=\"http://www.w3.org/1999/xhtml\">\n<head><meta name=\"ocr-system\" content=\"zig-ocr\" /></head>\n<body>\n");
-    try out.appendSlice(allocator, "<div class=\"ocr_page\" title=\"image ");
+    if (number == 1) try out.appendSlice(allocator, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Transitional//EN\" \"http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd\">\n<html xmlns=\"http://www.w3.org/1999/xhtml\">\n<head><meta name=\"ocr-system\" content=\"zig-ocr\" /></head>\n<body>\n");
+    try out.print(allocator, "<div class=\"ocr_page\" id=\"page_{d}\" title=\"image ", .{number});
     try appendXmlEsc(allocator, &out, image_name);
     try out.print(allocator, "; bbox 0 0 {d} {d}\">\n", .{ page.width, page.height });
     for (page.lines, 0..) |line, li| {
-        try out.print(allocator, "  <span class=\"ocr_line\" id=\"line_{d}\" title=\"bbox {d} {d} {d} {d}\">", .{
-            li, line.bbox.x, line.bbox.y, line.bbox.x + line.bbox.w, line.bbox.y + line.bbox.h,
+        try out.print(allocator, "  <span class=\"ocr_line\" id=\"line_{d}_{d}\" title=\"bbox {d} {d} {d} {d}\">", .{
+            number, li, line.bbox.x, line.bbox.y, line.bbox.x + line.bbox.w, line.bbox.y + line.bbox.h,
         });
         for (line.words, 0..) |w, wi| {
             if (wi > 0) try out.append(allocator, ' ');
@@ -176,21 +221,28 @@ pub fn renderHocr(allocator: std.mem.Allocator, page: PageReading, image_name: [
         }
         try out.appendSlice(allocator, "</span>\n");
     }
-    try out.appendSlice(allocator, "</div>\n</body>\n</html>\n");
+    try out.appendSlice(allocator, "</div>\n");
+    if (last) try out.appendSlice(allocator, "</body>\n</html>\n");
     return try out.toOwnedSlice(allocator);
 }
 
 pub fn renderAlto(allocator: std.mem.Allocator, page: PageReading, image_name: []const u8) ![]u8 {
+    return fragmentAlto(allocator, page, image_name, 1, true);
+}
+fn fragmentAlto(allocator: std.mem.Allocator, page: PageReading, image_name: []const u8, number: usize, last: bool) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    try out.appendSlice(allocator, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<alto xmlns=\"http://www.loc.gov/standards/alto/ns-v4#\">\n  <Description><MeasurementUnit>pixel</MeasurementUnit><sourceImageInformation><fileName>");
-    try appendXmlEsc(allocator, &out, image_name);
-    try out.print(allocator, "</fileName></sourceImageInformation></Description>\n  <Layout><Page ID=\"page_0\" WIDTH=\"{d}\" HEIGHT=\"{d}\"><PrintSpace WIDTH=\"{d}\" HEIGHT=\"{d}\" HPOS=\"0\" VPOS=\"0\">\n    <TextBlock ID=\"block_0\" HPOS=\"0\" VPOS=\"0\" WIDTH=\"{d}\" HEIGHT=\"{d}\">\n", .{
-        page.width, page.height, page.width, page.height, page.width, page.height,
+    if (number == 1) {
+        try out.appendSlice(allocator, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<alto xmlns=\"http://www.loc.gov/standards/alto/ns-v4#\">\n  <Description><MeasurementUnit>pixel</MeasurementUnit><sourceImageInformation><fileName>");
+        try appendXmlEsc(allocator, &out, image_name);
+        try out.appendSlice(allocator, "</fileName></sourceImageInformation></Description>\n  <Layout>");
+    }
+    try out.print(allocator, "<Page ID=\"page_{d}\" PHYSICAL_IMG_NR=\"{d}\" WIDTH=\"{d}\" HEIGHT=\"{d}\"><PrintSpace WIDTH=\"{d}\" HEIGHT=\"{d}\" HPOS=\"0\" VPOS=\"0\">\n    <TextBlock ID=\"block_{d}\" HPOS=\"0\" VPOS=\"0\" WIDTH=\"{d}\" HEIGHT=\"{d}\">\n", .{
+        number, number, page.width, page.height, page.width, page.height, number, page.width, page.height,
     });
     for (page.lines, 0..) |line, li| {
-        try out.print(allocator, "      <TextLine ID=\"line_{d}\" HPOS=\"{d}\" VPOS=\"{d}\" WIDTH=\"{d}\" HEIGHT=\"{d}\">", .{
-            li, line.bbox.x, line.bbox.y, line.bbox.w, line.bbox.h,
+        try out.print(allocator, "      <TextLine ID=\"line_{d}_{d}\" HPOS=\"{d}\" VPOS=\"{d}\" WIDTH=\"{d}\" HEIGHT=\"{d}\">", .{
+            number, li, line.bbox.x, line.bbox.y, line.bbox.w, line.bbox.h,
         });
         for (line.words, 0..) |w, wi| {
             if (wi > 0) try out.appendSlice(allocator, "<SP/>");
@@ -202,16 +254,24 @@ pub fn renderAlto(allocator: std.mem.Allocator, page: PageReading, image_name: [
         }
         try out.appendSlice(allocator, "</TextLine>\n");
     }
-    try out.appendSlice(allocator, "    </TextBlock>\n  </PrintSpace></Page></Layout>\n</alto>\n");
+    try out.appendSlice(allocator, "    </TextBlock>\n  </PrintSpace></Page>");
+    if (last) try out.appendSlice(allocator, "</Layout>\n</alto>\n");
     return try out.toOwnedSlice(allocator);
 }
 
 pub fn renderPageXml(allocator: std.mem.Allocator, page: PageReading, image_name: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    try out.appendSlice(allocator, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<PcGts xmlns=\"http://schema.primaresearch.org/PAGE/gts/pagecontent/2019-07-15\">\n  <Metadata><Creator>zig-ocr</Creator></Metadata>\n  <Page imageFilename=\"");
+    const now = std.Io.Clock.real.now(std.Io.Threaded.global_single_threaded.io());
+    const epoch = std.time.epoch.EpochSeconds{ .secs = @intCast(@max(0, now.toSeconds())) };
+    const year = epoch.getEpochDay().calculateYearDay();
+    const date = year.calculateMonthDay();
+    const clock = epoch.getDaySeconds();
+    var buf: [32]u8 = undefined;
+    const timestamp = try std.fmt.bufPrint(&buf, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z", .{ year.year, @backingInt(date.month), date.day_index + 1, clock.getHoursIntoDay(), clock.getMinutesIntoHour(), clock.getSecondsIntoMinute() });
+    try out.print(allocator, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<PcGts xmlns=\"http://schema.primaresearch.org/PAGE/gts/pagecontent/2019-07-15\">\n  <Metadata><Creator>zig-ocr</Creator><Created>{s}</Created><LastChange>{s}</LastChange></Metadata>\n  <Page imageFilename=\"", .{ timestamp, timestamp });
     try appendXmlEsc(allocator, &out, image_name);
-    try out.print(allocator, "\" imageWidth=\"{d}\" imageHeight=\"{d}\">\n    <TextRegion id=\"r0\">\n", .{ page.width, page.height });
+    try out.print(allocator, "\" imageWidth=\"{d}\" imageHeight=\"{d}\">\n    <TextRegion id=\"r0\"><Coords points=\"0,0 {d},0 {d},{d} 0,{d}\"/>\n", .{ page.width, page.height, page.width, page.width, page.height, page.height });
     for (page.lines, 0..) |line, li| {
         const x1 = line.bbox.x + line.bbox.w;
         const y1 = line.bbox.y + line.bbox.h;
@@ -247,7 +307,10 @@ fn appendXmlEsc(allocator: std.mem.Allocator, out: *std.ArrayList(u8), s: []cons
             '<' => try out.appendSlice(allocator, "&lt;"),
             '>' => try out.appendSlice(allocator, "&gt;"),
             '"' => try out.appendSlice(allocator, "&quot;"),
-            else => try out.append(allocator, c),
+            '\t' => try out.appendSlice(allocator, "&#9;"),
+            '\r' => try out.appendSlice(allocator, "&#13;"),
+            '\n' => try out.appendSlice(allocator, "&#10;"),
+            else => if (c >= 32) try out.append(allocator, c) else return error.InvalidXmlCharacter,
         }
     }
 }
