@@ -22,15 +22,20 @@ pub const EvalSummary = struct {
 };
 
 pub fn levenshtein(comptime T: type, allocator: std.mem.Allocator, left: []const T, right: []const T) !usize {
+    var rows: std.ArrayList(usize) = .empty;
+    defer rows.deinit(allocator);
+    return distance(T, allocator, &rows, left, right);
+}
+
+fn distance(comptime T: type, allocator: std.mem.Allocator, rows: *std.ArrayList(usize), a: []const T, b: []const T) !usize {
+    const left = if (a.len >= b.len) a else b;
+    const right = if (a.len >= b.len) b else a;
     const m = left.len;
     const n = right.len;
-    if (m == 0) return n;
     if (n == 0) return m;
-
-    var prev = try allocator.alloc(usize, n + 1);
-    defer allocator.free(prev);
-    var curr = try allocator.alloc(usize, n + 1);
-    defer allocator.free(curr);
+    try rows.resize(allocator, 2 * (n + 1));
+    var prev = rows.items[0 .. n + 1];
+    var curr = rows.items[n + 1 ..];
 
     for (0..n + 1) |j| prev[j] = j;
 
@@ -49,10 +54,7 @@ pub fn levenshtein(comptime T: type, allocator: std.mem.Allocator, left: []const
     return prev[n];
 }
 
-fn decodeCodepointsNormalized(allocator: std.mem.Allocator, text: []const u8, lowercase: bool) ![]u21 {
-    const norm = try unicode.normalize(allocator, text, .nfc);
-    defer allocator.free(norm);
-
+fn decodeCodepointsNormalized(allocator: std.mem.Allocator, norm: []const u8) ![]u21 {
     var out: std.ArrayList(u21) = .empty;
     errdefer out.deinit(allocator);
 
@@ -64,7 +66,7 @@ fn decodeCodepointsNormalized(allocator: std.mem.Allocator, text: []const u8, lo
             continue;
         };
         if (i + len > norm.len) break;
-        var cp = std.unicode.utf8Decode(norm[i .. i + len]) catch {
+        const cp = std.unicode.utf8Decode(norm[i .. i + len]) catch {
             i += 1;
             continue;
         };
@@ -79,7 +81,6 @@ fn decodeCodepointsNormalized(allocator: std.mem.Allocator, text: []const u8, lo
             continue;
         }
         prev_space = false;
-        if (lowercase) cp = unicode.toLowerCodepoint(cp);
         try out.append(allocator, cp);
     }
     if (out.items.len > 0 and out.items[out.items.len - 1] == ' ') {
@@ -88,16 +89,14 @@ fn decodeCodepointsNormalized(allocator: std.mem.Allocator, text: []const u8, lo
     return try out.toOwnedSlice(allocator);
 }
 
-fn splitWords(allocator: std.mem.Allocator, text: []const u8) !struct { owned: []u8, words: [][]const u8 } {
-    const owned = try unicode.normalize(allocator, text, .nfc);
-    errdefer allocator.free(owned);
+fn splitWords(allocator: std.mem.Allocator, owned: []const u8) ![][]const u8 {
     var words: std.ArrayList([]const u8) = .empty;
     errdefer words.deinit(allocator);
     var it = std.mem.tokenizeAny(u8, owned, " \t\r\n");
     while (it.next()) |tok| {
         try words.append(allocator, tok);
     }
-    return .{ .owned = owned, .words = try words.toOwnedSlice(allocator) };
+    return words.toOwnedSlice(allocator);
 }
 
 pub fn evaluate(allocator: std.mem.Allocator, pairs: []const EvalPair) !EvalSummary {
@@ -124,32 +123,34 @@ pub fn evaluate(allocator: std.mem.Allocator, pairs: []const EvalPair) !EvalSumm
     var word_err: usize = 0;
     var word_len: usize = 0;
 
+    var rows: std.ArrayList(usize) = .empty;
+    defer rows.deinit(allocator);
     for (pairs) |pair| {
-        const exp_cp = try decodeCodepointsNormalized(allocator, pair.expected, false);
+        const expected = try unicode.normalize(allocator, pair.expected, .nfc);
+        defer allocator.free(expected);
+        const predicted = try unicode.normalize(allocator, pair.predicted, .nfc);
+        defer allocator.free(predicted);
+        const exp_cp = try decodeCodepointsNormalized(allocator, expected);
         defer allocator.free(exp_cp);
-        const pred_cp = try decodeCodepointsNormalized(allocator, pair.predicted, false);
+        const pred_cp = try decodeCodepointsNormalized(allocator, predicted);
         defer allocator.free(pred_cp);
 
-        const ce = try levenshtein(u21, allocator, exp_cp, pred_cp);
+        const ce = try distance(u21, allocator, &rows, exp_cp, pred_cp);
         char_err += ce;
-        char_len += @max(exp_cp.len, 1);
+        char_len += exp_cp.len;
         if (ce == 0) exact += 1;
 
-        const exp_ci = try decodeCodepointsNormalized(allocator, pair.expected, true);
-        defer allocator.free(exp_ci);
-        const pred_ci = try decodeCodepointsNormalized(allocator, pair.predicted, true);
-        defer allocator.free(pred_ci);
-        if (std.mem.eql(u21, exp_ci, pred_ci)) ci_exact += 1;
-
-        const exp_w = try splitWords(allocator, pair.expected);
-        defer allocator.free(exp_w.owned);
-        defer allocator.free(exp_w.words);
-        const pred_w = try splitWords(allocator, pair.predicted);
-        defer allocator.free(pred_w.owned);
-        defer allocator.free(pred_w.words);
-
-        word_err += try levenshtein([]const u8, allocator, exp_w.words, pred_w.words);
-        word_len += @max(exp_w.words.len, 1);
+        if (exp_cp.len == pred_cp.len) {
+            for (exp_cp, pred_cp) |x, y| {
+                if (unicode.toLowerCodepoint(x) != unicode.toLowerCodepoint(y)) break;
+            } else ci_exact += 1;
+        }
+        const exp_w = try splitWords(allocator, expected);
+        defer allocator.free(exp_w);
+        const pred_w = try splitWords(allocator, predicted);
+        defer allocator.free(pred_w);
+        word_err += try distance([]const u8, allocator, &rows, exp_w, pred_w);
+        word_len += exp_w.len;
     }
 
     const total_f: f64 = @floatFromInt(pairs.len);
@@ -178,4 +179,11 @@ test "eval computes exact CER, WER, and German umlaut normalization" {
     try std.testing.expectEqual(@as(usize, 1), summary.exact_matches);
     try std.testing.expectEqual(@as(usize, 2), summary.case_insensitive_matches);
     try std.testing.expectEqual(@as(usize, 2), summary.total_char_errors);
+}
+
+test "empty references and Polish case mappings" {
+    const val = try evaluate(std.testing.allocator, &.{ .{ .expected = "Łódź", .predicted = "łódź" }, .{ .expected = "", .predicted = "" } });
+    try std.testing.expectEqual(@as(f64, 0.25), val.cer);
+    try std.testing.expectEqual(@as(f64, 1), val.wer);
+    try std.testing.expectEqual(@as(usize, 2), val.case_insensitive_matches);
 }
