@@ -134,6 +134,23 @@ pub fn softmaxChannel(x: Tensor, out: *Tensor) void {
     }
 }
 
+fn backwardActivation(y: Tensor, grad: Tensor, act: Activation) void {
+    if (act != .softmax) return activationBackwardInPlace(y.data, grad.data, act);
+    const plane = y.shape.h * y.shape.w;
+    for (0..y.shape.n) |n| for (0..plane) |pos| {
+        const base = n * y.shape.c * plane + pos;
+        var dot: f32 = 0;
+        for (0..y.shape.c) |c| {
+            const i = base + c * plane;
+            dot += grad.data[i] * y.data[i];
+        }
+        for (0..y.shape.c) |c| {
+            const i = base + c * plane;
+            grad.data[i] = y.data[i] * (grad.data[i] - dot);
+        }
+    };
+}
+
 pub const Conv2dSpec = struct {
     in_c: usize,
     out_c: usize,
@@ -399,7 +416,7 @@ pub fn conv2dBackward(
 
     var dy = try dy_in.clone(allocator);
     defer dy.deinit(allocator);
-    activationBackwardInPlace(y_post_act.data, dy.data, spec.act);
+    backwardActivation(y_post_act, dy, spec.act);
 
     var dx = try Tensor.initZero(allocator, x.shape);
     errdefer dx.deinit(allocator);
@@ -443,10 +460,11 @@ pub fn convTranspose2dForward(
     bias: []const f32, // [out_c]
     spec: Conv2dSpec,
 ) !Tensor {
+    if (!spec.same_pad or spec.dy == 0 or spec.dx == 0 or spec.sy == 0 or spec.sx == 0 or spec.kh == 0 or spec.kw == 0) return error.InvalidArgument;
     const oh = x.shape.h * spec.sy;
     const ow = x.shape.w * spec.sx;
-    const pad_h = (spec.kh - spec.sy) / 2;
-    const pad_w = (spec.kw - spec.sx) / 2;
+    const pad_h = ((spec.kh - 1) * spec.dy + 1 -| spec.sy) / 2;
+    const pad_w = ((spec.kw - 1) * spec.dx + 1 -| spec.sx) / 2;
 
     var out = try Tensor.initZero(allocator, .{ .n = x.shape.n, .c = spec.out_c, .h = oh, .w = ow });
     errdefer out.deinit(allocator);
@@ -464,11 +482,11 @@ pub fn convTranspose2dForward(
                     for (0..spec.out_c) |oc| {
                         const wbase = (ic * spec.out_c + oc) * spec.kh * spec.kw;
                         for (0..spec.kh) |ky| {
-                            const oy_s: isize = @as(isize, @intCast(iy * spec.sy + ky)) - @as(isize, @intCast(pad_h));
+                            const oy_s: isize = @as(isize, @intCast(iy * spec.sy + ky * spec.dy)) - @as(isize, @intCast(pad_h));
                             if (oy_s < 0 or oy_s >= @as(isize, @intCast(oh))) continue;
                             const oy: usize = @intCast(oy_s);
                             for (0..spec.kw) |kx| {
-                                const ox_s: isize = @as(isize, @intCast(ix * spec.sx + kx)) - @as(isize, @intCast(pad_w));
+                                const ox_s: isize = @as(isize, @intCast(ix * spec.sx + kx * spec.dx)) - @as(isize, @intCast(pad_w));
                                 if (ox_s < 0 or ox_s >= @as(isize, @intCast(ow))) continue;
                                 out.ptr(n, oc, oy, @intCast(ox_s)).* += xv * weight[wbase + ky * spec.kw + kx];
                             }
@@ -478,7 +496,7 @@ pub fn convTranspose2dForward(
             }
         }
     }
-    applyActivationInPlace(out.data, spec.act);
+    if (spec.act == .softmax) softmaxChannel(out, &out) else applyActivationInPlace(out.data, spec.act);
     return out;
 }
 
@@ -1052,4 +1070,74 @@ test "Conv2d and GroupNorm analytical gradients match finite differences" {
     const mp_simd = try maxPool2dForward(a, mp_in, 2, 2, 2, 2, false);
     defer mp_simd.out.deinit(a);
     try std.testing.expectEqualSlices(f32, mp_ref.out.data, mp_simd.out.data);
+}
+
+pub fn convTranspose2dBackward(allocator: std.mem.Allocator, x: Tensor, y: Tensor, grad: Tensor, weight: []const f32, spec: Conv2dSpec, dw: []f32, db: []f32) !Tensor {
+    const oh = y.shape.h;
+    const ow = y.shape.w;
+    const pad_h = ((spec.kh - 1) * spec.dy + 1 -| spec.sy) / 2;
+    const pad_w = ((spec.kw - 1) * spec.dx + 1 -| spec.sx) / 2;
+    var dx = try Tensor.initZero(allocator, x.shape);
+    errdefer dx.deinit(allocator);
+    const dy = try grad.clone(allocator);
+    defer dy.deinit(allocator);
+    backwardActivation(y, dy, spec.act);
+    for (0..x.shape.n) |n| {
+        for (0..spec.out_c) |oc| {
+            for (0..oh * ow) |idx| db[oc] += dy.data[(n * spec.out_c + oc) * oh * ow + idx];
+        }
+        for (0..spec.in_c) |ic| {
+            for (0..x.shape.h) |iy| {
+                for (0..x.shape.w) |ix| {
+                    const xv = x.at(n, ic, iy, ix);
+
+                    for (0..spec.out_c) |oc| {
+                        const wbase = (ic * spec.out_c + oc) * spec.kh * spec.kw;
+                        for (0..spec.kh) |ky| {
+                            const oy_s: isize = @as(isize, @intCast(iy * spec.sy + ky * spec.dy)) - @as(isize, @intCast(pad_h));
+                            if (oy_s < 0 or oy_s >= @as(isize, @intCast(oh))) continue;
+                            const oy: usize = @intCast(oy_s);
+                            for (0..spec.kw) |kx| {
+                                const ox_s: isize = @as(isize, @intCast(ix * spec.sx + kx * spec.dx)) - @as(isize, @intCast(pad_w));
+                                if (ox_s < 0 or ox_s >= @as(isize, @intCast(ow))) continue;
+                                const g = dy.at(n, oc, oy, @intCast(ox_s));
+                                const index = wbase + ky * spec.kw + kx;
+                                dw[index] += xv * g;
+                                dx.ptr(n, ic, iy, ix).* += weight[index] * g;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    return dx;
+}
+
+test "transposed softmax matches finite differences with dilation and unequal channels" {
+    const a = std.testing.allocator;
+    const spec = Conv2dSpec{ .in_c = 1, .out_c = 2, .kh = 2, .kw = 2, .sy = 2, .sx = 2, .dy = 2, .act = .softmax };
+    const x = try Tensor.init(a, .{ .n = 1, .c = 1, .h = 2, .w = 2 });
+    defer x.deinit(a);
+    @memset(x.data, 0.7);
+    var w = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const b = [_]f32{ 0, 0 };
+    const y = try convTranspose2dForward(a, x, &w, &b, spec);
+    defer y.deinit(a);
+    const g = try Tensor.initZero(a, y.shape);
+    defer g.deinit(a);
+    g.data[0] = 1;
+    var dw: [8]f32 = @splat(0);
+    var db: [2]f32 = @splat(0);
+    const dx = try convTranspose2dBackward(a, x, y, g, &w, spec, &dw, &db);
+    defer dx.deinit(a);
+    try std.testing.expectApproxEqAbs(@as(f32, 1), y.data[0] + y.data[16], 1e-6);
+    w[0] += 0.001;
+    const plus = try convTranspose2dForward(a, x, &w, &b, spec);
+    defer plus.deinit(a);
+    w[0] -= 0.002;
+    const minus = try convTranspose2dForward(a, x, &w, &b, spec);
+    defer minus.deinit(a);
+    try std.testing.expectApproxEqAbs((plus.data[0] - minus.data[0]) / 0.002, dw[0], 1e-4);
 }
