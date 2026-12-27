@@ -205,6 +205,65 @@ pub fn lineToInputTensor(allocator: std.mem.Allocator, net: *const Network, line
     return info.tensor;
 }
 
+// Tesseract LSTMRecognizer::OutputStats measures winning non-blank
+// probabilities before CTC collapse, including every frame of a repeated run.
+fn nonBlankMean(logits: Tensor) f32 {
+    const steps = logits.shape.w;
+    var total: f64 = 0;
+    var count: usize = 0;
+    for (0..steps) |t| {
+        const blank = logits.data[t];
+        var best = blank;
+        for (1..logits.shape.c) |c| best = @max(best, logits.data[c * steps + t]);
+        if (best == blank) continue;
+        var sum: f32 = 0;
+        for (0..logits.shape.c) |c| sum += @exp(logits.data[c * steps + t] - best);
+        total += @floor(127 / sum);
+        count += 1;
+    }
+    return if (count == 0) 0 else @floatCast(total / (127 * @as(f64, @floatFromInt(count))));
+}
+
+// A short inverted line can produce one very confident, spurious label.
+// If all four edges lie on the ink side of the measured intensity range,
+// evaluate both polarities even when that label cleared the usual threshold.
+fn darkMargins(input: Tensor) bool {
+    const w = input.shape.w;
+    const h = input.data.len / w;
+    if (w < 3 or h < 3) return false;
+    var top: f64 = 0;
+    var bottom: f64 = 0;
+    for (0..w) |x| {
+        top += input.data[x];
+        bottom += input.data[(h - 1) * w + x];
+    }
+    if (top >= 0 or bottom >= 0) return false;
+    var left: f64 = 0;
+    var right: f64 = 0;
+    for (0..h) |y| {
+        left += input.data[y * w];
+        right += input.data[y * w + w - 1];
+    }
+    return left < 0 and right < 0;
+}
+
+// The caller owns the per-view arena. Invert in image space so the opposite
+// polarity gets its own stroke extrema, quantization and convolution border.
+fn forwardLine(tmp: std.mem.Allocator, net: *const Network, image: Image.GrayImage, input: Tensor, parallel_bidir: bool) !Network.ForwardOutput {
+    const opts = Network.ForwardOptions{ .parallel_bidir = parallel_bidir };
+    const normal = try net.forwardWithOptions(tmp, input, null, opts);
+    try net.validateRecognition(normal.logits);
+    if (net.norm_mode != .tesseract_signed) return normal;
+
+    const mean = nonBlankMean(normal.logits);
+    if ((mean >= 0.7 and !darkMargins(input)) or std.mem.allEqual(u8, image.pixels, image.pixels[0])) return normal;
+    const negative = try image.clone(tmp);
+    for (negative.pixels) |*px| px.* = 255 - px.*;
+    const inverted = try net.forwardWithOptions(tmp, try lineToInputTensor(tmp, net, negative), null, opts);
+    try net.validateRecognition(inverted.logits);
+    return if (nonBlankMean(inverted.logits) > mean) inverted else normal;
+}
+
 /// Generate a stroke-thinned morphological view (blended 3x3 grayscale dilation)
 /// to open filled-in `e`/`a`/`o` counters and separate bled `mm`/`rn` typewriter stems.
 fn makeThinnedView(allocator: std.mem.Allocator, src: Image.GrayImage) !Image.GrayImage {
@@ -555,8 +614,7 @@ fn recognizeLineWithSoft(
             defer pass.deinit();
             const tmp = pass.allocator();
             const info = try lineToInputTensorDetailed(tmp, net, view_img);
-            const fwd = try net.forwardWithOptions(tmp, info.tensor, null, .{ .parallel_bidir = parallel_bidir });
-            try net.validateRecognition(fwd.logits);
+            const fwd = try forwardLine(tmp, net, view_img, info.tensor, parallel_bidir);
 
             const C = fwd.logits.shape.c;
             const T = fwd.logits.shape.w;
@@ -658,8 +716,7 @@ fn recognizeLineWithSoft(
         const tmp = pass.allocator();
         const dark_img = try makeDarkenedView(tmp, line_img, 1.65);
         const info = try lineToInputTensorDetailed(tmp, pri_net, dark_img);
-        const fwd = try pri_net.forwardWithOptions(tmp, info.tensor, null, .{ .parallel_bidir = parallel_bidir });
-        try pri_net.validateRecognition(fwd.logits);
+        const fwd = try forwardLine(tmp, pri_net, dark_img, info.tensor, parallel_bidir);
         const T = fwd.logits.shape.w;
         const dec = try ctc.decode(allocator, fwd.logits.data, fwd.logits.shape.c, T, pri_net.codec, .{
             .beam_width = opts.beam_width,
@@ -696,8 +753,7 @@ fn recognizeLineWithSoft(
                 defer pass.deinit();
                 const tmp = pass.allocator();
                 const info = try lineToInputTensorDetailed(tmp, net, ub_img);
-                const fwd = try net.forwardWithOptions(tmp, info.tensor, null, .{ .parallel_bidir = parallel_bidir });
-                try net.validateRecognition(fwd.logits);
+                const fwd = try forwardLine(tmp, net, ub_img, info.tensor, parallel_bidir);
                 const dec = try ctc.decode(allocator, fwd.logits.data, fwd.logits.shape.c, fwd.logits.shape.w, net.codec, .{
                     .beam_width = opts.beam_width,
                     .lexicon = opts.lexicon,
@@ -739,8 +795,7 @@ fn recognizeLineWithSoft(
             const tmp = pass.allocator();
             const view_img = if (variant == 0) try makeThinnedView(tmp, line_img) else try makeDarkenedView(tmp, line_img, 1.55);
             const info = try lineToInputTensorDetailed(tmp, best_m, view_img);
-            const fwd = try best_m.forwardWithOptions(tmp, info.tensor, null, .{ .parallel_bidir = parallel_bidir });
-            try best_m.validateRecognition(fwd.logits);
+            const fwd = try forwardLine(tmp, best_m, view_img, info.tensor, parallel_bidir);
             const dec = try ctc.decode(allocator, fwd.logits.data, fwd.logits.shape.c, fwd.logits.shape.w, best_m.codec, .{
                 .beam_width = opts.beam_width,
                 .lexicon = opts.lexicon,
@@ -1349,5 +1404,41 @@ test "Tesseract normalizes faded strokes from center-line extrema for both input
             try std.testing.expectEqual(4, t.shape.c);
             try std.testing.expectEqual(1.0, t.data[0]);
         } else try std.testing.expect(t.data[0] > 1);
+    }
+}
+
+test "polarity confidence excludes blank frames and counts repeated labels" {
+    const a = std.testing.allocator;
+    const t = try Tensor.init(a, .{ .n = 1, .c = 2, .h = 1, .w = 3 });
+    defer t.deinit(a);
+    @memcpy(t.data, &[_]f32{ 1000, 0, 0, -1000, 1000, @log(@as(f32, 3)) });
+    try std.testing.expectApproxEqAbs(@as(f32, 222.0 / 254.0), nonBlankMean(t), 1e-5);
+    @memset(t.data, 0);
+    try std.testing.expectEqual(0, nonBlankMean(t));
+}
+
+test "a confident inverted line with dark margins is scored in both polarities" {
+    const a = std.testing.allocator;
+    const codec = try @import("../model/codec.zig").Codec.initFromCorpus(a, &.{"ab"}, .nfc);
+    var net = try Network.initFromVgsl(a, "[1,3,0,1 S1(1x0)1,3 O1c3]", codec, 1);
+    defer net.deinit(a);
+    net.setTesseractInput();
+    const head = net.layers[1].linear;
+    // A bright center gives a moderate score for b. A dark center gives a
+    // much stronger score for a. Uniform columns are predicted as blanks.
+    @memcpy(head.weight, &[_]f32{ 0, 0, 0, 4, -8, 4, -1, 2, -1 });
+    @memcpy(head.bias, &[_]f32{ 2, 0, 0 });
+    var image = try Image.GrayImage.initFill(a, 9, 3, 40);
+    defer image.deinit(a);
+    @memset(image.rowMut(1)[2..7], 180);
+    for (0..2) |_| {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const tmp = arena.allocator();
+        const input = try lineToInputTensor(tmp, &net, image);
+        const fwd = try forwardLine(tmp, &net, image, input, false);
+        const decoded = try ctc.decode(tmp, fwd.logits.data, 3, 9, net.codec, .{});
+        try std.testing.expectEqualStrings("a", decoded.text);
+        for (image.pixels) |*px| px.* = 255 - px.*;
     }
 }
