@@ -33,5 +33,41 @@ int main(void) {
   if (ocr_model_load_file_v1(NULL, 0, &model) != ZIG_OCR_INVALID_ARGUMENT) {
     return 4;
   }
+  if (!*ocr_last_error_v1() || model) return 5;
+  const char *fixture = "src/model/fixtures/letter.safetensors";
+  const char *image = "src/image/fixtures/bars.pgm";
+  if (ocr_model_load_file_v1(fixture, strlen(fixture), &model) != ZIG_OCR_OK || *ocr_last_error_v1()) return 6;
+  const zig_ocr_model *models[] = {model};
+  /* Only the original 16-byte prefix exists in this caller. */
+  uint64_t legacy[2] = {0, 0};
+  zig_ocr_read_options opts = {0};
+  opts.size = 16;
+  memcpy(legacy, &opts, sizeof legacy);
+  zig_ocr_result *first = NULL, *second = NULL;
+  if (ocr_recognize_file_v1(models, 1, image, strlen(image), (const void *)legacy, &first) != ZIG_OCR_OK) return 7;
+  FILE *fp = fopen(image, "rb");
+  uint8_t data[4096];
+  if (!fp) return 8;
+  const size_t n = fread(data, 1, sizeof data, fp);
+  fclose(fp);
+  if (ocr_recognize_bytes_v1(models, 1, data, n, NULL, &second) != ZIG_OCR_OK) return 9;
+  const uint64_t offsets[] = {0,0}, lengths[] = {n,n};
+  char *json = NULL;
+  size_t len = 0;
+  if (ocr_recognize_batch_bytes_v1(models, 1, data, n, offsets, lengths, 2, NULL, &json, &len) != ZIG_OCR_OK) return 10;
+  const char *match = strstr(json, "\"text\":\"a\"");
+  if (!match || !strstr(match + 1, "\"text\":\"a\"")) return 11;
+  ocr_string_free_v1(json, len);
+  if (ocr_recognize_batch_files_v1(models, 1, image, strlen(image), NULL, &json, &len) != ZIG_OCR_OK) return 12;
+  if (!strstr(json, "\"text\":\"a\"")) return 13;
+  ocr_string_free_v1(json, len);
+  if (ocr_recognize_batch_files_v1(models, 1, "a\n\nb", 4, NULL, &json, &len) != ZIG_OCR_INVALID_ARGUMENT ||
+      json || len || !*ocr_last_error_v1()) return 14;
+  ocr_model_free_v1(model);
+  memset(data, 0, sizeof data);
+  if (strcmp(first->text, "a") || strcmp(second->text, first->text) || !first->word_count) return 15;
+  ocr_result_free_v1(first);
+  if (strcmp(second->words[0].text, "a")) return 16;
+  ocr_result_free_v1(second);
   return 0;
 }

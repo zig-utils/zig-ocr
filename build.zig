@@ -143,7 +143,9 @@ pub fn build(b: *std.Build) void {
     c_smoke.root_module.addCSourceFile(.{ .file = b.path("tests/c/smoke.c"), .flags = &.{ "-std=c99", "-Wall", "-Wextra", "-Werror" } });
     c_smoke.root_module.addIncludePath(b.path("include"));
     c_smoke.root_module.linkLibrary(static_lib);
-    test_step.dependOn(&b.addRunArtifact(c_smoke).step);
+    const run_smoke = b.addRunArtifact(c_smoke);
+    run_smoke.setCwd(b.path("."));
+    test_step.dependOn(&run_smoke.step);
 
     // Deterministic fuzzing: `zig build fuzz -Dfuzz-iterations=20000 -Dfuzz-seed=1`.
     const fuzz_optimize: std.lang.Optimize = if (optimize == .debug) .safe else optimize;

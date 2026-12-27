@@ -114,3 +114,37 @@ describe('zig-ocr Bun FFI binding', () => {
     }
   })
 })
+
+describe('deterministic recognition', () => {
+  const file = 'src/model/fixtures/letter.safetensors'
+  const image = 'src/image/fixtures/bars.pgm'
+
+  it('keeps caller-owned readings alive across file, byte and parallel recognition', () => {
+    const modelBytes = readFileSync(file)
+    const pixels = readFileSync(image)
+    const model = OcrModel.loadBytes(modelBytes, file)
+    modelBytes.fill(0)
+    const first = model.recognizeFile(image)
+    try {
+      expect(model.recognizeBytes(pixels).text).toBe('a')
+      expect(model.recognizeBatchFiles([image, 'missing.pgm', image], { threads: 2 }).map(x => x.ok)).toEqual([true, false, true])
+      expect(model.recognizeBatchBytes([pixels, pixels], { threads: 2 }).map(x => x.text)).toEqual(['a', 'a'])
+      for (const path of ['', 'a\nb', 'a\rb', 'a\0b'])
+        expect(() => model.recognizeBatchFiles([image, path, image])).toThrow(OcrError)
+    }
+    finally { model.close() }
+    expect(first.text).toBe('a')
+    expect(first.words[0]?.text).toBe('a')
+  })
+
+  it('reports rejected strips consistently', () => {
+    const model = OcrModel.load(file)
+    const pixels = new TextEncoder().encode('P5\n1 1\n255\nx')
+    const options = { preprocess: 'cardStrip' as const }
+    try {
+      expect(model.recognizeBytes(pixels, options).rejectedSliver).toBe(true)
+      expect(model.recognizeBatchBytes([pixels], options)[0]).toMatchObject({ ok: false, rejectedSliver: true })
+    }
+    finally { model.close() }
+  })
+})
