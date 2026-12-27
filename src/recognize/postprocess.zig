@@ -157,7 +157,8 @@ fn stripInlineFormTokens(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
                 std.ascii.eqlIgnoreCase(bare, "m") or std.ascii.eqlIgnoreCase(bare, "n") or
                 std.ascii.eqlIgnoreCase(bare, "ne") or std.ascii.eqlIgnoreCase(bare, "ae") or
                 std.ascii.eqlIgnoreCase(bare, "ai") or std.ascii.eqlIgnoreCase(bare, "ei") or
-                std.ascii.eqlIgnoreCase(bare, "aei") or std.ascii.eqlIgnoreCase(bare, "aer")))
+                std.ascii.eqlIgnoreCase(bare, "aei") or std.ascii.eqlIgnoreCase(bare, "aer") or
+                std.ascii.eqlIgnoreCase(bare, "name") or std.ascii.eqlIgnoreCase(bare, "aame")))
         {
             i += 1;
             continue;
@@ -375,6 +376,10 @@ test "cleanFormNameReading matches nsdap-registry test suite and archival edge c
         .{ "Abel Elfriede oh", "Abel Elfriede" },
         .{ "Egon A c h", "Egon Ach" },
         .{ "A d a m i Paul", "Adami Paul" },
+        .{ "Aame Albert Walter", "Albert Walter" },
+        .{ "Name Albert Walter", "Albert Walter" },
+        .{ "Aame Walter", "Aame Walter" },
+        .{ "Albert Aame Walter", "Albert Aame Walter" },
         .{ "Kfm. Abel Edmund", "Abel Edmund" },
         .{ "Abe First", "Abe" },
     };
