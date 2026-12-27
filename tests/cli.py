@@ -92,9 +92,11 @@ def check_sequences(folder):
     manifest.write_text(str(line) + "\n")
     for base in models:
         converted = folder / "converted.safetensors"
-        for dtype in ("--fp32", "--int8"):
+        for dtype in ("--fp32", "--fp16", "--int8"):
             cli("models", "convert", base, converted, dtype)
             assert read_mapping(converted) == mapping
+            if dtype == "--fp32":
+                initial = converted.read_bytes()[-32:]  # Four weights and four biases.
             for beam in ("1", "4"):
                 for path in (base, converted):
                     doc = json.loads(cli("read", line, "-m", path, "--beam-width", beam))
@@ -102,9 +104,12 @@ def check_sequences(folder):
                     word, = doc["lines"][0]["words"]
                     assert (word["text"], word["left"], word["width"]) == ("chx", 1, 10), word
         for mode in ("union", "both"):
-            cli("train", "-t", manifest, "--base", base, "--resize", mode, "--epochs", "1", "-o", folder / "seq")
+            cli("train", "-t", manifest, "--base", base, "--resize", mode, "--epochs", "1",
+                "--warmup", "0", "--schedule", "constant", "--lrate", "0.0001", "-o", folder / "seq")
             saved = folder / "seq_best.safetensors"
             assert read_mapping(saved) == (mapping if mode == "union" else {"ch": [1, 2], "x": [1, 1]})
+            if mode == "union":
+                assert saved.read_bytes()[-32:] != initial
             assert json.loads(cli("read", line, "-m", saved))["text"] == "chx"
             saved.unlink()
 
