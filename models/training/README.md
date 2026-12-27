@@ -172,3 +172,29 @@ python3 "$source_dir/glyphs.py"
   tail -n 360 documents-train.lst
 ) > symbol-train.lst
 ```
+
+## Thermal print
+
+Run [thermal.py](thermal.py) after the other Latin generators. This stage
+covers longer numeric sequences, uppercase words and lines of monospaced
+print. It rasterizes a binary dot grid, varies the grid pitch, drops a
+fraction of the printed dots and samples the page at a separate scanner
+resolution. The generator uses Andale Mono, PT Mono, Courier New Bold,
+Menlo, Courier, Arial Narrow, Arial Narrow Bold and Times New Roman on macOS.
+
+```sh
+python3 "$source_dir/thermal.py"
+(
+  cat thermal-train.lst
+  head -n 320 documents-train.lst
+  head -n 160 scans-train.lst
+  head -n 160 glyphs-train.lst
+  cat letters-train.lst latin-train.lst
+) > train.lst
+cat thermal-val.lst field-val.lst > val.lst
+```
+
+The 1,152 new training lines and 1,012 examples from prior stages give
+2,164 training pairs. Select the checkpoint on 472 validation pairs.
+The 200 lines in `thermal-test.lst` are separate. The generator excludes
+transcriptions from earlier stages and rejects repeats across splits.
