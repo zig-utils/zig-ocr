@@ -101,7 +101,9 @@ def check_kraken_transcriptions():
     fixtures = Path("tests/fixtures/kraken")
     cases = [(fixtures / name, "modern-print")
              for name in ("text", "date", "digits", "greeting", "letters-test-0")]
-    cases.append((fixtures / "book-test-0", "estrangela"))
+    # Short joined letters and the boundary before a one-letter word.
+    cases.extend((fixtures / name, "estrangela")
+                 for name in ("book-test-0", "book-test-85", "clusters-test-125"))
 
     # The scanned line is supplied by an optional local Kraken checkout.
     if resources := os.environ.get("KRAKEN_TEST_RESOURCES"):
