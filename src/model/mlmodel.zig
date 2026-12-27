@@ -173,6 +173,7 @@ fn parseLstmWeightParams(a: std.mem.Allocator, data: []const u8) !ExtractedLstmD
     // 1=inputGateW, 2=forgetGateW, 3=blockInputW, 4=outputGateW,
     // 5=inputGateR, 6=forgetGateR, 7=blockInputR, 8=outputGateR,
     // 9=inputGateB, 10=forgetGateB, 11=blockInputB, 12=outputGateB
+    var seen: [13]bool = @splat(false);
     while (!r.eof()) {
         const t = try r.readTag();
         if (t.wire != 2) {
@@ -180,6 +181,10 @@ fn parseLstmWeightParams(a: std.mem.Allocator, data: []const u8) !ExtractedLstmD
             continue;
         }
         const sub = try r.readBytes();
+        if (t.field < seen.len) {
+            if (seen[t.field]) return error.InvalidModel;
+            seen[t.field] = true;
+        }
         switch (t.field) {
             1 => out.w_i = try parseWeightParams(a, sub),
             2 => out.w_f = try parseWeightParams(a, sub),
@@ -199,8 +204,8 @@ fn parseLstmWeightParams(a: std.mem.Allocator, data: []const u8) !ExtractedLstmD
     return out;
 }
 
-fn copy4(dst: []f32, a: []const f32, b: []const f32, c: []const f32, d: []const f32) void {
-    if (a.len + b.len + c.len + d.len != dst.len) return;
+fn copy4(dst: []f32, a: []const f32, b: []const f32, c: []const f32, d: []const f32) !void {
+    if (a.len * 4 != dst.len or b.len != a.len or c.len != a.len or d.len != a.len) return error.InvalidModel;
     var off: usize = 0;
     inline for (.{ a, b, c, d }) |part| {
         @memcpy(dst[off .. off + part.len], part);
@@ -267,25 +272,36 @@ pub fn loadFromBytes(allocator: std.mem.Allocator, bytes: []const u8) !Network {
         codec = try Codec.initFromAlphabet(allocator, &.{}, .nfc);
     }
 
-    var net = try Network.initFromVgsl(allocator, spec, codec, 1);
+    var net = Network.initFromVgsl(allocator, spec, codec, 1) catch |err| {
+        codec.deinit(allocator);
+        return err;
+    };
     errdefer net.deinit(allocator);
     net.seg_type = seg_type;
     net.one_channel_mode = one_channel_mode;
     net.pad = pad;
 
     // Populate layer weights from CoreML NeuralNetwork layers.
+    var loaded = std.AutoHashMap(*@import("Network.zig").Layer, void).init(allocator);
+    defer loaded.deinit();
     if (nn_bytes) |nnb| {
         var nr = ProtoReader{ .buf = nnb };
         while (!nr.eof()) {
             const nt = try nr.readTag();
             if (nt.field == 1 and nt.wire == 2) {
-                try applyCoremlLayer(allocator, try nr.readBytes(), &net);
+                if (try applyCoremlLayer(allocator, try nr.readBytes(), &net)) |layer| {
+                    if ((try loaded.getOrPut(layer)).found_existing) return error.InvalidModel;
+                }
             } else {
                 try nr.skip(nt.wire);
             }
         }
     }
 
+    for (net.layers) |*layer| switch (layer.*) {
+        .conv2d, .lstm, .linear, .groupnorm => if (!loaded.contains(layer)) return error.InvalidModel,
+        else => {},
+    };
     return net;
 }
 
@@ -296,7 +312,7 @@ fn findLayer(net: *Network, name: []const u8) ?*(@import("Network.zig").Layer) {
     return null;
 }
 
-fn applyCoremlLayer(allocator: std.mem.Allocator, layer_bytes: []const u8, net: *Network) !void {
+fn applyCoremlLayer(allocator: std.mem.Allocator, layer_bytes: []const u8, net: *Network) !?*@import("Network.zig").Layer {
     var r = ProtoReader{ .buf = layer_bytes };
     var name: []const u8 = "";
     var payload_field: u32 = 0;
@@ -313,50 +329,67 @@ fn applyCoremlLayer(allocator: std.mem.Allocator, layer_bytes: []const u8, net: 
             try r.skip(t.wire);
         }
     }
-    if (name.len == 0 or payload_field == 0) return;
+    if (payload_field == 0) return null;
+    if (name.len == 0) return error.InvalidModel;
 
     switch (payload_field) {
         100 => { // convolution (*_conv)
             const base = if (std.mem.endsWith(u8, name, "_conv")) name[0 .. name.len - 5] else name;
-            const target = findLayer(net, base) orelse return;
-            if (target.* != .conv2d) return;
+            const target = findLayer(net, base) orelse return error.InvalidModel;
+            if (target.* != .conv2d) return error.InvalidModel;
+            var has_w = false;
+            var has_b = false;
             var pr = ProtoReader{ .buf = payload };
             while (!pr.eof()) {
                 const pt = try pr.readTag();
                 if (pt.field == 11 and pt.wire == 2) {
                     const w = try parseWeightParams(allocator, try pr.readBytes());
                     defer allocator.free(w);
-                    if (w.len == target.conv2d.weight.len) @memcpy(target.conv2d.weight, w);
+                    if (has_w or w.len != target.conv2d.weight.len) return error.InvalidModel;
+                    @memcpy(target.conv2d.weight, w);
+                    has_w = true;
                 } else if (pt.field == 12 and pt.wire == 2) {
                     const b = try parseWeightParams(allocator, try pr.readBytes());
                     defer allocator.free(b);
-                    if (b.len == target.conv2d.bias.len) @memcpy(target.conv2d.bias, b);
+                    if (has_b or b.len != target.conv2d.bias.len) return error.InvalidModel;
+                    @memcpy(target.conv2d.bias, b);
+                    has_b = true;
                 } else try pr.skip(pt.wire);
             }
+            if (!has_w or !has_b) return error.InvalidModel;
+            return target;
         },
         140 => { // innerProduct (*_lin)
-            if (!std.mem.endsWith(u8, name, "_lin")) return;
+            if (!std.mem.endsWith(u8, name, "_lin")) return error.InvalidModel;
             const base = name[0 .. name.len - 4];
-            const target = findLayer(net, base) orelse return;
-            if (target.* != .linear) return;
+            const target = findLayer(net, base) orelse return error.InvalidModel;
+            if (target.* != .linear) return error.InvalidModel;
+            var has_w = false;
+            var has_b = false;
             var pr = ProtoReader{ .buf = payload };
             while (!pr.eof()) {
                 const pt = try pr.readTag();
                 if (pt.field == 10 and pt.wire == 2) {
                     const w = try parseWeightParams(allocator, try pr.readBytes());
                     defer allocator.free(w);
-                    if (w.len == target.linear.weight.len) @memcpy(target.linear.weight, w);
+                    if (has_w or w.len != target.linear.weight.len) return error.InvalidModel;
+                    @memcpy(target.linear.weight, w);
+                    has_w = true;
                 } else if (pt.field == 11 and pt.wire == 2) {
                     const b = try parseWeightParams(allocator, try pr.readBytes());
                     defer allocator.free(b);
-                    if (b.len == target.linear.bias.len) @memcpy(target.linear.bias, b);
+                    if (has_b or b.len != target.linear.bias.len) return error.InvalidModel;
+                    @memcpy(target.linear.bias, b);
+                    has_b = true;
                 } else try pr.skip(pt.wire);
             }
+            if (!has_w or !has_b) return error.InvalidModel;
+            return target;
         },
         400, 410 => { // uniDirectionalLSTM / biDirectionalLSTM
             const base = if (std.mem.endsWith(u8, name, "_transposed")) name[0 .. name.len - 11] else name;
-            const target = findLayer(net, base) orelse return;
-            if (target.* != .lstm) return;
+            const target = findLayer(net, base) orelse return error.InvalidModel;
+            if (target.* != .lstm) return error.InvalidModel;
             var pr = ProtoReader{ .buf = payload };
             var dir_idx: usize = 0;
             while (!pr.eof()) {
@@ -365,23 +398,25 @@ fn applyCoremlLayer(allocator: std.mem.Allocator, layer_bytes: []const u8, net: 
                     const ex = try parseLstmWeightParams(allocator, try pr.readBytes());
                     defer ex.deinit(allocator);
                     if (dir_idx == 0) {
-                        copy4(target.lstm.fwd.w_ih, ex.w_i, ex.w_f, ex.w_g, ex.w_o);
-                        copy4(target.lstm.fwd.w_hh, ex.r_i, ex.r_f, ex.r_g, ex.r_o);
+                        try copy4(target.lstm.fwd.w_ih, ex.w_i, ex.w_f, ex.w_g, ex.w_o);
+                        try copy4(target.lstm.fwd.w_hh, ex.r_i, ex.r_f, ex.r_g, ex.r_o);
                         @memset(target.lstm.fwd.b_ih, 0.0);
-                        copy4(target.lstm.fwd.b_hh, ex.b_i, ex.b_f, ex.b_g, ex.b_o);
+                        try copy4(target.lstm.fwd.b_hh, ex.b_i, ex.b_f, ex.b_g, ex.b_o);
                     } else if (dir_idx == 1 and target.lstm.bwd != null) {
-                        copy4(target.lstm.bwd.?.w_ih, ex.w_i, ex.w_f, ex.w_g, ex.w_o);
-                        copy4(target.lstm.bwd.?.w_hh, ex.r_i, ex.r_f, ex.r_g, ex.r_o);
+                        try copy4(target.lstm.bwd.?.w_ih, ex.w_i, ex.w_f, ex.w_g, ex.w_o);
+                        try copy4(target.lstm.bwd.?.w_hh, ex.r_i, ex.r_f, ex.r_g, ex.r_o);
                         @memset(target.lstm.bwd.?.b_ih, 0.0);
-                        copy4(target.lstm.bwd.?.b_hh, ex.b_i, ex.b_f, ex.b_g, ex.b_o);
+                        try copy4(target.lstm.bwd.?.b_hh, ex.b_i, ex.b_f, ex.b_g, ex.b_o);
                     }
                     dir_idx += 1;
                 } else try pr.skip(pt.wire);
             }
+            if (dir_idx != @as(usize, if (target.lstm.bwd != null) 2 else 1)) return error.InvalidModel;
+            return target;
         },
         500 => { // custom layer (`className == "groupnorm"`)
-            const target = findLayer(net, name) orelse return;
-            if (target.* != .groupnorm) return;
+            const target = findLayer(net, name) orelse return error.InvalidModel;
+            if (target.* != .groupnorm) return error.InvalidModel;
             var pr = ProtoReader{ .buf = payload };
             var is_gn = false;
             var w_idx: usize = 0;
@@ -393,14 +428,17 @@ fn applyCoremlLayer(allocator: std.mem.Allocator, layer_bytes: []const u8, net: 
                     const w = try parseWeightParams(allocator, try pr.readBytes());
                     defer allocator.free(w);
                     if (is_gn) {
-                        if (w_idx == 0 and w.len == target.groupnorm.gamma.len) @memcpy(target.groupnorm.gamma, w);
+                        if (w.len != target.groupnorm.gamma.len) return error.InvalidModel;
+                        if (w_idx == 0) @memcpy(target.groupnorm.gamma, w);
                         if (w_idx == 1 and w.len == target.groupnorm.beta.len) @memcpy(target.groupnorm.beta, w);
                     }
                     w_idx += 1;
                 } else try pr.skip(pt.wire);
             }
+            if (!is_gn or w_idx != 2) return error.InvalidModel;
+            return target;
         },
-        else => {},
+        else => return error.InvalidModel,
     }
 }
 
@@ -409,4 +447,10 @@ test "mlmodel decoder rejects corrupt protobuf safely" {
     try std.testing.expectError(error.InvalidModel, loadFromBytes(a, "short"));
     const bad_bytes: [32]u8 = @splat(0xFF);
     try std.testing.expectError(error.InvalidModel, loadFromBytes(a, &bad_bytes));
+}
+
+test "CoreML rejects incorrect gate partitions even when total size matches" {
+    var dst: [4]f32 = undefined;
+    try copy4(&dst, &.{1}, &.{2}, &.{3}, &.{4});
+    try std.testing.expectError(error.InvalidModel, copy4(&dst, &.{ 1, 2 }, &.{}, &.{3}, &.{4}));
 }
