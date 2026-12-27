@@ -35,17 +35,41 @@ pub const DecodedSequence = struct {
 /// shallow fusion and confusion-bounded post-recognition word reranking.
 /// Supports plain `word` lines or `word\tcount` TSV frequency lines.
 pub const Lexicon = struct {
+    const end = std.math.maxInt(usize);
     pub const Entry = struct {
         word: []const u8,
         cps: []u21,
         weight: f32,
+        next: usize = end,
     };
 
     words: std.StringHashMap(f32),
     prefixes: std.StringHashMap(void),
     lower_to_canon: std.StringHashMap([]const u8),
     entries: []Entry,
+    heads: [45]usize,
     owned_keys: [][]u8,
+
+    // Merge the eligible length lists in file order so tied rankings stay stable.
+    const Candidates = struct {
+        entries: []const Entry,
+        current: [7]usize = @splat(end),
+        fn next(it: *Candidates) ?usize {
+            const slot = std.mem.indexOfMin(usize, &it.current);
+            const i = it.current[slot];
+            if (i == end) return null;
+            it.current[slot] = it.entries[i].next;
+            return i;
+        }
+    };
+
+    fn candidates(self: *const Lexicon, a: usize, b: usize) Candidates {
+        var it: Candidates = .{ .entries = self.entries };
+        const lo = @max(a, b) - 3;
+        const hi = @min(44, @min(a, b) + 3);
+        if (lo <= hi) @memcpy(it.current[0 .. hi - lo + 1], self.heads[lo .. hi + 1]);
+        return it;
+    }
 
     pub fn loadFromText(allocator: std.mem.Allocator, content: []const u8) !Lexicon {
         var words = std.StringHashMap(f32).init(allocator);
@@ -100,18 +124,33 @@ pub const Lexicon = struct {
                 }
                 const cps = try utf8ToCodepoints(allocator, lower);
                 if (cps.len >= 3 and cps.len <= 44) {
+                    errdefer allocator.free(cps);
                     try entries.append(allocator, .{ .word = canon_word, .cps = cps, .weight = freq_weight });
                 } else {
                     allocator.free(cps);
                 }
             }
         }
+        var heads: [45]usize = @splat(end);
+        var i = entries.items.len;
+        while (i > 0) {
+            i -= 1;
+            const entry = &entries.items[i];
+            entry.next = heads[entry.cps.len];
+            heads[entry.cps.len] = i;
+        }
+        const keys = try owned.toOwnedSlice(allocator);
+        errdefer {
+            for (keys) |k| allocator.free(k);
+            allocator.free(keys);
+        }
         return .{
+            .heads = heads,
             .words = words,
             .prefixes = prefixes,
             .lower_to_canon = lower_to_canon,
             .entries = try entries.toOwnedSlice(allocator),
-            .owned_keys = try owned.toOwnedSlice(allocator),
+            .owned_keys = keys,
         };
     }
 
@@ -218,9 +257,9 @@ pub const Lexicon = struct {
         var second_score: f32 = 1e9;
         var second_weight: f32 = 1.0;
 
-        for (self.entries, 0..) |entry, idx| {
-            const diff = if (src_cps.len >= entry.cps.len) src_cps.len - entry.cps.len else entry.cps.len - src_cps.len;
-            if (diff > 3) continue;
+        var eligible = self.candidates(src_cps.len, src_cps.len);
+        while (eligible.next()) |idx| {
+            const entry = self.entries[idx];
             const d = ocrConfusionDistance(src_cps, entry.cps);
             const max_l: f32 = @floatFromInt(@max(src_cps.len, entry.cps.len));
             const norm = d / max_l;
@@ -290,10 +329,9 @@ pub const Lexicon = struct {
         var second_score: f32 = 1e9;
         var best_avg: f32 = 1e9;
 
-        for (self.entries, 0..) |entry, idx| {
-            const da_len = if (cps_a.len >= entry.cps.len) cps_a.len - entry.cps.len else entry.cps.len - cps_a.len;
-            const db_len = if (cps_b.len >= entry.cps.len) cps_b.len - entry.cps.len else entry.cps.len - cps_b.len;
-            if (da_len > 3 or db_len > 3) continue;
+        var eligible = self.candidates(cps_a.len, cps_b.len);
+        while (eligible.next()) |idx| {
+            const entry = self.entries[idx];
             const da = ocrConfusionDistance(cps_a, entry.cps) / @as(f32, @floatFromInt(@max(cps_a.len, entry.cps.len)));
             const db = ocrConfusionDistance(cps_b, entry.cps) / @as(f32, @floatFromInt(@max(cps_b.len, entry.cps.len)));
             if (da > 0.45 or db > 0.45) continue;
@@ -1028,4 +1066,14 @@ test "beam equals exhaustive three-frame CTC including blank-separated repeats" 
         defer dec.deinit(a);
         try std.testing.expectEqual(std.mem.indexOfMax(f64, &weights), dec.text.len);
     }
+}
+
+test "length buckets preserve surname ranking and input order" {
+    const a = std.testing.allocator;
+    var lex = try Lexicon.loadFromText(a, "Meyer\nMeier\nAlexandrovich\nMeijer\n");
+    defer lex.deinit(a);
+    var it = lex.candidates(5, 5);
+    for ([_]usize{ 0, 1, 3 }) |i| try std.testing.expectEqual(i, it.next().?);
+    try std.testing.expect(it.next() == null);
+    try std.testing.expect((try lex.correctWord(a, "Me?er")) == null);
 }
