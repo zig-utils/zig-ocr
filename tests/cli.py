@@ -97,6 +97,27 @@ def write_tesseract(path, rows, tokens, *, integer=False):
     path.write_bytes(struct.pack("<i24q", 24, *offsets) + payload)
 
 
+def check_kraken_transcriptions():
+    fixtures = Path("tests/fixtures/kraken")
+    cases = [(fixtures / name, "modern-print")
+             for name in ("text", "date", "digits", "greeting", "letters-test-0")]
+    cases.append((fixtures / "book-test-0", "estrangela"))
+
+    # The scanned line is supplied by an optional local Kraken checkout.
+    if resources := os.environ.get("KRAKEN_TEST_RESOURCES"):
+        cases.append((Path(resources) / "000236", "estrangela"))
+
+    for stem, checkpoint in cases:
+        expected = stem.with_suffix(".gt.txt").read_text(encoding="utf-8")
+        path = Path("models") / (checkpoint + ".safetensors")
+        for width in ("1", "5"):
+            doc = json.loads(cli("read", stem.with_suffix(".png"), "-m", path,
+                                 "--mode", "line", "--beam-width", width))
+            reading, = doc["lines"]
+            assert doc["raw_text"] == doc["text"] == expected, (stem, width, doc)
+            assert reading["raw_text"] == reading["text"] == expected, (stem, width, reading)
+
+
 def check_line_boundaries(folder):
     # Every synthetic white column scores as punctuation. Any added border
     # therefore changes the CTC path. A real final mark has a weak but
@@ -249,6 +270,7 @@ with tempfile.TemporaryDirectory() as tmp:
     schemas(folder)
     check_sequences(folder)
     check_training_normalization(folder)
+    check_kraken_transcriptions()
     check_line_boundaries(folder)
     check_faded_line(folder)
 
