@@ -26,7 +26,7 @@ def cli(*args, data=None, ok=True):
     return p.stdout.decode()
 
 
-def sequence_models(folder):
+def sequence_models(folder, *, core_mapping=None, normalization="NFC"):
     # Black, grey and white emit class 1, class 2 and CTC blank respectively.
     # The same head is serialized in each format's native input scale and row order.
     mapping = {"ch": [1, 2], "x": [1, 1], " ": [3]}
@@ -49,8 +49,10 @@ def sequence_models(folder):
         return varint(tag * 8 + 2) + varint(len(payload)) + payload
 
     core_spec = "[1,1,0,1 Cr{ink}1,1,1 S{flatten}1(1x0)1,3 O{head}1c4]"
+    core_meta = {"vgsl": core_spec, "codec": json.dumps(core_mapping or mapping),
+                 "kraken_meta": json.dumps({"hyper_params": {"normalization": normalization}})}
     metadata = b"".join(field(100, field(1, key.encode()) + field(2, val.encode()))
-                        for key, val in {"vgsl": core_spec, "codec": codec}.items())
+                        for key, val in core_meta.items())
     conv = field(90, field(1, struct.pack("<f", 1))) + field(91, field(1, struct.pack("<f", 0)))
     layers = field(1, field(1, b"ink_conv") + field(100, conv))
     layers += field(1, field(1, b"flatten") + field(500, field(10, b"reshape")))
@@ -184,6 +186,27 @@ def check_sequences(folder):
             saved.unlink()
 
 
+def check_training_normalization(folder):
+    # The same two trained rows spell a decomposed accent in both models.
+    # Neither fine-tuning nor conversion should create a new row for é.
+    mapping = {"e": [1], "\u0301": [2], " ": [3]}
+    line = folder / "accent.pgm"
+    line.write_bytes(b"P5\n6 1\n255\n" + bytes([255, 0, 0, 128, 128, 255]))
+    manifest = folder / "accent.lst"
+    manifest.write_text(str(line) + "\n")
+    for form, transcript in [("NFD", "é"), (None, "e\u0301")]:
+        line.with_suffix(".gt.txt").write_text(transcript, encoding="utf-8")
+        _, (_, core, _) = sequence_models(folder, core_mapping=mapping, normalization=form)
+        safe = folder / "accent.safetensors"
+        cli("models", "convert", core, safe)
+        for base in (core, safe):
+            cli("train", "-t", manifest, "--base", base, "--epochs", "1", "-o", folder / "accent")
+            saved = folder / "accent_best.safetensors"
+            assert read_mapping(saved) == mapping
+            assert json.loads(cli("read", line, "-m", saved))["text"] == "é"
+            saved.unlink()
+
+
 def tiff(count):
     # Two or more independent IFDs, each pointing to one uncompressed grey strip.
     pixels = Path(img).read_bytes()[-1024:]
@@ -221,6 +244,7 @@ with tempfile.TemporaryDirectory() as tmp:
     folder = Path(tmp)
     schemas(folder)
     check_sequences(folder)
+    check_training_normalization(folder)
     check_line_boundaries(folder)
     check_faded_line(folder)
 

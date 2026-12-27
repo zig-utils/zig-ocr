@@ -20,7 +20,6 @@ const ctc_loss = @import("ctc_loss.zig");
 const optim = @import("optim.zig");
 const augment = @import("augment.zig");
 const eval = @import("../eval.zig");
-const unicode = @import("../unicode.zig");
 
 pub const Sample = struct {
     image: Image.GrayImage,
@@ -141,13 +140,15 @@ pub fn loadManifest(allocator: std.mem.Allocator, io: std.Io, manifest_path: []c
             continue;
         };
         errdefer img.deinit(allocator);
-        const norm = try unicode.normalize(allocator, trimmed, .nfc);
-        errdefer allocator.free(norm);
+        // Keep the source spelling until the base codec is known. A null
+        // Kraken normalization setting distinguishes composed and split IDs.
+        const transcript = try allocator.dupe(u8, trimmed);
+        errdefer allocator.free(transcript);
         if (opts.lazy) {
-            try samples.append(allocator, .{ .image = .{ .width = img.width, .height = img.height, .pixels = &.{} }, .text = norm, .file = .{ .path = img_path, .io = io } });
+            try samples.append(allocator, .{ .image = .{ .width = img.width, .height = img.height, .pixels = &.{} }, .text = transcript, .file = .{ .path = img_path, .io = io } });
             retained = true;
             img.deinit(allocator);
-        } else try samples.append(allocator, .{ .image = img, .text = norm });
+        } else try samples.append(allocator, .{ .image = img, .text = transcript });
     }
     if (rejected > 0) std.debug.print("{s} — rejected {d} pairs, accepted {d}\n", .{ manifest_path, rejected, samples.items.len });
     if (samples.items.len == 0) return error.EmptyDataset;
@@ -179,7 +180,7 @@ pub fn train(
     if (cfg.base_model_path) |bpath| {
         net = try hub.loadFromFile(allocator, io.?, bpath);
         errdefer net.deinit(allocator);
-        const corpus_codec = try Codec.initTransferCorpus(allocator, all_texts, .nfc, if (cfg.resize_mode == .new) null else net.codec);
+        const corpus_codec = try Codec.initTransferCorpus(allocator, all_texts, net.codec.norm_form, if (cfg.resize_mode == .new) null else net.codec);
         defer corpus_codec.deinit(allocator);
         try net.resizeOutputHead(allocator, corpus_codec, cfg.resize_mode, cfg.seed);
     } else {
@@ -204,7 +205,7 @@ pub fn train(
         const validation = try allocator.alloc([]const u8, val_samples.len);
         defer allocator.free(validation);
         for (val_samples, 0..) |sample, i| validation[i] = sample.text;
-        const val_codec = try Codec.initTransferCorpus(allocator, validation, .nfc, net.codec);
+        const val_codec = try Codec.initTransferCorpus(allocator, validation, net.codec.norm_form, net.codec);
         defer val_codec.deinit(allocator);
         for (val_codec.labels[1..]) |label| {
             const ids = try net.codec.encode(allocator, label);
