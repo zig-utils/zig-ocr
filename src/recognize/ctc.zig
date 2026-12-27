@@ -864,9 +864,10 @@ fn finish(a: std.mem.Allocator, codec: Codec, ids: []const u32, raw: []const Cha
         } else i += 1;
         const token = span.text(codec);
         if (token.len == 0) continue;
-        try bytes.appendSlice(a, token);
         try spans.append(a, span);
     }
+    try @import("../bidi.zig").reorder(a, CharSpan, spans.items, codec, CharSpan.text);
+    for (spans.items) |span| try bytes.appendSlice(a, span.text(codec));
     const text = try unicode.normalize(a, bytes.items, form);
     errdefer a.free(text);
     const confidence = computeConfidence(spans.items);
@@ -1328,5 +1329,30 @@ test "reserved head rows cannot displace mapped classes or multi-ID components" 
             try std.testing.expectEqual(1, result.spans.len);
             try std.testing.expectEqual(1, result.spans[0].end_t);
         }
+    }
+}
+
+test "implicit RTL order preserves numbers, punctuation and source frames" {
+    const a = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ ".םלוע )123( םולש", "שלום (123) עולם." },
+        .{ "!ملاعلاب 12.3 ابحرم", "مرحبا 12.3 بالعالم!" },
+        .{ "abc םולש 123", "abc 123 שלום" },
+        .{ "םלוע abc םולש", "שלום abc עולם" },
+        .{ "ܐܠ ܡܕܡ", "ܡܕܡ ܠܐ" },
+        .{ "םוֹלשָׁ", "שָׁלוֹם" },
+    };
+    for (cases) |pair| {
+        const codec = try Codec.initFromCorpus(a, &.{pair[0]}, .nfc);
+        defer codec.deinit(a);
+        const ids = try codec.encode(a, pair[0]);
+        defer a.free(ids);
+        const raw = try a.alloc(CharSpan, ids.len);
+        defer a.free(raw);
+        for (raw, ids, 0..) |*span, id, i| span.* = .{ .label = id, .start_t = @intCast(i), .end_t = @intCast(i), .prob = 1 };
+        const dec = try finish(a, codec, ids, raw, .nfc, 0);
+        defer dec.deinit(a);
+        try std.testing.expectEqualStrings(pair[1], dec.text);
+        for (dec.spans) |span| try std.testing.expectEqual(ids[span.start_t], span.label);
     }
 }

@@ -1030,8 +1030,9 @@ fn projectWordBoxes(
             p_cnt = 0;
             continue;
         }
-        if (cur_text.items.len == 0) w_start_t = sp.start_t;
-        w_end_t = sp.end_t;
+        // Logical neighbors can arrive in either physical direction.
+        w_start_t = if (p_cnt == 0) sp.start_t else @min(w_start_t, sp.start_t);
+        w_end_t = if (p_cnt == 0) sp.end_t else @max(w_end_t, sp.end_t);
         try cur_text.appendSlice(allocator, lbl);
         p_sum += sp.prob;
         p_cnt += 1;
@@ -1387,6 +1388,35 @@ test "spatial consensus retains uncorrected surname and normalizes corrected box
     try std.testing.expectEqualStrings("Mu\u{308}1ler", result.raw_text);
     try std.testing.expectEqualStrings("Mu\u{308}ller", result.text);
     try std.testing.expectEqualStrings(result.text, result.words[0].text);
+}
+
+test "right-to-left words retain their physical intervals and multi-ID codes" {
+    const a = std.testing.allocator;
+    const codec = try @import("../model/codec.zig").Codec.initFromMappings(a, &.{
+        .{ .text = "א", .ids = &.{ 1, 2 } },
+        .{ .text = "ב", .ids = &.{3} },
+        .{ .text = " ", .ids = &.{4} },
+    }, 5, .nfc, .tesseract);
+    defer codec.deinit(a);
+    const path = [_]usize{ 3, 4, 3, 1, 2 };
+    var logits: [25]f32 = @splat(-10);
+    for (path, 0..) |id, t| logits[id * 5 + t] = 10;
+    for ([_]u32{ 1, 5 }) |beam| {
+        const dec = try ctc.decode(a, &logits, 5, 5, codec, .{ .beam_width = beam });
+        defer dec.deinit(a);
+        try std.testing.expectEqualStrings("אב ב", dec.text);
+        try std.testing.expectEqualSlices(u32, &.{ 1, 2 }, dec.spans[0].ids(codec));
+        const words = try projectWordBoxes(a, dec.spans, 5, 5, 0, codec, .{ .x = 10, .y = 0, .w = 50, .h = 12 }, 0, .nfc);
+        defer {
+            for (words) |word| word.deinit(a);
+            a.free(words);
+        }
+        try std.testing.expectEqual(2, words.len);
+        try std.testing.expectEqualStrings("אב", words[0].text);
+        try std.testing.expectEqual(30, words[0].bbox.x);
+        try std.testing.expectEqual(30, words[0].bbox.w);
+        try std.testing.expectEqual(10, words[1].bbox.x);
+    }
 }
 
 test "project multi-ID tokens and their separators as indivisible intervals" {
