@@ -671,14 +671,10 @@ const Beam = struct {
     p_blank: f32,
     p_non_blank: f32,
     lm_score: f32,
+    states: []const u32 = &.{0},
 
     inline fn totalScore(self: Beam, lm_weight: f32) f32 {
         return logAddExp(self.p_blank, self.p_non_blank) + lm_weight * self.lm_score;
-    }
-
-    fn deinit(self: Beam, allocator: std.mem.Allocator) void {
-        allocator.free(self.ids);
-        allocator.free(self.spans);
     }
 };
 
@@ -712,7 +708,7 @@ fn decodePrefixBeam(
         .lm_score = 0.0,
     });
 
-    const TopEntry = struct { c: u32, lp: f32 };
+    const book = if (codec.book != null and codec.book.?.multi) codec.book else null;
     const top_buf = try allocator.alloc(TopEntry, top_k);
     defer allocator.free(top_buf);
     const row = try allocator.alloc(f32, num_classes);
@@ -763,7 +759,7 @@ fn decodePrefixBeam(
 
         // Fast blank-frame skip: when blank probability > 98.5% (empty margins / word gaps),
         // advance all beams with blank-only in O(B) instead of expanding low-prob punctuation noise!
-        if (row[0] > -0.015) {
+        if (book == null and row[0] > -0.015) {
             for (beams.items) |*beam| {
                 const p_total = logAddExp(beam.p_blank, beam.p_non_blank);
                 beam.p_blank = p_total + row[0];
@@ -772,26 +768,8 @@ fn decodePrefixBeam(
             continue;
         }
 
-        // Select top_k classes at timestep t (always including blank=0), filtering sub-0.4% noise.
-        // Reserve slot zero. The remaining candidates are unsorted, so
-        // restoring blank by overwriting the last slot can evict the winner.
-        top_buf[0] = .{ .c = 0, .lp = row[0] };
-        var n_top: usize = 1;
-        for (1..num_classes) |c| {
-            const lp = row[c];
-            if (lp < -5.5) continue;
-            if (n_top < top_k) {
-                top_buf[n_top] = .{ .c = @intCast(c), .lp = lp };
-                n_top += 1;
-            } else {
-                var min_i: usize = 1;
-                for (2..top_k) |i| {
-                    if (top_buf[i].lp < top_buf[min_i].lp) min_i = i;
-                }
-                if (lp > top_buf[min_i].lp) top_buf[min_i] = .{ .c = @intCast(c), .lp = lp };
-            }
-        }
-
+        const remaining = seq_len - t - 1;
+        const common = if (book == null) topClasses(row, top_buf, null, &.{}, remaining, 0, true) else &.{};
         _ = arena.reset(.retain_capacity);
         var index = std.StringHashMap(usize).init(sa);
         var next_beams: std.ArrayList(Beam) = .empty;
@@ -799,33 +777,36 @@ fn decodePrefixBeam(
         for (beams.items) |beam| {
             const p_total = logAddExp(beam.p_blank, beam.p_non_blank);
             const last_id: u32 = if (beam.ids.len > 0) beam.ids[beam.ids.len - 1] else 0;
-
-            for (top_buf[0..n_top]) |cand| {
-                const cand_p = @exp(cand.lp);
-                if (cand.c == 0) {
-                    try mergeBeam(sa, &index, &next_beams, beam.ids, beam.spans, p_total + cand.lp, -std.math.inf(f32), beam.lm_score);
-                } else if (cand.c == last_id) {
-                    // Case A: repeat without intervening blank -> same prefix, extend end_t of last span
-                    var same_spans = try sa.dupe(CharSpan, beam.spans);
-                    if (same_spans.len > 0) {
-                        same_spans[same_spans.len - 1].end_t = t_u32;
-                        same_spans[same_spans.len - 1].prob = @max(same_spans[same_spans.len - 1].prob, cand_p);
-                    }
-                    try mergeBeam(sa, &index, &next_beams, beam.ids, same_spans, -std.math.inf(f32), beam.p_non_blank + cand.lp, beam.lm_score);
-
-                    // Case B: extend after blank -> new prefix with repeated char
-                    if (beam.p_blank > -1e30) {
-                        const ext = try appendId(sa, beam.ids, cand.c);
-                        const ext_sp = try appendSpan(sa, beam.spans, .{ .label = cand.c, .start_t = t_u32, .end_t = t_u32, .prob = cand_p });
-                        const lm_b = try scoreLexiconExtension(sa, opts.lexicon, codec, ext, cand.c);
-                        try mergeBeam(sa, &index, &next_beams, ext, ext_sp, -std.math.inf(f32), beam.p_blank + cand.lp, beam.lm_score + lm_b);
-                    }
-                } else {
-                    const ext = try appendId(sa, beam.ids, cand.c);
-                    const ext_sp = try appendSpan(sa, beam.spans, .{ .label = cand.c, .start_t = t_u32, .end_t = t_u32, .prob = cand_p });
-                    const lm_b = try scoreLexiconExtension(sa, opts.lexicon, codec, ext, cand.c);
-                    try mergeBeam(sa, &index, &next_beams, ext, ext_sp, -std.math.inf(f32), p_total + cand.lp, beam.lm_score + lm_b);
+            if (book == null or book.?.canFinish(beam.states, remaining, true)) {
+                try mergeBeam(sa, &index, &next_beams, beam.ids, beam.spans, p_total + row[0], -std.math.inf(f32), beam.lm_score, beam.states);
+            }
+            // Repeating a frame does not advance the code, even when the
+            // next component of the token has the same class.
+            if (last_id != 0 and beam.p_non_blank > -std.math.inf(f32) and
+                (if (book) |b| b.canFinish(beam.states, remaining, false) else row[last_id] >= -5.5))
+            {
+                const same = try sa.dupe(CharSpan, beam.spans);
+                const last = &same[same.len - 1];
+                last.end_t = t_u32;
+                last.prob = @max(last.prob, @exp(row[last_id]));
+                try mergeBeam(sa, &index, &next_beams, beam.ids, same, -std.math.inf(f32), beam.p_non_blank + row[last_id], beam.lm_score, beam.states);
+            }
+            // Rank *legal* extensions per prefix. An invalid class must not
+            // displace the only possible continuation from the shortlist.
+            const candidates = if (book != null) topClasses(row, top_buf, book, beam.states, remaining, last_id, beam.p_blank > -std.math.inf(f32)) else common;
+            for (candidates) |cand| {
+                const source = if (cand.c == last_id) beam.p_blank else p_total;
+                if (source == -std.math.inf(f32)) continue;
+                const states = if (book) |b| try b.advance(sa, beam.states, cand.c) else beam.states;
+                const ext = try appendId(sa, beam.ids, cand.c);
+                const ext_sp = try appendSpan(sa, beam.spans, .{ .label = cand.c, .start_t = t_u32, .end_t = t_u32, .prob = @exp(cand.lp) });
+                var lm = beam.lm_score;
+                if (opts.lexicon) |lex| {
+                    if (book) |b| {
+                        if (states[0] == 0) lm = try scoreTokens(sa, lex, b, ext);
+                    } else lm += try scoreLexiconExtension(sa, lex, codec, ext, cand.c);
                 }
+                try mergeBeam(sa, &index, &next_beams, ext, ext_sp, -std.math.inf(f32), source + cand.lp, lm, states);
             }
         }
 
@@ -847,6 +828,7 @@ fn decodePrefixBeam(
         beams = .empty;
         for (next_beams.items) |candidate| {
             var b = candidate;
+            if (book != null) b.states = try keep.dupe(u32, candidate.states);
             b.ids = try keep.dupe(u32, candidate.ids);
             b.spans = try keep.dupe(CharSpan, candidate.spans);
             try beams.append(keep, b);
@@ -929,6 +911,7 @@ fn mergeBeam(
     p_b: f32,
     p_nb: f32,
     lm: f32,
+    states: []const u32,
 ) !void {
     const new_total = logAddExp(p_b, p_nb);
     const slot = try index.getOrPut(std.mem.sliceAsBytes(ids));
@@ -950,7 +933,54 @@ fn mergeBeam(
         .p_blank = p_b,
         .p_non_blank = p_nb,
         .lm_score = lm,
+        .states = states,
     });
+}
+
+const Book = @import("../model/codebook.zig").Book;
+const TopEntry = struct { c: u32, lp: f32 };
+
+fn topClasses(row: []const f32, buf: []TopEntry, book: ?*const Book, states: []const u32, remaining: usize, last_id: u32, can_repeat: bool) []const TopEntry {
+    var n: usize = 0;
+    for (row[1..], 1..) |lp, c| {
+        if (book == null and lp < -5.5) continue;
+        if (c == last_id and !can_repeat) continue;
+        var slot = n;
+        if (n == buf.len - 1) {
+            slot = 0;
+            for (1..n) |j| {
+                if (buf[j].lp < buf[slot].lp) slot = j;
+            }
+            if (lp <= buf[slot].lp) continue;
+        }
+        if (book) |b| if (!b.canExtend(states, @intCast(c), remaining)) continue;
+        buf[slot] = .{ .c = @intCast(c), .lp = lp };
+        if (slot == n) n += 1;
+    }
+    return buf[0..n];
+}
+
+// A longer Tesseract code can replace a previously complete token.
+// Recompute the canonical token bonuses at boundaries so a component
+// never earns a second bonus for the same character.
+fn scoreTokens(a: std.mem.Allocator, lex: *const Lexicon, book: *const Book, ids: []const u32) !f32 {
+    const steps = try book.plan(a, ids);
+    defer a.free(steps);
+    var word: std.ArrayList(u8) = .empty;
+    defer word.deinit(a);
+    var score: f32 = 0;
+    var i: usize = 0;
+    while (i < ids.len) : (i = steps[i].next) {
+        const text = book.entries[steps[i].index.?].text;
+        for (text) |ch| {
+            if (ch == ' ') {
+                score += if (word.items.len == 0) -0.4 else lex.bonus(a, word.items, true);
+                word.clearRetainingCapacity();
+            } else try word.append(a, ch);
+        }
+        if (word.items.len != 0) score += lex.bonus(a, word.items, false);
+    }
+    return score;
 }
 
 fn scoreLexiconExtension(allocator: std.mem.Allocator, lexicon: ?*const Lexicon, codec: Codec, ids: []const u32, added_id: u32) !f32 {
@@ -976,19 +1006,10 @@ fn scoreLexiconExtension(allocator: std.mem.Allocator, lexicon: ?*const Lexicon,
 }
 
 fn scoreFinalWord(allocator: std.mem.Allocator, lex: *const Lexicon, codec: Codec, ids: []const u32) !f32 {
-    if (ids.len == 0) return 0.0;
-    const last_id = ids[ids.len - 1];
-    if (last_id < codec.labels.len and std.mem.eql(u8, codec.labels[last_id], " ")) return 0.0;
-    var word_start = ids.len;
-    while (word_start > 0) {
-        const lid = ids[word_start - 1];
-        if (lid < codec.labels.len and std.mem.eql(u8, codec.labels[lid], " ")) break;
-        word_start -= 1;
-    }
-    if (word_start >= ids.len) return 0.0;
-    const word = try codec.decode(allocator, ids[word_start..], .nfc);
-    defer allocator.free(word);
-    return lex.bonus(allocator, word, true);
+    const text = try codec.decode(allocator, ids, .nfc);
+    defer allocator.free(text);
+    const start = if (std.mem.lastIndexOfScalar(u8, text, ' ')) |space| space + 1 else 0;
+    return lex.bonus(allocator, text[start..], true);
 }
 
 fn computeConfidence(spans: []const CharSpan) u8 {
@@ -1161,4 +1182,51 @@ test "CTC groups repeated and blank-separated components into one token span" {
     try std.testing.expectEqualStrings("ñ", incomplete.text);
     try std.testing.expectEqual(1, incomplete.spans.len);
     try std.testing.expectEqual(50, incomplete.confidence);
+}
+
+test "multi-ID beam ranks legal continuations even below the global shortlist" {
+    const a = std.testing.allocator;
+    const codec = try Codec.initFromMappings(a, &.{
+        .{ .text = "x", .ids = &.{ 1, 12 } },
+        .{ .text = "y", .ids = &.{ 1, 1 } },
+    }, 13, .nfc, .kraken);
+    defer codec.deinit(a);
+    var logits: [26]f32 = @splat(-20);
+    logits[2] = 12;
+    for (1..12) |c| logits[c * 2 + 1] = 12;
+    logits[25] = 1;
+    const dec = try decode(a, &logits, 13, 2, codec, .{ .beam_width = 2 });
+    defer dec.deinit(a);
+    try std.testing.expectEqualStrings("x", dec.text);
+    var one: [13]f32 = @splat(0);
+    one[1] = 12;
+    const short = try decode(a, &one, 13, 1, codec, .{ .beam_width = 2 });
+    defer short.deinit(a);
+    try std.testing.expectEqualStrings("", short.text);
+}
+
+test "multi-ID beam resolves overlapping Tesseract suffixes and scores completed words" {
+    const a = std.testing.allocator;
+    const codec = try Codec.initFromMappings(a, &.{
+        .{ .text = "a", .ids = &.{1} },
+        .{ .text = "z", .ids = &.{ 1, 2 } },
+        .{ .text = "b", .ids = &.{ 2, 3 } },
+        .{ .text = "c", .ids = &.{ 2, 4 } },
+        .{ .text = " ", .ids = &.{ 3, 2 } },
+    }, 5, .nfc, .tesseract);
+    defer codec.deinit(a);
+    var lex = try Lexicon.loadFromText(a, "ac\t500\n");
+    defer lex.deinit(a);
+    var logits: [15]f32 = @splat(-8);
+    logits[3] = 8;
+    logits[7] = 8;
+    logits[11] = 2;
+    logits[14] = 1.9;
+    const plain = try decode(a, &logits, 5, 3, codec, .{ .beam_width = 4 });
+    defer plain.deinit(a);
+    try std.testing.expectEqualStrings("ab", plain.text);
+    const ranked = try decode(a, &logits, 5, 3, codec, .{ .beam_width = 4, .lexicon = &lex });
+    defer ranked.deinit(a);
+    try std.testing.expectEqualStrings("ac", ranked.text);
+    try std.testing.expectApproxEqAbs(lex.bonus(a, "ac", false) + lex.bonus(a, "ac", true), try scoreTokens(a, &lex, codec.book.?, &.{ 1, 2, 4, 3, 2 }), 1e-5);
 }

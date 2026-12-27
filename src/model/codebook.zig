@@ -13,6 +13,10 @@ pub const Kind = enum { kraken, tesseract };
 const Node = struct {
     terminal: ?u32 = null,
     branches: bool = false,
+    // Minimum remaining frames, accounting for CTC's mandatory blank
+    // between consecutive identical components.
+    tail: usize = std.math.maxInt(usize),
+    after_blank: usize = std.math.maxInt(usize),
 };
 
 pub const Book = struct {
@@ -53,7 +57,11 @@ pub const Book = struct {
             if (!slot.found_existing or normalized.ptr == text.ptr) slot.value_ptr.* = @intCast(i);
 
             var node: u32 = 0;
-            for (entry.ids) |id| {
+            var remaining = entry.ids.len;
+            for (entry.ids[1..], entry.ids[0 .. entry.ids.len - 1]) |id, prev| {
+                if (id == prev) remaining += 1;
+            }
+            for (entry.ids, 0..) |id, j| {
                 if (id == 0 or id >= classes) return error.InvalidCodec;
                 if (kind == .kraken and self.nodes.items[node].terminal != null) return error.InvalidCodec;
                 self.nodes.items[node].branches = true;
@@ -63,6 +71,12 @@ pub const Book = struct {
                     try self.nodes.append(a, .{});
                 }
                 node = edge.value_ptr.*;
+                remaining -= 1;
+                if (j > 0 and entry.ids[j - 1] == id) remaining -= 1;
+                const n = &self.nodes.items[node];
+                n.tail = @min(n.tail, remaining);
+                const repeat = j + 1 < entry.ids.len and entry.ids[j + 1] == id;
+                n.after_blank = @min(n.after_blank, remaining - @as(usize, @intFromBool(repeat)));
             }
             const end = &self.nodes.items[node];
             if (kind == .kraken and (end.branches or end.terminal != null)) return error.InvalidCodec;
@@ -92,6 +106,42 @@ pub const Book = struct {
 
     pub fn terminal(self: *const Book, node: u32) ?u32 {
         return self.nodes.items[node].terminal;
+    }
+
+    pub fn canFinish(self: *const Book, states: []const u32, frames: usize, blank: bool) bool {
+        for (states) |state| {
+            if (state == 0) return true;
+            const n = self.nodes.items[state];
+            if ((if (blank) n.after_blank else n.tail) <= frames) return true;
+        }
+        return false;
+    }
+
+    pub fn canExtend(self: *const Book, states: []const u32, id: u32, frames: usize) bool {
+        for (states) |state| {
+            const node = self.child(state, id) orelse continue;
+            if (self.nodes.items[node].tail <= frames) return true;
+        }
+        return false;
+    }
+
+    /// Keep every valid token boundary. Root means the prefix can end here.
+    /// An ID sequence uniquely identifies these states even if multiple CTC
+    /// alignments contribute probability to the same beam.
+    pub fn advance(self: *const Book, a: Allocator, states: []const u32, id: u32) ![]const u32 {
+        const result = try a.alloc(u32, states.len + 1);
+        result[0] = 0;
+        var n: usize = 1;
+        var complete = false;
+        for (states) |state| {
+            const child_node = self.child(state, id) orelse continue;
+            if (self.terminal(child_node) != null) complete = true;
+            if (self.branches(child_node)) {
+                result[n] = child_node;
+                n += 1;
+            }
+        }
+        return result[@intFromBool(!complete)..n];
     }
 
     pub fn branches(self: *const Book, node: u32) bool {
