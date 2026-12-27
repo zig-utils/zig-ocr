@@ -180,7 +180,15 @@ pub const Codec = struct {
         return self.labels.len;
     }
 
-    const Match = struct { text: []const u8, len: usize, index: u32 };
+    const Match = struct {
+        text: []const u8,
+        len: usize,
+        index: u32,
+
+        fn label(self: Match, _: void) []const u8 {
+            return self.text;
+        }
+    };
 
     fn matchText(self: Codec, remaining: []const u8) ?Match {
         if (self.book) |b| {
@@ -196,23 +204,42 @@ pub const Codec = struct {
 
     /// Encode UTF-8 string into 1-based CTC label IDs (skipping unknown characters cleanly).
     pub fn encode(self: Codec, allocator: std.mem.Allocator, text: []const u8) ![]u32 {
+        return self.encodeOrdered(allocator, text, false);
+    }
+
+    /// CTC training walks the image left to right. Reorder whole tokens
+    /// before expanding the ID sequences within them.
+    pub fn encodeVisual(self: Codec, allocator: std.mem.Allocator, text: []const u8) ![]u32 {
+        return self.encodeOrdered(allocator, text, true);
+    }
+
+    fn encodeOrdered(self: Codec, allocator: std.mem.Allocator, text: []const u8, comptime visual: bool) ![]u32 {
         const norm = try unicode.normalize(allocator, text, self.norm_form);
         defer allocator.free(norm);
 
         var out: std.ArrayList(u32) = .empty;
         errdefer out.deinit(allocator);
-
+        var tokens: std.ArrayList(Match) = .empty;
+        defer tokens.deinit(allocator);
         var i: usize = 0;
         while (i < norm.len) {
             if (self.matchText(norm[i..])) |m| {
-                if (self.book) |b| try out.appendSlice(allocator, b.entries[m.index].ids) else try out.append(allocator, m.index);
+                if (visual) try tokens.append(allocator, m) else try self.appendMatch(allocator, &out, m);
                 i += m.len;
             } else {
                 const step = std.unicode.utf8ByteSequenceLength(norm[i]) catch 1;
                 i += @min(step, norm.len - i);
             }
         }
+        if (visual) {
+            try @import("../bidi.zig").reorder(allocator, Match, tokens.items, {}, Match.label);
+            for (tokens.items) |m| try self.appendMatch(allocator, &out, m);
+        }
         return try out.toOwnedSlice(allocator);
+    }
+
+    fn appendMatch(self: Codec, a: std.mem.Allocator, out: *std.ArrayList(u32), m: Match) !void {
+        if (self.book) |b| try out.appendSlice(a, b.entries[m.index].ids) else try out.append(a, m.index);
     }
 
     /// Decode label IDs to UTF-8 string normalized to `out_form`.
@@ -505,4 +532,21 @@ test "a complete Kraken token wins before a malformed suffix" {
         .{ .text = "a", .ids = &.{ 1, 2 } },
         .{ .text = "a", .ids = &.{ 2, 3 } },
     }, 4, .nfc, .kraken));
+}
+
+test "training orders RTL tokens without reversing digits or component IDs" {
+    const a = std.testing.allocator;
+    const codec = try Codec.initFromMappings(a, &.{
+        .{ .text = "אב", .ids = &.{ 2, 3 } },
+        .{ .text = "ג", .ids = &.{4} },
+        .{ .text = "1", .ids = &.{5} },
+        .{ .text = "2", .ids = &.{6} },
+    }, 7, .nfc, .kraken);
+    defer codec.deinit(a);
+    const logical = try codec.encode(a, "אב12ג");
+    defer a.free(logical);
+    try std.testing.expectEqualSlices(u32, &.{ 2, 3, 5, 6, 4 }, logical);
+    const visual = try codec.encodeVisual(a, "אב12ג");
+    defer a.free(visual);
+    try std.testing.expectEqualSlices(u32, &.{ 4, 5, 6, 2, 3 }, visual);
 }

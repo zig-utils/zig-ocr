@@ -219,7 +219,7 @@ pub fn train(
         allocator.free(targets);
     }
     for (train_samples, 0..) |sample, i| {
-        targets[i] = try net.codec.encode(allocator, sample.text);
+        targets[i] = try net.codec.encodeVisual(allocator, sample.text);
         encoded += 1;
     }
     const params = try net.collectParams(allocator);
