@@ -72,6 +72,8 @@ Each nonblank JSONL input line supplies `{"path":"scan.png"}` for recognition or
 
 Use `ocr models get URL --sha256 HEX -o models` to check an expected SHA-256 digest for one download. Downloads are limited to 512 MiB and must load as models before installation. Missing parameters, incompatible tensor dimensions and ambiguous names are errors.
 
+Kraken models use their configured horizontal padding, which defaults to 16 pixels per side. Tesseract models use the [scaled line width](https://github.com/tesseract-ocr/tesseract/blob/main/src/lstm/networkio.cpp) directly. This also applies to older safetensors exports marked `tesseract_signed`, even when their Kraken metadata specifies padding. No reconversion is needed.
+
 ### Multi-ID codecs
 
 Kraken safetensors and CoreML models accept a bare text-to-ID map or a wrapped `c2l` map. For example, `{"c2l":{"ch":[1,2],"x":[1,1]," ":[3]}}` encodes `chx` as `[1,2,1,1]`. Encoding takes the longest matching text token. Zero is the CTC blank. Codes may share initial IDs, but each complete Kraken code must be unique and cannot prefix another code. See the [Kraken codec](https://github.com/mittagessen/kraken/blob/main/kraken/lib/codec.py).
