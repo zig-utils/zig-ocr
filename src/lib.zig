@@ -31,6 +31,7 @@ pub const preprocess = struct {
 pub const segment = struct {
     pub const types = @import("segment/types.zig");
     pub const pageseg = @import("segment/pageseg.zig");
+    pub const stamps = @import("segment/stamps.zig");
     pub const blla = @import("segment/blla.zig");
 };
 
