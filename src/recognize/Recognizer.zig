@@ -798,10 +798,63 @@ const LineView = struct {
     box: seg_types.BBox,
 };
 
+// The diagonal Haar detail of a 2x2 block cancels a smooth lighting
+// gradient and axis-aligned stroke edges. Require a median magnitude of
+// at least 1/64 of the stroke contrast before integrating adjacent dots.
+fn hasFineTexture(src: Image.GrayImage, contrast: u8) bool {
+    var textured: usize = 0;
+    for (1..src.height) |y| {
+        const prev = src.row(@intCast(y - 1));
+        const row = src.row(@intCast(y));
+        for (1..src.width) |x| {
+            const detail = @as(i32, prev[x - 1]) - prev[x] - row[x - 1] + row[x];
+            textured += @intFromBool(64 * @abs(detail) >= contrast);
+        }
+    }
+    return 2 * textured > (src.width - 1) * (src.height - 1);
+}
+
+// A one-pixel binomial low pass integrates halftone dots before contrast
+// expansion. Keep full precision between the two passes. The row cache
+// uses ten bytes per column independent of the scan height.
+fn integrateDots(a: std.mem.Allocator, src: Image.GrayImage) !Image.GrayImage {
+    const w = src.width;
+    const rows = try a.alloc(u16, w * 5);
+    defer a.free(rows);
+    var dst = try Image.GrayImage.init(a, w, src.height);
+    var next: u32 = 0;
+    for (0..src.height) |row| {
+        const y: u32 = @intCast(row);
+        const last = @min(src.height - 1, y + 2);
+        while (next <= last) : (next += 1) {
+            const input = src.row(next);
+            const line = rows[(next % 5) * w ..][0..w];
+            for (line, 0..) |*v, x| {
+                v.* = @as(u16, input[x -| 2]) + 4 * @as(u16, input[x -| 1]) +
+                    6 * @as(u16, input[x]) + 4 * @as(u16, input[@min(w - 1, x + 1)]) +
+                    input[@min(w - 1, x + 2)];
+            }
+        }
+        var lines: [5][]const u16 = undefined;
+        for (&lines, [_]u32{ y -| 2, y -| 1, y, @min(y + 1, last), last }) |*line, idx| {
+            line.* = rows[(idx % 5) * w ..][0..w];
+        }
+        for (dst.rowMut(y), 0..) |*v, x| {
+            const sum = lines[0][x] + 4 * lines[1][x] + 6 * lines[2][x] + 4 * lines[3][x] + lines[4][x];
+            v.* = @intCast((sum + 128) >> 8);
+        }
+    }
+    return dst;
+}
+
 // Isolated scanner highlights and dead pixels can span the full byte range
 // even when the paper and strokes occupy a narrow band. Estimate levels on
 // the original crop, before padding or measuring the space around the ink.
 fn scanLevels(a: std.mem.Allocator, src: Image.GrayImage) !?Image.GrayImage {
+    return normalizeScan(a, src, 127);
+}
+
+fn normalizeScan(a: std.mem.Allocator, src: Image.GrayImage, max_filtered_range: u8) !?Image.GrayImage {
     if (src.width < 3 or src.height < 3) return null;
     var samples: IntensitySamples = .{};
     var total: u64 = 0;
@@ -821,6 +874,19 @@ fn scanLevels(a: std.mem.Allocator, src: Image.GrayImage) !?Image.GrayImage {
     const ink = samples.rank(samples.count / 25);
     const paper = samples.rank(3 * samples.count / 4);
     if (paper - ink < 2) return null;
+    // Estimate paper variation within the bright part of the histogram.
+    // A flat paper peak, including a bilevel scan, needs no filtering.
+    // Leave short lines alone where a single pixel may be a full stroke.
+    if (paper - ink <= max_filtered_range and src.height >= 20) {
+        const spread: u32 = samples.rank(9 * samples.count / 10) - samples.rank(3 * samples.count / 5);
+        if (spread >= 4 and spread * 12 >= paper - ink and hasFineTexture(src, paper - ink)) {
+            const smooth = try integrateDots(a, src);
+            errdefer smooth.deinit(a);
+            const adjusted = try normalizeScan(a, smooth, 0) orelse return smooth;
+            smooth.deinit(a);
+            return adjusted;
+        }
+    }
     // With no outliers the original levels already describe the paper
     // and ink. Keep native intensities for model-specific normalization.
     if (std.mem.allEqual(u32, samples.bins[0..ink], 0) and
@@ -839,7 +905,15 @@ fn scanLevels(a: std.mem.Allocator, src: Image.GrayImage) !?Image.GrayImage {
 }
 
 fn recognitionView(tmp: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox) !LineView {
-    const scaled = try scanLevels(tmp, src) orelse return cropLine(tmp, net, src, box);
+    // Lanczos already integrates fine detail on reduction. For Kraken
+    // intervene only when the level stretch would at least double noise.
+    // Tesseract also expands local extrema in the middle scanline, even
+    // when the original image spans the full range.
+    const prepared = if (net.norm_mode == .tesseract_signed)
+        try normalizeScan(tmp, src, 255)
+    else
+        try scanLevels(tmp, src);
+    const scaled = prepared orelse return cropLine(tmp, net, src, box);
     errdefer scaled.deinit(tmp);
     const view = try cropLine(tmp, net, scaled, box);
     if (view.image.pixels.ptr != scaled.pixels.ptr) scaled.deinit(tmp);
@@ -2181,6 +2255,55 @@ test "four light margins keep a weak glyph even when a negative scores higher" {
     try std.testing.expectEqualStrings("b", wrong.text);
     @memset(input.data[0..9], -1);
     try std.testing.expectEqual(Paper.unknown, marginPaper(input));
+}
+
+test "binomial integration retains precision through row cache wraparound" {
+    const a = std.testing.allocator;
+    var image = try Image.GrayImage.initFill(a, 7, 9, 0);
+    defer image.deinit(a);
+    image.rowMut(5)[3] = 255;
+    const result = try integrateDots(a, image);
+    defer result.deinit(a);
+    const weights = [_]u8{ 1, 4, 6, 4, 1 };
+    for (0..9) |y| {
+        for (result.row(@intCast(y)), 0..) |v, x| {
+            const expected = if (x >= 1 and x < 6 and y >= 3 and y < 8)
+                weights[x - 1] * weights[y - 3]
+            else
+                0;
+            try std.testing.expectEqual(expected, v);
+        }
+    }
+    @memset(image.pixels, 255);
+    const white = try integrateDots(a, image);
+    defer white.deinit(a);
+    try std.testing.expectEqualSlices(u8, image.pixels, white.pixels);
+}
+
+test "scan integration distinguishes textured paper from illumination gradients" {
+    const a = std.testing.allocator;
+    var image = try Image.GrayImage.initFill(a, 32, 24, 0);
+    defer image.deinit(a);
+    for (0..image.height) |y| {
+        const row = image.rowMut(@intCast(y));
+        for (row, 0..) |*px, x| px.* = @intCast(192 + 2 * x);
+        @memset(row[9..16], 130);
+    }
+    try std.testing.expect(!hasFineTexture(image, 100));
+    for (0..image.height) |y| {
+        const row = image.rowMut(@intCast(y));
+        for (row, 0..) |*px, x| px.* = if ((x + y) % 2 == 0) 215 else 240;
+        @memset(row[9..16], 130);
+    }
+    for ([_]u8{ 255, 0 }) |paper| {
+        try std.testing.expect(hasFineTexture(image, 110));
+        const result = (try scanLevels(a, image)).?;
+        defer result.deinit(a);
+        try std.testing.expectEqual(paper, result.row(8)[4]);
+        try std.testing.expectEqual(paper, result.row(9)[4]);
+        try std.testing.expectEqual(255 - paper, result.row(8)[12]);
+        for (image.pixels) |*px| px.* = 255 - px.*;
+    }
 }
 
 test "scanner outliers do not hide faded strokes on either paper polarity" {
