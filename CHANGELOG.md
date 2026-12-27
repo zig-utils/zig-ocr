@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.8.14 (2026-12-27)
+
+[Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.13...v0.8.14)
+
+### Features
+
+- **recognize**: add heterogeneous full-page printed+HTR spatial per-word fusion (`fusePrintedWithHtrWords`), restore logical reading order for bidirectional lines, and align text, confidence, and word boxes to complete codec tokens by [@chrisbbreuer](https://github.com/chrisbbreuer)
+- **ctc**: stream frames with rolling beam storage, constrain beam search and lexicon scoring to valid code sequences, retain weak frame evidence across wide alphabets, and score right-to-left prefixes in reading order by [@chrisbbreuer](https://github.com/chrisbbreuer)
+- **tesseract**: import variable-length recoders, normalize line contrast from stroke/background extrema, preserve stroke intensity during resampling, and compare line polarity via nonblank frame probabilities by [@chrisbbreuer](https://github.com/chrisbbreuer)
+- **kraken**: center strided convolutions on the trained sampling grid, honor declared line dimensions, rectify box lines from ink geometry, and export native token maps & CoreML custom reshape layers by [@chrisbbreuer](https://github.com/chrisbbreuer)
+- **cli / export / unicode**: stream bounded ordered batches & multipage files, generate canonical Unicode normalization/lowercase tables, and add length-indexed lexicon lookup by [@chrisbbreuer](https://github.com/chrisbbreuer)
+
+### Bug Fixes
+
+- **segment / image / ffi**: separate neural ridges across gutters, validate PNG CRCs / JPEG markers / TIFF strips, enforce strict v1 FFI layouts and atomic checkpoint writes, and align bidirectional CTC training targets by [@chrisbbreuer](https://github.com/chrisbbreuer)
+
+### Contributors
+
+- [@chrisbbreuer](https://github.com/chrisbbreuer)
+
 ## v0.8.13 (2026-12-26)
 
 [Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.12...v0.8.13)
