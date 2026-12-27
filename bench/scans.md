@@ -126,8 +126,15 @@ unrecovered pages improved, 22 were unchanged and ten worsened.
 ### Where errors remain
 
 On the 679 digit-only FUNSD test references, Kraken exact matches fell
-from 430 to 426 with the same 712 edits. The model still lacks at least
-one character in three test form references and 1,959 historical lines.
+from 430 to 426 with the same 712 edits. Kraken's modern print model stores
+decomposed characters. For example, its labels for `ι` and the combining
+acute accent can encode `ί`. To audit alphabet coverage, normalize each
+reference to the checkpoint's NFD form before testing its code points
+against the codec. This changes only the coverage audit. CER still compares
+the original strings. At `cd0e102`, 27 development fields, three test form
+fields, 25 receipt fields and 716 historical lines contain at least one
+missing code point. The 925 missing occurrences on historical lines
+include 172 instances of `β` and 100 of `ζ`.
 Historical edits stayed at 45,438 for Kraken while exact matches fell
 from 601 to 572. Tesseract added 11 edits on the test forms and two on
 the historical set. Rounding hides the latter change in the table.
