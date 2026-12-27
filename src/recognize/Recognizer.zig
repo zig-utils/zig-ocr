@@ -787,6 +787,74 @@ test "form label requires visual and decoder agreement without discarding a know
         try std.testing.expectEqual(0, formValueOffset(img, s, s, null));
 }
 
+const LineView = struct {
+    image: Image.GrayImage,
+    box: seg_types.BBox,
+};
+
+// A run of paper at either end becomes extra recurrent timesteps, even
+// though it contains no glyphs. Keep a pooling stride of context around
+// the ink. The input and its page coordinates must describe the same crop.
+fn recognitionView(tmp: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox) !LineView {
+    const original: LineView = .{ .image = src, .box = box };
+    if (net.norm_mode != .tesseract_signed or net.input_width != 0 or src.width < 3 or src.height == 0) return original;
+
+    const target_h = if (net.input_height == 1 and net.input_channels > 3) net.input_channels else net.input_height;
+    if (target_h == 0 or target_h > Image.max_image_dim) return original;
+    var stride: usize = 1;
+    for (net.layers) |layer| switch (layer) {
+        .conv2d => |c| stride *|= c.spec.sx,
+        .maxpool => |m| stride *|= m.sx,
+        .lstm => break,
+        else => {},
+    };
+    if (stride == 1 or stride > Image.max_image_dim) return original;
+
+    const lo, const hi = std.mem.minMax(u8, src.pixels);
+    if (hi - lo <= 1) return original;
+    // Estimate paper from the larger extreme bin. Only columns entirely
+    // within that bin qualify as paper, so disconnected marks count as ink.
+    const tolerance = (hi - lo) / 16;
+    var light: usize = 0;
+    var dark: usize = 0;
+    for (src.pixels) |px| {
+        light += @intFromBool(px >= hi - tolerance);
+        dark += @intFromBool(px <= lo + tolerance);
+    }
+    if (light == dark) return original;
+    const paper: i16 = if (light > dark) hi else lo;
+    var first = src.width;
+    var end: u32 = 0;
+    for (0..src.height) |y| {
+        const row = src.row(@intCast(y));
+        for (row[0..first], 0..) |px, x| {
+            if (@abs(paper - px) > tolerance) {
+                first = @intCast(x);
+                break;
+            }
+        }
+        var x = src.width;
+        while (x > end) : (x -= 1) {
+            const px = row[x - 1];
+            if (@abs(paper - px) > tolerance) {
+                end = x;
+                break;
+            }
+        }
+        if (first == 0 and end == src.width) return original;
+    }
+    const margin: u32 = @intCast(@max(1, (stride * src.height + target_h / 2) / target_h));
+    const left = first -| margin;
+    const right = @min(src.width, end + margin);
+    if (right <= left or right - left == src.width) return original;
+    var mapped = box;
+    const x0 = @as(u64, left) * box.w / src.width;
+    const x1 = (@as(u64, right) * box.w + src.width - 1) / src.width;
+    mapped.x +|= @intCast(x0);
+    mapped.w = @intCast(x1 - x0);
+    return .{ .image = try src.crop(tmp, left, 0, right - left, src.height), .box = mapped };
+}
+
 fn recognizeLineWithSoft(
     allocator: std.mem.Allocator,
     models: []const *const Network,
@@ -809,6 +877,7 @@ fn recognizeLineWithSoft(
     var best_seq_len: usize = 1;
     var best_scaled_w: u32 = line_img.width;
     var best_pad_px: u32 = 0;
+    var best_box = bbox;
     var best_codec_idx: usize = 0;
     errdefer if (best_dec) |d| d.deinit(allocator);
 
@@ -867,8 +936,9 @@ fn recognizeLineWithSoft(
             var pass = std.heap.ArenaAllocator.init(allocator);
             defer pass.deinit();
             const tmp = pass.allocator();
-            const info = try lineToInputTensorDetailed(tmp, net, view_img);
-            const fwd = try forwardLine(tmp, net, view_img, info.tensor, parallel_bidir);
+            const view = try recognitionView(tmp, net, view_img, bbox);
+            const info = try lineToInputTensorDetailed(tmp, net, view.image);
+            const fwd = try forwardLine(tmp, net, view.image, info.tensor, parallel_bidir);
 
             const C = fwd.logits.shape.c;
             const T = fwd.logits.shape.w;
@@ -895,7 +965,7 @@ fn recognizeLineWithSoft(
             // per-word boxes for every printed model AND prevent Fraktur fallback from winning the
             // whole line by dropping modern typewriter words or digits!
             if (use_printed_page_fusion) {
-                const vw = try projectWordBoxes(sa, dec.spans, T, info.scaled_w, info.pad_px, net.codec, bbox, line_idx, opts.norm_form);
+                const vw = try projectWordBoxes(sa, dec.spans, T, info.scaled_w, info.pad_px, net.codec, view.box, line_idx, opts.norm_form);
                 if (vw.len > 0) try page_word_views.append(sa, .{ .words = vw, .conf = dec.confidence });
 
                 var alnum_n: usize = 0;
@@ -923,6 +993,7 @@ fn recognizeLineWithSoft(
                 best_seq_len = T;
                 best_scaled_w = info.scaled_w;
                 best_pad_px = info.pad_px;
+                best_box = view.box;
                 best_codec_idx = mi;
                 // Printed fast short-circuit (e.g. modern German `deu` skipping Fraktur `deu_latf`).
                 if (use_printed_page_fusion and mi == printed_primary_idx and models.len > 1 and dec.text.len > 0 and dec.confidence >= 92 and dec.entropy <= 0.09) {
@@ -969,8 +1040,9 @@ fn recognizeLineWithSoft(
         defer pass.deinit();
         const tmp = pass.allocator();
         const dark_img = try makeDarkenedView(tmp, line_img, 1.65);
-        const info = try lineToInputTensorDetailed(tmp, pri_net, dark_img);
-        const fwd = try forwardLine(tmp, pri_net, dark_img, info.tensor, parallel_bidir);
+        const view = try recognitionView(tmp, pri_net, dark_img, bbox);
+        const info = try lineToInputTensorDetailed(tmp, pri_net, view.image);
+        const fwd = try forwardLine(tmp, pri_net, view.image, info.tensor, parallel_bidir);
         const T = fwd.logits.shape.w;
         const dec = try ctc.decode(allocator, fwd.logits.data, fwd.logits.shape.c, T, pri_net.codec, .{
             .beam_width = opts.beam_width,
@@ -979,7 +1051,7 @@ fn recognizeLineWithSoft(
             .norm_form = opts.norm_form,
         });
         errdefer dec.deinit(allocator);
-        const vw = try projectWordBoxes(sa, dec.spans, T, info.scaled_w, info.pad_px, pri_net.codec, bbox, line_idx, opts.norm_form);
+        const vw = try projectWordBoxes(sa, dec.spans, T, info.scaled_w, info.pad_px, pri_net.codec, view.box, line_idx, opts.norm_form);
         if (vw.len > 0) try page_word_views.append(sa, .{ .words = vw, .conf = dec.confidence });
         const sc = candidateQualityScore(sa, dec, opts.lexicon, pri_net.norm_mode);
         if (sc > best_score + 2.0) {
@@ -989,6 +1061,7 @@ fn recognizeLineWithSoft(
             best_seq_len = T;
             best_scaled_w = info.scaled_w;
             best_pad_px = info.pad_px;
+            best_box = view.box;
             best_codec_idx = printed_primary_idx;
         } else {
             dec.deinit(allocator);
@@ -1031,6 +1104,7 @@ fn recognizeLineWithSoft(
                     best_seq_len = fwd.logits.shape.w;
                     best_scaled_w = info.scaled_w;
                     best_pad_px = info.pad_px;
+                    best_box = bbox;
                     best_codec_idx = mi;
                 } else {
                     dec.deinit(allocator);
@@ -1048,8 +1122,9 @@ fn recognizeLineWithSoft(
             defer pass.deinit();
             const tmp = pass.allocator();
             const view_img = if (variant == 0) try makeThinnedView(tmp, line_img) else try makeDarkenedView(tmp, line_img, 1.55);
-            const info = try lineToInputTensorDetailed(tmp, best_m, view_img);
-            const fwd = try forwardLine(tmp, best_m, view_img, info.tensor, parallel_bidir);
+            const view = try recognitionView(tmp, best_m, view_img, bbox);
+            const info = try lineToInputTensorDetailed(tmp, best_m, view.image);
+            const fwd = try forwardLine(tmp, best_m, view.image, info.tensor, parallel_bidir);
             const dec = try ctc.decode(allocator, fwd.logits.data, fwd.logits.shape.c, fwd.logits.shape.w, best_m.codec, .{
                 .beam_width = opts.beam_width,
                 .lexicon = opts.lexicon,
@@ -1073,6 +1148,7 @@ fn recognizeLineWithSoft(
                 best_seq_len = fwd.logits.shape.w;
                 best_scaled_w = info.scaled_w;
                 best_pad_px = info.pad_px;
+                best_box = view.box;
             } else {
                 dec.deinit(allocator);
             }
@@ -1093,7 +1169,7 @@ fn recognizeLineWithSoft(
         best_scaled_w,
         best_pad_px,
         best_net.codec,
-        bbox,
+        best_box,
         line_idx,
         opts.norm_form,
     );
@@ -1859,4 +1935,31 @@ test "fusePrintedWithHtrWords rescues garbled handwritten names while protecting
     try std.testing.expectEqualStrings("5290594", words_list.items[1].text);
     try std.testing.expectEqualStrings("Geesthacht", words_list.items[2].text);
     try std.testing.expectEqualStrings("Friedrich", words_list.items[3].text);
+}
+
+test "recognition view keeps isolated punctuation and maps asymmetric paper margins" {
+    const a = std.testing.allocator;
+    const codec = try @import("../model/codec.zig").Codec.initFromCorpus(a, &.{"a."}, .nfc);
+    var net = try Network.initFromVgsl(a, "[1,6,0,1 Cr3,3,1 Mp2,2 O1c3]", codec, 1);
+    defer net.deinit(a);
+    var image = try Image.GrayImage.initFill(a, 40, 12, 240);
+    defer image.deinit(a);
+    const box: seg_types.BBox = .{ .x = 101, .y = 12, .w = 80, .h = 24 };
+    net.setTesseractInput();
+    const empty = try recognitionView(a, &net, image, box);
+    try std.testing.expectEqual(box, empty.box);
+    @memset(image.rowMut(5)[10..17], 20);
+    image.rowMut(9)[22] = 170;
+
+    // One horizontal stride is four source pixels at this resolution.
+    for (0..2) |_| {
+        const view = try recognitionView(a, &net, image, box);
+        defer view.image.deinit(a);
+        try std.testing.expectEqual(21, view.image.width);
+        try std.testing.expectEqual(image.row(9)[22], view.image.row(9)[16]);
+        try std.testing.expectEqual(seg_types.BBox{ .x = 113, .y = 12, .w = 42, .h = 24 }, view.box);
+        for (image.pixels) |*px| px.* = 255 - px.*;
+    }
+    net.norm_mode = .kraken_invert;
+    try std.testing.expectEqual(box, (try recognitionView(a, &net, image, box)).box);
 }
