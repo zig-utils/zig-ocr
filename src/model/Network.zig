@@ -367,10 +367,15 @@ pub const Network = struct {
         }
     }
 
-    pub fn validateRecognition(self: *const Network, logits: Tensor) !void {
-        if (self.layers.len == 0 or logits.shape.n != 1 or logits.shape.h != 1 or logits.shape.w == 0 or logits.shape.c != self.codec.numClasses()) return error.InvalidModel;
+    pub fn validateRecognitionHead(self: *const Network) !void {
+        if (self.layers.len == 0) return error.InvalidModel;
         const last = &self.layers[self.layers.len - 1];
-        if (last.* != .linear or !last.linear.is_ctc_head) return error.InvalidModel;
+        if (last.* != .linear or !last.linear.is_ctc_head or last.linear.out_c != self.codec.numClasses()) return error.InvalidModel;
+    }
+
+    pub fn validateRecognition(self: *const Network, logits: Tensor) !void {
+        try self.validateRecognitionHead();
+        if (logits.shape.n != 1 or logits.shape.h != 1 or logits.shape.w == 0 or logits.shape.c != self.codec.numClasses()) return error.InvalidModel;
     }
 
     /// Total number of trainable float parameters (works even for compact INT8-only models).

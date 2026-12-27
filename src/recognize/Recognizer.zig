@@ -867,6 +867,25 @@ fn recognizeLineWithSoft(
 ) !LineReading {
     if (models.len == 0) return error.InvalidArgument;
 
+    // Constant input has no foreground/background boundary. Model biases
+    // alone can emit a label, especially on a one-timestep crop. Check the
+    // original pixels before normalization and preserve alternate views.
+    if (line_img.pixels.len == 0) return error.InvalidDimensions;
+    if (soft_src_img == null and unbanded_line_img == null and
+        std.mem.allEqual(u8, line_img.pixels, line_img.pixels[0]))
+    {
+        for (models) |net| try net.validateRecognitionHead();
+        return .{
+            .line_idx = line_idx,
+            .bbox = bbox,
+            .text = &.{},
+            .raw_text = &.{},
+            .confidence = 0,
+            .entropy = 0,
+            .words = &.{},
+        };
+    }
+
     // Shared candidate strings and boxes outlive the per-forward tensor arenas.
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
@@ -1720,11 +1739,20 @@ test "spatial consensus retains uncorrected surname and normalizes corrected box
     @memset(head.weight, 0);
     head.bias[0] = 0;
     head.bias[1] = 1;
-    const img = try Image.GrayImage.initFill(a, 64, 16, 0);
+    var img = try Image.GrayImage.initFill(a, 64, 16, 255);
     defer img.deinit(a);
+    const box: seg_types.BBox = .{ .x = 20, .y = 8, .w = 64, .h = 16 };
+    // A pure classifier bias must not produce a word on empty paper.
+    const empty = try recognizeLine(a, &.{ &net, &net }, img, box, 0, .{ .mode = .block });
+    defer empty.deinit(a);
+    try std.testing.expectEqualStrings("", empty.raw_text);
+    try std.testing.expectEqual(0, empty.words.len);
+
+    // Give the consensus pass foreground strokes without changing its logits.
+    for (3..13) |y| @memset(img.rowMut(@intCast(y))[8..12], 0);
     var lex = try ctc.Lexicon.loadFromText(a, "Müller\nMeier\n");
     defer lex.deinit(a);
-    const result = try recognizeLine(a, &.{ &net, &net }, img, .{ .x = 20, .y = 8, .w = 64, .h = 16 }, 0, .{ .mode = .block, .lexicon = &lex, .norm_form = .nfd, .threads = 1 });
+    const result = try recognizeLine(a, &.{ &net, &net }, img, box, 0, .{ .mode = .block, .lexicon = &lex, .norm_form = .nfd, .threads = 1 });
     defer result.deinit(a);
     try std.testing.expectEqualStrings("Mu\u{308}1ler", result.raw_text);
     try std.testing.expectEqualStrings("Mu\u{308}ller", result.text);

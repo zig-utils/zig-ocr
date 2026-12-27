@@ -158,6 +158,17 @@ def check_kraken_transcriptions():
             assert reading["raw_text"] == reading["text"] == expected, (stem, width, reading)
 
 
+def check_uniform_lines(folder):
+    line = folder / "uniform.pgm"
+    for level in (0, 128, 255):
+        line.write_bytes(b"P5\n10 36\n255\n" + bytes([level]) * 360)
+        for checkpoint in ("models/modern-print.safetensors", "src/model/fixtures/letter.traineddata"):
+            doc = json.loads(cli("read", line, "-m", checkpoint, "--mode", "line"))
+            reading, = doc["lines"]
+            assert doc["raw_text"] == doc["text"] == reading["raw_text"] == ""
+            assert reading["confidence"] == 0 and not reading["words"]
+
+
 def check_line_boundaries(folder):
     # Every synthetic white column scores as punctuation. Any added border
     # therefore changes the CTC path. A real final mark has a weak but
@@ -312,6 +323,7 @@ with tempfile.TemporaryDirectory() as tmp:
     check_training_normalization(folder)
     check_kraken_corpora(folder)
     check_kraken_transcriptions()
+    check_uniform_lines(folder)
     check_line_boundaries(folder)
     check_faded_line(folder)
 
