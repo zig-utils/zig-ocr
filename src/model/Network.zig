@@ -178,12 +178,14 @@ pub const Network = struct {
     layers: []Layer,
 
     /// Tesseract runs the recurrent layers over the scaled line itself.
-    /// White context outside the first convolution must not add timesteps.
+    /// Outside the image there is no evidence for either polarity. Use the
+    /// zero mean of Tesseract's signed border distribution so that the
+    /// convolution does not see a bright frame around every line.
     pub fn setTesseractInput(self: *Network) void {
         self.norm_mode = .tesseract_signed;
         self.pad = 0;
         if (self.layers.len > 0 and self.layers[0] == .conv2d) {
-            self.layers[0].conv2d.spec.pad_value = 1.0;
+            self.layers[0].conv2d.spec.pad_value = 0;
         }
     }
 
@@ -1063,4 +1065,21 @@ test "VGSL reshape and spatial dropout preserve channel order and shared masks" 
     defer train.cache.?.deinit(a);
     const mask = train.cache.?.items[0].dropout.mask;
     for (mask, 0..) |v, i| try std.testing.expectEqual(mask[i / 4 * 4], v);
+}
+
+test "Tesseract convolution adds no signed contrast outside the crop" {
+    const a = std.testing.allocator;
+    var net = try Network.initFromVgsl(a, "[1,3,0,1 Cr3,3,1]", try Codec.initFromAlphabet(a, &.{}, .nfc), 1);
+    defer net.deinit(a);
+    net.setTesseractInput();
+    @memset(net.layers[0].conv2d.weight, 1);
+    @memset(net.layers[0].conv2d.bias, 0);
+    const x = try Tensor.init(a, .{ .n = 1, .c = 1, .h = 3, .w = 3 });
+    defer x.deinit(a);
+    @memset(x.data, 0);
+    x.data[4] = 1;
+    const out = try net.forward(a, x, null);
+    defer out.logits.deinit(a);
+    const expected: [9]f32 = @splat(1);
+    try std.testing.expectEqualSlices(f32, &expected, out.logits.data);
 }
