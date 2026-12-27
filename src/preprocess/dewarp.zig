@@ -33,7 +33,7 @@ fn accumulate(dst: []f64, src: []const f64, weight: f64) void {
 
 // Locate the mode of the ink density, with a weak page-wide box average
 // providing a center across wide spaces. Both filters use zero extension.
-fn measureCenters(a: std.mem.Allocator, img: Image.GrayImage, bg: u8, centers: []usize) !void {
+fn measureCenters(a: std.mem.Allocator, img: Image.GrayImage, bg: u8, ink_limit: u8, centers: []usize) !void {
     const w: usize = img.width;
     const h: usize = img.height;
     const height: f64 = @floatFromInt(h);
@@ -50,7 +50,7 @@ fn measureCenters(a: std.mem.Allocator, img: Image.GrayImage, bg: u8, centers: [
         @memset(row, 0);
         var ink = false;
         for (img.row(@intCast(y)), 0..) |px, x| {
-            if (px == bg) continue;
+            if (px > ink_limit) continue;
             ink = true;
             const r = gx.len / 2;
             const left = x -| r;
@@ -115,12 +115,17 @@ pub fn centerNormalize(allocator: std.mem.Allocator, img: Image.GrayImage, targe
     }
     const centers = try allocator.alloc(usize, img.width);
     defer allocator.free(centers);
-    try measureCenters(allocator, img, bg, centers);
+    // Every foreground pixel contributes one distance sample. Using the
+    // brightest pixel as the cutoff counts even one level of paper noise as
+    // ink. Use the same Otsu partition for the mode and the spread. Sampling
+    // below still uses the original grayscale pixels.
+    const ink_limit = @import("binarize.zig").otsuThreshold(img);
+    try measureCenters(allocator, img, bg, ink_limit, centers);
     var deviation: u64 = 0;
     var count: u64 = 0;
     for (0..img.height) |y| {
         for (img.row(@intCast(y)), centers) |px, cy| {
-            if (px == bg) continue;
+            if (px > ink_limit) continue;
             deviation += @max(cy, y) - @min(cy, y);
             count += 1;
         }
@@ -249,7 +254,7 @@ test "Kraken box normalization measures ink modes and rectifies before resamplin
     for (6..10) |y| @memset(img.rowMut(@intCast(y))[14..25], 0);
     img.set(9, 1, 0);
     var centers: [27]usize = undefined;
-    try measureCenters(a, img, 255, &centers);
+    try measureCenters(a, img, 255, 0, &centers);
     for (centers, 0..) |cy, x| try std.testing.expectEqual(@as(usize, if (x < 14) 5 else 6), cy);
     const out = try centerNormalize(a, img, 14);
     defer out.deinit(a);
@@ -257,4 +262,23 @@ test "Kraken box normalization measures ink modes and rectifies before resamplin
     try std.testing.expectEqual(0, out.at(9, 3));
     try std.testing.expectEqual(0, out.at(14, 7));
     try std.testing.expectEqual(255, out.at(14, 6));
+}
+
+test "box geometry ignores paper dithering while preserving grayscale samples" {
+    const a = std.testing.allocator;
+    var plain = try Image.GrayImage.initFill(a, 64, 24, 255);
+    defer plain.deinit(a);
+    for (8..13) |y| @memset(plain.rowMut(@intCast(y))[6..58], 50);
+    var dithered = try plain.clone(a);
+    defer dithered.deinit(a);
+    for (dithered.pixels, 0..) |*px, i| {
+        if (px.* == 255 and i % 3 == 0) px.* = 254;
+    }
+    const clean = try centerNormalize(a, plain, 24);
+    defer clean.deinit(a);
+    const noisy = try centerNormalize(a, dithered, 24);
+    defer noisy.deinit(a);
+    try std.testing.expectEqual(clean.width, noisy.width);
+    try std.testing.expectEqual(50, std.mem.min(u8, noisy.pixels));
+    for (clean.pixels, noisy.pixels) |p, q| try std.testing.expect(@max(p, q) - @min(p, q) <= 1);
 }
