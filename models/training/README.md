@@ -102,3 +102,23 @@ for split in train val; do
   sed 's,^,original/,' "syriac-$split.lst" > "original-$split.lst"
 done
 ```
+
+## Low-resolution Latin print
+
+After rendering the modern Latin sets above, run the following in the same
+working directory. The scan generator uses Python 3.11 with Pillow 13.0.0
+and nine macOS supplemental font faces. See `FACES` in [scans.py](scans.py)
+for the required fonts. Each sample starts at four times the target size.
+The generator varies the paper margins and horizontal scale, resamples the
+glyphs, and thresholds a portion of the lines to simulate bilevel documents.
+It rejects labels already present in any Latin or random-letter split.
+
+```sh
+python3 "$source_dir/scans.py"
+cat scans-train.lst latin-train.lst letters-train.lst > all-train.lst
+cat scans-val.lst latin-val.lst letters-val.lst > all-val.lst
+```
+
+This adds 1,200 training, 120 validation and 200 test examples. Keep
+`scans-test.lst` out of checkpoint selection. The [model card](../modern-print.md)
+records the base checkpoint and training commands.
