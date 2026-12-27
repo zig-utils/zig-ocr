@@ -109,7 +109,7 @@ fn mapError(err: anyerror) Status {
     setLastError(if (err == error.MissingTensor) ocr.model.safetensors.missingTensorName() else @errorName(err));
     return switch (err) {
         error.OutOfMemory => .out_of_memory,
-        error.InvalidImage, error.InvalidDimensions, error.ImageTooLarge => .invalid_image,
+        error.InvalidPngCrc, error.InvalidPaletteIndex, error.InvalidImage, error.InvalidDimensions, error.ImageTooLarge => .invalid_image,
         error.MissingTensor, error.InvalidTensorShape, error.AmbiguousTensor, error.InvalidModel, error.InvalidVgsl, error.InvalidCodec => .invalid_model,
         error.UnsupportedCodec, error.UnsupportedFormat, error.UnsupportedLayer, error.UnsupportedDtype => .unsupported,
         error.InvalidArgument => .invalid_argument,

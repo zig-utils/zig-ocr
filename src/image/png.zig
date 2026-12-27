@@ -52,6 +52,7 @@ pub fn decodeGray(allocator: std.mem.Allocator, bytes: []const u8) !Image.GrayIm
     var first_idat: []const u8 = &.{};
     var idat_count: usize = 0;
     var palette: []const u8 = &.{};
+    var trns: []const u8 = &.{};
     var saw_iend = false;
 
     var pos: usize = 8;
@@ -61,7 +62,18 @@ pub fn decodeGray(allocator: std.mem.Allocator, bytes: []const u8) !Image.GrayIm
         const data_start = pos + 8;
         if (data_start + @as(usize, len) + 4 > bytes.len) return error.InvalidImage;
         const data = bytes[data_start .. data_start + len];
+        if (std.hash.Crc32.hash(bytes[pos + 4 .. data_start + len]) != std.mem.readInt(u32, bytes[data_start + len ..][0..4], .big)) return error.InvalidPngCrc;
         pos = data_start + len + 4;
+        if (std.mem.eql(u8, ctype, "tRNS")) {
+            if (trns.len != 0 or idat_count != 0 or len == 0) return error.InvalidImage;
+            if (switch (hdr.color_type) {
+                0 => len != 2,
+                2 => len != 6,
+                3 => len > palette.len / 3,
+                else => true,
+            }) return error.InvalidImage;
+            trns = data;
+        }
 
         if (std.mem.eql(u8, ctype, "PLTE")) {
             if (len % 3 != 0 or len == 0 or len > 768) return error.InvalidImage;
@@ -124,7 +136,7 @@ pub fn decodeGray(allocator: std.mem.Allocator, bytes: []const u8) !Image.GrayIm
         for (0..hdr.height) |y| {
             decomp.reader.readSliceAll(scanline) catch return error.InvalidImage;
             try unfilterRow(scanline[0], scanline[1..], prev, curr, bpp);
-            decodeScanlineToGray(curr, hdr.width, hdr.color_type, hdr.bit_depth, palette, out.rowMut(@intCast(y)));
+            try decodeScanlineToGray(curr, hdr.width, hdr.color_type, hdr.bit_depth, palette, trns, out.rowMut(@intCast(y)));
             std.mem.swap([]u8, &prev, &curr);
         }
     } else {
@@ -153,7 +165,7 @@ pub fn decodeGray(allocator: std.mem.Allocator, bytes: []const u8) !Image.GrayIm
             for (0..ph) |py| {
                 decomp.reader.readSliceAll(scanline[0 .. 1 + stride]) catch return error.InvalidImage;
                 try unfilterRow(scanline[0], scanline[1 .. 1 + stride], prev[0..stride], curr[0..stride], bpp);
-                decodeScanlineToGray(curr[0..stride], pw, hdr.color_type, hdr.bit_depth, palette, pass_gray[0..pw]);
+                try decodeScanlineToGray(curr[0..stride], pw, hdr.color_type, hdr.bit_depth, palette, trns, pass_gray[0..pw]);
                 const dst_y = start_y[p] + @as(u32, @intCast(py)) * step_y[p];
                 const drow = out.rowMut(dst_y);
                 for (0..pw) |px| {
@@ -431,7 +443,7 @@ fn rgbToGray(r: u8, g: u8, b: u8) u8 {
     return @intCast((@as(u32, r) * 299 + @as(u32, g) * 587 + @as(u32, b) * 114 + 500) / 1000);
 }
 
-fn decodeScanlineToGray(src: []const u8, width: u32, color_type: u8, bit_depth: u8, palette: []const u8, dst: []u8) void {
+fn decodeScanlineToGray(src: []const u8, width: u32, color_type: u8, bit_depth: u8, palette: []const u8, trns: []const u8, dst: []u8) !void {
     switch (color_type) {
         0 => { // Grayscale
             switch (bit_depth) {
@@ -502,9 +514,11 @@ fn decodeScanlineToGray(src: []const u8, width: u32, color_type: u8, bit_depth: 
                     else => 0,
                 };
                 if (idx < num_colors) {
-                    dst[x] = rgbToGray(palette[idx * 3], palette[idx * 3 + 1], palette[idx * 3 + 2]);
+                    const g: u32 = rgbToGray(palette[idx * 3], palette[idx * 3 + 1], palette[idx * 3 + 2]);
+                    const alpha: u32 = if (idx < trns.len) trns[idx] else 255;
+                    dst[x] = @intCast((g * alpha + 255 * (255 - alpha) + 127) / 255);
                 } else {
-                    dst[x] = 0;
+                    return error.InvalidPaletteIndex;
                 }
             }
         },
@@ -528,6 +542,16 @@ fn decodeScanlineToGray(src: []const u8, width: u32, color_type: u8, bit_depth: 
             }
         },
         else => unreachable,
+    }
+    if (trns.len != 0 and color_type != 3) {
+        const channels: usize = if (color_type == 0) 1 else 3;
+        for (0..width) |x| {
+            for (0..channels) |c| {
+                const i = x * channels + c;
+                const sample: u16 = if (bit_depth == 16) std.mem.readInt(u16, src[2 * i ..][0..2], .big) else if (bit_depth == 8) src[i] else (src[i * bit_depth / 8] >> @intCast(8 - bit_depth - (i * bit_depth) % 8)) & ((@as(u16, 1) << @intCast(bit_depth)) - 1);
+                if (sample != std.mem.readInt(u16, trns[2 * c ..][0..2], .big)) break;
+            } else dst[x] = 255;
+        }
     }
 }
 
@@ -575,4 +599,18 @@ test "PNG encode and decode round-trip lossless" {
     try std.testing.expectEqual(img.width, decoded.width);
     try std.testing.expectEqual(img.height, decoded.height);
     try std.testing.expectEqualSlices(u8, img.pixels, decoded.pixels);
+}
+
+test "PNG checks integrity and composites transparency in all color modes" {
+    const a = std.testing.allocator;
+    inline for (.{ "grey", "rgb", "indexed", "rgba" }) |name| {
+        const img = try decodeGray(a, @embedFile("fixtures/" ++ name ++ ".png"));
+        defer img.deinit(a);
+        try std.testing.expectEqualSlices(u8, &.{ 255, 255 }, img.pixels);
+    }
+    var bytes = @embedFile("fixtures/grey.png").*;
+    bytes[30] ^= 1;
+    try std.testing.expectError(error.InvalidPngCrc, decodeGray(a, &bytes));
+    var out: [1]u8 = undefined;
+    try std.testing.expectError(error.InvalidPaletteIndex, decodeScanlineToGray(&.{1}, 1, 3, 8, &.{ 0, 0, 0 }, &.{}, &out));
 }
