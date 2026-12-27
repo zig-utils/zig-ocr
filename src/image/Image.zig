@@ -154,6 +154,34 @@ pub const GrayImage = struct {
         return out;
     }
 
+    /// Average the source area covered by each output pixel. Use integer
+    /// overlap lengths in units of 1/dst_w and 1/dst_h of a source pixel.
+    /// The total weight per output is exactly width * height.
+    pub fn reduceArea(self: GrayImage, allocator: std.mem.Allocator, dst_w: u32, dst_h: u32) !GrayImage {
+        if (dst_w > self.width or dst_h > self.height) return error.InvalidDimensions;
+        var out = try GrayImage.init(allocator, dst_w, dst_h);
+        const area: u64 = @as(u64, self.width) * self.height;
+        for (0..dst_h) |dy| {
+            const top = dy * self.height;
+            const bottom = top + self.height;
+            for (out.rowMut(@intCast(dy)), 0..) |*sample, dx| {
+                const left = dx * self.width;
+                const right = left + self.width;
+                var sum: u64 = 0;
+                for (top / dst_h..(bottom - 1) / dst_h + 1) |sy| {
+                    const row_pixels = self.row(@intCast(sy));
+                    const overlap_y = @min(bottom, (sy + 1) * dst_h) - @max(top, sy * dst_h);
+                    for (left / dst_w..(right - 1) / dst_w + 1) |sx| {
+                        const overlap_x = @min(right, (sx + 1) * dst_w) - @max(left, sx * dst_w);
+                        sum += @as(u64, row_pixels[sx]) * overlap_x * overlap_y;
+                    }
+                }
+                sample.* = @intCast((sum + area / 2) / area);
+            }
+        }
+        return out;
+    }
+
     /// Fast bilinear resize (useful for augmentations & rapid previews).
     pub fn resizeBilinear(self: GrayImage, allocator: std.mem.Allocator, dst_w: u32, dst_h: u32) !GrayImage {
         _ = try validateDimensions(dst_w, dst_h);
@@ -414,4 +442,14 @@ test "bilinear clamped borders stay monotone" {
         defer out.deinit(a);
         try std.testing.expectEqualSlices(u8, &.{ 0, 64, 191, 255 }, out.pixels);
     }
+}
+
+test "area reduction accounts for fractional horizontal and vertical coverage" {
+    const a = std.testing.allocator;
+    const img = try GrayImage.init(a, 3, 3);
+    defer img.deinit(a);
+    @memcpy(img.pixels, &[_]u8{ 0, 90, 180, 30, 120, 210, 60, 150, 240 });
+    const small = try img.reduceArea(a, 2, 2);
+    defer small.deinit(a);
+    try std.testing.expectEqualSlices(u8, &.{ 40, 160, 80, 200 }, small.pixels);
 }

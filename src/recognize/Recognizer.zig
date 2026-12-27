@@ -152,7 +152,15 @@ pub fn lineToInputTensorDetailed(allocator: std.mem.Allocator, net: *const Netwo
         try dewarp.centerNormalize(allocator, work, target_h)
     else blk: {
         const ratio = @as(f64, @floatFromInt(target_h)) / @as(f64, @floatFromInt(@max(1, work.height)));
-        const new_w: u32 = @max(8, @as(u32, @intFromFloat(@round(@as(f64, @floatFromInt(work.width)) * ratio))));
+        const new_w: u32 = @max(1, @as(u32, @intFromFloat(@round(@as(f64, @floatFromInt(work.width)) * ratio))));
+        if (net.norm_mode == .tesseract_signed) {
+            // Lanczos ringing creates extra extrema in the contrast scanline.
+            // Use area coverage for reductions and linear interpolation near
+            // native size and above, following the pixScale filter selection.
+            if (ratio < 0.7) break :blk try work.reduceArea(allocator, new_w, target_h);
+            if (ratio == 1) break :blk try work.clone(allocator);
+            break :blk try work.resizeBilinear(allocator, new_w, target_h);
+        }
         break :blk try work.resizeLanczos3(allocator, new_w, target_h);
     };
     defer scaled.deinit(allocator);
