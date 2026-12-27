@@ -95,6 +95,15 @@ const IntensitySamples = struct {
         self.count += 1;
     }
 
+    fn rank(self: *const @This(), index: u32) u8 {
+        var remaining = index;
+        for (self.bins, 0..) |n, i| {
+            if (remaining < n) return @intCast(i);
+            remaining -= n;
+        }
+        unreachable;
+    }
+
     // Interpolate within the selected bin as in Tesseract STATS::ile.
     fn quantile(self: *const @This(), fraction: f64) f32 {
         var remaining = @max(1.0, fraction * @as(f64, @floatFromInt(self.count)));
@@ -798,10 +807,58 @@ const LineView = struct {
     box: seg_types.BBox,
 };
 
+// Isolated scanner highlights and dead pixels can span the full byte range
+// even when the paper and strokes occupy a narrow band. Estimate levels on
+// the original crop, before padding or measuring the space around the ink.
+fn scanLevels(a: std.mem.Allocator, src: Image.GrayImage) !?Image.GrayImage {
+    if (src.width < 3 or src.height < 3) return null;
+    var samples: IntensitySamples = .{};
+    var total: u64 = 0;
+    for (src.pixels) |px| {
+        samples.add(px);
+        total += px;
+    }
+    // The paper is the denser side of a line's intensity distribution.
+    // Mirror the histogram for light-on-dark type, keeping the polarity
+    // intact for the model-specific polarity checks.
+    const median = samples.rank(samples.count / 2);
+    const dark = @as(u64, median) * samples.count < total;
+    if (dark) std.mem.reverse(u32, &samples.bins);
+    // Reserve the darkest four percent for stroke cores and the lightest
+    // quarter for paper. A sparse mark or nearly flat background may not
+    // have two distinct levels. Leave it to the original input transform.
+    const ink = samples.rank(samples.count / 25);
+    const paper = samples.rank(3 * samples.count / 4);
+    if (paper - ink < 2) return null;
+    // With no outliers the original levels already describe the paper
+    // and ink. Keep native intensities for model-specific normalization.
+    if (std.mem.allEqual(u32, samples.bins[0..ink], 0) and
+        std.mem.allEqual(u32, samples.bins[@as(usize, paper) + 1 ..], 0)) return null;
+    const range: u32 = paper - ink;
+    var lut: [256]u8 = undefined;
+    for (&lut, 0..) |*entry, i| {
+        const level: u32 = @intCast(std.math.clamp(i, ink, paper) - ink);
+        entry.* = @intCast((level * 255 + range / 2) / range);
+    }
+    const out = try Image.GrayImage.init(a, src.width, src.height);
+    for (src.pixels, out.pixels) |px, *dst| {
+        dst.* = if (dark) 255 - lut[255 - px] else lut[px];
+    }
+    return out;
+}
+
+fn recognitionView(tmp: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox) !LineView {
+    const scaled = try scanLevels(tmp, src) orelse return cropLine(tmp, net, src, box);
+    errdefer scaled.deinit(tmp);
+    const view = try cropLine(tmp, net, scaled, box);
+    if (view.image.pixels.ptr != scaled.pixels.ptr) scaled.deinit(tmp);
+    return view;
+}
+
 // A run of paper at either end becomes extra recurrent timesteps, even
 // though it contains no glyphs. Keep a pooling stride of context around
 // the ink. The input and its page coordinates must describe the same crop.
-fn recognitionView(tmp: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox) !LineView {
+fn cropLine(tmp: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox) !LineView {
     const original: LineView = .{ .image = src, .box = box };
     if (net.norm_mode != .tesseract_signed or net.input_width != 0 or src.width < 3 or src.height == 0) return original;
 
@@ -2071,4 +2128,38 @@ test "four light margins keep a weak glyph even when a negative scores higher" {
     try std.testing.expectEqualStrings("b", wrong.text);
     @memset(input.data[0..9], -1);
     try std.testing.expectEqual(Paper.unknown, marginPaper(input));
+}
+
+test "scanner outliers do not hide faded strokes on either paper polarity" {
+    const a = std.testing.allocator;
+    var image = try Image.GrayImage.initFill(a, 20, 10, 210);
+    defer image.deinit(a);
+    for (1..9) |y| {
+        image.rowMut(@intCast(y))[4] = 130;
+        image.rowMut(@intCast(y))[5] = 170;
+        image.rowMut(@intCast(y))[12] = 130;
+    }
+    image.pixels[2] = 0;
+    image.pixels[3] = 255;
+    for ([_]u8{ 255, 0 }) |paper| {
+        const result = (try scanLevels(a, image)).?;
+        defer result.deinit(a);
+        try std.testing.expectEqual(paper, result.pixels[0]);
+        try std.testing.expectEqual(255 - paper, result.row(2)[4]);
+        try std.testing.expectEqual(paper ^ 127, result.row(2)[5]);
+        try std.testing.expectEqual(@as(u8, if (paper == 255) 130 else 125), image.row(2)[4]);
+        try std.testing.expect(try scanLevels(a, result) == null);
+        for (image.pixels) |*px| px.* = 255 - px.*;
+    }
+}
+
+test "scan levels leave sparse punctuation and clean antialiasing unmodified" {
+    const a = std.testing.allocator;
+    var image = try Image.GrayImage.initFill(a, 25, 20, 224);
+    defer image.deinit(a);
+    image.rowMut(15)[9] = 73;
+    try std.testing.expect(try scanLevels(a, image) == null);
+    @memset(image.rowMut(10), 73);
+    image.rowMut(11)[9] = 173;
+    try std.testing.expect(try scanLevels(a, image) == null);
 }
