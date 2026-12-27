@@ -43,7 +43,10 @@ pub const Book = struct {
         };
         @memset(self.singles, &.{});
         try self.nodes.append(a, .{}); // root
+        var seen = std.StringHashMap(void).init(allocator);
+        defer seen.deinit();
         for (entries, 0..) |entry, i| {
+            if ((try seen.getOrPut(entry.text)).found_existing) return error.InvalidCodec;
             if (entry.ids.len == 0 or entry.text.len == 0 or !std.unicode.utf8ValidateSlice(entry.text)) return error.InvalidCodec;
             const text = try a.dupe(u8, entry.text);
             self.entries[i] = .{ .text = text, .ids = try a.dupe(u32, entry.ids) };
@@ -155,7 +158,8 @@ pub const Book = struct {
         tokens: usize = 0,
     };
 
-    /// Choose cuts on a collapsed CTC path. Tesseract codes can be prefixes
+    /// Kraken consumes a complete code as soon as it matches, advancing
+    /// one class over unrecognized input. Tesseract codes can be prefixes
     /// of each other, so the longest local match can strand a valid suffix.
     /// Cover as many IDs as possible, then minimize token count, breaking
     /// ties in favor of the longest leftmost code.
@@ -172,7 +176,7 @@ pub const Book = struct {
                 node = self.child(node, id) orelse break;
                 if (self.terminal(node)) |index| {
                     const rest = steps[next];
-                    if (rest.missed < best.missed or (rest.missed == best.missed and rest.tokens + 1 <= best.tokens)) {
+                    if (self.kind == .kraken or rest.missed < best.missed or (rest.missed == best.missed and rest.tokens + 1 <= best.tokens)) {
                         best.* = .{ .index = index, .next = next, .missed = rest.missed, .tokens = rest.tokens + 1 };
                     }
                 }

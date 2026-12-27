@@ -490,3 +490,19 @@ test "multi-ID allocation failures release codebooks, clones and remaps" {
         }
     }.exercise, .{});
 }
+
+test "a complete Kraken token wins before a malformed suffix" {
+    const a = std.testing.allocator;
+    const c = try Codec.initFromMappings(a, &.{
+        .{ .text = "a", .ids = &.{ 1, 2 } },
+        .{ .text = "b", .ids = &.{ 2, 3, 4 } },
+    }, 5, .nfc, .kraken);
+    defer c.deinit(a);
+    const text = try c.decode(a, &.{ 1, 2, 3, 4 }, .nfc);
+    defer a.free(text);
+    try std.testing.expectEqualStrings("a", text);
+    try std.testing.expectError(error.InvalidCodec, Codec.initFromMappings(a, &.{
+        .{ .text = "a", .ids = &.{ 1, 2 } },
+        .{ .text = "a", .ids = &.{ 2, 3 } },
+    }, 4, .nfc, .kraken));
+}
