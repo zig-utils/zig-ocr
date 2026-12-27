@@ -1000,22 +1000,19 @@ fn projectWordBoxes(
 
     for (spans) |sp| {
         const lbl = sp.text(codec);
-        var parts = std.mem.splitAny(u8, lbl, " \t\r\n");
-        var first = true;
-        while (parts.next()) |part| {
-            if (!first) {
-                try flush(allocator, &words, &cur_text, w_start_t, w_end_t, p_sum, p_cnt, total_t_f, padded_w_f, scaled_w_f, pad_f, line_bbox, lb_w_f, line_idx, form);
-                p_sum = 0.0;
-                p_cnt = 0;
-            }
-            first = false;
-            if (part.len == 0) continue;
-            if (cur_text.items.len == 0) w_start_t = sp.start_t;
-            w_end_t = sp.end_t;
-            try cur_text.appendSlice(allocator, part);
-            p_sum += sp.prob;
-            p_cnt += 1;
+        // An opaque token can contain spaces and has only one observed
+        // interval. Only standalone whitespace tokens separate boxes.
+        if (std.mem.trim(u8, lbl, " \t\r\n").len == 0) {
+            try flush(allocator, &words, &cur_text, w_start_t, w_end_t, p_sum, p_cnt, total_t_f, padded_w_f, scaled_w_f, pad_f, line_bbox, lb_w_f, line_idx, form);
+            p_sum = 0.0;
+            p_cnt = 0;
+            continue;
         }
+        if (cur_text.items.len == 0) w_start_t = sp.start_t;
+        w_end_t = sp.end_t;
+        try cur_text.appendSlice(allocator, lbl);
+        p_sum += sp.prob;
+        p_cnt += 1;
     }
     try flush(allocator, &words, &cur_text, w_start_t, w_end_t, p_sum, p_cnt, total_t_f, padded_w_f, scaled_w_f, pad_f, line_bbox, lb_w_f, line_idx, form);
 
@@ -1368,4 +1365,30 @@ test "spatial consensus retains uncorrected surname and normalizes corrected box
     try std.testing.expectEqualStrings("Mu\u{308}1ler", result.raw_text);
     try std.testing.expectEqualStrings("Mu\u{308}ller", result.text);
     try std.testing.expectEqualStrings(result.text, result.words[0].text);
+}
+
+test "project multi-ID tokens and their separators as indivisible intervals" {
+    const a = std.testing.allocator;
+    const codec = try @import("../model/codec.zig").Codec.initFromMappings(a, &.{
+        .{ .text = "A B", .ids = &.{ 1, 2 } },
+        .{ .text = " ", .ids = &.{ 1, 3 } },
+        .{ .text = "C", .ids = &.{ 1, 4 } },
+    }, 5, .nfc, .kraken);
+    defer codec.deinit(a);
+    const spans = [_]ctc.CharSpan{
+        .{ .mapping = 0, .label = 1, .start_t = 0, .end_t = 1, .prob = 1 },
+        .{ .mapping = 1, .label = 1, .start_t = 2, .end_t = 3, .prob = 1 },
+        .{ .mapping = 2, .label = 1, .start_t = 4, .end_t = 5, .prob = 0.75 },
+    };
+    const words = try projectWordBoxes(a, &spans, 6, 6, 0, codec, .{ .x = 0, .y = 0, .w = 60, .h = 12 }, 0, .nfc);
+    defer {
+        for (words) |word| word.deinit(a);
+        a.free(words);
+    }
+    try std.testing.expectEqual(2, words.len);
+    try std.testing.expectEqualStrings("A B", words[0].text);
+    try std.testing.expectEqual(20, words[0].bbox.w);
+    try std.testing.expectEqualStrings("C", words[1].text);
+    try std.testing.expectEqual(40, words[1].bbox.x);
+    try std.testing.expectEqual(75, words[1].conf);
 }
