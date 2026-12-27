@@ -52,3 +52,48 @@ was trained on these scans by this project. The historical set tests the
 limits of the two models. It contains mixed languages and typefaces, including
 1,800 lines with Greek characters. English and modern Latin models cannot
 represent all of those transcriptions.
+
+## Results
+
+The baseline used [81a51fa](https://github.com/zig-utils/zig-ocr/tree/81a51fa)
+and the original modern-print checkpoint. The updated results include
+[0a2670a](https://github.com/zig-utils/zig-ocr/tree/0a2670a) and the
+[scan-adapted checkpoint](../models/modern-print.md). Tesseract used the
+same English weights throughout. Both runs used greedy decoding.
+
+| Set | Pages | Regions | Kraken CER before → after | Tesseract CER before → after |
+| --- | ---: | ---: | ---: | ---: |
+| FUNSD development | 149 | 22,512 | 39.98% → 25.15% | 12.85% → 11.95% |
+| FUNSD test | 50 | 8,973 | 37.81% → 26.06% | 14.74% → 14.37% |
+| SROIE test | 361 | 19,385 | 57.41% → 45.97% | 40.76% → 40.13% |
+| GT4HistComment | 76 | 3,364 | 37.34% → 33.67% | 34.52% → 33.99% |
+| **Combined excluding development** | **487** | **31,722** | **48.08% → 39.35%** | **35.58% → 35.01%** |
+
+Across 385,524 reference characters outside development, Kraken's edits
+fell from 185,345 to 151,685 and exact matches rose from 4,799 to 10,729.
+Tesseract's edits fell from 137,162 to 134,989 and exact matches rose
+from 12,264 to 12,797. The final uniform-input change affected four crops.
+We reran those four with Kraken and reused its other predictions. We reran
+the entire Tesseract set. The scan data informed development, so the results
+are regression measurements on known corpora.
+
+On receipts, lowercase CER fell from 37.81% to 23.61% for Kraken and
+from 17.42% to 16.70% for Tesseract. Some boxes and labels disagree even
+after case conversion. For example, a one-pixel receipt region has a
+four-character reference. It remains in the scores.
+
+### Mixed-language historical lines
+
+To supply both English and [Ancient Greek](https://github.com/tesseract-ocr/tessdata_fast/blob/main/grc.traineddata)
+weights, repeat the model argument. The Greek file used here had SHA-256
+`57b735557eeb67503803cf9f99786dd0b62417931352601952a0b1a23b6c4759`.
+
+```sh
+python3 bench/scans.py --model "$data/eng.traineddata" --model "$data/grc.traineddata" hist "$data/ajax.zip"
+```
+
+The two models together improved from 18.21% to 17.82% CER on all 3,364
+historical lines. Greek alone regressed from 63.93% to 63.98% across the
+full set. On the 976 lines with at least half their reference code points
+in Greek and Coptic or Greek Extended, Greek alone improved from 16.86%
+to 16.60%. These subsets use the references only for reporting.

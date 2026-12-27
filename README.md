@@ -91,6 +91,8 @@ Use `ocr models get URL --sha256 HEX -o models` to check an expected SHA-256 dig
 
 ### Kraken line checkpoints
 
+See the [real-scan benchmark](bench/scans.md) for recognition results on forms, receipts and historical books.
+
 The repository includes two opt-in FP16 models. Choose the checkpoint for the
 line you are reading. The CLI uses the model supplied with `-m`.
 
