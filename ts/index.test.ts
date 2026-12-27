@@ -10,6 +10,7 @@ import {
   OcrModel,
   preprocessStripBytes,
   segmentBytes,
+  segmentStampBytes,
   Status,
   trimFilmEdgeBytes,
   version,
@@ -160,4 +161,21 @@ it('requires the complete Linux v3 flag set and retries baseline on load failure
     if (path === 'v3') throw new Error('dlopen failed')
     return path
   })).toBe('base')
+})
+
+it('locates fixed-pitch cells, preserves context and validates bounds', () => {
+  const png = makeSyntheticGrayPng(200, 96, (x, y) =>
+    y >= 38 && y < 58 && x >= 32 && x < 144 && x % 16 >= 3 && x % 16 < 13 ? 15 : 255)
+  const opts = { x: 0, y: 0, width: 200, height: 96, pitch: 16 }
+  const runs = segmentStampBytes(png, opts)
+  expect(runs).toHaveLength(1)
+  expect(runs[0]!.cells).toHaveLength(7)
+  expect(runs[0]!.cells[0]).toHaveLength(140)
+  expect(runs[0]!.cells[0]![75]).toBeGreaterThan(120)
+  expect(runs[0]!.before[75]).toBe(0)
+  expect(runs[0]!.after[75]).toBe(0)
+  expect(segmentStampBytes(png, { ...opts, height: 32 })).toEqual([])
+  expect(() => segmentStampBytes(png, { ...opts, x: -1 })).toThrow(RangeError)
+  expect(() => segmentStampBytes(png, { ...opts, width: 201 })).toThrow(OcrError)
+  expect(() => segmentStampBytes(png, { ...opts, minCells: 10 })).toThrow(OcrError)
 })

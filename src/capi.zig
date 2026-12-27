@@ -1125,3 +1125,74 @@ test "partial C result releases every initialized word on failure" {
         }
     }.run, .{page});
 }
+
+const StampOptions = extern struct {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    pitch: u32,
+    min_cells: u32,
+    max_cells: u32,
+};
+
+fn writeStampCell(a: std.mem.Allocator, buf: *std.ArrayList(u8), cell: *const ocr.segment.stamps.Cell) !void {
+    try buf.append(a, '[');
+    for (cell, 0..) |v, i| {
+        if (i != 0) try buf.append(a, ',');
+        try buf.print(a, "{d}", .{v});
+    }
+    try buf.append(a, ']');
+}
+
+fn serializeStamps(a: std.mem.Allocator, runs: []const ocr.segment.stamps.Run) ![:0]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    try buf.append(a, '[');
+    for (runs, 0..) |*run, i| {
+        if (i != 0) try buf.append(a, ',');
+        try buf.print(a, "{{\"x\":{d},\"y\":{d},\"pitch\":{d},\"score\":{d},\"before\":", .{ run.x, run.y, run.pitch, run.score });
+        try writeStampCell(a, &buf, &run.before);
+        try buf.appendSlice(a, ",\"after\":");
+        try writeStampCell(a, &buf, &run.after);
+        try buf.appendSlice(a, ",\"cells\":[");
+        for (run.cells[0..run.count], 0..) |*cell, j| {
+            if (j != 0) try buf.append(a, ',');
+            try writeStampCell(a, &buf, cell);
+        }
+        try buf.appendSlice(a, "]}");
+    }
+    try buf.append(a, ']');
+    return dupeZ(a, buf.items);
+}
+
+export fn ocr_segment_stamps_bytes_v1(
+    img_bytes: ?[*]const u8,
+    img_len: usize,
+    options: ?*const StampOptions,
+    out_json: ?*?[*]u8,
+    out_len: ?*usize,
+) Status {
+    clearLastError();
+    if (out_json) |p| p.* = null;
+    if (out_len) |p| p.* = 0;
+    const ib = img_bytes orelse return failure(.invalid_argument);
+    const opts = options orelse return failure(.invalid_argument);
+    const oj = out_json orelse return failure(.invalid_argument);
+    const ol = out_len orelse return failure(.invalid_argument);
+    if (img_len == 0) return failure(.invalid_argument);
+    const a = capiAllocator();
+    const img = ocr.image.detect.loadGrayFromBytes(a, ib[0..img_len]) catch |err| return mapError(err);
+    defer img.deinit(a);
+    const runs = ocr.segment.stamps.detect(a, img, .{
+        .region = .{ .x = opts.x, .y = opts.y, .w = opts.width, .h = opts.height },
+        .pitch = opts.pitch,
+        .min_cells = opts.min_cells,
+        .max_cells = opts.max_cells,
+    }) catch |err| return mapError(err);
+    defer a.free(runs);
+    const json = serializeStamps(a, runs) catch |err| return mapError(err);
+    oj.* = json.ptr;
+    ol.* = json.len;
+    return .ok;
+}

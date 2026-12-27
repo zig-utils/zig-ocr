@@ -194,6 +194,20 @@ zig_ocr_status ocr_segment_bytes_v1(
   size_t *out_len
 );
 
+/* Fixed-pitch stamp hypotheses in a pixel rectangle. Pitch is in pixels
+ * (4..1024), 3 <= min_cells <= max_cells <= 12. Free JSON with ocr_string_free_v1. */
+typedef struct {
+  uint32_t x, y, width, height, pitch, min_cells, max_cells;
+} zig_ocr_stamp_options;
+
+zig_ocr_status ocr_segment_stamps_bytes_v1(
+  const uint8_t *img_bytes,
+  size_t img_len,
+  const zig_ocr_stamp_options *options,
+  char **out_json,
+  size_t *out_len
+);
+
 /* Preprocess an archival card strip PNG -> cleaned PNG. */
 zig_ocr_status ocr_preprocess_file_v1(
   const char *src_path,

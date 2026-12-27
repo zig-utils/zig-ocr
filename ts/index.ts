@@ -97,6 +97,7 @@ const symbols = {
   ocr_result_free_v1: { args: [FFIType.ptr], returns: FFIType.void },
   ocr_segment_file_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.u8, FFIType.u8, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
   ocr_segment_bytes_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.u8, FFIType.u8, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
+  ocr_segment_stamps_bytes_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
   ocr_preprocess_file_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.u64, FFIType.u32, FFIType.ptr], returns: FFIType.i32 },
   ocr_preprocess_bytes_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.u32, FFIType.ptr, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
   ocr_trim_film_edge_file_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
@@ -848,4 +849,41 @@ export function cleanFormName(raw: string): string {
   const status = lib.symbols.ocr_clean_form_name_v1(bytes.length > 0 ? ptr(bytes) : null, bytes.length, ptr(outPtr), ptr(outLen))
   if (status !== Status.ok) throw new OcrError(status, lastError())
   return takeOwnedString(outPtr, outLen)
+}
+
+export interface StampRegion {
+  x: number
+  y: number
+  width: number
+  height: number
+  /** Approximate distance between consecutive glyph centres, in pixels. */
+  pitch: number
+  minCells?: number
+  maxCells?: number
+}
+
+export interface StampRun {
+  /** Left edge of the first cell and vertical centre in the input image. */
+  x: number
+  y: number
+  pitch: number
+  /** Relative line strength, not a probability. */
+  score: number
+  /** Row-major 10x14 ink samples. Zero is white. */
+  cells: number[][]
+  before: number[]
+  after: number[]
+}
+
+/** Locate up to 16 fixed-pitch stamp lines in an encoded image, strongest first. */
+export function segmentStampBytes(bytes: Uint8Array, region: StampRegion): StampRun[] {
+  const opts = [region.x, region.y, region.width, region.height, region.pitch, region.minCells ?? 5, region.maxCells ?? 8]
+  if (!bytes.byteLength || opts.some(n => !Number.isInteger(n) || n < 0 || n > 0xFFFFFFFF))
+    throw new RangeError('Expected image bytes and unsigned integer stamp options')
+  const params = new Uint32Array(opts)
+  const out = new BigUint64Array(1)
+  const len = new BigUint64Array(1)
+  const status = lib.symbols.ocr_segment_stamps_bytes_v1(ptr(bytes), bytes.byteLength, ptr(params), ptr(out), ptr(len))
+  if (status !== Status.ok) throw new OcrError(status, lastError())
+  return JSON.parse(takeOwnedString(out, len)) as StampRun[]
 }
