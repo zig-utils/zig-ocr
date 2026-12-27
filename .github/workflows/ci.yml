@@ -91,17 +91,20 @@ jobs:
 
   bench:
     name: Benchmarks
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
       - uses: mlugg/setup-zig@v2
         with:
           version: ${{ env.ZIG_VERSION }}
-      - run: zig build bench -- zig-out/bench.json
+      - run: zig build -Doptimize=fast -Dcpu=baseline
+      - run: zig build bench -Dcpu=baseline -- zig-out/bench.json
+      - run: python3 bench/report.py zig-out/bench.json zig-out/bin/ocr
       - uses: actions/upload-artifact@v7
         with:
-          name: bench-results
-          path: zig-out/bench.json
+          name: bench-results-${{ github.sha }}
+          retention-days: 90
+          path: zig-out/bench.json*
 
   fmt:
     name: Format
