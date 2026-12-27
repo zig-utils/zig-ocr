@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.8.13 (2026-12-26)
+
+[Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.12...v0.8.13)
+
+### Features
+
+- **ctc**: add typewriter visual confusion pairs (c/f, e/s, f/h, g/y) ([`11da16c`](https://github.com/zig-utils/zig-ocr/commit/11da16c17273e0222796caea9d0c2f3915ae5039)) by [@chrisbbreuer](https://github.com/chrisbbreuer)
+
+### Bug Fixes
+
+- **ocr**: strip stray name labels before full names ([`72d9df1`](https://github.com/zig-utils/zig-ocr/commit/72d9df17b136695f0026ef8b1a5c2008633299e2)) by [@chrisbbreuer](https://github.com/chrisbbreuer)
+- **ctc**: reserve blank without losing the best character ([`5a67d05`](https://github.com/zig-utils/zig-ocr/commit/5a67d0564ab1df0719e7a518a939da2bcb579097)) by [@chrisbbreuer](https://github.com/chrisbbreuer)
+
+### Contributors
+
+- [@chrisbbreuer](https://github.com/chrisbbreuer)
+
 ## v0.8.12 (2026-12-26)
 
 [Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.11...v0.8.12)
