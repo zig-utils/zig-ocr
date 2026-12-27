@@ -64,7 +64,7 @@ def sequence_models(folder):
     return mapping, (safe, core, tess)
 
 
-def write_tesseract(path, rows, tokens):
+def write_tesseract(path, rows, tokens, *, integer=False):
     # A one-pixel-high signed grayscale classifier. Class zero is space,
     # the final row is blank, and other tokens can span multiple classes.
     def network(kind, outputs):
@@ -72,8 +72,14 @@ def write_tesseract(path, rows, tokens):
 
     classes = len(rows)
     lstm = network(9, classes) + struct.pack("<I", 2) + network(1, 1) + struct.pack("<5i", 1, 1, 0, 1, 0)
-    lstm += network(22, classes) + struct.pack("<BIIf", 128, classes, 2, 0)
-    lstm += b"".join(struct.pack("<ff", weight, bias) for weight, bias in rows)
+    lstm += network(22, classes)
+    if integer:
+        lstm += struct.pack("<BIIB", 129, classes, 2, 0)
+        lstm += b"".join(struct.pack("<bb", *row) for row in rows)
+        lstm += struct.pack("<I", classes) + struct.pack("<f", 1.0) * classes
+    else:
+        lstm += struct.pack("<BIIf", 128, classes, 2, 0)
+        lstm += b"".join(struct.pack("<ff", *row) for row in rows)
     spec = f"[1,1,0,1 O1c{classes}]".encode()
     lstm += struct.pack("<I", len(spec)) + spec + struct.pack("<4i", 0, 0, 0, classes - 1)
     unicharset = f"{len(tokens) + 1}\nNULL 0\n".encode()
@@ -117,7 +123,27 @@ def check_line_boundaries(folder):
                     assert (word["left"], word["width"]) == (0, len(pixels)), word
                     assert word["conf"] == reading["confidence"]
                     if expected != text:
-                        assert word["conf"] < 95, word
+                        assert word["conf"] < 90, word
+
+
+def check_faded_line(folder):
+    # Both gray levels exceed the old midpoint. Only the ink should emit.
+    line = folder / "faded.pgm"
+    line.write_bytes(b"P5\n6 1\n255\n" + bytes([200, 200, 160, 160, 200, 200]))
+    for integer in (True, False):
+        base = folder / "faded.traineddata"
+        safe = folder / "faded.safetensors"
+        write_tesseract(base, [(0, -12), (-12, 0), (12, 0)], {"a": [1]}, integer=integer)
+        cli("models", "convert", base, safe)
+        with safe.open("rb") as stream:
+            size, = struct.unpack("<Q", stream.read(8))
+            metadata = json.loads(stream.read(size))["__metadata__"]
+        assert next(iter(json.loads(metadata["kraken_meta"]).values()))["tesseract_int_input"] is integer
+        for model_path in (base, safe):
+            doc = json.loads(cli("read", line, "-m", model_path))
+            assert doc["text"] == doc["raw_text"] == "a", doc
+            word, = doc["lines"][0]["words"]
+            assert (word["left"], word["width"]) == (2, 2), word
 
 
 def read_mapping(path):
@@ -196,6 +222,7 @@ with tempfile.TemporaryDirectory() as tmp:
     schemas(folder)
     check_sequences(folder)
     check_line_boundaries(folder)
+    check_faded_line(folder)
 
     def validate(name, path):
         subprocess.run(["xmllint", "--nonet", "--noout", "--schema", folder / (name + ".xsd"), path], check=True)
