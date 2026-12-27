@@ -18,38 +18,23 @@ pub fn decodePnmGray(allocator: std.mem.Allocator, bytes: []const u8) !Image.Gra
     errdefer out.deinit(allocator);
 
     switch (magic) {
-        '5' => { // Binary PGM
-            if (cursor >= bytes.len) return error.InvalidImage;
-            cursor += 1; // single whitespace separator
-            const data = bytes[cursor..];
-            if (maxval <= 255) {
-                if (data.len < out.pixels.len) return error.InvalidImage;
-                if (maxval == 255) {
-                    @memcpy(out.pixels, data[0..out.pixels.len]);
-                } else {
-                    for (0..out.pixels.len) |i| {
-                        out.pixels[i] = @intCast((@as(u32, data[i]) * 255 + maxval / 2) / maxval);
-                    }
-                }
-            } else {
-                if (data.len < out.pixels.len * 2) return error.InvalidImage;
-                for (0..out.pixels.len) |i| {
-                    const v = std.mem.readInt(u16, data[i * 2 ..][0..2], .big);
-                    out.pixels[i] = @intCast((@as(u32, v) * 255 + maxval / 2) / maxval);
-                }
-            }
-        },
-        '6' => { // Binary PPM
-            if (cursor >= bytes.len) return error.InvalidImage;
+        '5', '6' => {
+            if (cursor >= bytes.len or !std.ascii.isWhitespace(bytes[cursor])) return error.InvalidImage;
             cursor += 1;
+            const channels: usize = if (magic == '6') 3 else 1;
+            const bytes_per: usize = if (maxval > 255) 2 else 1;
             const data = bytes[cursor..];
-            const stride: usize = if (maxval > 255) 6 else 3;
-            if (data.len < out.pixels.len * stride) return error.InvalidImage;
-            for (0..out.pixels.len) |i| {
-                const r: u32 = data[i * stride];
-                const g: u32 = data[i * stride + (stride / 3)];
-                const b: u32 = data[i * stride + 2 * (stride / 3)];
-                out.pixels[i] = @intCast((r * 299 + g * 587 + b * 114 + 500) / 1000);
+            if (data.len < out.pixels.len * bytes_per * channels) return error.InvalidImage;
+            if (magic == '5' and maxval == 255) {
+                @memcpy(out.pixels, data[0..out.pixels.len]);
+            } else for (out.pixels, 0..) |*pixel, i| {
+                var rgb: [3]u32 = undefined;
+                for (0..channels) |c| {
+                    const off = (i * channels + c) * bytes_per;
+                    const raw: u32 = if (bytes_per == 2) std.mem.readInt(u16, data[off..][0..2], .big) else data[off];
+                    rgb[c] = try scale(raw, maxval);
+                }
+                pixel.* = if (channels == 1) @intCast(rgb[0]) else gray(rgb);
             }
         },
         '4' => { // Binary PBM
@@ -67,18 +52,10 @@ pub fn decodePnmGray(allocator: std.mem.Allocator, bytes: []const u8) !Image.Gra
                 }
             }
         },
-        '2' => { // ASCII PGM
-            for (0..out.pixels.len) |i| {
-                const v = try readPnmInt(bytes, &cursor);
-                out.pixels[i] = @intCast(@min(255, (v * 255 + maxval / 2) / maxval));
-            }
-        },
-        '3' => { // ASCII PPM
-            for (0..out.pixels.len) |i| {
-                const r = (try readPnmInt(bytes, &cursor)) * 255 / maxval;
-                const g = (try readPnmInt(bytes, &cursor)) * 255 / maxval;
-                const b = (try readPnmInt(bytes, &cursor)) * 255 / maxval;
-                out.pixels[i] = @intCast(@min(255, (r * 299 + g * 587 + b * 114 + 500) / 1000));
+        '2', '3' => {
+            for (out.pixels) |*pixel| {
+                const v = try scale(try readPnmInt(bytes, &cursor), maxval);
+                pixel.* = if (magic == '2') @intCast(v) else gray(.{ v, try scale(try readPnmInt(bytes, &cursor), maxval), try scale(try readPnmInt(bytes, &cursor), maxval) });
             }
         },
         '1' => { // ASCII PBM
@@ -185,4 +162,20 @@ test "PGM encode and decode round-trip" {
     const dec = try decodePnmGray(a, pgm);
     defer dec.deinit(a);
     try std.testing.expectEqualSlices(u8, img.pixels, dec.pixels);
+}
+
+fn scale(raw: u32, maxval: u32) !u32 {
+    if (raw > maxval) return error.InvalidImage;
+    return (raw * 255 + maxval / 2) / maxval;
+}
+fn gray(rgb: [3]u32) u8 {
+    return @intCast((rgb[0] * 299 + rgb[1] * 587 + rgb[2] * 114 + 500) / 1000);
+}
+test "ASCII and binary PPM samples use full precision" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{ "P3\n1 1\n15\n15 15 15", "P6\n1 1\n15\n\x0f\x0f\x0f", "P6\n1 1\n1023\n\x03\xff\x03\xff\x03\xff", "P6\n1 1\n255\n\xff\xff\xff" }) |bytes| {
+        const img = try decodePnmGray(a, bytes);
+        defer img.deinit(a);
+        try std.testing.expectEqual(@as(u8, 255), img.pixels[0]);
+    }
 }

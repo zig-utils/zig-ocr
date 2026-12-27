@@ -166,7 +166,7 @@ pub const GrayImage = struct {
             const fy = (@as(f32, @floatFromInt(dy)) + 0.5) * sy - 0.5;
             const y0_i: i64 = @intFromFloat(@floor(fy));
             const y0: u32 = @intCast(std.math.clamp(y0_i, 0, @as(i64, self.height) - 1));
-            const y1: u32 = @min(y0 + 1, self.height - 1);
+            const y1: u32 = if (y0_i < 0) 0 else @min(y0 + 1, self.height - 1);
             const wy = std.math.clamp(fy - @as(f32, @floatFromInt(y0_i)), 0.0, 1.0);
             const r0 = self.row(y0);
             const r1 = self.row(y1);
@@ -176,7 +176,7 @@ pub const GrayImage = struct {
                 const fx = (@as(f32, @floatFromInt(dx)) + 0.5) * sx - 0.5;
                 const x0_i: i64 = @intFromFloat(@floor(fx));
                 const x0: u32 = @intCast(std.math.clamp(x0_i, 0, @as(i64, self.width) - 1));
-                const x1: u32 = @min(x0 + 1, self.width - 1);
+                const x1: u32 = if (x0_i < 0) 0 else @min(x0 + 1, self.width - 1);
                 const wx = std.math.clamp(fx - @as(f32, @floatFromInt(x0_i)), 0.0, 1.0);
 
                 const p00: f32 = @floatFromInt(r0[x0]);
@@ -402,4 +402,16 @@ test "GrayImage percentile, crop, pad, and Lanczos-3 resize" {
     try std.testing.expectEqual(@as(u32, 16), resized.height);
     try std.testing.expect(resized.at(4, 2) < 40);
     try std.testing.expect(resized.at(28, 12) > 180);
+}
+
+test "bilinear clamped borders stay monotone" {
+    const a = std.testing.allocator;
+    for ([_]u32{ 1, 2 }) |w| {
+        const img = try GrayImage.init(a, w, 2 / w);
+        defer img.deinit(a);
+        @memcpy(img.pixels, &[_]u8{ 0, 255 });
+        const out = try img.resizeBilinear(a, w * w, 4 / (w * w));
+        defer out.deinit(a);
+        try std.testing.expectEqualSlices(u8, &.{ 0, 64, 191, 255 }, out.pixels);
+    }
 }
