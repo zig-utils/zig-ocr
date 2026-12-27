@@ -534,7 +534,7 @@ fn recognizeLineWithSoft(
 ) !LineReading {
     if (models.len == 0) return error.InvalidArgument;
 
-    // Use a per-line scratch arena for intermediate tensors to avoid global allocator contention!
+    // Shared candidate strings and boxes outlive the per-forward tensor arenas.
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
     const sa = scratch.allocator();
@@ -588,8 +588,11 @@ fn recognizeLineWithSoft(
                 }
                 break :blk lazy_soft_img orelse continue;
             };
-            const info = try lineToInputTensorDetailed(sa, net, view_img);
-            const fwd = try net.forwardWithOptions(sa, info.tensor, null, .{ .parallel_bidir = parallel_bidir });
+            var pass = std.heap.ArenaAllocator.init(allocator);
+            defer pass.deinit();
+            const tmp = pass.allocator();
+            const info = try lineToInputTensorDetailed(tmp, net, view_img);
+            const fwd = try net.forwardWithOptions(tmp, info.tensor, null, .{ .parallel_bidir = parallel_bidir });
             try net.validateRecognition(fwd.logits);
 
             const C = fwd.logits.shape.c;
@@ -600,6 +603,7 @@ fn recognizeLineWithSoft(
                 .lexicon_weight = opts.lexicon_weight,
                 .norm_form = opts.norm_form,
             });
+            errdefer dec.deinit(allocator);
             const eff_conf = effectiveDecConfidence(dec, T, info.scaled_w, info.pad_px, net);
             var sc = candidateQualityScore(sa, dec, eff_conf, opts.lexicon, net.norm_mode);
 
@@ -621,7 +625,7 @@ fn recognizeLineWithSoft(
                     filterEdgeArtifacts(dec.spans, T, info.scaled_w, info.pad_px, net.codec)
                 else
                     dec.spans;
-                const vw = try projectWordBoxes(sa, c_spans, T, info.scaled_w, info.pad_px, net.codec, bbox, line_idx);
+                const vw = try projectWordBoxes(sa, c_spans, T, info.scaled_w, info.pad_px, net.codec, bbox, line_idx, opts.norm_form);
                 if (vw.len > 0) try page_word_views.append(sa, .{ .words = vw, .conf = eff_conf });
 
                 var alnum_n: usize = 0;
@@ -691,9 +695,12 @@ fn recognizeLineWithSoft(
     // and adopt higher-confidence digits/words cleanly!
     if (opts.mode != .line and same_family and best_dec != null and primary_conf < 76) {
         const pri_net = models[0];
-        const dark_img = try makeDarkenedView(sa, line_img, 1.65);
-        const info = try lineToInputTensorDetailed(sa, pri_net, dark_img);
-        const fwd = try pri_net.forwardWithOptions(sa, info.tensor, null, .{ .parallel_bidir = parallel_bidir });
+        var pass = std.heap.ArenaAllocator.init(allocator);
+        defer pass.deinit();
+        const tmp = pass.allocator();
+        const dark_img = try makeDarkenedView(tmp, line_img, 1.65);
+        const info = try lineToInputTensorDetailed(tmp, pri_net, dark_img);
+        const fwd = try pri_net.forwardWithOptions(tmp, info.tensor, null, .{ .parallel_bidir = parallel_bidir });
         try pri_net.validateRecognition(fwd.logits);
         const T = fwd.logits.shape.w;
         const dec = try ctc.decode(allocator, fwd.logits.data, fwd.logits.shape.c, T, pri_net.codec, .{
@@ -702,12 +709,13 @@ fn recognizeLineWithSoft(
             .lexicon_weight = opts.lexicon_weight,
             .norm_form = opts.norm_form,
         });
+        errdefer dec.deinit(allocator);
         const eff_conf = effectiveDecConfidence(dec, T, info.scaled_w, info.pad_px, pri_net);
         const c_spans = if (pri_net.norm_mode == .tesseract_signed)
             filterEdgeArtifacts(dec.spans, T, info.scaled_w, info.pad_px, pri_net.codec)
         else
             dec.spans;
-        const vw = try projectWordBoxes(sa, c_spans, T, info.scaled_w, info.pad_px, pri_net.codec, bbox, line_idx);
+        const vw = try projectWordBoxes(sa, c_spans, T, info.scaled_w, info.pad_px, pri_net.codec, bbox, line_idx, opts.norm_form);
         if (vw.len > 0) try page_word_views.append(sa, .{ .words = vw, .conf = eff_conf });
         const sc = candidateQualityScore(sa, dec, eff_conf, opts.lexicon, pri_net.norm_mode);
         if (sc > best_score + 2.0) {
@@ -731,8 +739,11 @@ fn recognizeLineWithSoft(
         if (need_ub) {
             for (models, 0..) |net, mi| {
                 if (net.norm_mode != .kraken_invert) continue;
-                const info = try lineToInputTensorDetailed(sa, net, ub_img);
-                const fwd = try net.forwardWithOptions(sa, info.tensor, null, .{ .parallel_bidir = parallel_bidir });
+                var pass = std.heap.ArenaAllocator.init(allocator);
+                defer pass.deinit();
+                const tmp = pass.allocator();
+                const info = try lineToInputTensorDetailed(tmp, net, ub_img);
+                const fwd = try net.forwardWithOptions(tmp, info.tensor, null, .{ .parallel_bidir = parallel_bidir });
                 try net.validateRecognition(fwd.logits);
                 const dec = try ctc.decode(allocator, fwd.logits.data, fwd.logits.shape.c, fwd.logits.shape.w, net.codec, .{
                     .beam_width = opts.beam_width,
@@ -740,6 +751,7 @@ fn recognizeLineWithSoft(
                     .lexicon_weight = opts.lexicon_weight,
                     .norm_form = opts.norm_form,
                 });
+                errdefer dec.deinit(allocator);
                 const sc = candidateQualityScore(sa, dec, dec.confidence, opts.lexicon, net.norm_mode);
                 const cand_clean = if (opts.clean_form_name)
                     try postprocess.cleanFormNameReading(sa, dec.text)
@@ -768,13 +780,13 @@ fn recognizeLineWithSoft(
     // Runs on the winning model (so handwritten crops run TTA on the Kraken model, not printed `deu`!).
     if (opts.tta and best_dec != null and (best_dec.?.confidence < 95 or best_dec.?.entropy > 0.06)) {
         const best_m = models[best_codec_idx];
-        const tta_views = [_]Image.GrayImage{
-            try makeThinnedView(sa, line_img),
-            try makeDarkenedView(sa, line_img, 1.55),
-        };
-        for (tta_views) |view_img| {
-            const info = try lineToInputTensorDetailed(sa, best_m, view_img);
-            const fwd = try best_m.forwardWithOptions(sa, info.tensor, null, .{ .parallel_bidir = parallel_bidir });
+        for (0..2) |variant| {
+            var pass = std.heap.ArenaAllocator.init(allocator);
+            defer pass.deinit();
+            const tmp = pass.allocator();
+            const view_img = if (variant == 0) try makeThinnedView(tmp, line_img) else try makeDarkenedView(tmp, line_img, 1.55);
+            const info = try lineToInputTensorDetailed(tmp, best_m, view_img);
+            const fwd = try best_m.forwardWithOptions(tmp, info.tensor, null, .{ .parallel_bidir = parallel_bidir });
             try best_m.validateRecognition(fwd.logits);
             const dec = try ctc.decode(allocator, fwd.logits.data, fwd.logits.shape.c, fwd.logits.shape.w, best_m.codec, .{
                 .beam_width = opts.beam_width,
@@ -782,6 +794,7 @@ fn recognizeLineWithSoft(
                 .lexicon_weight = opts.lexicon_weight,
                 .norm_form = opts.norm_form,
             });
+            errdefer dec.deinit(allocator);
             const eff_conf = effectiveDecConfidence(dec, fwd.logits.shape.w, info.scaled_w, info.pad_px, best_m);
             const sc = candidateQualityScore(sa, dec, eff_conf, opts.lexicon, best_m.norm_mode);
             const cand_clean = if (opts.clean_form_name)
@@ -806,6 +819,7 @@ fn recognizeLineWithSoft(
     }
 
     const dec = best_dec.?;
+    best_dec = null;
     defer dec.deinit(allocator);
 
     const best_net = models[best_codec_idx];
@@ -825,6 +839,7 @@ fn recognizeLineWithSoft(
         best_net.codec,
         bbox,
         line_idx,
+        opts.norm_form,
     );
     errdefer {
         for (words) |w| w.deinit(allocator);
@@ -839,15 +854,6 @@ fn recognizeLineWithSoft(
             try fusePageWordsByOverlap(allocator, words, vw.words);
         }
         did_spatial_fuse = true;
-    }
-
-    if (opts.lexicon) |lex| {
-        for (words) |*w| {
-            if (try lex.correctWord(allocator, w.text)) |fixed| {
-                allocator.free(w.text);
-                w.text = fixed;
-            }
-        }
     }
 
     // Re-decode filtered spans (or join spatially-fused words so `line.text` matches `line.words`!).
@@ -866,6 +872,17 @@ fn recognizeLineWithSoft(
     } else try allocator.dupe(u8, dec.text);
     errdefer allocator.free(raw_text);
 
+    if (opts.lexicon) |lex| {
+        for (words) |*w| {
+            if (try lex.correctWord(allocator, w.text)) |fixed| {
+                defer allocator.free(fixed);
+                const normalized = try unicode.normalize(allocator, fixed, opts.norm_form);
+                allocator.free(w.text);
+                w.text = normalized;
+            }
+        }
+    }
+
     const cleaned_base = if (opts.clean_form_name)
         try postprocess.cleanFormNameReading(allocator, raw_text)
     else
@@ -879,7 +896,9 @@ fn recognizeLineWithSoft(
     // Apply OCR visual-confusion-weighted lexicon reranking when a lexicon is active!
     const clean_text = if (opts.lexicon) |lex| blk: {
         defer allocator.free(fused_base);
-        break :blk try lex.correctText(allocator, fused_base);
+        const corrected = try lex.correctText(allocator, fused_base);
+        defer allocator.free(corrected);
+        break :blk try unicode.normalize(allocator, corrected, opts.norm_form);
     } else fused_base;
     errdefer allocator.free(clean_text);
 
@@ -917,13 +936,14 @@ fn projectWordBoxes(
     codec: @import("../model/codec.zig").Codec,
     line_bbox: seg_types.BBox,
     line_idx: u32,
+    form: unicode.Form,
 ) ![]seg_types.WordBox {
     var words: std.ArrayList(seg_types.WordBox) = .empty;
     errdefer {
         for (words.items) |w| w.deinit(allocator);
         words.deinit(allocator);
     }
-    if (spans.len == 0 or seq_len == 0) return try words.toOwnedSlice(allocator);
+    if (line_bbox.w == 0 or spans.len == 0 or seq_len == 0) return try words.toOwnedSlice(allocator);
 
     var cur_text: std.ArrayList(u8) = .empty;
     defer cur_text.deinit(allocator);
@@ -954,15 +974,17 @@ fn projectWordBoxes(
             lb: seg_types.BBox,
             lb_w: f64,
             lidx: u32,
+            norm_form: unicode.Form,
         ) !void {
             if (buf.items.len == 0 or pc == 0) return;
-            const norm = try unicode.normalize(a, buf.items, .nfc);
+            const norm = try unicode.normalize(a, buf.items, norm_form);
+            errdefer a.free(norm);
             const raw_s = ((@as(f64, @floatFromInt(st)) / total_t) * padded_w - pad_v) / scaled_w_v;
             const raw_e = ((@as(f64, @floatFromInt(et + 1)) / total_t) * padded_w - pad_v) / scaled_w_v;
             const frac_s = std.math.clamp(raw_s, 0.0, 1.0);
             const frac_e = std.math.clamp(raw_e, frac_s, 1.0);
 
-            const sx: u32 = lb.x + @as(u32, @intFromFloat(@round(frac_s * lb_w)));
+            const sx: u32 = lb.x + @min(lb.w - 1, @as(u32, @intFromFloat(@round(frac_s * lb_w))));
             const ex: u32 = lb.x + @as(u32, @intFromFloat(@round(frac_e * lb_w)));
             const conf: u8 = @intFromFloat(std.math.clamp(@round((ps / @as(f64, @floatFromInt(pc))) * 100.0), 0.0, 100.0));
             try out.append(a, .{
@@ -979,7 +1001,7 @@ fn projectWordBoxes(
         const lbl = if (sp.label < codec.labels.len) codec.labels[sp.label] else "";
         const is_ws = lbl.len == 0 or std.mem.eql(u8, lbl, " ") or std.mem.eql(u8, lbl, "\t");
         if (is_ws) {
-            try flush(allocator, &words, &cur_text, w_start_t, w_end_t, p_sum, p_cnt, total_t_f, padded_w_f, scaled_w_f, pad_f, line_bbox, lb_w_f, line_idx);
+            try flush(allocator, &words, &cur_text, w_start_t, w_end_t, p_sum, p_cnt, total_t_f, padded_w_f, scaled_w_f, pad_f, line_bbox, lb_w_f, line_idx, form);
             p_sum = 0.0;
             p_cnt = 0;
             continue;
@@ -990,7 +1012,7 @@ fn projectWordBoxes(
         p_sum += sp.prob;
         p_cnt += 1;
     }
-    try flush(allocator, &words, &cur_text, w_start_t, w_end_t, p_sum, p_cnt, total_t_f, padded_w_f, scaled_w_f, pad_f, line_bbox, lb_w_f, line_idx);
+    try flush(allocator, &words, &cur_text, w_start_t, w_end_t, p_sum, p_cnt, total_t_f, padded_w_f, scaled_w_f, pad_f, line_bbox, lb_w_f, line_idx, form);
 
     return try words.toOwnedSlice(allocator);
 }
@@ -1185,13 +1207,15 @@ pub fn recognizeImage(
 
     for (0..n_lines) |idx| {
         const lr = line_results[idx] orelse continue;
-        line_results[idx] = null; // transfer ownership
         try final_lines_list.append(allocator, lr);
+        line_results[idx] = null;
+        if (lr.raw_text.len > 0) {
+            if (full_raw.items.len > 0) try full_raw.append(allocator, '\n');
+            try full_raw.appendSlice(allocator, lr.raw_text);
+        }
         if (lr.text.len > 0) {
             if (full_text.items.len > 0) try full_text.append(allocator, '\n');
             try full_text.appendSlice(allocator, lr.text);
-            if (full_raw.items.len > 0) try full_raw.append(allocator, '\n');
-            try full_raw.appendSlice(allocator, lr.raw_text);
             conf_sum += @floatFromInt(lr.confidence);
             ent_sum += lr.entropy;
             non_empty += 1;
@@ -1204,11 +1228,15 @@ pub fn recognizeImage(
         0;
     const avg_ent: f32 = if (non_empty > 0) @floatCast(ent_sum / @as(f64, @floatFromInt(non_empty))) else 1.0;
 
+    const text = try full_text.toOwnedSlice(allocator);
+    errdefer allocator.free(text);
+    const raw = try full_raw.toOwnedSlice(allocator);
+    errdefer allocator.free(raw);
     return .{
         .width = work.width,
         .height = work.height,
-        .text = try full_text.toOwnedSlice(allocator),
-        .raw_text = try full_raw.toOwnedSlice(allocator),
+        .text = text,
+        .raw_text = raw,
         .confidence = avg_conf,
         .entropy = avg_ent,
         .lines = try final_lines_list.toOwnedSlice(allocator),
@@ -1251,4 +1279,47 @@ test "fusePageWordsByOverlap adopts higher-confidence Fraktur labels while prese
     try fusePageWordsByOverlap(a, &base, &alt);
     try std.testing.expectEqualStrings("Name:", base[0].text);
     try std.testing.expectEqualStrings("5290594", base[1].text);
+}
+
+test "project repeated umlauts, final ink and padding in requested form" {
+    const a = std.testing.allocator;
+    const codec = try @import("../model/codec.zig").Codec.initFromAlphabet(a, &.{ "ü", " " }, .nfc);
+    defer codec.deinit(a);
+    const spans = [_]ctc.CharSpan{
+        .{ .label = 1, .start_t = 0, .end_t = 0, .prob = 1 },
+        .{ .label = 2, .start_t = 1, .end_t = 1, .prob = 1 },
+        .{ .label = 1, .start_t = 4, .end_t = 5, .prob = 1 },
+        .{ .label = 1, .start_t = 7, .end_t = 9, .prob = 1 },
+        .{ .label = 2, .start_t = 10, .end_t = 10, .prob = 1 },
+        .{ .label = 1, .start_t = 11, .end_t = 11, .prob = 1 },
+    };
+    for ([_]u32{ 80, 1 }) |width| {
+        const words = try projectWordBoxes(a, &spans, 12, 8, 2, codec, .{ .x = 31, .y = 8, .w = width, .h = 9 }, 2, .nfd);
+        defer {
+            for (words) |w| w.deinit(a);
+            a.free(words);
+        }
+        try std.testing.expectEqual(3, words.len);
+        try std.testing.expectEqualStrings("u\u{308}u\u{308}", words[1].text);
+        try std.testing.expectEqual(31, words[0].bbox.x);
+        try std.testing.expectEqual(31 + width / 4, words[1].bbox.x);
+        try std.testing.expectEqual(31 + width, words[1].bbox.x + words[1].bbox.w);
+        try std.testing.expectEqual(30 + width, words[2].bbox.x);
+        for (words) |w| try std.testing.expect(w.bbox.w > 0 and w.bbox.x + w.bbox.w <= 31 + width);
+    }
+}
+
+test "winning decode and partial page have one owner on allocation failure" {
+    const a = std.testing.allocator;
+    const codec = try @import("../model/codec.zig").Codec.initFromAlphabet(a, &.{"a"}, .nfc);
+    var net = try Network.initFromVgsl(a, "[1,1,0,1 O1c2]", codec, 1);
+    defer net.deinit(a);
+    const img = try Image.GrayImage.initFill(a, 8, 1, 0);
+    defer img.deinit(a);
+    try std.testing.checkAllAllocationFailures(a, struct {
+        fn run(alloc: std.mem.Allocator, model: *const Network, im: Image.GrayImage) !void {
+            const page = try recognizeImage(alloc, &.{model}, im, .{ .threads = 1 });
+            page.deinit(alloc);
+        }
+    }.run, .{ &net, img });
 }

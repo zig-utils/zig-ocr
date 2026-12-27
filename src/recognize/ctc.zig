@@ -647,6 +647,7 @@ pub fn decode(
         }
         const mean_entropy: f32 = @floatCast(std.math.clamp(ent_sum / @as(f64, @floatFromInt(seq_len)), 0.0, 1.0));
         const text = try codec.decode(allocator, ids.items, opts.norm_form);
+        errdefer allocator.free(text);
         const conf = computeConfidence(spans.items);
         return .{
             .text = text,
