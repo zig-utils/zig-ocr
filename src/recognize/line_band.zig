@@ -106,3 +106,30 @@ test "edge marks, borders and empty centers do not establish another line" {
     @memset(src.rowMut(29), 0);
     try std.testing.expectEqual(box, center(src, box).box);
 }
+
+/// A sheared strip still uses the original x coordinates. For cropped
+/// vertical bands map both sloped edges back to an enclosing page box.
+pub fn undoShear(word: BBox, line: BBox, height: u32, rise: i32) BBox {
+    if (line.w == 0 or height == 0 or word.h == line.h) return word;
+    const scale = @as(f64, @floatFromInt(rise)) * @as(f64, @floatFromInt(line.h)) /
+        @as(f64, @floatFromInt(height));
+    const w: f64 = @floatFromInt(line.w);
+    const start: f64 = @floatFromInt(word.x -| line.x);
+    const finish = start + @as(f64, @floatFromInt(word.w));
+    const a = scale * (start / w - 0.5);
+    const b = scale * (finish / w - 0.5);
+    const top: f64 = @floatFromInt(word.y -| line.y);
+    const bottom = top + @as(f64, @floatFromInt(word.h));
+    const limit: f64 = @floatFromInt(line.h);
+    const first: u32 = @intFromFloat(@floor(std.math.clamp(top + @min(a, b), 0, limit)));
+    const end: u32 = @intFromFloat(@ceil(std.math.clamp(bottom + @max(a, b), 0, limit)));
+    return .{ .x = word.x, .w = word.w, .y = line.y +| first, .h = end -| first };
+}
+
+test "undo line shear in scaled page coordinates" {
+    const line: BBox = .{ .x = 100, .y = 50, .w = 320, .h = 80 };
+    const word: BBox = .{ .x = 180, .y = 60, .w = 160, .h = 60 };
+    for ([_]i32{ -8, 8 }) |rise| {
+        try std.testing.expectEqual(BBox{ .x = 180, .y = 56, .w = 160, .h = 68 }, undoShear(word, line, 40, rise));
+    }
+}

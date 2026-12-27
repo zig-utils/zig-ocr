@@ -167,3 +167,123 @@ test "deskew detects and corrects tilted horizontal lines" {
     const est = try estimateSkewDegrees(a, tilted, 10.0);
     try std.testing.expect(@abs(est - 4.0) < 0.8);
 }
+
+// For a long, already-binarized strip even a small slope moves the
+// baseline several pixels. Estimate the total rise directly in pixels.
+// Project outside the image as well, so a clipped line cannot improve
+// its score by piling pixels up on an edge.
+const Sample = struct { x: i32, y: i32 };
+
+// Score the same centered, rounded column offsets used for rendering.
+fn columnShift(x: i32, width: i32, rise: i32) i32 {
+    return @divFloor((2 * x + 1 - width) * rise + width, 2 * width);
+}
+
+fn lineEnergy(points: []const Sample, bins: []u32, width: i32, height: i32, rise: i32) u64 {
+    @memset(bins, 0);
+    var score: u64 = 0;
+    for (points) |point| {
+        const y: usize = @intCast(height + point.y - columnShift(point.x, width, rise));
+        score += 2 * bins[y] + 1;
+        bins[y] += 1;
+    }
+    return score;
+}
+
+pub const StraightLine = struct {
+    image: Image.GrayImage,
+    rise: i32,
+};
+
+/// Shear each column by an integer offset about the center. This keeps
+/// the original x grid, line dimensions and binary stroke intensities.
+pub fn straightenLine(a: std.mem.Allocator, src: Image.GrayImage) !?StraightLine {
+    if (src.height < 16 or src.width < 5 * src.height) return null;
+    var black: usize = 0;
+    for (src.pixels) |px| {
+        if (px != 0 and px != 255) return null;
+        black += @intFromBool(px == 0);
+    }
+    const ink: u8 = if (black * 2 > src.pixels.len) 255 else 0;
+    const count = @min(black, src.pixels.len - black);
+    if (count < src.width) return null;
+
+    // Limit the projection cost on dense lines. Use the same subset of
+    // foreground pixels for every slope, including the original baseline.
+    const step = @max(1, count / 12_000);
+    const samples = try a.alloc(Sample, (count + step - 1) / step);
+    defer a.free(samples);
+    var index: usize = 0;
+    for (src.pixels, 0..) |px, i| {
+        if (px != ink) continue;
+        if (index % step == 0) {
+            samples[index / step] = .{ .x = @intCast(i % src.width), .y = @intCast(i / src.width) };
+        }
+        index += 1;
+    }
+    const bins = try a.alloc(u32, 3 * src.height);
+    defer a.free(bins);
+    const w: i32 = @intCast(src.width);
+    const h: i32 = @intCast(src.height);
+    const limit: i32 = @intCast(@min(src.height / 3, src.width / 24));
+    const original = lineEnergy(samples, bins, w, h, 0);
+    var best = original;
+    var rise: i32 = 0;
+    var candidate = -limit;
+    while (candidate <= limit) : (candidate += 1) {
+        const energy = lineEnergy(samples, bins, w, h, candidate);
+        if (energy > best) {
+            best = energy;
+            rise = candidate;
+        }
+    }
+    // Ignore sub-stroke displacements and broad, ambiguous maxima.
+    if (@abs(rise) * 8 < src.height or 40 * (best - original) < original) return null;
+
+    const dst = try Image.GrayImage.initFill(a, src.width, src.height, 255 - ink);
+    var clipped: usize = 0;
+    for (src.pixels, 0..) |px, i| {
+        if (px != ink) continue;
+        const x: i32 = @intCast(i % src.width);
+        const y: i32 = @intCast(i / src.width);
+        const shift = columnShift(x, w, rise);
+        const dest = y - shift;
+        if (dest < 0 or dest >= h) {
+            clipped += 1;
+        } else {
+            dst.pixels[@as(usize, @intCast(dest)) * src.width + @as(usize, @intCast(x))] = ink;
+        }
+    }
+    // Do not cut into a tight crop merely to improve the projection.
+    if (100 * clipped > count) {
+        dst.deinit(a);
+        return null;
+    }
+    return .{ .image = dst, .rise = rise };
+}
+
+test "a binary line is straightened on its own grid for either slope and polarity" {
+    const a = std.testing.allocator;
+    var img = try Image.GrayImage.init(a, 480, 36);
+    defer img.deinit(a);
+    for ([_]i32{ 8, -8, 7, -7 }) |rise| {
+        const ink: u8 = if (rise > 0) 0 else 255;
+        @memset(img.pixels, 255 - ink);
+        for (0..480) |x| {
+            const offset = @divFloor((2 * @as(i32, @intCast(x)) + 1 - 480) * rise + 480, 960);
+            if (x % 12 >= 8) continue;
+            for (12..23) |y| img.rowMut(@intCast(@as(i32, @intCast(y)) + offset))[x] = ink;
+        }
+        const result = (try straightenLine(a, img)).?;
+        defer result.image.deinit(a);
+        try std.testing.expectEqual(rise, result.rise);
+        for (0..36) |y| {
+            for (result.image.row(@intCast(y)), 0..) |px, x| {
+                try std.testing.expectEqual(if (y >= 12 and y < 23 and x % 12 < 8) ink else 255 - ink, px);
+            }
+        }
+        try std.testing.expect(try straightenLine(a, result.image) == null);
+        @memset(img.rowMut(0), ink);
+        try std.testing.expect(try straightenLine(a, img) == null);
+    }
+}

@@ -1102,9 +1102,23 @@ fn recognizeLineWithSoft(
     const sideways = @import("sideways.zig");
     // Page segmentation and card preprocessing own their coordinate
     // transforms. Only an unrectified, isolated strip needs this check.
-    if (opts.mode != .line or soft_src_img != null or unbanded_line_img != null or
-        line_img.pixels.len == 0 or !canTurnLine(models, line_img))
+    if (opts.mode != .line or soft_src_img != null or unbanded_line_img != null or line_img.pixels.len == 0)
         return recognizeHorizontal(allocator, models, line_img, soft_src_img, unbanded_line_img, bbox, line_idx, opts);
+
+    if (!canTurnLine(models, line_img)) {
+        // Align binary baselines before Kraken's vertical normalization.
+        // Tesseract and mixed ensembles need the original stroke grid.
+        for (models) |net| {
+            if (net.norm_mode != .kraken_invert or net.input_width != 0)
+                return recognizeHorizontal(allocator, models, line_img, null, null, bbox, line_idx, opts);
+        }
+        const straight = try @import("../preprocess/deskew.zig").straightenLine(allocator, line_img) orelse
+            return recognizeHorizontal(allocator, models, line_img, null, null, bbox, line_idx, opts);
+        defer straight.image.deinit(allocator);
+        const result = try recognizeHorizontal(allocator, models, straight.image, null, null, bbox, line_idx, opts);
+        for (result.words) |*word| word.bbox = line_band.undoShear(word.bbox, bbox, line_img.height, straight.rise);
+        return result;
+    }
 
     const rotated = try sideways.counterclockwise(allocator, line_img);
     defer rotated.deinit(allocator);
