@@ -126,7 +126,7 @@ fn mapError(err: anyerror) Status {
         error.OutOfMemory => .out_of_memory,
         error.InvalidPngCrc, error.InvalidPaletteIndex, error.InvalidImage, error.InvalidDimensions, error.ImageTooLarge => .invalid_image,
         error.MissingTensor, error.InvalidTensorShape, error.AmbiguousTensor, error.InvalidModel, error.InvalidVgsl, error.InvalidCodec => .invalid_model,
-        error.UnsupportedCodec, error.UnsupportedFormat, error.UnsupportedLayer, error.UnsupportedDtype => .unsupported,
+        error.UnsupportedFormat, error.UnsupportedLayer, error.UnsupportedDtype => .unsupported,
         error.InvalidArgument => .invalid_argument,
         else => .io_error,
     };

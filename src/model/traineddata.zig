@@ -495,65 +495,45 @@ fn buildRecodedCodecAndSwapBlank(
     var raw_uc = try Codec.parseTesseractUnicharset(allocator, unichar_blob);
     defer raw_uc.deinit(allocator);
 
-    const n_classes = @max(1, num_outputs);
-    var labels = try allocator.alloc([]u8, n_classes);
-    for (0..n_classes) |i| labels[i] = try allocator.dupe(u8, "");
-    errdefer {
-        for (labels) |s| allocator.free(s);
-        allocator.free(labels);
-    }
-
-    if (recoder_blob) |rb| {
-        // Parse `UnicharCompress::DeSerialize`: u32 n_enc, followed by n_enc RecodedCharID entries:
-        // u8 flag, u32 vec_size, vec_size * i32 codes.
-        var rfp = TFile{ .buf = rb };
-        const n_enc = try rfp.readU32();
-        if (n_enc < raw_uc.labels.len) return error.InvalidCodec;
-        for (0..n_enc) |u| {
-            _ = try rfp.readU8();
-            const vec_sz = try rfp.readU32();
-            if (vec_sz == 0) return error.InvalidCodec;
-            if (vec_sz != 1) return error.UnsupportedCodec;
-            const first_code = try rfp.readI32();
-            if (first_code < 0 or first_code >= n_classes) return error.InvalidCodec;
-            {
-                const cid: usize = @intCast(first_code);
-                if (cid != null_char) {
-                    const ch: []const u8 = if (u == 0) " " else if (u < raw_uc.labels.len) raw_uc.labels[u] else "";
-                    if (ch.len > 0 and labels[cid].len == 0) {
-                        allocator.free(labels[cid]);
-                        labels[cid] = try allocator.dupe(u8, ch);
-                    }
-                }
-            }
+    if (num_outputs == 0 or num_outputs > 65536 or null_char >= num_outputs) return error.InvalidCodec;
+    var temp = std.heap.ArenaAllocator.init(allocator);
+    defer temp.deinit();
+    const a = temp.allocator();
+    var entries: std.ArrayList(@import("codec.zig").Mapping) = .empty;
+    var reader = TFile{ .buf = recoder_blob orelse &.{} };
+    const count = if (recoder_blob != null) try reader.readU32() else raw_uc.labels.len;
+    // Older unicharsets can have one extra encoder entry for the null.
+    if (count < raw_uc.labels.len or count > raw_uc.labels.len + 1) return error.InvalidCodec;
+    for (0..count) |u| {
+        const len = if (recoder_blob != null) blk: {
+            _ = try reader.readU8(); // self_normalized
+            break :blk try reader.readU32();
+        } else 1;
+        if (len == 0 or len > 9) return error.InvalidCodec;
+        const ids = try a.alloc(u32, len);
+        for (ids) |*id| {
+            const code = if (recoder_blob != null) try reader.readI32() else @as(i32, @intCast(u));
+            if (code < 0 or code >= num_outputs) return error.InvalidCodec;
+            // Apply the same row permutation to every component, including
+            // occurrences of Tesseract's class zero inside a longer token.
+            id.* = if (code == null_char) 0 else if (code == 0) @intCast(null_char) else @intCast(code);
+            if (id.* == 0 and len != 1) return error.InvalidCodec;
         }
-    } else {
-        const limit = @min(n_classes, raw_uc.labels.len);
-        for (0..limit) |i| {
-            allocator.free(labels[i]);
-            labels[i] = try allocator.dupe(u8, if (i == 0 and null_char != 0) " " else raw_uc.labels[i]);
-        }
+        if (ids[0] == 0) continue;
+        if (u >= raw_uc.labels.len) return error.InvalidCodec;
+        const text: []const u8 = if (u == 0) " " else raw_uc.labels[u];
+        if (text.len > 0) try entries.append(a, .{ .text = text, .ids = ids });
     }
-
-    // Swap `null_char` <-> `0` in BOTH labels and output linear weights/bias so blank == 0!
-    if (null_char < n_classes and null_char != 0) {
-        std.mem.swap([]u8, &labels[0], &labels[null_char]);
-        if (last_linear.* == .linear) {
-            const lin = &last_linear.linear;
-            if (null_char < lin.out_c) {
-                const in_c = lin.in_c;
-                for (0..in_c) |k| {
-                    std.mem.swap(f32, &lin.weight[0 * in_c + k], &lin.weight[null_char * in_c + k]);
-                }
-                std.mem.swap(f32, &lin.bias[0], &lin.bias[null_char]);
-            }
-        }
+    if (reader.pos != reader.buf.len) return error.InvalidCodec;
+    const codec = try Codec.initFromMappings(allocator, entries.items, num_outputs, .nfc, .tesseract);
+    errdefer codec.deinit(allocator);
+    if (null_char != 0) {
+        if (last_linear.* != .linear or last_linear.linear.out_c != num_outputs) return error.InvalidModel;
+        const lin = &last_linear.linear;
+        for (0..lin.in_c) |k| std.mem.swap(f32, &lin.weight[k], &lin.weight[null_char * lin.in_c + k]);
+        std.mem.swap(f32, &lin.bias[0], &lin.bias[null_char]);
     }
-    // Ensure index 0 is empty string (CTC blank).
-    allocator.free(labels[0]);
-    labels[0] = try allocator.dupe(u8, "");
-
-    return .{ .labels = labels, .norm_form = .nfc };
+    return codec;
 }
 
 /// Load a Tesseract 4/5 `.traineddata` model directly into a `zig-ocr` `Network`!
@@ -588,13 +568,9 @@ pub fn loadFromBytes(allocator: std.mem.Allocator, bytes: []const u8) !Network {
         break :blk try allocator.dupe(u8, raw_spec);
     } else try allocator.dupe(u8, raw_spec);
     errdefer allocator.free(vgsl_spec);
-    const null_char: usize = if (null_char_i32 >= 0 and @as(usize, @intCast(null_char_i32)) < num_outputs)
-        @intCast(null_char_i32)
-    else
-        0;
-
-    var dummy_layer: Layer = .{ .reshape = .{ .name = "", .collapse_height_to_channels = false } };
-    const last_ptr: *Layer = if (info.layers.items.len > 0) &info.layers.items[info.layers.items.len - 1] else &dummy_layer;
+    if (null_char_i32 < 0 or null_char_i32 >= num_outputs) return error.InvalidCodec;
+    const null_char: usize = @intCast(null_char_i32);
+    const last_ptr = &info.layers.items[info.layers.items.len - 1];
     const codec = try buildRecodedCodecAndSwapBlank(
         allocator,
         unichar_blob,
@@ -604,6 +580,7 @@ pub fn loadFromBytes(allocator: std.mem.Allocator, bytes: []const u8) !Network {
         last_ptr,
     );
 
+    errdefer codec.deinit(allocator);
     const layers_slice = try info.layers.toOwnedSlice(allocator);
     // Sync layer names with vgsl.parse() so `ocr models convert` -> `.safetensors` reloads every tensor identically!
     if (@import("vgsl.zig").parse(allocator, vgsl_spec)) |parsed_vgsl| {
@@ -700,9 +677,44 @@ test "traineddata Archive parser extracts TESSDATA_LSTM and TESSDATA_LSTM_UNICHA
     try std.testing.expectEqualStrings("B", uc.labels[2]);
 }
 
-test "Tesseract recoder rejects multiple codes and incomplete entries" {
+test "Tesseract permutes class zero throughout codes and swaps the entire blank row" {
+    const a = std.testing.allocator;
+    var w = [_]f32{ 0, 1, 2, 3, 4, 5, 6, 7 };
+    var bias = [_]f32{ 10, 11, 12, 13 };
+    var layer: Layer = .{ .linear = .{ .name = &.{}, .in_c = 2, .out_c = 4, .weight = &w, .bias = &bias, .dweight = &.{}, .dbias = &.{}, .is_ctc_head = true } };
+    const c = try buildRecodedCodecAndSwapBlank(a, "4\nNULL 0\nA 1\nB 1\nC 1\n", &.{
+        4, 0, 0, 0,
+        1, 1, 0, 0,
+        0, 0, 0, 0,
+        0, 1, 1, 0,
+        0, 0, 1, 0,
+        0, 0, 1, 2,
+        0, 0, 0, 1,
+        0, 0, 0, 0,
+        0, 0, 0, 1,
+        2, 0, 0, 0,
+        0, 0, 0, 0,
+        2, 0, 0, 0,
+    }, 4, 3, &layer);
+    defer c.deinit(a);
+    try std.testing.expectEqualSlices(f32, &.{ 6, 7, 2, 3, 4, 5, 0, 1 }, &w);
+    try std.testing.expectEqualSlices(f32, &.{ 13, 11, 12, 10 }, &bias);
+    const ids = try c.encode(a, " BAC");
+    defer a.free(ids);
+    try std.testing.expectEqualSlices(u32, &.{ 3, 1, 3, 1, 3, 2 }, ids);
+    // Taking the longer local match B would strand class 2.
+    const text = try c.decode(a, ids, .nfc);
+    defer a.free(text);
+    try std.testing.expectEqualStrings(" BAC", text);
+}
+
+test "Tesseract recoder rejects incomplete, invalid, oversized and blank-containing codes" {
     const a = std.testing.allocator;
     var layer: Layer = undefined;
-    try std.testing.expectError(error.UnsupportedCodec, buildRecodedCodecAndSwapBlank(a, "1\nNULL 0\n", &.{ 1, 0, 0, 0, 1, 2, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0 }, 3, 0, &layer));
-    try std.testing.expectError(error.InvalidModel, buildRecodedCodecAndSwapBlank(a, "1\nNULL 0\n", &.{ 1, 0, 0, 0, 1, 1, 0, 0, 0 }, 3, 0, &layer));
+    const uc = "1\nNULL 0\n";
+    try std.testing.expectError(error.InvalidModel, buildRecodedCodecAndSwapBlank(a, uc, &.{ 1, 0, 0, 0, 1, 2, 0, 0, 0, 1, 0, 0, 0 }, 3, 0, &layer));
+    for ([_]u8{ 0, 3, 255 }) |bad| {
+        try std.testing.expectError(error.InvalidCodec, buildRecodedCodecAndSwapBlank(a, uc, &.{ 1, 0, 0, 0, 1, 2, 0, 0, 0, 1, 0, 0, 0, bad, 0, 0, 0 }, 3, 0, &layer));
+    }
+    for ([_]u8{ 0, 10 }) |bad| try std.testing.expectError(error.InvalidCodec, buildRecodedCodecAndSwapBlank(a, uc, &.{ 1, 0, 0, 0, 1, bad, 0, 0, 0 }, 3, 0, &layer));
 }
