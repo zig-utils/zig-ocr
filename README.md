@@ -68,6 +68,23 @@ For TIFF input, `--all-pages` writes a JSON array, one TSV or CSV table with one
 
 Each nonblank JSONL input line supplies `{"path":"scan.png"}` for recognition or `{"src":"scan.png","dst":"clean.png"}` for preprocessing. Recognition batches require JSON output. The ordered `results` array includes a zero-based `index` and one-based source `line` for each job, including invalid jobs. Records at or above the 1 MiB reader capacity return `RecordTooLong`. At most two jobs per worker are buffered, with a maximum of 32 batch workers. Rejected strips report `ok=false` and `rejected_sliver=true` in recognition JSON. Bun exposes `rejectedSliver`. File batches in the v1 ABI use newline separators, so Bun rejects empty paths and paths containing CR, LF or NUL.
 
+### Fixed-pitch form stamps
+
+Use `segmentStampBytes` to locate serial numbers on a form. Supply a rectangle and the estimated spacing between glyph centres in pixels. Set `minCells` and `maxCells` to restrict run length within 3 to 12 cells. The defaults are 5 and 8.
+
+```ts
+import { segmentStampBytes } from 'zig-ocr'
+
+const scan = await Bun.file('form.png').bytes()
+const lines = segmentStampBytes(scan, { x: 100, y: 50, width: 320, height: 400, pitch: 16 })
+for (const { x, y, cells } of lines)
+  console.log(x, y, cells.length)
+```
+
+The detector returns the strongest run per horizontal band, up to 16 bands. Each result includes the left edge, vertical centre, fitted pitch and a relative score for ranking. Each cell is a 10 by 14 row-major array of ink intensities, with zero for white. The `before` and `after` cells give a classifier context for detecting a clipped number. Printed labels can also produce periodic runs. Verify candidate digits against the scan.
+
+The same detector is available as `ocr.segment.stamps.detect` in Zig and `ocr_segment_stamps_bytes_v1` in C. Both use a working pitch of 16 pixels and cap the rescaled region at 4 million pixels, 4096 wide and 8192 high.
+
 ## Models and training
 
 Use `ocr models get URL --sha256 HEX -o models` to check an expected SHA-256 digest for one download. Downloads are limited to 512 MiB and must load as models before installation. Missing parameters, incompatible tensor dimensions and ambiguous names are errors.
