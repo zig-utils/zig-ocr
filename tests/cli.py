@@ -131,6 +131,9 @@ def check_kraken_transcriptions():
     fixtures = Path("tests/fixtures/kraken")
     cases = [(fixtures / name, "modern-print")
              for name in ("text", "date", "digits", "greeting", "letters-test-0")]
+    # Held-out bilevel and grayscale samples include a decimal, punctuation,
+    # and a slash absent from the first-stage classifier.
+    cases.extend((fixtures / f"scans-test-{i}", "modern-print") for i in (4, 16, 27, 41))
     # The tiny final dot on book-test-36 and the repeated letters on
     # clusters-test-112 exercise reductions at different scales.
     cases.extend((fixtures / name, "estrangela") for name in (
