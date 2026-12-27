@@ -167,3 +167,74 @@ without Greek and removed 23,041 edits on lines with Greek.
 | --- | ---: | ---: | ---: | ---: |
 | With Greek | 1,800 | 39,262 | 39,047 | 16,006 |
 | Without Greek | 1,564 | 6,176 | 5,514 | 5,569 |
+
+## Follow-up across all 636 scans
+
+Compare `cd0e102` with [1ff9f47](https://github.com/zig-utils/zig-ocr/tree/1ff9f47)
+using the same inputs, greedy line decoding and raw Unicode scores above.
+Keep the older `bf73959` page totals as the regression baseline. The two
+fixed-model runs use modern print and English throughout. The specialist
+runs change the model arguments on **all 76 historical pages** and reuse
+the fixed-model results on forms and receipts. No choice depends on an
+individual page's score, text or language labels.
+
+| Configuration | Edits | CER | Exact regions | Recovered | Still above | Newly above | Total above |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Kraken at cd0e102 | 155,718 | 31.35% | 26,350 | — | 23 | — | 23 |
+| Kraken, modern print | 155,401 | 31.28% | 26,377 | 3 | 20 | 0 | 20 |
+| Kraken, Antiqua on historical lines | 129,871 | 26.14% | 26,471 | 18 | 5 | 4 | 9 |
+| Tesseract at cd0e102 | 137,302 | 27.64% | 31,300 | — | 46 | — | 46 |
+| Tesseract, English | 136,962 | 27.57% | 31,383 | 5 | 41 | 0 | 41 |
+| Tesseract, English and Greek on historical lines | 114,026 | 22.95% | 31,511 | 10 | 36 | 0 | 36 |
+
+### Fixed-model changes
+
+Fine dot patterns can make contrast expansion amplify noise. The new
+filter checks paper variation and local diagonal detail before integrating
+neighboring samples. On bilevel lines, the recognizer looks for a gap
+between the main line and clipped strokes at a crop boundary. Tesseract
+also samples tightly spaced upright stems more densely before pooling.
+These changes were developed on the benchmark. Treat the scores as
+regression measurements.
+
+| Set | Kraken edits before → after | Tesseract edits before → after |
+| --- | ---: | ---: |
+| Development forms | 18,795 → 18,795 | 11,158 → 11,154 |
+| Test forms | 8,177 → 8,177 | 5,222 → 5,223 |
+| Receipts | 83,308 → 83,063 | 76,361 → 76,071 |
+| Historical lines | 45,438 → 45,366 | 44,561 → 44,514 |
+
+Compared with `cd0e102`, Kraken improved 48 pages and worsened 21.
+Tesseract improved 106 and worsened 50. None of these increases crossed
+the older baseline from at or below it. Among the 23 previous Kraken
+regressions, seven improved, 15 stayed level and one gained an edit.
+Among the 46 Tesseract regressions, ten improved and 36 stayed level.
+
+### Historical model selection
+
+Run the following with the same data directory and Greek weights as above.
+
+```sh
+python3 bench/scans.py --by-page --model models/antiqua.safetensors hist "$data/ajax.zip"
+python3 bench/scans.py --by-page --model "$data/eng.traineddata" --model "$data/grc.traineddata" hist "$data/ajax.zip"
+```
+
+| Historical model | Edits with Greek | Edits without Greek | CER overall | Exact lines |
+| --- | ---: | ---: | ---: | ---: |
+| Kraken modern print | 39,203 | 6,163 | 33.30% | 575 |
+| [Kraken Antiqua](../models/antiqua.md) | 13,616 | 6,220 | 14.56% | 669 |
+| Tesseract English | 39,013 | 5,501 | 32.67% | 699 |
+| Tesseract English and Greek | 16,021 | 5,557 | 15.84% | 827 |
+| Tesseract English, Greek and German Fraktur | 16,134 | 5,136 | 15.61% | 793 |
+
+Antiqua added 57 edits on lines without Greek. The four newly regressed
+pages relative to `bf73959` were `bsb10234118_0009`, `bsb10234118_0011`,
+`bsb10234118_0014` and `sophoclesplaysa05campgoog_0035`. Adding
+[German Fraktur](https://github.com/tesseract-ocr/tessdata_fast/blob/main/deu_latf.traineddata)
+as the third Tesseract model reduced edits by 308 against English and Greek
+but lost 34 exact lines. Its SHA-256 was
+`7cd1b541e9d3884b9546a7d292c4f349cdb45ff646b4b43166dfc5099a8ad1a1`.
+
+The conflicting and empty references described above remain in every
+comparison. Empty references alone contributed 5,828 Kraken edits and
+6,112 Tesseract edits in the fixed-model runs.
