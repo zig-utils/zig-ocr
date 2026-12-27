@@ -205,22 +205,22 @@ fn filterEdgeArtifacts(
 
     if (start < end) {
         const s0 = spans[start];
-        const lbl = if (s0.label < codec.labels.len) codec.labels[s0.label] else "";
+        const lbl = s0.text(codec);
         if (@as(f64, @floatFromInt(s0.end_t)) <= pad_t_left + 1.5 and s0.prob < 0.72 and isEdgePunctArtifact(lbl)) {
             start += 1;
             if (start < end) {
-                const s1_lbl = if (spans[start].label < codec.labels.len) codec.labels[spans[start].label] else "";
+                const s1_lbl = spans[start].text(codec);
                 if (std.mem.eql(u8, s1_lbl, " ")) start += 1;
             }
         }
     }
     if (end > start + 1) {
         const s_last = spans[end - 1];
-        const lbl = if (s_last.label < codec.labels.len) codec.labels[s_last.label] else "";
+        const lbl = s_last.text(codec);
         if (@as(f64, @floatFromInt(s_last.start_t)) >= pad_t_right - 1.5 and s_last.prob < 0.72 and isEdgePunctArtifact(lbl)) {
             end -= 1;
             if (end > start) {
-                const sp_lbl = if (spans[end - 1].label < codec.labels.len) codec.labels[spans[end - 1].label] else "";
+                const sp_lbl = spans[end - 1].text(codec);
                 if (std.mem.eql(u8, sp_lbl, " ")) end -= 1;
             }
         }
@@ -867,9 +867,9 @@ fn recognizeLineWithSoft(
         }
         break :blk try joined.toOwnedSlice(allocator);
     } else if (clean_spans.len != dec.spans.len) blk: {
-        const ids = try sa.alloc(u32, clean_spans.len);
-        for (clean_spans, 0..) |sp, i| ids[i] = sp.label;
-        break :blk try best_net.codec.decode(allocator, ids, opts.norm_form);
+        var text: std.ArrayList(u8) = .empty;
+        for (clean_spans) |sp| try text.appendSlice(sa, sp.text(best_net.codec));
+        break :blk try unicode.normalize(allocator, text.items, opts.norm_form);
     } else try allocator.dupe(u8, dec.text);
     errdefer allocator.free(raw_text);
 
@@ -999,19 +999,23 @@ fn projectWordBoxes(
     }.run;
 
     for (spans) |sp| {
-        const lbl = if (sp.label < codec.labels.len) codec.labels[sp.label] else "";
-        const is_ws = lbl.len == 0 or std.mem.eql(u8, lbl, " ") or std.mem.eql(u8, lbl, "\t");
-        if (is_ws) {
-            try flush(allocator, &words, &cur_text, w_start_t, w_end_t, p_sum, p_cnt, total_t_f, padded_w_f, scaled_w_f, pad_f, line_bbox, lb_w_f, line_idx, form);
-            p_sum = 0.0;
-            p_cnt = 0;
-            continue;
+        const lbl = sp.text(codec);
+        var parts = std.mem.splitAny(u8, lbl, " \t\r\n");
+        var first = true;
+        while (parts.next()) |part| {
+            if (!first) {
+                try flush(allocator, &words, &cur_text, w_start_t, w_end_t, p_sum, p_cnt, total_t_f, padded_w_f, scaled_w_f, pad_f, line_bbox, lb_w_f, line_idx, form);
+                p_sum = 0.0;
+                p_cnt = 0;
+            }
+            first = false;
+            if (part.len == 0) continue;
+            if (cur_text.items.len == 0) w_start_t = sp.start_t;
+            w_end_t = sp.end_t;
+            try cur_text.appendSlice(allocator, part);
+            p_sum += sp.prob;
+            p_cnt += 1;
         }
-        if (cur_text.items.len == 0) w_start_t = sp.start_t;
-        w_end_t = sp.end_t;
-        try cur_text.appendSlice(allocator, lbl);
-        p_sum += sp.prob;
-        p_cnt += 1;
     }
     try flush(allocator, &words, &cur_text, w_start_t, w_end_t, p_sum, p_cnt, total_t_f, padded_w_f, scaled_w_f, pad_f, line_bbox, lb_w_f, line_idx, form);
 

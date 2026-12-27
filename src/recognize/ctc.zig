@@ -11,10 +11,22 @@ const unicode = @import("../unicode.zig");
 const gemm = @import("../tensor/gemm.zig");
 
 pub const CharSpan = struct {
+    /// First class for compatibility. Use ids() for the complete token.
     label: u32,
+    mapping: ?u32 = null,
     start_t: u32,
     end_t: u32,
     prob: f32,
+
+    pub fn text(self: CharSpan, codec: Codec) []const u8 {
+        if (self.mapping) |index| return codec.book.?.entries[index].text;
+        return if (self.label < codec.labels.len) codec.labels[self.label] else "";
+    }
+
+    pub fn ids(self: *const CharSpan, codec: Codec) []const u32 {
+        if (self.mapping) |index| return codec.book.?.entries[index].ids;
+        return @as(*const [1]u32, @ptrCast(&self.label));
+    }
 };
 
 pub const DecodedSequence = struct {
@@ -581,7 +593,7 @@ pub fn decode(
         const exps = if (exp_heap) |eh| eh else exp_stack[0..num_classes];
 
         var spans: std.ArrayList(CharSpan) = .empty;
-        errdefer spans.deinit(allocator);
+        defer spans.deinit(allocator);
         var ids: std.ArrayList(u32) = .empty;
         defer ids.deinit(allocator);
 
@@ -647,15 +659,7 @@ pub fn decode(
             try ids.append(allocator, prev_lbl);
         }
         const mean_entropy: f32 = @floatCast(std.math.clamp(ent_sum / @as(f64, @floatFromInt(seq_len)), 0.0, 1.0));
-        const text = try codec.decode(allocator, ids.items, opts.norm_form);
-        errdefer allocator.free(text);
-        const conf = computeConfidence(spans.items);
-        return .{
-            .text = text,
-            .spans = try spans.toOwnedSlice(allocator),
-            .confidence = conf,
-            .entropy = mean_entropy,
-        };
+        return finish(allocator, codec, ids.items, spans.items, opts.norm_form, mean_entropy);
     }
 
     return decodePrefixBeam(allocator, logits, num_classes, seq_len, codec, inv_temp, max_ent, opts);
@@ -867,15 +871,39 @@ fn decodePrefixBeam(
     }
 
     const best = beams.items[0];
-    const text = try codec.decode(allocator, best.ids, opts.norm_form);
-    errdefer allocator.free(text);
-    const spans = try allocator.dupe(CharSpan, best.spans);
-    return .{
-        .text = text,
-        .spans = spans,
-        .confidence = computeConfidence(spans),
-        .entropy = @floatCast(std.math.clamp(ent_sum / @as(f64, @floatFromInt(seq_len)), 0.0, 1.0)),
-    };
+    return finish(allocator, codec, best.ids, best.spans, opts.norm_form, @floatCast(std.math.clamp(ent_sum / @as(f64, @floatFromInt(seq_len)), 0.0, 1.0)));
+}
+
+/// CTC operates on classes. Only after repeat collapse and blank removal
+/// can we project token boundaries back to their source timesteps.
+fn finish(a: std.mem.Allocator, codec: Codec, ids: []const u32, raw: []const CharSpan, form: unicode.Form, entropy: f32) !DecodedSequence {
+    var spans: std.ArrayList(CharSpan) = .empty;
+    errdefer spans.deinit(a);
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(a);
+    const steps = if (codec.book != null and codec.book.?.multi) try codec.book.?.plan(a, ids) else null;
+    defer if (steps) |plan| a.free(plan);
+    var i: usize = 0;
+    while (i < raw.len) {
+        var span = raw[i];
+        if (steps) |plan| {
+            const start = i;
+            i = plan[i].next;
+            span.mapping = plan[start].index orelse continue;
+            span.end_t = raw[i - 1].end_t;
+            var sum: f64 = 0;
+            for (raw[start..i]) |part| sum += part.prob;
+            span.prob = @floatCast(sum / @as(f64, @floatFromInt(i - start)));
+        } else i += 1;
+        const token = span.text(codec);
+        if (token.len == 0) continue;
+        try bytes.appendSlice(a, token);
+        try spans.append(a, span);
+    }
+    const text = try unicode.normalize(a, bytes.items, form);
+    errdefer a.free(text);
+    const confidence = computeConfidence(spans.items);
+    return .{ .text = text, .spans = try spans.toOwnedSlice(a), .confidence = confidence, .entropy = entropy };
 }
 
 fn appendId(allocator: std.mem.Allocator, ids: []const u32, next_id: u32) ![]u32 {
@@ -1100,4 +1128,37 @@ test "streaming beam handles a 1025-label vocabulary and agrees with greedy entr
     defer beam.deinit(a);
     try std.testing.expectEqualStrings("üü", beam.text);
     try std.testing.expectApproxEqAbs(greedy.entropy, beam.entropy, 1e-6);
+}
+
+test "CTC groups repeated and blank-separated components into one token span" {
+    const a = std.testing.allocator;
+    const codec = try Codec.initFromMappings(a, &.{
+        .{ .text = "ch", .ids = &.{ 1, 1 } },
+        .{ .text = "ñ", .ids = &.{ 1, 2 } },
+    }, 3, .nfc, .kraken);
+    defer codec.deinit(a);
+    const path = [_]u32{ 1, 1, 0, 1, 0, 1, 2, 2, 0 };
+    var logits: [3 * path.len]f32 = @splat(-6);
+    for (path, 0..) |c, t| logits[c * path.len + t] = 6;
+    for ([_]u8{ 1, 4 }) |beam| {
+        const dec = try decode(a, &logits, 3, path.len, codec, .{ .beam_width = beam });
+        defer dec.deinit(a);
+        try std.testing.expectEqualStrings("chñ", dec.text);
+        try std.testing.expectEqual(2, dec.spans.len);
+        try std.testing.expectEqualSlices(u32, &.{ 1, 1 }, dec.spans[0].ids(codec));
+        try std.testing.expectEqualStrings("ñ", dec.spans[1].text(codec));
+        try std.testing.expectEqual(0, dec.spans[0].start_t);
+        try std.testing.expectEqual(3, dec.spans[0].end_t);
+        try std.testing.expectEqual(5, dec.spans[1].start_t);
+        try std.testing.expectEqual(7, dec.spans[1].end_t);
+    }
+    const incomplete = try finish(a, codec, &.{ 1, 2, 1 }, &.{
+        .{ .label = 1, .start_t = 1, .end_t = 1, .prob = 0.25 },
+        .{ .label = 2, .start_t = 2, .end_t = 3, .prob = 0.75 },
+        .{ .label = 1, .start_t = 4, .end_t = 4, .prob = 1 },
+    }, .nfc, 0);
+    defer incomplete.deinit(a);
+    try std.testing.expectEqualStrings("ñ", incomplete.text);
+    try std.testing.expectEqual(1, incomplete.spans.len);
+    try std.testing.expectEqual(50, incomplete.confidence);
 }
