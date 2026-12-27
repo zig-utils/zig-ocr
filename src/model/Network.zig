@@ -234,7 +234,7 @@ pub const Network = struct {
                         .dbias = &.{},
                     } });
                     cur_c = c.out_c;
-                    cur_h = if (c.transposed) cur_h * c.sy else (cur_h + c.sy - 1) / c.sy;
+                    cur_h = if (c.transposed) cur_h * c.sy else spec.padding(cur_h, 1).oh;
                 },
                 .maxpool => |m| {
                     try layers.append(allocator, .{ .maxpool = .{

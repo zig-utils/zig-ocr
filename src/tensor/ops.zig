@@ -172,18 +172,17 @@ pub const Conv2dSpec = struct {
             const ow = if (in_w >= eff_kw) (in_w - eff_kw) / self.sx + 1 else 1;
             return .{ .pt = 0, .pb = 0, .pl = 0, .pr = 0, .oh = oh, .ow = ow };
         }
-        // PyTorch/Kraken SAME padding: ceil(in / stride)
-        const oh = (in_h + self.sy - 1) / self.sy;
-        const ow = (in_w + self.sx - 1) / self.sx;
-        const pad_h = if ((oh - 1) * self.sy + eff_kh > in_h) (oh - 1) * self.sy + eff_kh - in_h else 0;
-        const pad_w = if ((ow - 1) * self.sx + eff_kw > in_w) (ow - 1) * self.sx + eff_kw - in_w else 0;
+        // Kraken centers each window on a fixed stride grid. TensorFlow
+        // SAME would shift the first window on even-sized inputs.
+        const py = (eff_kh - 1) / 2;
+        const px = (eff_kw - 1) / 2;
         return .{
-            .pt = pad_h / 2,
-            .pb = pad_h - pad_h / 2,
-            .pl = pad_w / 2,
-            .pr = pad_w - pad_w / 2,
-            .oh = oh,
-            .ow = ow,
+            .pt = py,
+            .pb = py,
+            .pl = px,
+            .pr = px,
+            .oh = ((in_h + 2 * py) -| eff_kh) / self.sy + 1,
+            .ow = ((in_w + 2 * px) -| eff_kw) / self.sx + 1,
         };
     }
 };
@@ -1140,4 +1139,23 @@ test "transposed softmax matches finite differences with dilation and unequal ch
     const minus = try convTranspose2dForward(a, x, &w, &b, spec);
     defer minus.deinit(a);
     try std.testing.expectApproxEqAbs((plus.data[0] - minus.data[0]) / 0.002, dw[0], 1e-4);
+}
+
+test "Kraken strided convolution samples the same origin for even and odd dimensions" {
+    const a = std.testing.allocator;
+    const spec = Conv2dSpec{ .in_c = 1, .out_c = 1, .kh = 3, .kw = 3, .sy = 2, .sx = 2, .act = .linear };
+    for ([_]usize{ 4, 5 }) |side| {
+        const input = try Tensor.init(a, .{ .n = 1, .c = 1, .h = side, .w = side });
+        defer input.deinit(a);
+        for (input.data, 0..) |*px, i| px.* = @floatFromInt(i);
+        const y = try conv2dForward(a, input, &.{ 0, 0, 0, 0, 1, 0, 0, 0, 0 }, &.{0}, spec);
+        defer y.deinit(a);
+        try std.testing.expectEqual((side + 1) / 2, y.shape.w);
+        for (0..y.shape.h) |r| for (0..y.shape.w) |c| {
+            try std.testing.expectEqual(input.at(0, 0, r * 2, c * 2), y.at(0, 0, r, c));
+        };
+    }
+    const even = Conv2dSpec{ .in_c = 1, .out_c = 1, .kh = 2, .kw = 4 };
+    try std.testing.expectEqual(6, even.padding(7, 7).oh);
+    try std.testing.expectEqual(6, even.padding(7, 7).ow);
 }
