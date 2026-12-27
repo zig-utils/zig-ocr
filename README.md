@@ -115,6 +115,14 @@ containing `000236.png` and `000236.gt.txt` when running `python3 tests/cli.py`.
 
 ### Line preparation
 
+On bilevel strips, both engines check for a second line cut off at the top
+or bottom. A fragment must contain several strokes, be separated by a gap
+and leave substantial text in the center. Word boxes follow the retained
+rows. On textured grayscale scans, the recognizer checks local variation
+before stretching the contrast. Smoothing applies to faint Kraken input
+and can also apply at higher contrast for Tesseract, whose center-row
+normalization can amplify fine dots.
+
 Before resizing or adding white padding, the Kraken line transform measures
 the intensity range and checks the four margins of the crop. If all agree on
 the paper polarity, it maps dark or light ink onto white paper and stretches
@@ -123,7 +131,7 @@ This transform is shared by training and inference.
 
 Kraken input dimensions follow the [image transforms](https://github.com/mittagessen/kraken/blob/main/kraken/lib/dataset/utils.py). With one dimension fixed, the other scales proportionally and the model's horizontal padding defaults to 16 pixels per side. A model with both dimensions fixed or both dynamic receives no extra columns. Single-channel box models with a fixed height above one pixel and a dynamic width use [center normalization](https://github.com/mittagessen/kraken/blob/main/kraken/lib/lineest.py). The box transform uses Otsu's threshold to measure ink position and spread, then samples the original grayscale pixels. When reducing the rectified strip, zig-ocr averages the area covered by each output pixel so that thin strokes and isolated punctuation contribute even between sample positions. Enlargement uses bilinear interpolation. Baseline models use proportional scaling for variable-width lines.
 
-Tesseract recognition limits empty side margins to one horizontal sampling stride on pooled models. For tightly cropped text, it adds missing paper above and below the strokes before scaling. It keeps all input rows and maps word boxes back to the original crop. The convolution sees zero signed contrast outside the crop. Linear resizing follows [Leptonica’s grayscale sampling grid](https://github.com/DanBloomberg/leptonica/blob/master/src/scale1.c).
+Tesseract recognition limits empty side margins to one horizontal sampling stride on pooled models. For tightly cropped text, it adds missing paper above and below the strokes before scaling. It maps word boxes back to the original crop. When closely spaced stems persist through most of the letter height, the resampler increases horizontal sampling by 50% to separate strokes before pooling. The convolution sees zero signed contrast outside the crop. Linear resizing follows [Leptonica’s grayscale sampling grid](https://github.com/DanBloomberg/leptonica/blob/master/src/scale1.c).
 
 Tesseract models use the [scaled line width and center-row contrast estimate](https://github.com/tesseract-ocr/tesseract/blob/main/src/lstm/networkio.cpp). When all four margins are light, recognition retains the original polarity. Ambiguous margins trigger an [opposite polarity](https://github.com/tesseract-ocr/tesseract/blob/main/src/lstm/lstmrecognizer.cpp) check if the mean winning probability on nonblank frames is below 0.7. When all four margins are dark, the engine checks both polarities regardless of confidence. The higher-scoring output goes to CTC decoding. This can add a second inference pass.
 

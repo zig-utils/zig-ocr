@@ -61,3 +61,84 @@ test "fractional scaling truncates sample coordinates and rounds intensities" {
     defer dst.deinit(a);
     try std.testing.expectEqualSlices(u8, &.{ 0, 159, 255 }, dst.pixels);
 }
+
+// Condensed printing packs multiple stems into the horizontal space of
+// one letter height. After pooling, adjacent stems can enter the same
+// recurrent step. Check both short horizontal runs and sustained vertical
+// strokes so that dots, crossbars and handwriting do not set the pitch.
+fn condensed(src: GrayImage) bool {
+    if (src.height < 16 or src.width < src.height) return false;
+    const lo, const hi = std.mem.minMax(u8, src.pixels);
+    if (hi - lo < 32) return false;
+    const midpoint = (@as(u16, lo) + hi) / 2;
+    var dark: usize = 0;
+    for (src.pixels) |px| dark += @intFromBool(px <= midpoint);
+    const ink_dark = 2 * dark <= src.pixels.len;
+    var top = src.height;
+    var end: u32 = 0;
+    for (0..src.height) |y| {
+        var ink: u32 = 0;
+        for (src.row(@intCast(y))) |px| ink += @intFromBool((px <= midpoint) == ink_dark);
+        if (ink <= @max(1, src.width / 32)) continue;
+        top = @min(top, @as(u32, @intCast(y)));
+        end = @intCast(y + 1);
+    }
+    const height = end -| top;
+    if (height < 16) return false;
+    var dense_rows: u32 = 0;
+    for (top..end) |y| {
+        var prev = false;
+        var runs: u32 = 0;
+        for (src.row(@intCast(y))) |px| {
+            const ink = (px <= midpoint) == ink_dark;
+            runs += @intFromBool(ink and !prev);
+            prev = ink;
+        }
+        dense_rows += @intFromBool(runs * height >= 3 * src.width);
+    }
+    if (2 * dense_rows < height) return false;
+
+    // At least half of that density must persist through four fifths
+    // of the text band. Require several stems to establish a pitch.
+    var stems: u32 = 0;
+    var prev = false;
+    for (0..src.width) |x| {
+        var ink: u32 = 0;
+        for (top..end) |y| ink += @intFromBool((src.row(@intCast(y))[x] <= midpoint) == ink_dark);
+        const stem = 5 * ink >= 4 * height;
+        stems += @intFromBool(stem and !prev);
+        prev = stem;
+    }
+    return stems >= 3 and 2 * stems * height >= 3 * src.width;
+}
+
+pub fn scaledWidth(src: GrayImage, h: u32) u32 {
+    const width = @max(1, (src.width * h + src.height / 2) / src.height);
+    if (width >= @import("../image/Image.zig").max_image_dim or !condensed(src)) return width;
+    // Increase the sample pitch by half, moving three stems per letter
+    // height toward two. Resample once on the final network grid.
+    const wider = (3 * width + 1) / 2;
+    _ = @import("../image/Image.zig").validateDimensions(wider, h) catch return width;
+    return wider;
+}
+
+test "only persistent tightly spaced stems need more horizontal samples" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 80, 32, 255);
+    defer src.deinit(a);
+    for (4..28) |y| {
+        for (0..10) |i| @memset(src.rowMut(@intCast(y))[i * 8 ..][0..2], 0);
+    }
+    try std.testing.expectEqual(120, scaledWidth(src, 32));
+    for (src.pixels) |*px| px.* = 255 - px.*;
+    try std.testing.expectEqual(120, scaledWidth(src, 32));
+    for (4..28) |y| {
+        if (y % 3 == 0) @memset(src.rowMut(@intCast(y)), 0);
+    }
+    try std.testing.expectEqual(80, scaledWidth(src, 32));
+    @memset(src.pixels, 255);
+    for (4..28) |y| {
+        for (0..5) |i| @memset(src.rowMut(@intCast(y))[i * 16 ..][0..3], 0);
+    }
+    try std.testing.expectEqual(80, scaledWidth(src, 32));
+}

@@ -155,13 +155,14 @@ fn scaleLine(a: std.mem.Allocator, net: *const Network, work: Image.GrayImage, l
     if (net.norm_mode == .tesseract_signed) {
         if (h == 0) return error.InvalidDimensions;
         const target_h: u32 = @intCast(h);
-        const new_w: u32 = @max(1, @as(u32, @intCast((work.width * h + work.height / 2) / work.height)));
+        const scale = @import("tesseract_scale.zig");
+        const new_w = scale.scaledWidth(work, target_h);
         // Lanczos ringing creates extra extrema in the contrast scanline.
         // Use area coverage for reductions and linear interpolation near
         // native size and above, following the pixScale filter selection.
-        if (10 * h < 7 * work.height) return work.reduceArea(a, new_w, target_h);
-        if (h == work.height) return work.clone(a);
-        return @import("tesseract_scale.zig").linear(a, work, new_w, target_h);
+        if (10 * h < 7 * work.height and new_w <= work.width) return work.reduceArea(a, new_w, target_h);
+        if (h == work.height and new_w == work.width) return work.clone(a);
+        return scale.linear(a, work, new_w, target_h);
     }
 
     if (w == 0 and h > 1 and net.seg_type == .bbox and (net.input_channels == 1 or legacy_1d))
