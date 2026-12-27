@@ -537,6 +537,7 @@ fn cmdTrain(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, 
     var train_manifest: ?[]const u8 = null;
     var eval_manifest: ?[]const u8 = null;
     var cfg = ocr.train.Trainer.TrainConfig{};
+    var manifest_opts = ocr.train.Trainer.ManifestOptions{ .lazy = true };
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -592,21 +593,31 @@ fn cmdTrain(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, 
         } else if (std.mem.eql(u8, arg, "--augment")) {
             cfg.augment = true;
         } else if (std.mem.eql(u8, arg, "--threads") and i + 1 < args.len) {
-            i += 1; // accepted for CLI compatibility
-        }
+            i += 1;
+            cfg.threads = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--manifest-relative")) {
+            manifest_opts.relative_to_manifest = true;
+        } else return error.InvalidArgument;
     }
 
-    if (train_manifest == null) {
+    if (train_manifest == null or cfg.output_prefix == null or cfg.output_prefix.?.len == 0) {
         std.debug.print("Usage: ocr train -t <training.lst> [-e <evaluation.lst>] -o <output_prefix> [--base <model>] [--epochs 20] [--augment]\n", .{});
         std.process.exit(2);
     }
 
-    const train_samples = try ocr.train.Trainer.loadManifestPairs(allocator, io, train_manifest.?);
+    try cfg.validate(io);
+    const checkpoint = try std.fmt.allocPrint(allocator, "{s}_best.safetensors", .{cfg.output_prefix.?});
+    defer allocator.free(checkpoint);
+    try ocr.image.detect.ensureParentDir(io, checkpoint);
+    var probe = try std.Io.Dir.cwd().createFileAtomic(io, checkpoint, .{ .replace = true });
+    probe.deinit(io);
+    try out.print("Best checkpoint {s}\n", .{checkpoint});
+    const train_samples = try ocr.train.Trainer.loadManifest(allocator, io, train_manifest.?, manifest_opts);
     defer {
         for (train_samples) |s| s.deinit(allocator);
         allocator.free(train_samples);
     }
-    const val_samples = if (eval_manifest) |em| try ocr.train.Trainer.loadManifestPairs(allocator, io, em) else try allocator.alloc(ocr.train.Trainer.Sample, 0);
+    const val_samples = if (eval_manifest) |em| try ocr.train.Trainer.loadManifest(allocator, io, em, manifest_opts) else try allocator.alloc(ocr.train.Trainer.Sample, 0);
     defer {
         for (val_samples) |s| s.deinit(allocator);
         allocator.free(val_samples);
@@ -629,6 +640,7 @@ fn cmdEval(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
     var eval_manifest: ?[]const u8 = null;
     var lexicon_path: ?[]const u8 = null;
     var use_int8 = false;
+    var manifest_opts = ocr.train.Trainer.ManifestOptions{ .lazy = true };
     var read_opts = ocr.recognize.Recognizer.ReadOptions{ .mode = .line };
 
     var i: usize = 0;
@@ -659,7 +671,12 @@ fn cmdEval(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
             use_int8 = true;
         } else if (std.mem.eql(u8, arg, "--tta")) {
             read_opts.tta = true;
-        }
+        } else if (std.mem.eql(u8, arg, "--manifest-relative")) {
+            manifest_opts.relative_to_manifest = true;
+        } else if (std.mem.eql(u8, arg, "--threads") and i + 1 < args.len) {
+            i += 1;
+            read_opts.threads = try std.fmt.parseInt(u32, args[i], 10);
+        } else return error.InvalidArgument;
     }
     if (model_paths.items.len == 0 or eval_manifest == null) {
         std.debug.print("Usage: ocr eval -m <model> [-m <model2>] -e <evaluation.lst> [--preprocess card-strip] [--clean-form-name] [--lexicon <words.txt>] [--beam-width 5] [--int8]\n", .{});
@@ -693,7 +710,7 @@ fn cmdEval(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
         read_opts.lexicon = &lex_opt.?;
     }
 
-    const samples = try ocr.train.Trainer.loadManifestPairs(allocator, io, eval_manifest.?);
+    const samples = try ocr.train.Trainer.loadManifest(allocator, io, eval_manifest.?, manifest_opts);
     defer {
         for (samples) |s| s.deinit(allocator);
         allocator.free(samples);

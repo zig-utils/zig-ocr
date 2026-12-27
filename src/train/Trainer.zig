@@ -25,9 +25,15 @@ const unicode = @import("../unicode.zig");
 pub const Sample = struct {
     image: Image.GrayImage,
     text: []u8,
+    file: ?struct { path: []u8, io: std.Io } = null,
+
+    fn acquire(self: Sample, a: std.mem.Allocator) !Image.GrayImage {
+        if (self.file) |f| return detect.loadGrayFromFile(a, f.io, f.path);
+        return self.image;
+    }
 
     pub fn deinit(self: Sample, allocator: std.mem.Allocator) void {
-        self.image.deinit(allocator);
+        if (self.file) |f| allocator.free(f.path) else self.image.deinit(allocator);
         allocator.free(self.text);
     }
 };
@@ -85,6 +91,16 @@ pub const TrainResult = struct {
 
 /// Load image + `.gt.txt` pairs from a newline-delimited manifest file (`training.lst` / `evaluation.lst`).
 pub fn loadManifestPairs(allocator: std.mem.Allocator, io: std.Io, manifest_path: []const u8) ![]Sample {
+    return loadManifest(allocator, io, manifest_path, .{});
+}
+
+pub const ManifestOptions = struct {
+    relative_to_manifest: bool = false,
+    lazy: bool = false,
+};
+
+/// Lazy mode validates every entry, then holds decoded pixels only for active workers.
+pub fn loadManifest(allocator: std.mem.Allocator, io: std.Io, manifest_path: []const u8, opts: ManifestOptions) ![]Sample {
     const content = try std.Io.Dir.cwd().readFileAlloc(io, manifest_path, allocator, .limited(64 * 1024 * 1024));
     defer allocator.free(content);
 
@@ -95,25 +111,46 @@ pub fn loadManifestPairs(allocator: std.mem.Allocator, io: std.Io, manifest_path
     }
 
     var lines = std.mem.splitScalar(u8, content, '\n');
+    var rejected: usize = 0;
     while (lines.next()) |raw| {
-        const img_path = std.mem.trim(u8, raw, " \t\r");
-        if (img_path.len == 0) continue;
-
-        // Ground truth sits at `<stem>.gt.txt` alongside `<stem>.png` (Kraken/Ketos convention).
-        const dot = std.mem.lastIndexOfScalar(u8, img_path, '.') orelse img_path.len;
-        const gt_path = try std.fmt.allocPrint(allocator, "{s}.gt.txt", .{img_path[0..dot]});
+        const item = std.mem.trim(u8, raw, " \t\r");
+        if (item.len == 0) continue;
+        const img_path = if (opts.relative_to_manifest and !std.fs.path.isAbsolute(item))
+            try std.fs.path.join(allocator, &.{ std.fs.path.dirname(manifest_path) orelse ".", item })
+        else
+            try allocator.dupe(u8, item);
+        var retained = false;
+        defer if (!retained) allocator.free(img_path);
+        const ext = std.fs.path.extension(std.fs.path.basename(img_path));
+        const gt_path = try std.fmt.allocPrint(allocator, "{s}.gt.txt", .{img_path[0 .. img_path.len - ext.len]});
         defer allocator.free(gt_path);
-
-        const gt_raw = std.Io.Dir.cwd().readFileAlloc(io, gt_path, allocator, .limited(64 * 1024)) catch continue;
+        const gt_raw = std.Io.Dir.cwd().readFileAlloc(io, gt_path, allocator, .limited(64 * 1024)) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            rejected += 1;
+            continue;
+        };
         defer allocator.free(gt_raw);
         const trimmed = std.mem.trim(u8, gt_raw, " \t\r\n");
-        if (trimmed.len == 0) continue;
-
-        const img = detect.loadGrayFromFile(allocator, io, img_path) catch continue;
+        if (trimmed.len == 0) {
+            rejected += 1;
+            continue;
+        }
+        const img = detect.loadGrayFromFile(allocator, io, img_path) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            rejected += 1;
+            continue;
+        };
         errdefer img.deinit(allocator);
         const norm = try unicode.normalize(allocator, trimmed, .nfc);
-        try samples.append(allocator, .{ .image = img, .text = norm });
+        errdefer allocator.free(norm);
+        if (opts.lazy) {
+            try samples.append(allocator, .{ .image = .{ .width = img.width, .height = img.height, .pixels = &.{} }, .text = norm, .file = .{ .path = img_path, .io = io } });
+            retained = true;
+            img.deinit(allocator);
+        } else try samples.append(allocator, .{ .image = img, .text = norm });
     }
+    if (rejected > 0) std.debug.print("{s} — rejected {d} pairs, accepted {d}\n", .{ manifest_path, rejected, samples.items.len });
+    if (samples.items.len == 0) return error.EmptyDataset;
     return try samples.toOwnedSlice(allocator);
 }
 
@@ -237,13 +274,15 @@ pub fn train(
         for (order) |idx| {
             const sample = train_samples[idx];
             const target_ids = targets[idx];
+            const image = try sample.acquire(allocator);
+            defer if (sample.file != null) image.deinit(allocator);
 
             var aug_img: ?Image.GrayImage = null;
             defer if (aug_img) |im| im.deinit(allocator);
             const use_img = if (cfg.augment) blk: {
-                aug_img = try augment.augmentLine(allocator, sample.image, rng, .{});
+                aug_img = try augment.augmentLine(allocator, image, rng, .{});
                 break :blk aug_img.?;
-            } else sample.image;
+            } else image;
 
             const input = try Recognizer.lineToInputTensor(allocator, &net, use_img);
             defer input.deinit(allocator);
@@ -381,7 +420,9 @@ pub fn evaluateModelsWithOptions(
 
     if (num_workers <= 1) {
         for (samples, 0..) |s, i| {
-            const reading = try Recognizer.recognizeImage(allocator, models, s.image, read_opts);
+            const image = try s.acquire(allocator);
+            defer if (s.file != null) image.deinit(allocator);
+            const reading = try Recognizer.recognizeImage(allocator, models, image, read_opts);
             defer reading.deinit(allocator);
             preds[i] = try allocator.dupe(u8, reading.text);
         }
@@ -405,7 +446,13 @@ pub fn evaluateModelsWithOptions(
                     if (ctx.failed.stopped()) return;
                     const idx = ctx.next_idx.fetchAdd(1, .monotonic);
                     if (idx >= ctx.samples.len) return;
-                    const reading = Recognizer.recognizeImage(ctx.allocator, ctx.models, ctx.samples[idx].image, ctx.opts) catch |err| {
+                    const sample = ctx.samples[idx];
+                    const image = sample.acquire(ctx.allocator) catch |err| {
+                        ctx.failed.record(idx, err);
+                        return;
+                    };
+                    defer if (sample.file != null) image.deinit(ctx.allocator);
+                    const reading = Recognizer.recognizeImage(ctx.allocator, ctx.models, image, ctx.opts) catch |err| {
                         ctx.failed.record(idx, err);
                         return;
                     };
