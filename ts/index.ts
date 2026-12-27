@@ -28,21 +28,31 @@ export function platformSlug(): string | null {
   return slugs[key] ?? null
 }
 
-let cachedLinuxAvx2Fma: boolean | null = null
-function hostSupportsAvx2Fma(): boolean {
-  if (cachedLinuxAvx2Fma !== null) return cachedLinuxAvx2Fma
+/** Linux exposes usable AVX state via the avx flag. Require v3 on every CPU. */
+export function supportsX86V3(info: string): boolean {
+  const cpus = [...info.matchAll(/^flags\s*:\s*(.*)$/gm)]
+  const required = 'lm cmov cx8 cx16 fxsr mmx sse sse2 pni ssse3 sse4_1 sse4_2 popcnt lahf_lm avx avx2 bmi1 bmi2 f16c fma movbe xsave'.split(' ')
+  return cpus.length > 0 && cpus.every(([, line]) => {
+    const flags = new Set(line!.trim().split(/\s+/))
+    return required.every(flag => flags.has(flag)) && (flags.has('abm') || flags.has('lzcnt'))
+  })
+}
+
+let cachedLinuxV3: boolean | null = null
+function hostSupportsV3(): boolean {
+  if (cachedLinuxV3 !== null) return cachedLinuxV3
   if (platform() !== 'linux' || arch() !== 'x64') {
-    cachedLinuxAvx2Fma = false
+    cachedLinuxV3 = false
     return false
   }
   try {
     const info = readFileSync('/proc/cpuinfo', 'utf8')
-    cachedLinuxAvx2Fma = /\bavx2\b/.test(info) && /\bfma\b/.test(info)
+    cachedLinuxV3 = supportsX86V3(info)
   }
   catch {
-    cachedLinuxAvx2Fma = false
+    cachedLinuxV3 = false
   }
-  return cachedLinuxAvx2Fma
+  return cachedLinuxV3
 }
 
 export function candidatePaths(root = join(import.meta.dir, '..')): string[] {
@@ -52,7 +62,7 @@ export function candidatePaths(root = join(import.meta.dir, '..')): string[] {
   if (envLib) paths.push(envLib)
   paths.push(join(root, 'zig-out', 'lib', LIB_FILE), join(root, 'zig-out', 'bin', LIB_FILE))
   if (slug) {
-    if (slug === 'linux-x64' && hostSupportsAvx2Fma()) {
+    if (slug === 'linux-x64' && hostSupportsV3()) {
       paths.push(join(root, 'prebuilt', slug, `lib${NAME}-avx2.${suffix}`))
     }
     paths.push(join(root, 'prebuilt', slug, LIB_FILE))
@@ -96,13 +106,17 @@ const symbols = {
   ocr_bytes_free_v1: { args: [FFIType.ptr, FFIType.u64], returns: FFIType.void },
 } as const
 
-function load() {
-  const paths = candidatePaths()
-  const found = paths.find(p => existsSync(p))
-  if (!found) {
-    throw new Error(`zig-ocr: no native library for ${platform()}-${arch()}. Looked in:\n${paths.map(p => `  ${p}`).join('\n')}\nRun \`zig build lib\` or install a release with prebuilt/${platformSlug() ?? '<unsupported>'}.`)
+export function loadFirstAvailable<T>(paths: string[], open: (path: string) => T): T {
+  const errors: string[] = []
+  for (const path of paths) {
+    try { return open(path) }
+    catch (err) { errors.push(path + ' ' + String(err)) }
   }
-  return dlopen(found, symbols)
+  throw new Error('zig-ocr could not load a native library. Run zig build lib or install a matching prebuilt library.\n' + errors.join('\n'))
+}
+
+function load() {
+  return loadFirstAvailable(candidatePaths(), path => dlopen(path, symbols))
 }
 
 const lib = load()

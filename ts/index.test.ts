@@ -3,6 +3,8 @@ import { deflateSync } from 'node:zlib'
 import { describe, expect, it } from 'bun:test'
 import {
   cleanFormName,
+  supportsX86V3,
+  loadFirstAvailable,
   OcrError,
   OcrLexicon,
   OcrModel,
@@ -147,4 +149,15 @@ describe('deterministic recognition', () => {
     }
     finally { model.close() }
   })
+})
+
+it('requires the complete Linux v3 flag set and retries baseline on load failure', () => {
+  const cpu = 'flags : lm cmov cx8 cx16 fxsr mmx sse sse2 pni ssse3 sse4_1 sse4_2 popcnt lahf_lm avx avx2 bmi1 bmi2 f16c fma movbe xsave abm'
+  expect(supportsX86V3(cpu)).toBe(true)
+  expect(supportsX86V3('flags : avx2 fma')).toBe(false)
+  expect(supportsX86V3(cpu + '\n' + cpu.replace('bmi2', ''))).toBe(false)
+  expect(loadFirstAvailable(['v3', 'base'], path => {
+    if (path === 'v3') throw new Error('dlopen failed')
+    return path
+  })).toBe('base')
 })

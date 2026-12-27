@@ -10,6 +10,14 @@ pub const Variant = enum {
     aarch64_dotprod,
 };
 
+pub const accelerate = @import("build_options").use_accelerate;
+pub const compiled = switch (builtin.cpu.arch) {
+    .x86_64 => if (std.Target.x86.featureSetHas(builtin.cpu.features, .avx2)) "avx2" else "x86_64",
+    .aarch64 => if (std.Target.aarch64.featureSetHas(builtin.cpu.features, .dotprod)) "neon+dotprod" else "neon",
+    else => "portable",
+};
+pub const fma = @import("tensor/gemm.zig").has_hw_fma;
+
 pub fn detect() Variant {
     return switch (builtin.cpu.arch) {
         .x86_64 => detectX86(),
@@ -38,7 +46,8 @@ fn detectX86() Variant {
     if (builtin.cpu.arch != .x86_64) return .baseline;
     const leaf1 = cpuid(1, 0);
     const ecx1 = leaf1[2];
-    const has_v2 = (ecx1 >> 0) & 1 == 1 and
+    const ext = cpuid(0x80000001, 0)[2];
+    const has_v2 = ext & 1 != 0 and (ecx1 >> 13) & 1 != 0 and (ecx1 >> 0) & 1 == 1 and
         (ecx1 >> 9) & 1 == 1 and
         (ecx1 >> 19) & 1 == 1 and
         (ecx1 >> 20) & 1 == 1 and
@@ -48,7 +57,12 @@ fn detectX86() Variant {
     const ebx7 = leaf7[1];
     const has_avx = (ecx1 >> 28) & 1 == 1;
     const has_fma = (ecx1 >> 12) & 1 == 1;
-    const has_v3 = has_avx and has_fma and (ebx7 >> 5) & 1 == 1 and (ebx7 >> 3) & 1 == 1 and (ebx7 >> 8) & 1 == 1;
+    if (!has_avx or ecx1 & (1 << 27) == 0) return .x86_64_v2;
+    const state = asm volatile ("xgetbv"
+        : [lo] "={eax}" (-> u32),
+        : [index] "{ecx}" (@as(u32, 0)),
+        : .{ .edx = true });
+    const has_v3 = state & 6 == 6 and ext & (1 << 5) != 0 and ecx1 & (1 << 22) != 0 and ecx1 & (1 << 29) != 0 and has_fma and (ebx7 >> 5) & 1 == 1 and (ebx7 >> 3) & 1 == 1 and (ebx7 >> 8) & 1 == 1;
     return if (has_v3) .x86_64_v3 else .x86_64_v2;
 }
 

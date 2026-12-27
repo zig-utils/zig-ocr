@@ -25,7 +25,7 @@ fn runCli(init: std.process.Init) !void {
 
     const cmd = args[1];
     if (std.mem.eql(u8, cmd, "version") or std.mem.eql(u8, cmd, "--version") or std.mem.eql(u8, cmd, "-V")) {
-        try out.print("ocr (zig-ocr) {f} (cpu: {s})\n", .{ ocr.version, @tagName(ocr.cpu.detect()) });
+        try out.print("ocr (zig-ocr) {f} (detected={s}, kernel={s}, fma={}, accelerate={})\n", .{ ocr.version, @tagName(ocr.cpu.detect()), ocr.cpu.compiled, ocr.cpu.fma, ocr.cpu.accelerate });
         try out.flush();
         return;
     }
@@ -962,11 +962,14 @@ fn cmdBench(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, 
     const p50_ms = samples_ms[n_iters / 2];
     const p95_ms = samples_ms[@min(n_iters - 1, (n_iters * 95) / 100)];
     const ram_mb = @as(f64, @floatFromInt(net.memoryBytes())) / (1024.0 * 1024.0);
-    try out.print("bench: {d} iters ({s}, ram={d:.2} MB, cpu={s}) | avg {d:.2} ms (p50 {d:.2} ms, p95 {d:.2} ms | {d:.1} lines/s) | text=\"{s}\" (conf={d})\n", .{
+    try out.print("bench: {d} iters ({s}, ram={d:.2} MB, detected={s}, kernel={s}, fma={}, accelerate={}) | avg {d:.2} ms (p50 {d:.2} ms, p95 {d:.2} ms | {d:.1} lines/s) | text=\"{s}\" (conf={d})\n", .{
         n_iters,
         if (net.isQuantized()) "int8" else "fp32",
         ram_mb,
         @tagName(ocr.cpu.detect()),
+        ocr.cpu.compiled,
+        ocr.cpu.fma,
+        ocr.cpu.accelerate,
         avg_ms,
         p50_ms,
         p95_ms,
