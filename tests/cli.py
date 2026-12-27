@@ -152,7 +152,11 @@ def read_mapping(path):
     with path.open("rb") as f:
         size, = struct.unpack("<Q", f.read(8))
         metadata = json.loads(f.read(size))["__metadata__"]
-    return next(iter(json.loads(metadata["kraken_meta"]).values()))["codec"]["c2l"]
+    codec = next(iter(json.loads(metadata["kraken_meta"]).values()))["codec"]
+    if codec.get("tesseract_recoder") is True:
+        return codec["c2l"]
+    assert all(isinstance(ids, list) for ids in codec.values()), codec
+    return codec
 
 
 def check_sequences(folder):

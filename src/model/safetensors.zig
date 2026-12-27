@@ -498,7 +498,12 @@ pub fn saveToBytesWithDtype(allocator: std.mem.Allocator, net: Network, dtype: S
         }
     }
 
-    const codec_json = try net.codec.toKrakenJson(allocator);
+    // Native Kraken infers spare rows from the physical output head.
+    // Tesseract needs the extended wrapper to preserve recoder semantics.
+    const codec_json = if (net.codec.book != null and net.codec.book.?.kind == .tesseract)
+        try net.codec.toKrakenJson(allocator)
+    else
+        try net.codec.toKrakenMap(allocator);
     defer allocator.free(codec_json);
     const seg_str: []const u8 = if (net.seg_type == .baselines) "baselines" else "bbox";
     const norm_str: []const u8 = if (net.norm_mode == .tesseract_signed) "tesseract_signed" else "kraken_invert";

@@ -279,12 +279,30 @@ pub const Codec = struct {
     pub fn toKrakenJson(self: Codec, allocator: std.mem.Allocator) ![]u8 {
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
-        try out.appendSlice(allocator, "{\"c2l\":{");
+        try out.appendSlice(allocator, "{\"c2l\":");
+        const max_id = try self.appendMap(allocator, &out);
+        if (max_id + 1 != self.numClasses()) try out.print(allocator, ",\"num_classes\":{d}", .{self.numClasses()});
+        if (self.book) |b| if (b.kind == .tesseract) try out.appendSlice(allocator, ",\"tesseract_recoder\":true");
+        try out.append(allocator, '}');
+        return try out.toOwnedSlice(allocator);
+    }
+
+    /// Kraken passes the metadata value directly to PytorchCodec. Its
+    /// keys must all be text tokens, with ID arrays as their values.
+    pub fn toKrakenMap(self: Codec, allocator: std.mem.Allocator) ![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        _ = try self.appendMap(allocator, &out);
+        return try out.toOwnedSlice(allocator);
+    }
+
+    fn appendMap(self: Codec, allocator: std.mem.Allocator, out: *std.ArrayList(u8)) !u32 {
+        try out.append(allocator, '{');
         var max_id: u32 = 0;
         if (self.book) |b| {
             for (b.entries, 0..) |entry, i| {
                 if (i > 0) try out.append(allocator, ',');
-                try appendJsonString(allocator, &out, entry.text);
+                try appendJsonString(allocator, out, entry.text);
                 try out.appendSlice(allocator, ":[");
                 for (entry.ids, 0..) |id, j| {
                     if (j > 0) try out.append(allocator, ',');
@@ -297,16 +315,13 @@ pub const Codec = struct {
             for (self.labels[1..], 1..) |lbl, id| {
                 if (lbl.len == 0) continue;
                 if (max_id > 0) try out.append(allocator, ',');
-                try appendJsonString(allocator, &out, lbl);
+                try appendJsonString(allocator, out, lbl);
                 try out.print(allocator, ":[{d}]", .{id});
                 max_id = @intCast(id);
             }
         }
         try out.append(allocator, '}');
-        if (max_id + 1 != self.numClasses()) try out.print(allocator, ",\"num_classes\":{d}", .{self.numClasses()});
-        if (self.book) |b| if (b.kind == .tesseract) try out.appendSlice(allocator, ",\"tesseract_recoder\":true");
-        try out.append(allocator, '}');
-        return try out.toOwnedSlice(allocator);
+        return max_id;
     }
 
     fn mappings(self: Codec, a: std.mem.Allocator) ![]const Mapping {
