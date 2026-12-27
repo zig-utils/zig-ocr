@@ -905,9 +905,19 @@ fn normalizeScan(a: std.mem.Allocator, src: Image.GrayImage, max_filtered_range:
 
 fn recognitionView(tmp: std.mem.Allocator, net: *const Network, input: Image.GrayImage, bounds: seg_types.BBox) !LineView {
     const band = line_band.center(input, bounds);
-    const src = band.image;
-    const box = band.box;
+    const cleaned = if (net.norm_mode == .tesseract_signed)
+        try @import("rules.zig").separate(tmp, band.image)
+    else
+        null;
+    errdefer if (cleaned) |img| img.deinit(tmp);
+    const view = try prepareView(tmp, net, cleaned orelse band.image, band.box);
+    if (cleaned) |img| {
+        if (view.image.pixels.ptr != img.pixels.ptr) img.deinit(tmp);
+    }
+    return view;
+}
 
+fn prepareView(tmp: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox) !LineView {
     // Lanczos already integrates fine detail on reduction. For Kraken
     // intervene only when the level stretch would at least double noise.
     // Tesseract also expands local extrema in the middle scanline, even
