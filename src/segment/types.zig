@@ -15,13 +15,13 @@ pub const PageSegMode = enum(u8) {
     line = 0,
     /// Single column of variable-size lines (Tesseract `--psm 4`, great for form labels).
     column = 1,
-    /// Uniform block of text (Tesseract `--psm 6`).
+    /// Alias of column, accepting the uniform-block PSM 6 spelling.
     block = 2,
     /// Sparse text scattered across card/page (Tesseract `--psm 11`).
     sparse = 3,
     /// Full automatic multi-column layout analysis (Kraken `pageseg`).
     auto = 4,
-    /// Combined two-pass block + sparse (replaces NSDAP's dual PSM 6 + PSM 11 pass!).
+    /// Automatic XY cut plus sparse detection.
     multi = 5,
 };
 
@@ -61,6 +61,7 @@ pub const Segmentation = struct {
     height: u32,
     direction: TextDirection = .horizontal_lr,
     lines: []TextLine,
+    neural_fallback: bool = false,
 
     pub fn deinit(self: Segmentation, allocator: std.mem.Allocator) void {
         for (self.lines) |l| l.deinit(allocator);

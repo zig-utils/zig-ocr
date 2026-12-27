@@ -38,7 +38,7 @@ pub fn segmentWithModel(
 
     const hm_h = fwd.logits.shape.h;
     const hm_w = fwd.logits.shape.w;
-    if (hm_h == 0 or hm_w == 0) return pageseg.segment(allocator, img, .{ .mode = .auto });
+    if (hm_h == 0 or hm_w == 0) return fallback(allocator, img);
 
     // Apply sigmoid to baseline heatmap channel 0 and trace contiguous horizontal ridges.
     const sy = @as(f32, @floatFromInt(img.height)) / @as(f32, @floatFromInt(hm_h));
@@ -75,10 +75,16 @@ pub fn segmentWithModel(
         try extractRidgeLine(allocator, fwd.logits, ry0, hm_h, sx, sy, img.width, img.height, threshold, &lines);
     }
 
-    if (lines.items.len == 0) return pageseg.segment(allocator, img, .{ .mode = .auto });
+    if (lines.items.len == 0) return fallback(allocator, img);
 
     for (lines.items, 0..) |*l, i| l.id = @intCast(i);
     return .{ .width = img.width, .height = img.height, .lines = try lines.toOwnedSlice(allocator) };
+}
+
+fn fallback(a: std.mem.Allocator, img: Image.GrayImage) !types.Segmentation {
+    var seg = try pageseg.segment(a, img, .{ .mode = .auto });
+    seg.neural_fallback = true;
+    return seg;
 }
 
 fn extractRidgeLine(
@@ -95,13 +101,9 @@ fn extractRidgeLine(
 ) !void {
     const hm_w = logits.shape.w;
     var pts: std.ArrayList(Point) = .empty;
-    errdefer pts.deinit(allocator);
-
-    var min_x: u32 = img_w;
-    var max_x: u32 = 0;
-    var min_y: u32 = img_h;
-    var max_y: u32 = 0;
-
+    defer pts.deinit(allocator);
+    const gap_limit = @max(4, 2 * (ry1 - ry0));
+    var gap: usize = 0;
     for (0..hm_w) |x| {
         var best_v: f32 = threshold;
         var best_y: ?usize = null;
@@ -113,30 +115,58 @@ fn extractRidgeLine(
             }
         }
         if (best_y) |by| {
+            if (gap >= gap_limit) {
+                try emitRidge(allocator, pts.items, img_w, img_h, out);
+                pts.clearRetainingCapacity();
+            }
+            gap = 0;
             const px: f32 = (@as(f32, @floatFromInt(x)) + 0.5) * sx;
             const py: f32 = (@as(f32, @floatFromInt(by)) + 0.5) * sy;
             try pts.append(allocator, .{ .x = px, .y = py });
-            const ix: u32 = @min(img_w - 1, @as(u32, @intFromFloat(px)));
-            const iy: u32 = @min(img_h - 1, @as(u32, @intFromFloat(py)));
-            if (ix < min_x) min_x = ix;
-            if (ix > max_x) max_x = ix;
-            if (iy < min_y) min_y = iy;
-            if (iy > max_y) max_y = iy;
-        }
+        } else gap += 1;
     }
-    if (pts.items.len < 2 or max_x <= min_x) {
-        pts.deinit(allocator);
-        return;
-    }
+    try emitRidge(allocator, pts.items, img_w, img_h, out);
+}
 
+fn emitRidge(allocator: std.mem.Allocator, pts: []const Point, img_w: u32, img_h: u32, out: *std.ArrayList(types.TextLine)) !void {
+    if (pts.len < 2) return;
+    const min_x = @min(img_w - 1, @as(u32, @intFromFloat(pts[0].x)));
+    const max_x = @min(img_w - 1, @as(u32, @intFromFloat(pts[pts.len - 1].x)));
+    if (max_x <= min_x) return;
+    var min_y: u32 = img_h;
+    var max_y: u32 = 0;
+    for (pts) |pt| {
+        const iy = @min(img_h - 1, @as(u32, @intFromFloat(pt.y)));
+        min_y = @min(min_y, iy);
+        max_y = @max(max_y, iy);
+    }
     const pad_up: u32 = @max(18, (max_y - min_y + 1) * 3);
     const pad_dn: u32 = @max(8, (max_y - min_y + 1));
     const y0 = if (min_y > pad_up) min_y - pad_up else 0;
     const y1 = @min(img_h, max_y + pad_dn);
 
-    try out.append(allocator, .{
+    try out.ensureUnusedCapacity(allocator, 1);
+    out.appendAssumeCapacity(.{
         .id = 0,
         .bbox = .{ .x = min_x, .y = y0, .w = max_x - min_x + 1, .h = @max(1, y1 - y0) },
-        .baseline = try pts.toOwnedSlice(allocator),
+        .baseline = try allocator.dupe(Point, pts),
     });
+}
+
+test "aligned neural baselines split at a gutter and bridge small gaps" {
+    const a = std.testing.allocator;
+    const t = try Tensor.init(a, .{ .n = 1, .c = 1, .h = 1, .w = 32 });
+    defer t.deinit(a);
+    @memset(t.data, 4);
+    @memset(t.data[11..21], -4);
+    t.data[3] = -4;
+    var lines: std.ArrayList(types.TextLine) = .empty;
+    defer {
+        for (lines.items) |l| l.deinit(a);
+        lines.deinit(a);
+    }
+    try extractRidgeLine(a, t, 0, 1, 1, 1, 32, 10, 0.5, &lines);
+    try std.testing.expectEqual(2, lines.items.len);
+    try std.testing.expectEqual(11, lines.items[0].bbox.w);
+    try std.testing.expectEqual(21, lines.items[1].bbox.x);
 }

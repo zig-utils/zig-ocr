@@ -10,7 +10,7 @@ High-performance, zero-dependency OCR & HTR (Handwritten Text Recognition) libra
   - **Legacy Kraken CoreML `.mlmodel`** (pure-Zig Protobuf v3 wire decoder — no `coremltools`)
   - **Tesseract 4/5 `.traineddata`** (`TessdataManager` + `TESSDATA_LSTM` FP64/FP32 `tessdata_best` & INT8 `tessdata_fast` + `TESSDATA_LSTM_UNICHARSET` — no `libtesseract` or `libleptonica`)
 - **Superior Decoding**: SIMD Greedy CTC + exact log-space **CTC Prefix Beam Search** + optional **Lexicon Prefix-Trie shallow fusion**, calibrated per-char/word/line confidence (0–100), normalized frame Shannon entropy, and exact pixel word bounding boxes.
-- **Multi-Mode Layout Segmentation**: `line` (PSM 7), `column` (PSM 4), `block` (PSM 6), `sparse` (PSM 11), `auto` (X-Y cut `pageseg`), `multi` (combined block + sparse), plus neural `blla` baseline segmentation.
+- **Multi-Mode Layout Segmentation**: `line` (PSM 7), `column` and `block` (aliases using single-column projection, PSM 4 and 6), `sparse` (PSM 11), `auto` (X-Y cut `pageseg`), `multi` (automatic X-Y cut plus sparse detection), plus neural `blla` baseline segmentation.
 - **Native CRNN+CTC Trainer (`ocr train`)**: Analytical reverse-mode backprop for Conv2d, GroupNorm, MaxPool2d, BiLSTM (BPTT), Linear, and log-space CTC Loss; AdamW + EMA weights + warmup/cosine LR + gradient clipping + on-the-fly augmentation & SpecAugment + `--base --resize union --freeze-backbone` transfer learning.
 - **Rich Exporters**: Plain text, JSON, Tesseract-compatible 12-column TSV, hOCR, ALTO XML v4, and PageXML 2019-07-15.
 - **Every Language Surface**: Native Zig module (`ocr`), versioned C ABI (`include/zig_ocr.h`), zero-copy Bun FFI binding (`ts/index.ts`), and 7-platform prebuilt CLI & shared libraries via Pantry.
