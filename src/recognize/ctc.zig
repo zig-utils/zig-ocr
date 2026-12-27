@@ -8,6 +8,7 @@
 const std = @import("std");
 const Codec = @import("../model/codec.zig").Codec;
 const unicode = @import("../unicode.zig");
+const bidi = @import("../bidi.zig");
 const gemm = @import("../tensor/gemm.zig");
 
 pub const CharSpan = struct {
@@ -57,6 +58,7 @@ pub const Lexicon = struct {
 
     words: std.StringHashMap(f32),
     prefixes: std.StringHashMap(void),
+    rtl_suffixes: std.StringHashMap(void),
     lower_to_canon: std.StringHashMap([]const u8),
     entries: []Entry,
     heads: [45]usize,
@@ -88,6 +90,8 @@ pub const Lexicon = struct {
         errdefer words.deinit();
         var prefixes = std.StringHashMap(void).init(allocator);
         errdefer prefixes.deinit();
+        var suffixes = std.StringHashMap(void).init(allocator);
+        errdefer suffixes.deinit();
         var lower_to_canon = std.StringHashMap([]const u8).init(allocator);
         errdefer lower_to_canon.deinit();
         var entries: std.ArrayList(Entry) = .empty;
@@ -129,6 +133,14 @@ pub const Lexicon = struct {
                 lower_key = try insertWord(allocator, &words, &prefixes, &owned, lower, freq_weight * 0.85);
             }
             if (canonical) |canon_word| {
+                // A partial right-to-left word starts at its logical end.
+                if (bidi.containsRtl(canon_word)) {
+                    var suffix = canon_word;
+                    while (suffix.len != 0) {
+                        try suffixes.put(suffix, {});
+                        suffix = suffix[std.unicode.utf8ByteSequenceLength(suffix[0]) catch unreachable ..];
+                    }
+                }
                 if (lower_key) |lk| {
                     if (!lower_to_canon.contains(lk)) try lower_to_canon.put(lk, canon_word);
                 } else if (!lower_to_canon.contains(canon_word)) {
@@ -160,6 +172,7 @@ pub const Lexicon = struct {
             .heads = heads,
             .words = words,
             .prefixes = prefixes,
+            .rtl_suffixes = suffixes,
             .lower_to_canon = lower_to_canon,
             .entries = try entries.toOwnedSlice(allocator),
             .owned_keys = keys,
@@ -194,6 +207,7 @@ pub const Lexicon = struct {
     pub fn deinit(self: *Lexicon, allocator: std.mem.Allocator) void {
         self.words.deinit();
         self.prefixes.deinit();
+        self.rtl_suffixes.deinit();
         self.lower_to_canon.deinit();
         for (self.entries) |e| allocator.free(e.cps);
         allocator.free(self.entries);
@@ -795,7 +809,7 @@ fn decodePrefixBeam(
                 var lm = beam.lm_score;
                 if (opts.lexicon) |lex| {
                     if (book) |b| {
-                        if (states[0] == 0) lm = try scoreTokens(sa, lex, b, ext);
+                        if (states[0] == 0) lm = try scoreTokens(sa, lex, b, ext, false);
                     } else lm += try scoreLexiconExtension(sa, lex, codec, ext, cand.c);
                 }
                 try mergeBeam(sa, &index, &next_beams, ext, ext_sp, -std.math.inf(f32), source + cand.lp, lm, states);
@@ -866,7 +880,7 @@ fn finish(a: std.mem.Allocator, codec: Codec, ids: []const u32, raw: []const Cha
         if (token.len == 0) continue;
         try spans.append(a, span);
     }
-    try @import("../bidi.zig").reorder(a, CharSpan, spans.items, codec, CharSpan.text);
+    try bidi.reorder(a, CharSpan, spans.items, codec, CharSpan.text);
     for (spans.items) |span| try bytes.appendSlice(a, span.text(codec));
     const text = try unicode.normalize(a, bytes.items, form);
     errdefer a.free(text);
@@ -954,33 +968,61 @@ fn topClasses(row: []const f32, buf: []TopEntry, used: ?[]const bool, book: ?*co
 // A longer Tesseract code can replace a previously complete token.
 // Recompute the canonical token bonuses at boundaries so a component
 // never earns a second bonus for the same character.
-fn scoreTokens(a: std.mem.Allocator, lex: *const Lexicon, book: *const Book, ids: []const u32) !f32 {
+fn scoreTokens(a: std.mem.Allocator, lex: *const Lexicon, book: *const Book, ids: []const u32, final_only: bool) !f32 {
     const steps = try book.plan(a, ids);
     defer a.free(steps);
-    var word: std.ArrayList(u8) = .empty;
+    var word: std.ArrayList([]const u8) = .empty;
     defer word.deinit(a);
     var score: f32 = 0;
     var i: usize = 0;
     while (i < ids.len) : (i = steps[i].next) {
         const text = book.entries[steps[i].index.?].text;
-        for (text) |ch| {
-            if (ch == ' ') {
-                score += if (word.items.len == 0) -0.4 else try tokenBonus(a, lex, word.items, true);
+        var parts = std.mem.splitScalar(u8, text, ' ');
+        while (parts.next()) |part| {
+            if (part.len > 0) try word.append(a, part);
+            if (parts.index != null) {
+                if (!final_only) score += if (word.items.len == 0) -0.4 else try tokenBonus(a, lex, word.items, true);
                 word.clearRetainingCapacity();
-            } else try word.append(a, ch);
+            }
         }
-        if (word.items.len != 0) score += try tokenBonus(a, lex, word.items, false);
+        if (!final_only and word.items.len != 0) score += try tokenBonus(a, lex, word.items, false);
     }
-    return score;
+    return if (final_only) tokenBonus(a, lex, word.items, true) else score;
 }
 
-fn tokenBonus(a: std.mem.Allocator, lex: *const Lexicon, word: []const u8, complete: bool) !f32 {
+fn partText(part: []const u8, _: void) []const u8 {
+    return part;
+}
+
+fn tokenBonus(a: std.mem.Allocator, lex: *const Lexicon, parts: []const []const u8, complete: bool) !f32 {
+    if (parts.len == 0) return 0;
+    var logical: ?[][]const u8 = null;
+    defer if (logical) |buf| a.free(buf);
+    for (parts) |part| {
+        if (!bidi.containsRtl(part)) continue;
+        // Prefix expansion still needs the original order on the next frame.
+        logical = try a.dupe([]const u8, parts);
+        try bidi.reorder(a, []const u8, logical.?, {}, partText);
+        break;
+    }
+    const word = try std.mem.concat(a, u8, logical orelse parts);
+    defer a.free(word);
     for (word) |ch| {
         if (ch >= 128) break;
     } else return lex.bonus(a, word, complete);
     const normalized = try unicode.normalize(a, word, .nfc);
     defer a.free(normalized);
+    if (logical != null and !complete) return if (lex.rtl_suffixes.contains(normalized)) 0.08 else 0;
     return lex.bonus(a, normalized, complete);
+}
+
+fn lastWordBonus(a: std.mem.Allocator, lex: *const Lexicon, codec: Codec, ids: []const u32, complete: bool) !f32 {
+    var start = ids.len;
+    while (start > 0 and !std.mem.eql(u8, codec.labels[ids[start - 1]], " ")) start -= 1;
+    const tokens = try a.alloc([]const u8, ids.len - start);
+    defer a.free(tokens);
+    for (tokens, ids[start..]) |*token, id| token.* = codec.labels[id];
+    return tokenBonus(a, lex, tokens, complete);
 }
 
 fn scoreLexiconExtension(allocator: std.mem.Allocator, lexicon: ?*const Lexicon, codec: Codec, ids: []const u32, added_id: u32) !f32 {
@@ -992,24 +1034,12 @@ fn scoreLexiconExtension(allocator: std.mem.Allocator, lexicon: ?*const Lexicon,
         const prev_id = ids[ids.len - 2];
         if (prev_id < codec.labels.len and std.mem.eql(u8, codec.labels[prev_id], " ")) return -0.4;
     }
-    const end_idx = if (is_space and ids.len > 0) ids.len - 1 else ids.len;
-    var word_start = end_idx;
-    while (word_start > 0) {
-        const lid = ids[word_start - 1];
-        if (lid < codec.labels.len and std.mem.eql(u8, codec.labels[lid], " ")) break;
-        word_start -= 1;
-    }
-    if (word_start >= end_idx) return 0.0;
-    const word = try codec.decode(allocator, ids[word_start..end_idx], .nfc);
-    defer allocator.free(word);
-    return lex.bonus(allocator, word, is_space);
+    return lastWordBonus(allocator, lex, codec, if (is_space) ids[0 .. ids.len - 1] else ids, is_space);
 }
 
 fn scoreFinalWord(allocator: std.mem.Allocator, lex: *const Lexicon, codec: Codec, ids: []const u32) !f32 {
-    const text = try codec.decode(allocator, ids, .nfc);
-    defer allocator.free(text);
-    const start = if (std.mem.lastIndexOfScalar(u8, text, ' ')) |space| space + 1 else 0;
-    return lex.bonus(allocator, text[start..], true);
+    if (codec.book) |b| if (b.multi) return scoreTokens(allocator, lex, b, ids, true);
+    return lastWordBonus(allocator, lex, codec, ids, true);
 }
 
 fn computeConfidence(spans: []const CharSpan) u8 {
@@ -1228,7 +1258,7 @@ test "multi-ID beam resolves overlapping Tesseract suffixes and scores completed
     const ranked = try decode(a, &logits, 5, 3, codec, .{ .beam_width = 4, .lexicon = &lex });
     defer ranked.deinit(a);
     try std.testing.expectEqualStrings("ac", ranked.text);
-    try std.testing.expectApproxEqAbs(lex.bonus(a, "ac", false) + lex.bonus(a, "ac", true), try scoreTokens(a, &lex, codec.book.?, &.{ 1, 2, 4, 3, 2 }), 1e-5);
+    try std.testing.expectApproxEqAbs(lex.bonus(a, "ac", false) + lex.bonus(a, "ac", true), try scoreTokens(a, &lex, codec.book.?, &.{ 1, 2, 4, 3, 2 }, false), 1e-5);
 }
 
 test "multi-ID beam matches exhaustive CTC probability over complete sequences" {
@@ -1355,4 +1385,33 @@ test "implicit RTL order preserves numbers, punctuation and source frames" {
         try std.testing.expectEqualStrings(pair[1], dec.text);
         for (dec.spans) |span| try std.testing.expectEqual(ids[span.start_t], span.label);
     }
+}
+
+test "beam dictionary scores visual suffixes and logical RTL words" {
+    const a = std.testing.allocator;
+    var lex = try Lexicon.loadFromText(a, "אבד\n");
+    defer lex.deinit(a);
+    const codec = try Codec.initFromMappings(a, &.{
+        .{ .text = "א", .ids = &.{1} },
+        .{ .text = "ב", .ids = &.{2} },
+        .{ .text = "ד", .ids = &.{3} },
+        .{ .text = "ג", .ids = &.{4} },
+    }, 5, .nfc, .kraken);
+    defer codec.deinit(a);
+    try std.testing.expect(try lastWordBonus(a, &lex, codec, &.{ 3, 2 }, false) > 0);
+    try std.testing.expectEqual(0, try lastWordBonus(a, &lex, codec, &.{ 1, 2 }, false));
+    var logits: [15]f32 = @splat(-8);
+    logits[9] = 8;
+    logits[7] = 8;
+    logits[14] = 2;
+    logits[5] = 1.9;
+    const result = try decode(a, &logits, 5, 3, codec, .{ .beam_width = 2, .lexicon = &lex });
+    defer result.deinit(a);
+    try std.testing.expectEqualStrings("אבד", result.text);
+    const multi = try Codec.initFromMappings(a, &.{
+        .{ .text = "אב", .ids = &.{ 1, 2 } },
+        .{ .text = "ד", .ids = &.{3} },
+    }, 4, .nfc, .kraken);
+    defer multi.deinit(a);
+    try std.testing.expectEqual(lex.bonus(a, "אבד", true), try scoreFinalWord(a, &lex, multi, &.{ 3, 1, 2 }));
 }

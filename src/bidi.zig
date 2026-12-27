@@ -21,6 +21,17 @@ fn direction(cp: u21) Class {
     return data.starts[indexBefore(&data.starts, cp)][1];
 }
 
+pub fn containsRtl(text: []const u8) bool {
+    const view = std.unicode.Utf8View.init(text) catch return false;
+    var iter = view.iterator();
+    while (iter.nextCodepoint()) |cp| {
+        if (cp < 0x590) continue;
+        const kind = direction(cp);
+        if (kind == .R or kind == .AL) return true;
+    }
+    return false;
+}
+
 fn firstCodepoint(text: []const u8) u21 {
     if (text.len == 0) return 0;
     const n = std.unicode.utf8ByteSequenceLength(text[0]) catch return 0;
