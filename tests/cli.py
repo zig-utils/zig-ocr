@@ -26,6 +26,89 @@ def cli(*args, data=None, ok=True):
     return p.stdout.decode()
 
 
+def sequence_models(folder):
+    # Black, grey and white emit class 1, class 2 and CTC blank respectively.
+    # The same head is serialized in each format's native input scale and row order.
+    mapping = {"ch": [1, 2], "x": [1, 1], " ": [3]}
+    spec = "[1,1,0,1 O{head}1c4]"
+    codec = json.dumps({"c2l": mapping})
+    weights = struct.pack("<4f", 0, 48, 24, 0)
+    biases = struct.pack("<4f", 0, -24, -6, -12)
+    meta = {"__metadata__": {"vgsl": spec, "codec": codec},
+            "nn.head.lin.weight": dict(dtype="F32", shape=[4, 1], data_offsets=[0, 16]),
+            "nn.head.lin.bias": dict(dtype="F32", shape=[4], data_offsets=[16, 32])}
+    header = json.dumps(meta).encode()
+    header += b" " * (-len(header) % 8)
+    safe = folder / "sequence.safetensors"
+    safe.write_bytes(struct.pack("<Q", len(header)) + header + weights + biases)
+
+    def varint(n):
+        return bytes([n]) if n < 128 else bytes([128 | (n & 127)]) + varint(n >> 7)
+
+    def field(tag, payload):
+        return varint(tag * 8 + 2) + varint(len(payload)) + payload
+
+    metadata = b"".join(field(100, field(1, key.encode()) + field(2, val.encode()))
+                        for key, val in meta["__metadata__"].items())
+    linear = field(10, field(1, weights)) + field(11, field(1, biases))
+    layer = field(1, b"head_lin") + field(140, linear)
+    core = folder / "sequence.mlmodel"
+    core.write_bytes(b"\x08\x01" + field(2, field(100, metadata)) + field(500, field(1, layer)))
+
+    def network(kind, outputs):
+        return struct.pack("<BBBiiiiI", kind, 0, 0, 0, 1, outputs, 0, 0)
+
+    lstm = network(9, 4) + struct.pack("<I", 2) + network(1, 1) + struct.pack("<5i", 1, 1, 0, 1, 0)
+    lstm += network(22, 4) + struct.pack("<BIIf8f", 128, 4, 2, 0, 0, -12, -24, 0, -12, 6, 0, 0)
+    spec = b"[1,1,0,1 O1c4]"
+    lstm += struct.pack("<I", len(spec)) + spec + struct.pack("<4i", 0, 0, 0, 3)
+    unicharset = b"3\nNULL 0\nch 1\nx 1\n"
+    recoder = struct.pack("<I", 3)
+    for ids in ([0], [1, 2], [1, 1]):
+        recoder += struct.pack("<BI" + "i" * len(ids), 1, len(ids), *ids)
+    offsets = [-1] * 24
+    payload = b""
+    for index, data in [(17, lstm), (21, unicharset), (22, recoder), (23, b"5.5.0")]:
+        offsets[index] = 196 + len(payload)
+        payload += data
+    tess = folder / "sequence.traineddata"
+    tess.write_bytes(struct.pack("<i24q", 24, *offsets) + payload)
+    return mapping, (safe, core, tess)
+
+
+def read_mapping(path):
+    with path.open("rb") as f:
+        size, = struct.unpack("<Q", f.read(8))
+        metadata = json.loads(f.read(size))["__metadata__"]
+    return next(iter(json.loads(metadata["kraken_meta"]).values()))["codec"]["c2l"]
+
+
+def check_sequences(folder):
+    mapping, models = sequence_models(folder)
+    line = folder / "sequence.pgm"
+    line.write_bytes(b"P5\n12 1\n255\n" + bytes([255, 0, 0, 128, 128, 255, 0, 0, 255, 0, 0, 255]))
+    line.with_suffix(".gt.txt").write_text("chx")
+    manifest = folder / "sequence.lst"
+    manifest.write_text(str(line) + "\n")
+    for base in models:
+        converted = folder / "converted.safetensors"
+        for dtype in ("--fp32", "--int8"):
+            cli("models", "convert", base, converted, dtype)
+            assert read_mapping(converted) == mapping
+            for beam in ("1", "4"):
+                for path in (base, converted):
+                    doc = json.loads(cli("read", line, "-m", path, "--beam-width", beam))
+                    assert doc["text"] == "chx", (path, doc)
+                    word, = doc["lines"][0]["words"]
+                    assert (word["text"], word["left"], word["width"]) == ("chx", 1, 10), word
+        for mode in ("union", "both"):
+            cli("train", "-t", manifest, "--base", base, "--resize", mode, "--epochs", "1", "-o", folder / "seq")
+            saved = folder / "seq_best.safetensors"
+            assert read_mapping(saved) == (mapping if mode == "union" else {"ch": [1, 2], "x": [1, 1]})
+            assert json.loads(cli("read", line, "-m", saved))["text"] == "chx"
+            saved.unlink()
+
+
 def tiff(count):
     # Two or more independent IFDs, each pointing to one uncompressed grey strip.
     pixels = Path(img).read_bytes()[-1024:]
@@ -62,6 +145,7 @@ def schemas(folder):
 with tempfile.TemporaryDirectory() as tmp:
     folder = Path(tmp)
     schemas(folder)
+    check_sequences(folder)
 
     def validate(name, path):
         subprocess.run(["xmllint", "--nonet", "--noout", "--schema", folder / (name + ".xsd"), path], check=True)
