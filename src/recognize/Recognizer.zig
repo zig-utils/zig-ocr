@@ -178,56 +178,6 @@ pub fn lineToInputTensor(allocator: std.mem.Allocator, net: *const Network, line
     return info.tensor;
 }
 
-fn isEdgePunctArtifact(lbl: []const u8) bool {
-    if (lbl.len == 1) {
-        return lbl[0] == '_' or lbl[0] == '-' or lbl[0] == '.' or lbl[0] == ',' or
-            lbl[0] == '|' or lbl[0] == '~' or lbl[0] == '/' or lbl[0] == '=';
-    }
-    return std.mem.eql(u8, lbl, "—") or std.mem.eql(u8, lbl, "–") or std.mem.eql(u8, lbl, "‚");
-}
-
-/// Strip single low-confidence punctuation artifacts emitted at the extreme left/right
-/// padding boundary (`t` inside the white pad margin) by uninitialized LSTM edge state.
-fn filterEdgeArtifacts(
-    spans: []const ctc.CharSpan,
-    seq_len: usize,
-    scaled_w: u32,
-    pad_px: u32,
-    codec: @import("../model/codec.zig").Codec,
-) []const ctc.CharSpan {
-    if (spans.len < 2 or seq_len == 0 or pad_px == 0) return spans;
-    const padded_w: f64 = @floatFromInt(scaled_w + 2 * pad_px);
-    const pad_t_left: f64 = (@as(f64, @floatFromInt(pad_px)) / padded_w) * @as(f64, @floatFromInt(seq_len));
-    const pad_t_right: f64 = ((@as(f64, @floatFromInt(scaled_w + pad_px))) / padded_w) * @as(f64, @floatFromInt(seq_len));
-
-    var start: usize = 0;
-    var end: usize = spans.len;
-
-    if (start < end) {
-        const s0 = spans[start];
-        const lbl = s0.text(codec);
-        if (@as(f64, @floatFromInt(s0.end_t)) <= pad_t_left + 1.5 and s0.prob < 0.72 and isEdgePunctArtifact(lbl)) {
-            start += 1;
-            if (start < end) {
-                const s1_lbl = spans[start].text(codec);
-                if (std.mem.eql(u8, s1_lbl, " ")) start += 1;
-            }
-        }
-    }
-    if (end > start + 1) {
-        const s_last = spans[end - 1];
-        const lbl = s_last.text(codec);
-        if (@as(f64, @floatFromInt(s_last.start_t)) >= pad_t_right - 1.5 and s_last.prob < 0.72 and isEdgePunctArtifact(lbl)) {
-            end -= 1;
-            if (end > start) {
-                const sp_lbl = spans[end - 1].text(codec);
-                if (std.mem.eql(u8, sp_lbl, " ")) end -= 1;
-            }
-        }
-    }
-    return spans[start..end];
-}
-
 /// Generate a stroke-thinned morphological view (blended 3x3 grayscale dilation)
 /// to open filled-in `e`/`a`/`o` counters and separate bled `mm`/`rn` typewriter stems.
 fn makeThinnedView(allocator: std.mem.Allocator, src: Image.GrayImage) !Image.GrayImage {
@@ -268,13 +218,13 @@ fn makeDarkenedView(allocator: std.mem.Allocator, src: Image.GrayImage, gamma_va
     return dst;
 }
 
-fn candidateQualityScore(allocator: std.mem.Allocator, dec: ctc.DecodedSequence, eff_conf: u8, lex: ?*const ctc.Lexicon, norm_mode: @import("../model/Network.zig").InputNormMode) f32 {
-    var score = @as(f32, @floatFromInt(eff_conf)) - 35.0 * dec.entropy;
+fn candidateQualityScore(allocator: std.mem.Allocator, dec: ctc.DecodedSequence, lex: ?*const ctc.Lexicon, norm_mode: @import("../model/Network.zig").InputNormMode) f32 {
+    var score = @as(f32, @floatFromInt(dec.confidence)) - 35.0 * dec.entropy;
     // Printed German models (`.tesseract_signed`, e.g. `deu`) are slightly more conservative
     // in raw CTC posterior confidence than multilingual Kraken HTR models, yet significantly
     // more faithful to exact German typewriter orthography (`Adamitschka`, `Akkermann`, `Ahrem`,
     // `Ahlbäumer`) when they read a printed strip cleanly (`conf >= 84`, `entropy <= 0.14`).
-    if (norm_mode == .tesseract_signed and eff_conf >= 84 and dec.entropy <= 0.14 and dec.text.len >= 4) {
+    if (norm_mode == .tesseract_signed and dec.confidence >= 84 and dec.entropy <= 0.14 and dec.text.len >= 4) {
         score += 8.5;
     }
     if (lex) |l| {
@@ -282,21 +232,6 @@ fn candidateQualityScore(allocator: std.mem.Allocator, dec: ctc.DecodedSequence,
         score += @as(f32, @floatFromInt(hits)) * 8.0;
     }
     return score;
-}
-
-fn effectiveDecConfidence(
-    dec: ctc.DecodedSequence,
-    seq_len: usize,
-    scaled_w: u32,
-    pad_px: u32,
-    net: *const Network,
-) u8 {
-    if (net.norm_mode != .tesseract_signed or dec.spans.len == 0) return dec.confidence;
-    const clean_spans = filterEdgeArtifacts(dec.spans, seq_len, scaled_w, pad_px, net.codec);
-    if (clean_spans.len == 0) return dec.confidence;
-    var sum: f64 = 0.0;
-    for (clean_spans) |sp| sum += sp.prob;
-    return @intFromFloat(std.math.clamp(@round((sum / @as(f64, @floatFromInt(clean_spans.len))) * 100.0), 0.0, 100.0));
 }
 
 fn isCleanAlphaWord(w: []const u8) bool {
@@ -605,8 +540,7 @@ fn recognizeLineWithSoft(
                 .norm_form = opts.norm_form,
             });
             errdefer dec.deinit(allocator);
-            const eff_conf = effectiveDecConfidence(dec, T, info.scaled_w, info.pad_px, net);
-            var sc = candidateQualityScore(sa, dec, eff_conf, opts.lexicon, net.norm_mode);
+            var sc = candidateQualityScore(sa, dec, opts.lexicon, net.norm_mode);
 
             // Save cleaned candidate string in scratch arena for token-level consensus fusion (line HTR mode)!
             const cand_clean = if (opts.clean_form_name)
@@ -615,19 +549,15 @@ fn recognizeLineWithSoft(
                 try postprocess.normalizeWhitespace(sa, dec.text);
             if (cand_clean.len > 0 and opts.mode == .line) {
                 try alt_cleans.append(sa, cand_clean);
-                try alt_confs.append(sa, eff_conf);
+                try alt_confs.append(sa, dec.confidence);
             }
 
             // On full-page same-family ensembles (e.g. `deu` + Fraktur `deu_latf`), record spatial
             // per-word boxes for every model AND prevent Fraktur fallback from winning the whole
             // line by dropping modern typewriter words or digits!
             if (same_family and opts.mode != .line) {
-                const c_spans = if (net.norm_mode == .tesseract_signed)
-                    filterEdgeArtifacts(dec.spans, T, info.scaled_w, info.pad_px, net.codec)
-                else
-                    dec.spans;
-                const vw = try projectWordBoxes(sa, c_spans, T, info.scaled_w, info.pad_px, net.codec, bbox, line_idx, opts.norm_form);
-                if (vw.len > 0) try page_word_views.append(sa, .{ .words = vw, .conf = eff_conf });
+                const vw = try projectWordBoxes(sa, dec.spans, T, info.scaled_w, info.pad_px, net.codec, bbox, line_idx, opts.norm_form);
+                if (vw.len > 0) try page_word_views.append(sa, .{ .words = vw, .conf = dec.confidence });
 
                 var alnum_n: usize = 0;
                 for (cand_clean) |ch| {
@@ -635,7 +565,7 @@ fn recognizeLineWithSoft(
                 }
                 if (mi == 0 and vi == 0) {
                     primary_alnum_len = alnum_n;
-                    primary_conf = eff_conf;
+                    primary_conf = dec.confidence;
                 } else if (mi > 0) {
                     // Prefer keeping `deu` (models[0]) as the line base on mixed-script lines
                     // unless Fraktur beats `deu` dramatically (+12 pts) without dropping content;
@@ -665,7 +595,7 @@ fn recognizeLineWithSoft(
             // Fast early-skip of redundant `soft_line_img` (`vi == 1`) when `cardStrip` (`vi == 0`)
             // already read crystal-cleanly (`conf >= 98`, `entropy <= 0.012`, clean alpha, and exact
             // lexicon hits when a lexicon is active) — cuts Kraken HTR compute ~35% with zero loss!
-            if (vi == 0 and view_count > 1 and eff_conf >= 98 and dec.entropy <= 0.012 and cand_clean.len >= 4) {
+            if (vi == 0 and view_count > 1 and dec.confidence >= 98 and dec.entropy <= 0.012 and cand_clean.len >= 4) {
                 var all_ok = true;
                 var tok_cnt: usize = 0;
                 var cit = std.mem.tokenizeScalar(u8, cand_clean, ' ');
@@ -711,14 +641,9 @@ fn recognizeLineWithSoft(
             .norm_form = opts.norm_form,
         });
         errdefer dec.deinit(allocator);
-        const eff_conf = effectiveDecConfidence(dec, T, info.scaled_w, info.pad_px, pri_net);
-        const c_spans = if (pri_net.norm_mode == .tesseract_signed)
-            filterEdgeArtifacts(dec.spans, T, info.scaled_w, info.pad_px, pri_net.codec)
-        else
-            dec.spans;
-        const vw = try projectWordBoxes(sa, c_spans, T, info.scaled_w, info.pad_px, pri_net.codec, bbox, line_idx, opts.norm_form);
-        if (vw.len > 0) try page_word_views.append(sa, .{ .words = vw, .conf = eff_conf });
-        const sc = candidateQualityScore(sa, dec, eff_conf, opts.lexicon, pri_net.norm_mode);
+        const vw = try projectWordBoxes(sa, dec.spans, T, info.scaled_w, info.pad_px, pri_net.codec, bbox, line_idx, opts.norm_form);
+        if (vw.len > 0) try page_word_views.append(sa, .{ .words = vw, .conf = dec.confidence });
+        const sc = candidateQualityScore(sa, dec, opts.lexicon, pri_net.norm_mode);
         if (sc > best_score + 2.0) {
             best_dec.?.deinit(allocator);
             best_dec = dec;
@@ -753,7 +678,7 @@ fn recognizeLineWithSoft(
                     .norm_form = opts.norm_form,
                 });
                 errdefer dec.deinit(allocator);
-                const sc = candidateQualityScore(sa, dec, dec.confidence, opts.lexicon, net.norm_mode);
+                const sc = candidateQualityScore(sa, dec, opts.lexicon, net.norm_mode);
                 const cand_clean = if (opts.clean_form_name)
                     try postprocess.cleanFormNameReading(sa, dec.text)
                 else
@@ -796,8 +721,7 @@ fn recognizeLineWithSoft(
                 .norm_form = opts.norm_form,
             });
             errdefer dec.deinit(allocator);
-            const eff_conf = effectiveDecConfidence(dec, fwd.logits.shape.w, info.scaled_w, info.pad_px, best_m);
-            const sc = candidateQualityScore(sa, dec, eff_conf, opts.lexicon, best_m.norm_mode);
+            const sc = candidateQualityScore(sa, dec, opts.lexicon, best_m.norm_mode);
             const cand_clean = if (opts.clean_form_name)
                 try postprocess.cleanFormNameReading(sa, dec.text)
             else
@@ -824,16 +748,11 @@ fn recognizeLineWithSoft(
     defer dec.deinit(allocator);
 
     const best_net = models[best_codec_idx];
-    const clean_spans = if (best_net.norm_mode == .tesseract_signed)
-        filterEdgeArtifacts(dec.spans, best_seq_len, best_scaled_w, best_pad_px, best_net.codec)
-    else
-        dec.spans;
-
     // Project CTC character cut spans back into exact page WordBox pixel rectangles
     // subtracting the horizontal `pad_px` added by `lineToInputTensorDetailed`!
     const words = try projectWordBoxes(
         allocator,
-        clean_spans,
+        dec.spans,
         best_seq_len,
         best_scaled_w,
         best_pad_px,
@@ -857,7 +776,7 @@ fn recognizeLineWithSoft(
         did_spatial_fuse = true;
     }
 
-    // Re-decode filtered spans (or join spatially-fused words so `line.text` matches `line.words`!).
+    // Preserve the decoder reading unless multiple views contributed words.
     const raw_text = if (did_spatial_fuse) blk: {
         var joined: std.ArrayList(u8) = .empty;
         errdefer joined.deinit(allocator);
@@ -866,10 +785,6 @@ fn recognizeLineWithSoft(
             try joined.appendSlice(allocator, w.text);
         }
         break :blk try joined.toOwnedSlice(allocator);
-    } else if (clean_spans.len != dec.spans.len) blk: {
-        var text: std.ArrayList(u8) = .empty;
-        for (clean_spans) |sp| try text.appendSlice(sa, sp.text(best_net.codec));
-        break :blk try unicode.normalize(allocator, text.items, opts.norm_form);
     } else try allocator.dupe(u8, dec.text);
     errdefer allocator.free(raw_text);
 
@@ -903,16 +818,12 @@ fn recognizeLineWithSoft(
     } else fused_base;
     errdefer allocator.free(clean_text);
 
-    // Recompute confidence over fused words / filtered spans.
+    // Only spatial fusion replaces the decoder’s token confidence.
     var line_conf: u8 = dec.confidence;
     if (did_spatial_fuse and words.len > 0) {
         var wsum: u64 = 0;
         for (words) |w| wsum += w.conf;
         line_conf = @intCast(std.math.clamp(wsum / words.len, 0, 100));
-    } else if (clean_spans.len > 0) {
-        var conf_sum: f64 = 0.0;
-        for (clean_spans) |sp| conf_sum += sp.prob;
-        line_conf = @intFromFloat(std.math.clamp(@round((conf_sum / @as(f64, @floatFromInt(clean_spans.len))) * 100.0), 0.0, 100.0));
     }
 
     return .{
