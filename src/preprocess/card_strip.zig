@@ -1243,6 +1243,96 @@ pub fn cleanSegmentedPageLineDetailed(allocator: std.mem.Allocator, src: Image.G
     return .{ .image = try cropped.pad(allocator, pad_x, pad_y, pad_x, pad_y, 255), .origin_x = min_x, .origin_y = min_y -| 8, .pad_x = pad_x, .pad_y = pad_y };
 }
 
+/// Identify the printed colon at the end of a clipped form heading.
+/// Measure its two dots against the strip width, since the same form can
+/// include different amounts of whitespace above and below the name.
+pub fn hasPrintedLabel(img: Image.GrayImage) bool {
+    const w = img.width;
+    const h = img.height;
+    if (w < 400 or h < 48 or w < h * 3 or w > h * 10) return false;
+    const unit = w / 200;
+    const dark = 155;
+    var x = w / 30;
+    while (x < w / 7) : (x += 1) {
+        var y = h / 4;
+        const end = h * 19 / 20;
+        while (y < end) {
+            while (y < end and img.at(x, y) >= dark) y += 1;
+            const top = y;
+            while (y < end and img.at(x, y) < dark) y += 1;
+            const a = y - top;
+            if (a < unit or a > 2 * unit) continue;
+            const gap_start = y;
+            while (y < end and img.at(x, y) >= dark) y += 1;
+            const gap = y - gap_start;
+            if (gap < unit / 2 or gap > 2 * unit) continue;
+            const bottom = y;
+            while (y < end and img.at(x, y) < dark) y += 1;
+            const b = y - bottom;
+            if (b < unit or b > 2 * unit or @max(a, b) * 2 > @min(a, b) * 3) continue;
+            if (y - top < 3 * unit or y - top > 5 * unit) continue;
+            // Require two compact aligned dots, clear of any letter stem.
+            var lo = x;
+            var hi = x;
+            for ([_]u32{ top + a / 2, bottom + b / 2 }) |cy| {
+                while (lo > 0 and img.at(lo - 1, cy) < dark) lo -= 1;
+                while (hi < w and img.at(hi, cy) < dark) hi += 1;
+            }
+            if (hi - lo < unit or hi - lo > 2 * unit + 2) continue;
+            const cx = (lo + hi) / 2;
+            if (img.at(cx, top + a / 2) >= dark or img.at(cx, bottom + b / 2) >= dark) continue;
+            const pad = @max(1, unit / 2);
+            if (lo < pad or hi + pad >= w or top < pad or y + pad >= h) continue;
+            var clear = true;
+            for (top - pad..y + pad) |j| {
+                if (img.at(lo - pad, @intCast(j)) < dark or img.at(hi + pad, @intCast(j)) < dark) clear = false;
+            }
+            for (lo..hi) |i| {
+                if (img.at(@intCast(i), top - pad) < dark or img.at(@intCast(i), y + pad) < dark or
+                    img.at(@intCast(i), gap_start + gap / 2) < dark) clear = false;
+            }
+            if (!clear) continue;
+            // Require ink from the heading beside the colon and near the
+            // left edge. A pair of dots in otherwise blank space is noise.
+            var left: u32 = 0;
+            var near: u32 = 0;
+            for (top..y) |j| {
+                const row = img.row(@intCast(j));
+                for (row[0 .. 3 * unit]) |v| left += @intFromBool(v < dark);
+                for (row[lo -| (4 * unit) .. lo - pad]) |v| near += @intFromBool(v < dark);
+            }
+            if (left < unit * unit or near < 2 * unit * unit) continue;
+            return true;
+        }
+    }
+    return false;
+}
+
+test "printed label requires two aligned isolated dots with adjacent lettering at multiple scales" {
+    const a = std.testing.allocator;
+    for ([_]u32{ 1, 2, 3 }) |scale| {
+        var img = try Image.GrayImage.initFill(a, 1000 * scale, 210 * scale, 232);
+        defer img.deinit(a);
+        const ink = struct {
+            fn rect(g: *Image.GrayImage, s: u32, x: u32, y: u32, w: u32, h: u32) void {
+                for (y * s..(y + h) * s) |row| @memset(g.rowMut(@intCast(row))[x * s .. (x + w) * s], 40);
+            }
+        }.rect;
+        ink(&img, scale, 65, 114, 8, 8);
+        ink(&img, scale, 65, 128, 8, 8);
+        try std.testing.expect(!hasPrintedLabel(img));
+        ink(&img, scale, 0, 114, 11, 22);
+        ink(&img, scale, 48, 114, 11, 22);
+        try std.testing.expect(hasPrintedLabel(img));
+        // Joining the dots produces a stem, not a separator.
+        ink(&img, scale, 68, 122, 2, 6);
+        try std.testing.expect(!hasPrintedLabel(img));
+        @memset(img.pixels, 232);
+        for (0..40) |i| ink(&img, scale, 12 * @as(u32, @intCast(i)), 120, 6, 6);
+        try std.testing.expect(!hasPrintedLabel(img));
+    }
+}
+
 /// Full archival card-strip preprocessing pipeline.
 pub fn cleanCardStrip(allocator: std.mem.Allocator, src: Image.GrayImage, opts: Options) !CleanResult {
     if (isSliver(src.width, src.height, opts.min_crop_width, opts.min_aspect_ratio)) {
