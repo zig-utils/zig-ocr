@@ -730,32 +730,22 @@ fn decodePrefixBeam(
         }
 
         // Select top_k classes at timestep t (always including blank=0), filtering sub-0.4% noise.
-        var n_top: usize = 0;
-        for (0..num_classes) |c| {
+        // Reserve slot zero. The remaining candidates are unsorted, so
+        // restoring blank by overwriting the last slot can evict the winner.
+        top_buf[0] = .{ .c = 0, .lp = row[0] };
+        var n_top: usize = 1;
+        for (1..num_classes) |c| {
             const lp = row[c];
-            if (c != 0 and lp < -5.5) continue;
+            if (lp < -5.5) continue;
             if (n_top < top_k) {
                 top_buf[n_top] = .{ .c = @intCast(c), .lp = lp };
                 n_top += 1;
             } else {
-                var min_i: usize = 0;
-                for (1..top_k) |i| {
+                var min_i: usize = 1;
+                for (2..top_k) |i| {
                     if (top_buf[i].lp < top_buf[min_i].lp) min_i = i;
                 }
                 if (lp > top_buf[min_i].lp) top_buf[min_i] = .{ .c = @intCast(c), .lp = lp };
-            }
-        }
-        var has_blank = false;
-        for (top_buf[0..n_top]) |e| if (e.c == 0) {
-            has_blank = true;
-            break;
-        };
-        if (!has_blank) {
-            if (n_top < top_k) {
-                top_buf[n_top] = .{ .c = 0, .lp = row[0] };
-                n_top += 1;
-            } else if (n_top > 0) {
-                top_buf[n_top - 1] = .{ .c = 0, .lp = row[0] };
             }
         }
 
@@ -979,5 +969,20 @@ test "OCR confusion-weighted lexicon reranker corrects visual OCR confusions wit
         const fixed = try lex.correctText(a, tc[0]);
         defer a.free(fixed);
         try std.testing.expectEqualStrings(tc[1], fixed);
+    }
+}
+
+test "prefix beam keeps the winning class at every position when reserving blank" {
+    const a = std.testing.allocator;
+    const alphabet = "abcdefgh";
+    const codec = try Codec.initFromCorpus(a, &.{alphabet}, .nfc);
+    defer codec.deinit(a);
+    for (alphabet, 1..) |letter, winner| {
+        var logits: [alphabet.len + 1]f32 = @splat(1.0);
+        logits[0] = -8.0;
+        logits[winner] = 4.0;
+        const result = try decode(a, &logits, logits.len, 1, codec, .{ .beam_width = 2 });
+        defer result.deinit(a);
+        try std.testing.expectEqualStrings(&.{letter}, result.text);
     }
 }
