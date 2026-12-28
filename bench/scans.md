@@ -238,3 +238,66 @@ but lost 34 exact lines. Its SHA-256 was
 The conflicting and empty references described above remain in every
 comparison. Empty references alone contributed 5,828 Kraken edits and
 6,112 Tesseract edits in the fixed-model runs.
+
+## Line orientation, form rules and clipped strokes
+
+Compare `3be12d6` with `5f92b29` on all 636 scans, 54,234 regions and
+496,768 reference code points. Both runs used the same weights and
+greedy decoding. The counts below use raw text and keep every scored
+region, including the conflicting references above. These are regression
+measurements on scans used to develop the changes.
+
+A page regresses when its total edit count exceeds the count at
+`bf73959`. A recovery brings one of the 20 Kraken or 41 Tesseract
+regressions at `3be12d6` back to or below that baseline. A recovered
+page can still have transcription errors.
+
+| Fixed model | Edits before → after | CER before → after | Exact regions before → after | Recovered | Still above | Newly above |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Kraken modern print | 155,401 → 154,453 | 31.28% → 31.09% | 26,377 → 26,456 | 3 | 17 | 0 |
+| Tesseract English | 136,962 → 135,878 | 27.57% → 27.35% | 31,383 → 31,509 | 20 | 21 | 0 |
+
+| Set | Kraken edits before → after | Kraken pages above baseline | Tesseract edits before → after | Tesseract pages above baseline |
+| --- | ---: | ---: | ---: | ---: |
+| Development forms | 18,795 → 18,232 | 1 | 11,154 → 10,508 | 6 |
+| Test forms | 8,177 → 7,838 | 0 | 5,223 → 4,848 | 0 |
+| Receipts | 83,063 → 83,063 | 1 | 76,071 → 76,064 | 11 |
+| Historical lines | 45,366 → 45,320 | 15 | 44,514 → 44,458 | 4 |
+
+Relative to `3be12d6`, Kraken improved on 145 pages and worsened on 11.
+Tesseract improved on 176 and worsened on 23. Among the previous
+regressions, Kraken improved on six pages and worsened on three,
+while Tesseract improved on 24 and worsened on two. The remaining 17
+Kraken pages exceeded `bf73959` by 84 edits in total. The remaining 21
+Tesseract pages exceeded it by 73.
+
+### What changed
+
+Both engines read sideways strips in either direction and preserve the
+source coordinates of words. On forms, orientation accounted for 902
+fewer Kraken edits. Tesseract also separates horizontal rules from
+touching letter strokes. On long bilevel historical lines, correcting
+the baseline slope removed 35 Kraken edits. Clearing sparse fragments
+of neighboring lines without changing the margins removed another 11
+Kraken edits and 56 Tesseract edits. The two bilevel changes require
+a strip at least 16 pixels high and at least three times as wide as it
+is high. No form or receipt crop met both the geometry and bilevel tests.
+
+### Remaining differences
+
+On form `88547278_88547279`, 96 of 229 boxes have empty references.
+Compared with `bf73959`, Kraken removed 20 edits on nonempty references
+and added 28 on empty ones. Tesseract removed 10 and added 25,
+respectively. Receipt case alone accounts for 2,316 inexact regions
+for Kraken and 3,802 for Tesseract. A separate error on receipt
+`X51007231331` is Kraken reading repeated zeros as capital O.
+
+Using the historical model commands above on all 76 historical pages
+gives the following totals across 636 pages. These runs use the same
+form and receipt results. With Antiqua, three pages that were at or
+below baseline with modern print at `3be12d6` exceed it.
+
+| Historical models | All edits | CER | Exact regions | Total pages above baseline |
+| --- | ---: | ---: | ---: | ---: |
+| Kraken Antiqua | 128,860 | 25.94% | 26,558 | 8 |
+| Tesseract English and Greek | 112,952 | 22.74% | 31,641 | 18 |

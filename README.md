@@ -124,8 +124,19 @@ own orientation handling.
 
 On bilevel strips, both engines check for a second line cut off at the top
 or bottom. A fragment must contain several strokes, be separated by a gap
-and leave substantial text in the center. Word boxes follow the retained
-rows. On textured grayscale scans, the recognizer checks local variation
+and leave substantial text in the center. In single-line mode, sparse
+fragments require a wider gap. The recognizer clears them to paper while
+keeping the margins. It crops denser fragments and maps word boxes to
+the retained rows.
+
+For long bilevel lines with variable-width Kraken models, the recognizer
+also checks whether shifting columns brings the strokes into horizontal
+alignment. It skips weak slopes and shifts that would clip more than 1%
+of the ink. Word boxes map back to the original slope. Tesseract keeps
+the original grid and separates thin horizontal form rules from touching
+letter strokes before estimating the text height.
+
+On textured grayscale scans, the recognizer checks local variation
 before stretching the contrast. Smoothing applies to faint Kraken input
 and can also apply at higher contrast for Tesseract, whose center-row
 normalization can amplify fine dots.
