@@ -8,6 +8,16 @@ const BBox = @import("../segment/types.zig").BBox;
 
 pub const Views = [2]line_band.Band;
 
+fn paperLevel(src: GrayImage) ?u8 {
+    const lo, const hi = std.mem.minMax(u8, src.pixels);
+    if (hi - lo < 32) return null;
+    var sum: u64 = 0;
+    for (src.pixels) |v| sum += v;
+    const mid = (@as(u64, lo) + hi) * src.pixels.len;
+    if (2 * sum == mid) return null;
+    return if (2 * sum > mid) hi else lo;
+}
+
 // At fivefold enlargement one source row spans several network samples.
 // Measure the outer antialiased edges, not just the solid cores of stems.
 // Compare a one-row paper border with one additional row of uncertainty.
@@ -16,12 +26,7 @@ pub fn baseline(a: std.mem.Allocator, src: GrayImage, box: BBox, target: usize) 
     const band = line_band.center(src, box);
     const img = band.image;
     const lo, const hi = std.mem.minMax(u8, img.pixels);
-    if (hi - lo < 32) return null;
-    var sum: u64 = 0;
-    for (img.pixels) |v| sum += v;
-    const mid = (@as(u64, lo) + hi) * img.pixels.len;
-    if (2 * sum == mid) return null;
-    const paper = if (2 * sum > mid) hi else lo;
+    const paper = paperLevel(img) orelse return null;
     const tolerance = (hi - lo) / 16;
     var top = img.height;
     var end: u32 = 0;
@@ -60,6 +65,56 @@ test "enlarged baseline keeps detached gray marks and maps only physical rows" {
             try std.testing.expectEqual(box.y, view.box.y);
             try std.testing.expectEqual(box.w, view.box.w);
         }
+        for (src.pixels) |*v| v.* = 255 - v.*;
+    }
+}
+
+// A fractional edge can move by a full source row when measured on the
+// original grid. Locate it at half-pixel resolution before Tesseract's
+// integer crop and contrast scans. The second view keeps extra paper
+// above and below the ink, reducing the projected pitch to about 3/4.
+// No synthetic row ever participates in the page coordinate transform.
+pub fn signed(a: std.mem.Allocator, src: GrayImage, box: BBox, target: usize) !?Views {
+    if (src.height < 4 or src.width < 3 or 7 * src.height > 10 * target) return null;
+    const margin = (src.height + 3) / 6;
+    _ = Image.validateDimensions(2 * src.width, 2 * (src.height + 2 * margin)) catch return null;
+    const paper = paperLevel(src) orelse return null;
+    const padded = try src.pad(a, 0, margin, 0, margin, paper);
+    errdefer padded.deinit(a);
+    // For reductions, compare the native paper border with its finer
+    // sampling. Below the linear interpolation range both views would
+    // integrate the same areas, so the height check excludes them.
+    const fine = if (src.height > target) padded else try src.resizeLanczos3(a, 2 * src.width, 2 * src.height);
+    errdefer if (src.height <= target) fine.deinit(a);
+    const extended = try padded.resizeLanczos3(a, 2 * padded.width, 2 * padded.height);
+    if (src.height <= target) padded.deinit(a);
+    return .{
+        .{ .image = fine, .box = box },
+        .{ .image = extended, .box = box },
+    };
+}
+
+test "half-pixel measurements preserve polarity and source coordinates" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var src = try GrayImage.initFill(a, 20, 12, 255);
+    const box: BBox = .{ .x = 14, .y = 10, .w = 31, .h = 20 };
+    try std.testing.expect(try signed(a, src, box, 36) == null);
+    for (1..11) |y| @memset(src.rowMut(@intCast(y))[4..8], 12);
+    try std.testing.expect(try signed(a, src, box, 8) == null);
+    const reduced = (try signed(a, src, box, 11)).?;
+    try std.testing.expectEqual(16, reduced[0].image.height);
+    try std.testing.expectEqual(32, reduced[1].image.height);
+    for ([_]u8{ 255, 0 }) |paper| {
+        const views = (try signed(a, src, box, 12)).?;
+        try std.testing.expectEqual(24, views[0].image.height);
+        try std.testing.expectEqual(32, views[1].image.height);
+        for (views) |view| {
+            try std.testing.expectEqual(box, view.box);
+            try std.testing.expectEqual(40, view.image.width);
+        }
+        try std.testing.expectEqual(paper, views[1].image.row(0)[0]);
         for (src.pixels) |*v| v.* = 255 - v.*;
     }
 }

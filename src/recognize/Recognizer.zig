@@ -1317,11 +1317,20 @@ fn predictResolved(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Net
     errdefer dec.deinit(a);
     const score = readingScore(dec.confidence, dec.entropy);
     if (net.input_width != 0 or score >= 95 or isBitonal(src)) return initial;
-    if (net.norm_mode != .kraken_invert or net.seg_type != .baselines or net.one_channel_mode != 'L') return initial;
-    const views = try resolution.baseline(tmp, src, box, net.input_height) orelse return initial;
+    const views = switch (net.norm_mode) {
+        .kraken_invert => if (net.seg_type == .baselines and net.one_channel_mode == 'L')
+            try resolution.baseline(tmp, src, box, net.input_height) orelse return initial
+        else
+            return initial,
+        .tesseract_signed => blk: {
+            const height = if (net.input_height == 1 and net.input_channels > 3) net.input_channels else net.input_height;
+            break :blk try resolution.signed(tmp, src, box, height) orelse return initial;
+        },
+    };
     var winner: ?LinePrediction = null;
     errdefer if (winner) |prev| prev.prediction.dec.deinit(a);
-    var best = score + 3;
+    var best = score;
+    var confirmed = false;
     for (views) |band| {
         const sample = predictSample(a, tmp, net, band, opts) catch |err| switch (err) {
             error.InvalidDimensions, error.ImageTooLarge => continue,
@@ -1329,15 +1338,23 @@ fn predictResolved(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Net
         };
         const other = sample.prediction.dec;
         const quality = readingScore(other.confidence, other.entropy);
-        if (other.text.len != 0 and quality > best) {
+        if (winner) |prev| confirmed = std.mem.eql(u8, prev.prediction.dec.text, other.text);
+        if (other.text.len != 0 and (winner == null or quality > best)) {
             if (winner) |prev| prev.prediction.dec.deinit(a);
             best = quality;
             winner = sample;
         } else other.deinit(a);
     }
-    if (winner == null) return initial;
+    const result = winner orelse return initial;
+    // Only relax the score margin if both Tesseract grids independently
+    // decode the same sequence. Neither measurement may change its text.
+    const margin: f32 = if (net.norm_mode == .tesseract_signed and confirmed) 0 else 3;
+    if (best <= score + margin) {
+        result.prediction.dec.deinit(a);
+        return initial;
+    }
     dec.deinit(a);
-    return winner.?;
+    return result;
 }
 
 fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
