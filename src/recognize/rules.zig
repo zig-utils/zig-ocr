@@ -2,6 +2,26 @@
 const std = @import("std");
 const GrayImage = @import("../image/Image.zig").GrayImage;
 
+// The larger intensity cluster can be ink in a tight crop of bold type.
+// Trust the margin when each side independently lies on the same side of
+// the intensity midpoint. A table rule can make the sides disagree.
+pub fn edgePaper(src: GrayImage, lo: u8, hi: u8) ?u8 {
+    var sides: [4]i64 = @splat(0);
+    const mid = @as(i64, lo) + hi;
+    for (src.row(0), src.row(src.height - 1)) |top, bottom| {
+        sides[0] += 2 * @as(i64, top) - mid;
+        sides[1] += 2 * @as(i64, bottom) - mid;
+    }
+    for (0..src.height) |y| {
+        const row = src.row(@intCast(y));
+        sides[2] += 2 * @as(i64, row[0]) - mid;
+        sides[3] += 2 * @as(i64, row[src.width - 1]) - mid;
+    }
+    if (std.mem.min(i64, &sides) > 0) return hi;
+    if (std.mem.max(i64, &sides) < 0) return lo;
+    return null;
+}
+
 const Ink = struct {
     mid: u16,
     paper: u8,
@@ -45,11 +65,13 @@ const Edge = enum {
     }
 };
 
+const Mode = enum { isolated, full_width };
+
 const Rule = struct {
     depth: u32 = 0,
     touches: bool = false,
 
-    fn detect(src: GrayImage, ink: Ink, edge: Edge) Rule {
+    fn detect(src: GrayImage, ink: Ink, edge: Edge, mode: Mode) Rule {
         // Look for a thin, nearly continuous line close to the edge.
         // Text can interrupt the rule where the strokes meet.
         var first = src.height;
@@ -65,6 +87,18 @@ const Rule = struct {
         }
         if (end == 0 or first > src.height / 8 or end - first > @max(2, src.height / 8) or
             2 * longest < src.width) return .{};
+        if (mode == .full_width) {
+            // A border that spans every column can touch bold type without
+            // leaving the clear separator required by the isolated pass.
+            if (longest != src.width) return .{};
+            var sparse = false;
+            for (end..end + 3) |i| {
+                const row = Row.measure(src.row(edge.y(src.height, @intCast(i))), ink);
+                if (4 * row.count < 3 * src.width) sparse = true;
+            }
+            if (!sparse) return .{};
+            return .{ .depth = end, .touches = true };
+        }
         // cropLine already discounts a solid border on the outermost row.
         if (end == 1 and longest == src.width) return .{};
 
@@ -106,16 +140,36 @@ const Rule = struct {
 };
 
 pub fn separate(a: std.mem.Allocator, src: GrayImage) !?GrayImage {
-    if (src.height < 12 or 2 * src.width < 3 * src.height) return null;
+    return split(a, src, .isolated);
+}
+
+/// Alternative for a solid border fused to the letter strokes. Keep
+/// the untouched image available because a heavy bar can also be text.
+pub fn separateFullWidth(a: std.mem.Allocator, src: GrayImage) !?GrayImage {
+    return split(a, src, .full_width);
+}
+
+fn split(a: std.mem.Allocator, src: GrayImage, mode: Mode) !?GrayImage {
+    switch (mode) {
+        .isolated => if (src.height < 12 or 2 * src.width < 3 * src.height) return null,
+        .full_width => if (src.height < 10 or src.width < src.height) return null,
+    }
     const lo, const hi = std.mem.minMax(u8, src.pixels);
-    if (hi - lo < 8) return null;
+    if (hi - lo < (if (mode == .isolated) @as(u8, 8) else 64)) return null;
     var ink: Ink = .{ .mid = @as(u16, lo) + hi, .paper = hi };
     var dark: usize = 0;
     for (src.pixels) |px| dark += @intFromBool(ink.contains(px));
     if (2 * dark > src.pixels.len) ink.paper = lo;
-    if (5 * @min(dark, src.pixels.len - dark) > 2 * src.pixels.len) return null;
-    const top = Rule.detect(src, ink, .top);
-    const bottom = Rule.detect(src, ink, .bottom);
+    if (mode == .isolated and 5 * @min(dark, src.pixels.len - dark) > 2 * src.pixels.len) return null;
+    // In a tightly boxed bold word the minority color can be paper.
+    // A solid paper row is a margin, never a rule to reconstruct.
+    if (mode == .full_width) {
+        if (edgePaper(src, lo, hi)) |paper| {
+            if (paper != ink.paper) return null;
+        }
+    }
+    const top = Rule.detect(src, ink, .top, mode);
+    const bottom = Rule.detect(src, ink, .bottom, mode);
     if (top.depth + bottom.depth == 0) return null;
 
     // Require a separate text body. Preserve lone dashes and rules.
@@ -159,10 +213,48 @@ test "a lone rule and dense disconnected serifs are not form borders" {
     defer src.deinit(a);
     @memset(src.rowMut(18), 0);
     try std.testing.expect(try separate(a, src) == null);
+    try std.testing.expect(try separateFullWidth(a, src) == null);
     @memset(src.rowMut(18), 255);
     for (0..6) |i| {
         @memset(src.rowMut(18)[8 * i ..][0..7], 0);
         for (4..18) |y| src.rowMut(@intCast(y))[8 * i] = 0;
     }
     try std.testing.expect(try separate(a, src) == null);
+    try std.testing.expect(try separateFullWidth(a, src) == null);
+}
+
+test "a full width edge rule leaves only stems supported by two interior rows" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 40, 14, 255);
+    defer src.deinit(a);
+    for (4..13) |y| {
+        for (0..4) |i| @memset(src.rowMut(@intCast(y))[i * 10 + 2 ..][0..5], 0);
+    }
+    src.rowMut(12)[8] = 0;
+    @memset(src.rowMut(13), 0);
+    for (0..2) |_| {
+        const paper = src.pixels[0];
+        try std.testing.expect(try separate(a, src) == null);
+        const clear = (try separateFullWidth(a, src)).?;
+        defer clear.deinit(a);
+        try std.testing.expectEqualSlices(u8, src.row(11), clear.row(13));
+        try std.testing.expectEqualSlices(u8, src.row(12), clear.row(12));
+        try std.testing.expect(std.mem.allEqual(u8, src.row(13), 255 - paper));
+        for (src.pixels) |*px| px.* = 255 - px.*;
+    }
+    src.rowMut(13)[21] = 255;
+    try std.testing.expect(try separateFullWidth(a, src) == null);
+}
+
+test "a white margin beside heavy print is not a reversed border" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 40, 20, 255);
+    defer src.deinit(a);
+    for (1..19) |y| {
+        for (0..4) |i| @memset(src.rowMut(@intCast(y))[i * 10 + 1 ..][0..8], 0);
+    }
+    for (0..2) |_| {
+        try std.testing.expect(try separateFullWidth(a, src) == null);
+        for (src.pixels) |*v| v.* = 255 - v.*;
+    }
 }

@@ -967,25 +967,7 @@ fn prepareView(tmp: std.mem.Allocator, net: *const Network, src: Image.GrayImage
     return view;
 }
 
-// The larger intensity cluster can be ink in a tight crop of bold type.
-// Trust the margin when each side independently lies on the same side of
-// the intensity midpoint. A table rule can make the sides disagree.
-fn edgePaper(src: Image.GrayImage, lo: u8, hi: u8) ?u8 {
-    var sides: [4]i64 = @splat(0);
-    const mid = @as(i64, lo) + hi;
-    for (src.row(0), src.row(src.height - 1)) |top, bottom| {
-        sides[0] += 2 * @as(i64, top) - mid;
-        sides[1] += 2 * @as(i64, bottom) - mid;
-    }
-    for (0..src.height) |y| {
-        const row = src.row(@intCast(y));
-        sides[2] += 2 * @as(i64, row[0]) - mid;
-        sides[3] += 2 * @as(i64, row[src.width - 1]) - mid;
-    }
-    if (std.mem.min(i64, &sides) > 0) return hi;
-    if (std.mem.max(i64, &sides) < 0) return lo;
-    return null;
-}
+const edgePaper = @import("rules.zig").edgePaper;
 
 fn solidColumn(src: Image.GrayImage, x: u32, paper: i16, range: u8) bool {
     for (0..src.height) |y| {
@@ -1304,6 +1286,28 @@ fn hasPaperTexture(src: Image.GrayImage) bool {
 }
 
 fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
+    const initial = try predictPrint(a, tmp, net, src, box, opts);
+    errdefer initial.prediction.dec.deinit(a);
+    const dec = initial.prediction.dec;
+    const score = readingScore(dec.confidence, dec.entropy);
+    if (net.input_width != 0 or score >= 95) return initial;
+    if (net.norm_mode == .kraken_invert and (net.seg_type != .baselines or net.one_channel_mode != 'L')) return initial;
+
+    const clean = try @import("rules.zig").separateFullWidth(tmp, src) orelse return initial;
+    const alt = predictPrint(a, tmp, net, clean, box, opts) catch |err| switch (err) {
+        error.InvalidDimensions, error.ImageTooLarge => return initial,
+        else => return err,
+    };
+    const other = alt.prediction.dec;
+    if (other.text.len != 0 and readingScore(other.confidence, other.entropy) > score + 3) {
+        dec.deinit(a);
+        return alt;
+    }
+    other.deinit(a);
+    return initial;
+}
+
+fn predictPrint(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
     const view = try recognitionView(tmp, net, src, box);
     const initial = try predictStrokes(a, tmp, net, src, box, view, opts);
     errdefer initial.prediction.dec.deinit(a);
