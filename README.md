@@ -126,10 +126,22 @@ and page segmentation retain their own orientation handling.
 
 Excess paper above and below the text can shrink letters during
 resizing. On uncertain lines, variable-width Tesseract and grayscale
-Kraken baseline models can compare a tighter view that keeps all ink,
-including detached punctuation. The recognizer uses that view only
-when its nonempty reading improves the entropy-adjusted confidence
-by more than three points.
+Kraken baseline models can compare a second view that retains the ink
+band, including detached punctuation. A new reading must be nonempty
+and improve the entropy-adjusted confidence by more than three points.
+
+Tesseract keeps at least three rows of context above and below small
+type, filling missing rows with the estimated paper color. When a
+change in scale could move strokes across pooling cells, it can check
+the reading on a third sampling grid. Synthetic paper stays outside
+the reported word boxes.
+
+Kraken also checks for one-sided margins around letters less than
+twelve pixels tall. Losing a faint character can raise the average
+confidence of the remaining characters. The recognizer compares CTC
+tokens to distinguish a deletion or isolated substitution from changes
+across a word. On short or ambiguous strips it can check the reading
+with balanced margins. These comparisons can add inference time.
 
 On bilevel strips, both engines check for a second line cut off at the top
 or bottom. A fragment must contain several strokes, be separated by a gap

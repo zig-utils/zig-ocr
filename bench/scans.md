@@ -650,3 +650,73 @@ every changed edit count, every tall region and the flagged pages.
 It also reproduced all 3,364 paired readings. Single-worker and batch
 output agreed on all 5,610 readings. All 25,984 projected word boxes
 stayed inside the source images.
+
+## Context around small print and token loss
+
+The starting revision `fadab63` had 10 Kraken pages and 30 Tesseract
+pages above their counts at `a05a7fa`. The earlier revision used the
+same models, references, region coordinates and raw greedy scoring.
+We counted a page as recovered when its edit count returned to or
+fell below its own `a05a7fa` count.
+
+### Changes in recognition
+
+* Removing faint letters can increase mean confidence because the
+  surviving letters have higher probabilities. Kraken now checks the
+  number of decoded tokens and whether a change affects one or several
+  positions. The comparison uses complete codec mappings. On the forms
+  it restored `We`, `Tammi` and `FIFTH` and retained `PORTLAND`.
+* A short baseline can have excess paper on just one side even when
+  text occupies more than two thirds of the strip. Kraken checks for
+  that imbalance when the ink is less than twelve pixels tall.
+* Tesseract can lose context as small letters move across pooling
+  cells. It balances the paper around the text and compares another
+  sampling grid when the readings disagree. It recovered `Pressure`,
+  `0465E`, `RESEARCH` and `GST SUMMARY`. On `X51005676548` it restored
+  the missing colon in `Time: 14:24:00`. The reference uses uppercase
+  and the remaining case differences still count.
+
+### Results on all 636 scans
+
+At `67f1463` all 40 flagged engine and page combinations recovered.
+Five of the ten Kraken pages improved beyond `a05a7fa`, and five tied.
+For Tesseract, eleven improved beyond that revision and nineteen tied.
+No other page crossed above its `a05a7fa` count.
+
+| Engine | Edits at fadab63 → current | CER | Exact regions | Better / tied / worse pages vs fadab63 | Better / tied / worse pages vs a05a7fa |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Kraken | 139,121 → 138,888 | 28.01% → 27.96% | 27,875 → 27,918 | 88 / 507 / 41 | 176 / 460 / 0 |
+| Tesseract | 132,574 → 132,485 | 26.69% → 26.67% | 32,650 → 32,667 | 59 / 538 / 39 | 77 / 559 / 0 |
+
+| Set | Kraken edits before → after | Tesseract edits before → after |
+| --- | ---: | ---: |
+| FUNSD training | 15,831 → 15,670 | 9,594 → 9,519 |
+| FUNSD test | 7,053 → 6,997 | 4,456 → 4,436 |
+| GT4HistComment | 34,117 → 34,118 | 44,267 → 44,266 |
+| SROIE test | 82,120 → 82,103 | 74,257 → 74,264 |
+
+Against the immediate starting point `fadab63`, Kraken improved on
+216 regions and worsened on 134, including 78 former exact matches.
+Tesseract improved on 108 and worsened on 75, including 31 former
+exact matches. For example, Kraken changed a correct `NAME` on
+`0060007216` to `NMIAE`. These losses count in the totals.
+
+There are still 26,316 Kraken regions and 21,567 Tesseract regions
+with at least one edit. The [two pages above the older threshold](#two-pages-still-above-threshold)
+still exceed their `bf73959` counts by one and two edits respectively.
+On empty references, outputs account for 5,893 Kraken edits and 6,090
+Tesseract edits. Case alone differs on 2,910 Kraken regions and
+4,414 Tesseract regions outside the Greek lines. All scores retain
+the original reference case, punctuation and spacing.
+
+### Verification of line context and token comparisons
+
+Both engines read all 54,234 regions with the same greedy protocol
+and 496,768 reference characters. We used Accelerate with fast
+optimization for Kraken and checked Tesseract with both fast and
+size optimization. The two Tesseract runs agreed on every raw
+transcription. We also checked single-worker decoding on all changed
+readings, all 40 flagged engine and page combinations and both pages
+above the older threshold.
+All 5,643 single-worker readings matched batch output, and all 6,692
+word boxes stayed inside the source images.
