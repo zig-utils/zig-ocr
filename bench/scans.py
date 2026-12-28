@@ -102,6 +102,8 @@ def reference_engine(engine, models):
 
     if engine == "kraken":
         return upstream.kraken(models[0])
+    if engine == "kraken-baseline":
+        return upstream.kraken_baseline(models[0])
     return upstream.tesseract(models[0], raw=engine == "tesseract-raw")
 
 
@@ -142,7 +144,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ocr", default="zig-out/bin/ocr")
     parser.add_argument("--engine", default="zig",
-                        choices=["zig", "kraken", "tesseract", "tesseract-raw"],
+                        choices=["zig", "kraken", "kraken-baseline", "tesseract", "tesseract-raw"],
                         help="Run zig-ocr or an upstream line recognizer on the same crops")
     parser.add_argument("--model", action="append", required=True)
     parser.add_argument("--threads", type=int, default=3)

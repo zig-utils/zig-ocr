@@ -44,3 +44,29 @@ def kraken(model):
         return record.prediction
 
     yield predict
+
+
+@contextmanager
+def kraken_baseline(model):
+    """Run the upstream line transforms for an already extracted baseline."""
+    import torch
+    from kraken.lib.dataset import ImageInputTransforms
+    from kraken.lib.models import TorchSeqRecognizer
+    from kraken.tasks import RecognitionTaskModel
+
+    task = RecognitionTaskModel.load_model(str(model))
+    if task.seg_type != "baselines":
+        raise ValueError("Expected a baseline-trained recognition model")
+    reader = TorchSeqRecognizer(task.net.float())
+    batch, channels, height, width = task.net.input
+    transform = ImageInputTransforms(batch, height, width, channels, (16, 0), False)
+
+    @torch.inference_mode()
+    def predict(image):
+        line = transform(image)
+        if line.max() == line.min():
+            return ""
+        text, = reader.predict_string(line.unsqueeze(0))
+        return text
+
+    yield predict

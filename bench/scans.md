@@ -44,14 +44,20 @@ run the following commands in the benchmark environment.
 
 ```sh
 python3 -m pip install kraken==7.3 tesserocr==2.13.0
-python3 bench/scans.py --engine kraken --model models/modern-print.safetensors test "$data/forms.zip"
+for engine in kraken kraken-baseline; do
+  python3 bench/scans.py --engine "$engine" --model models/modern-print.safetensors test "$data/forms.zip"
+done
 for engine in tesseract tesseract-raw; do
   python3 bench/scans.py --engine "$engine" --model "$data/eng.traineddata" test "$data/forms.zip"
 done
 ```
 
 Kraken uses its CPU recognition task with one full-image bounding box per
-crop, as in its CLI's `--no-segmentation` mode. Tesseract uses its LSTM
+crop, as in its CLI's `--no-segmentation` mode. The `kraken-baseline` option
+instead treats each crop as an extracted baseline. It uses Kraken's
+`ImageInputTransforms` without centerline normalization, 16 pixels of
+horizontal padding and `TorchSeqRecognizer` with greedy decoding.
+Tesseract uses its LSTM
 engine with single-line segmentation (PSM 7) or raw-line segmentation
 (PSM 13). The binding returns a final line feed which the runner removes.
 The runner keeps spaces and empty predictions. Report each mode separately
