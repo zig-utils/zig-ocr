@@ -1260,7 +1260,9 @@ fn predictView(allocator: std.mem.Allocator, net: *const Network, view: LineView
     return full;
 }
 
+const spacing = @import("spacing.zig");
 const LinePrediction = struct {
+    mapping: ?spacing.Map = null,
     prediction: Prediction,
     box: seg_types.BBox,
 };
@@ -1285,7 +1287,35 @@ fn hasPaperTexture(src: Image.GrayImage) bool {
     return samples.rank(9 * samples.count / 10) - samples.rank(3 * samples.count / 4) >= 2;
 }
 
-fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
+fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
+    const initial = try predictStrip(a, tmp, net, src, box, opts);
+    errdefer initial.prediction.dec.deinit(a);
+    if (net.input_width != 0 or net.norm_mode != .tesseract_signed) return initial;
+    const dec = initial.prediction.dec;
+    if (dec.text.len == 0) return initial;
+    const expanded = try spacing.expand(tmp, line, src, box) orelse return initial;
+    var bounds = box;
+    bounds.x = 0;
+    bounds.w = expanded.image.width;
+    var alt = predictStrip(a, tmp, net, expanded.image, bounds, opts) catch |err| switch (err) {
+        error.InvalidDimensions, error.ImageTooLarge => return initial,
+        else => return err,
+    };
+    const other = alt.prediction.dec;
+    // Compare complete CTC readings. Only let physical gaps break a
+    // near tie when the two readings agree on all the ink.
+    if (readingScore(other.confidence, other.entropy) + 3 >= readingScore(dec.confidence, dec.entropy) and
+        spacing.confirms(dec.text, other.text))
+    {
+        dec.deinit(a);
+        alt.mapping = expanded.map;
+        return alt;
+    }
+    other.deinit(a);
+    return initial;
+}
+
+fn predictStrip(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
     const initial = try predictPrint(a, tmp, net, src, box, opts);
     errdefer initial.prediction.dec.deinit(a);
     const dec = initial.prediction.dec;
@@ -1433,6 +1463,7 @@ fn recognizeHorizontal(
     var best_scaled_w: u32 = line_img.width;
     var best_pad_px: u32 = 0;
     var best_box = bbox;
+    var best_mapping: ?spacing.Map = null;
     var best_codec_idx: usize = 0;
     errdefer if (best_dec) |d| d.deinit(allocator);
 
@@ -1491,7 +1522,7 @@ fn recognizeHorizontal(
             var pass = std.heap.ArenaAllocator.init(allocator);
             defer pass.deinit();
             const tmp = pass.allocator();
-            const view = try predictLine(allocator, tmp, net, view_img, bbox, opts);
+            const view = try predictLine(allocator, tmp, sa, net, view_img, bbox, opts);
             const info = view.prediction;
             const T = info.steps;
             const dec = info.dec;
@@ -1513,6 +1544,7 @@ fn recognizeHorizontal(
             // whole line by dropping modern typewriter words or digits!
             if (use_printed_page_fusion) {
                 const vw = try projectWordBoxes(sa, dec.spans, T, info.scaled_w, info.pad_px, net.codec, view.box, line_idx, opts.norm_form);
+                if (view.mapping) |map| map.restore(vw);
                 if (vw.len > 0) try page_word_views.append(sa, .{ .words = vw, .conf = dec.confidence });
 
                 var alnum_n: usize = 0;
@@ -1541,6 +1573,7 @@ fn recognizeHorizontal(
                 best_scaled_w = info.scaled_w;
                 best_pad_px = info.pad_px;
                 best_box = view.box;
+                best_mapping = view.mapping;
                 best_codec_idx = mi;
                 // Printed fast short-circuit (e.g. modern German `deu` skipping Fraktur `deu_latf`).
                 if (use_printed_page_fusion and mi == printed_primary_idx and models.len > 1 and dec.text.len > 0 and dec.confidence >= 92 and dec.entropy <= 0.09) {
@@ -1610,6 +1643,7 @@ fn recognizeHorizontal(
             best_scaled_w = info.scaled_w;
             best_pad_px = info.pad_px;
             best_box = view.box;
+            best_mapping = null;
             best_codec_idx = printed_primary_idx;
         } else {
             dec.deinit(allocator);
@@ -1654,6 +1688,7 @@ fn recognizeHorizontal(
                     best_scaled_w = info.scaled_w;
                     best_pad_px = info.pad_px;
                     best_box = bbox;
+                    best_mapping = null;
                     best_codec_idx = mi;
                 } else {
                     dec.deinit(allocator);
@@ -1699,6 +1734,7 @@ fn recognizeHorizontal(
                 best_scaled_w = info.scaled_w;
                 best_pad_px = info.pad_px;
                 best_box = view.box;
+                best_mapping = null;
             } else {
                 dec.deinit(allocator);
             }
@@ -1723,6 +1759,7 @@ fn recognizeHorizontal(
         line_idx,
         opts.norm_form,
     );
+    if (best_mapping) |map| map.restore(init_words);
     var words_list: std.ArrayList(seg_types.WordBox) = .fromOwnedSlice(init_words);
     errdefer {
         for (words_list.items) |w| w.deinit(allocator);
