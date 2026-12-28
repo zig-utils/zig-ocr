@@ -1305,19 +1305,34 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Network
     errdefer initial.prediction.dec.deinit(a);
     const dec = initial.prediction.dec;
     const score = readingScore(dec.confidence, dec.entropy);
-    if (net.norm_mode != .tesseract_signed or net.input_width != 0 or score >= 95 or
-        isBitonal(src) or !@import("tesseract_scale.zig").canExpand(src)) return initial;
+    if (net.input_width != 0 or score >= 95) return initial;
 
-    // An uncertain reading can have merged adjacent stems after pooling.
-    // Compare a finer grid on the same crop and retain its time axis and
-    // scaled width together for projection back to the original image.
-    const alt = predictAtPitch(a, net, view.image, opts, true) catch |err| switch (err) {
+    var mapped = view.box;
+    const candidate = switch (net.norm_mode) {
+        .tesseract_signed => blk: {
+            if (isBitonal(src) or !@import("tesseract_scale.zig").canExpand(src)) return initial;
+            // An uncertain reading can have merged adjacent stems after pooling.
+            // Retain the selected grid's time axis and scaled width together.
+            break :blk predictAtPitch(a, net, view.image, opts, true);
+        },
+        .kraken_invert => blk: {
+            if (net.seg_type != .baselines or net.one_channel_mode != 'L') return initial;
+            // Start from the same line band. Center before contrast estimation
+            // and never reintroduce a neighboring line removed by segmentation.
+            const band = line_band.center(src, box);
+            const centered = try @import("baseline_context.zig").centered(tmp, band.image, band.box) orelse return initial;
+            const other = try prepareView(tmp, net, centered.image, centered.box);
+            mapped = other.box;
+            break :blk predictView(a, net, other, opts);
+        },
+    };
+    const alt = candidate catch |err| switch (err) {
         error.InvalidDimensions, error.ImageTooLarge => return initial,
         else => return err,
     };
     if (alt.dec.text.len != 0 and readingScore(alt.dec.confidence, alt.dec.entropy) > score + 3) {
         dec.deinit(a);
-        return .{ .prediction = alt, .box = view.box };
+        return .{ .prediction = alt, .box = mapped };
     }
     alt.dec.deinit(a);
     return initial;
