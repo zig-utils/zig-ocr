@@ -8,12 +8,14 @@ pub const Band = struct {
     box: BBox,
 };
 
-fn edgeDepth(src: GrayImage, ink: u8, bottom: bool) u32 {
+fn edgeDepth(src: GrayImage, ink: u8, bottom: bool, comptime sparse: bool) u32 {
     // A neighboring line must cross the edge in several distinct strokes.
     // Preserve isolated dots, short rules and thin borders. Stop at the
     // first paper gap, allowing a little dirt or skew across a long line.
     var strokes: u32 = 0;
     var gap: u32 = 0;
+    var outer: u32 = 0;
+    const gap_rows = if (sparse) @max(3, src.height / 16) else @max(2, src.height / 32);
     for (0..src.height / 3) |i| {
         const depth: u32 = @intCast(i);
         const row = src.row(if (bottom) src.height - 1 - depth else depth);
@@ -26,10 +28,17 @@ fn edgeDepth(src: GrayImage, ink: u8, bottom: bool) u32 {
             runs += @intFromBool(cur and !prev);
             prev = cur;
         }
-        if (depth == 0 and (16 * coverage < src.width or 2 * coverage > src.width)) return 0;
-        if (64 * coverage <= src.width) {
+        if (depth == 0) {
+            if (2 * coverage > src.width or 128 * coverage <= src.width) return 0;
+            if ((16 * coverage < src.width) != sparse) return 0;
+            outer = coverage;
+        }
+        // Sparse remnants must taper away from the cut edge. Accents
+        // usually grow wider toward the body of the line.
+        if (sparse and coverage > 2 * outer) return 0;
+        if ((if (sparse) @as(u32, 128) else 64) * coverage <= src.width) {
             gap += 1;
-            if (gap >= @max(2, src.height / 32)) return if (strokes >= 2) depth + 1 - gap else 0;
+            if (gap >= gap_rows) return if (strokes >= 2) depth + 1 - gap else 0;
         } else {
             gap = 0;
             if (runs >= 3) strokes += 1;
@@ -38,25 +47,45 @@ fn edgeDepth(src: GrayImage, ink: u8, bottom: bool) u32 {
     return 0;
 }
 
+fn foreground(src: GrayImage) ?u8 {
+    if (src.height < 16 or src.width < 3 * src.height) return null;
+    var black: usize = 0;
+    for (src.pixels) |px| {
+        if (px != 0 and px != 255) return null;
+        black += @intFromBool(px == 0);
+    }
+    return if (2 * black > src.pixels.len) 255 else 0;
+}
+
+fn hasCenter(src: GrayImage, ink: u8) bool {
+    for (src.height / 3..src.height - src.height / 3) |y| {
+        if (8 * std.mem.countScalar(u8, src.row(@intCast(y)), ink) >= src.width) return true;
+    }
+    return false;
+}
+
+/// A few clipped descenders can distort the stroke height and slope.
+/// Keep the paper margin around the main line on the original grid.
+/// The caller owns the returned copy. The source remains untouched.
+pub fn clearFragments(a: std.mem.Allocator, src: GrayImage) !?GrayImage {
+    const ink = foreground(src) orelse return null;
+    const top = edgeDepth(src, ink, false, true);
+    const bottom = edgeDepth(src, ink, true, true);
+    if ((top == 0 and bottom == 0) or !hasCenter(src, ink)) return null;
+    const out = try src.clone(a);
+    @memset(out.pixels[0 .. top * src.width], 255 - ink);
+    @memset(out.pixels[(src.height - bottom) * src.width ..], 255 - ink);
+    return out;
+}
+
 /// Both the returned pixels and the original pixels belong to the caller.
 /// The returned view borrows whole rows and retains the separator as context.
 pub fn center(src: GrayImage, box: BBox) Band {
     const original: Band = .{ .image = src, .box = box };
-    if (src.height < 16 or src.width < 3 * src.height) return original;
-    var black: usize = 0;
-    for (src.pixels) |px| {
-        if (px != 0 and px != 255) return original;
-        black += @intFromBool(px == 0);
-    }
-    const ink: u8 = if (2 * black > src.pixels.len) 255 else 0;
-    const top = edgeDepth(src, ink, false);
-    const bottom = edgeDepth(src, ink, true);
-    if (top == 0 and bottom == 0) return original;
-
-    // Require a substantial central line in addition to the edge fragment.
-    for (src.height / 3..src.height - src.height / 3) |y| {
-        if (8 * std.mem.countScalar(u8, src.row(@intCast(y)), ink) >= src.width) break;
-    } else return original;
+    const ink = foreground(src) orelse return original;
+    const top = edgeDepth(src, ink, false, false);
+    const bottom = edgeDepth(src, ink, true, false);
+    if ((top == 0 and bottom == 0) or !hasCenter(src, ink)) return original;
 
     const end = src.height - bottom;
     const y0 = @as(u64, top) * box.h / src.height;
@@ -131,5 +160,32 @@ test "undo line shear in scaled page coordinates" {
     const word: BBox = .{ .x = 180, .y = 60, .w = 160, .h = 60 };
     for ([_]i32{ -8, 8 }) |rise| {
         try std.testing.expectEqual(BBox{ .x = 180, .y = 56, .w = 160, .h = 68 }, undoShear(word, line, 40, rise));
+    }
+}
+
+test "sparse clipped strokes retain the margin and detached accents survive" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.init(a, 240, 48);
+    defer src.deinit(a);
+    for ([_]u8{ 0, 255 }) |ink| {
+        @memset(src.pixels, 255 - ink);
+        for (0..4) |y| {
+            for (0..4) |i| {
+                const x = 10 + 55 * i;
+                @memset(src.rowMut(@intCast(y))[x..][0..2], ink);
+                @memset(src.rowMut(@intCast(47 - y))[x..][0..2], ink);
+            }
+        }
+        try std.testing.expect(try clearFragments(a, src) == null);
+        for (14..34) |y| @memset(src.rowMut(@intCast(y))[30..200], ink);
+        const clean = (try clearFragments(a, src)).?;
+        defer clean.deinit(a);
+        try std.testing.expectEqual(ink, src.row(0)[10]);
+        try std.testing.expectEqualSlices(u8, src.row(14), clean.row(14));
+        for ([_]u32{ 0, 3, 44, 47 }) |y| try std.testing.expect(std.mem.allEqual(u8, clean.row(y), 255 - ink));
+        // A wider base is evidence of a mark belonging to the main line.
+        @memset(src.rowMut(3)[50..70], ink);
+        @memset(src.rowMut(44)[50..70], ink);
+        try std.testing.expect(try clearFragments(a, src) == null);
     }
 }

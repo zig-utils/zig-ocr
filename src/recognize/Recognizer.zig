@@ -1106,14 +1106,17 @@ fn recognizeLineWithSoft(
         return recognizeHorizontal(allocator, models, line_img, soft_src_img, unbanded_line_img, bbox, line_idx, opts);
 
     if (!canTurnLine(models, line_img)) {
+        const cleared = try line_band.clearFragments(allocator, line_img);
+        defer if (cleared) |image| image.deinit(allocator);
+        const strip = cleared orelse line_img;
         // Align binary baselines before Kraken's vertical normalization.
         // Tesseract and mixed ensembles need the original stroke grid.
         for (models) |net| {
             if (net.norm_mode != .kraken_invert or net.input_width != 0)
-                return recognizeHorizontal(allocator, models, line_img, null, null, bbox, line_idx, opts);
+                return recognizeHorizontal(allocator, models, strip, null, null, bbox, line_idx, opts);
         }
-        const straight = try @import("../preprocess/deskew.zig").straightenLine(allocator, line_img) orelse
-            return recognizeHorizontal(allocator, models, line_img, null, null, bbox, line_idx, opts);
+        const straight = try @import("../preprocess/deskew.zig").straightenLine(allocator, strip) orelse
+            return recognizeHorizontal(allocator, models, strip, null, null, bbox, line_idx, opts);
         defer straight.image.deinit(allocator);
         const result = try recognizeHorizontal(allocator, models, straight.image, null, null, bbox, line_idx, opts);
         for (result.words) |*word| word.bbox = line_band.undoShear(word.bbox, bbox, line_img.height, straight.rise);
