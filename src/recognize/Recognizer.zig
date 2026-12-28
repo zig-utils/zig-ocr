@@ -1920,6 +1920,45 @@ fn predictContrast(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Net
 }
 
 fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
+    const original = try predictOnStrip(a, tmp, line, net, src, box, opts);
+    errdefer original.prediction.dec.deinit(a);
+    if (net.input_width != 0 or src.height < 8 or src.width < src.height) return original;
+    const baseline = net.norm_mode == .kraken_invert;
+    if (baseline) {
+        // A short baseline sample has too little horizontal context to
+        // distinguish a border from a wide glyph or a detached accent.
+        if (net.seg_type != .baselines or net.one_channel_mode != 'L' or
+            src.width < 4 * src.height or 5 * src.height > net.input_height) return original;
+    } else {
+        const height = if (net.input_height == 1 and net.input_channels > 3) net.input_channels else net.input_height;
+        if (3 * src.height > 2 * height) return original;
+    }
+    if (isBitonal(src)) return original;
+    const margin = try @import("rules.zig").separateMargin(tmp, src) orelse return original;
+    const candidate = predictOnStrip(a, tmp, line, net, margin.image, box, opts) catch |err| switch (err) {
+        error.InvalidDimensions, error.ImageTooLarge => return original,
+        else => return err,
+    };
+    const before = original.prediction.dec;
+    const after = candidate.prediction.dec;
+    const gain = readingScore(after.confidence, after.entropy) - readingScore(before.confidence, before.entropy);
+    // A large change in writing scale must resolve at least half the
+    // frame uncertainty. With two clear rows and the same token count,
+    // the aligned peaks can also corroborate a smaller improvement.
+    const aligned = margin.separated and src.width >= 4 * src.height and
+        before.spans.len == after.spans.len and after.confidence >= 90 and
+        5 * after.entropy <= 4 * before.entropy;
+    if (after.text.len != 0 and !std.mem.eql(u8, before.text, after.text) and
+        ((gain > 3 and 2 * after.entropy <= before.entropy) or (gain > 0 and aligned)))
+    {
+        before.deinit(a);
+        return candidate;
+    }
+    after.deinit(a);
+    return original;
+}
+
+fn predictOnStrip(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
     const initial = try predictContrast(a, tmp, net, src, box, opts);
     errdefer initial.prediction.dec.deinit(a);
     if (net.input_width != 0 or net.norm_mode != .tesseract_signed) return initial;
