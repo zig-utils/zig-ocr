@@ -28,23 +28,46 @@ pub fn baseline(a: std.mem.Allocator, src: GrayImage, box: BBox, target: usize) 
     const lo, const hi = std.mem.minMax(u8, img.pixels);
     const paper = paperLevel(img) orelse return null;
     const tolerance = (hi - lo) / 16;
+    var core_top = img.height;
+    var core_end: u32 = 0;
     var top = img.height;
     var end: u32 = 0;
     for (0..img.height) |y| {
         const row: u32 = @intCast(y);
         for (img.row(row)) |v| {
-            if (@abs(@as(i16, paper) - v) <= tolerance) continue;
+            const ink_level = @abs(@as(i16, paper) - v);
+            if (ink_level <= tolerance) continue;
             top = @min(top, row);
             end = row + 1;
-            break;
+            if (2 * ink_level >= hi - lo) {
+                core_top = @min(core_top, row);
+                core_end = row + 1;
+                break;
+            }
         }
     }
-    if (end -| top < 3) return null;
+    // A one- or two-row stroke plus its antialiased fringe is not
+    // a body-height estimate. Keep the original scale for those marks.
+    // Once there is a body, include even detached faint ink in the crop.
+    if (core_end -| core_top < 3) return null;
     const ink: line_band.Ink = .{ .top = top, .end = end, .paper = paper };
     return .{
         try ink.withMargin(a, img, band.box, 1) orelse band,
         try ink.withMargin(a, img, band.box, 2) orelse band,
     };
+}
+
+test "antialiasing does not promote a two-row stroke to a text body" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 10, 11, 255);
+    defer src.deinit(a);
+    for (4..6) |y| @memset(src.rowMut(@intCast(y))[2..8], 0);
+    @memset(src.rowMut(6)[2..8], 218);
+    const box: BBox = .{ .x = 0, .y = 0, .w = 10, .h = 11 };
+    for (0..2) |_| {
+        try std.testing.expect(try baseline(a, src, box, 120) == null);
+        for (src.pixels) |*v| v.* = 255 - v.*;
+    }
 }
 
 test "enlarged baseline keeps detached gray marks and maps only physical rows" {
