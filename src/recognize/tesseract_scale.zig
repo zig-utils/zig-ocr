@@ -180,3 +180,57 @@ test "intermediate stem spacing admits a finer grid without forcing it" {
     for (4..28) |y| @memset(src.rowMut(@intCast(y))[30..], 0);
     try std.testing.expect(!canExpand(src));
 }
+
+/// Return the ink polarity for heavy bilevel print. Mean horizontal run
+/// width is total ink divided by the number of runs. Measure it relative
+/// to the printed height, ignoring paper margins and isolated specks.
+pub fn heavyInk(src: GrayImage) ?bool {
+    if (src.height < 20 or src.width < src.height) return null;
+    const dark = 2 * std.mem.countScalar(u8, src.pixels, 0) <= src.pixels.len;
+    const ink: u8 = if (dark) 0 else 255;
+    var first = src.height;
+    var end: u32 = 0;
+    for (0..src.height) |y| {
+        if (std.mem.countScalar(u8, src.row(@intCast(y)), ink) <= @max(1, src.width / 32)) continue;
+        first = @min(first, @as(u32, @intCast(y)));
+        end = @intCast(y + 1);
+    }
+    const height = end -| first;
+    if (height < 20) return null;
+    var coverage: u64 = 0;
+    var runs: u64 = 0;
+    for (first..end) |y| {
+        var prev = false;
+        for (src.row(@intCast(y))) |value| {
+            const mark = value == ink;
+            coverage += @intFromBool(mark);
+            runs += @intFromBool(mark and !prev);
+            prev = mark;
+        }
+    }
+    // Require repeated strokes averaging at least a fifth of the ink
+    // height. A single rule or an isolated glyph cannot establish weight.
+    if (runs < 3 * height or 5 * coverage < runs * height) return null;
+    return dark;
+}
+
+test "stroke weight distinguishes heavy stems from a rule and fine type" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.init(a, 100, 36);
+    defer src.deinit(a);
+    for ([_]u8{ 0, 255 }) |ink| {
+        @memset(src.pixels, 255 - ink);
+        for (5..30) |y| @memset(src.rowMut(@intCast(y))[10..40], ink);
+        try std.testing.expect(heavyInk(src) == null);
+        for (5..30) |y| {
+            const row = src.rowMut(@intCast(y));
+            @memset(row, 255 - ink);
+            for (0..5) |i| @memset(row[i * 20 ..][0..4], ink);
+        }
+        try std.testing.expect(heavyInk(src) == null);
+        for (5..30) |y| {
+            for (0..5) |i| src.rowMut(@intCast(y))[i * 20 + 4] = ink;
+        }
+        try std.testing.expectEqual(ink == 0, heavyInk(src).?);
+    }
+}

@@ -365,9 +365,9 @@ fn forwardLine(allocator: std.mem.Allocator, net: *const Network, image: Image.G
     return normal;
 }
 
-/// Generate a stroke-thinned morphological view (blended 3x3 grayscale dilation)
+/// Generate a stroke-thinned morphological view using the four nearest neighbors
 /// to open filled-in `e`/`a`/`o` counters and separate bled `mm`/`rn` typewriter stems.
-fn makeThinnedView(allocator: std.mem.Allocator, src: Image.GrayImage) !Image.GrayImage {
+fn makeThinnedView(allocator: std.mem.Allocator, src: Image.GrayImage, dark_ink: bool) !Image.GrayImage {
     if (src.width < 3 or src.height < 3) return src.clone(allocator);
     var dst = try src.clone(allocator);
     const w = src.width;
@@ -380,10 +380,14 @@ fn makeThinnedView(allocator: std.mem.Allocator, src: Image.GrayImage) !Image.Gr
         const drow = dst.rowMut(y);
         for (1..w - 1) |x| {
             const c = rm[x];
-            if (c >= 245) continue;
-            const mx = @max(@max(ru[x], rd[x]), @max(rm[x - 1], rm[x + 1]));
-            // 55% blend toward 4-neighbor bright dilation thins heavy ink strokes cleanly.
-            drow[x] = @intCast((@as(u32, c) * 45 + @as(u32, mx) * 55) / 100);
+            const level = if (dark_ink) c else 255 - c;
+            if (level >= 245) continue;
+            const paper = if (dark_ink)
+                @max(ru[x], rd[x], rm[x - 1], rm[x + 1])
+            else
+                255 - @min(ru[x], rd[x], rm[x - 1], rm[x + 1]);
+            const blended: u8 = @intCast((@as(u32, level) * 45 + @as(u32, paper) * 55) / 100);
+            drow[x] = if (dark_ink) blended else 255 - blended;
         }
     }
     return dst;
@@ -1310,7 +1314,20 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Network
     var mapped = view.box;
     const candidate = switch (net.norm_mode) {
         .tesseract_signed => blk: {
-            if (isBitonal(src) or !@import("tesseract_scale.zig").canExpand(src)) return initial;
+            const scale = @import("tesseract_scale.zig");
+            if (isBitonal(src)) {
+                // In high-resolution thresholded type, touching stems and
+                // filled counters have already lost the gray edge samples.
+                // Select the band before thinning creates intermediate gray
+                // levels that would hide the bilevel line separator.
+                const band = line_band.center(src, box);
+                const dark = scale.heavyInk(band.image) orelse return initial;
+                const lighter = try makeThinnedView(tmp, band.image, dark);
+                const other = try recognitionView(tmp, net, lighter, band.box);
+                mapped = other.box;
+                break :blk predictView(a, net, other, opts);
+            }
+            if (!scale.canExpand(src)) return initial;
             // An uncertain reading can have merged adjacent stems after pooling.
             // Retain the selected grid's time axis and scaled width together.
             break :blk predictAtPitch(a, net, view.image, opts, true);
@@ -1643,7 +1660,7 @@ fn recognizeHorizontal(
             var pass = std.heap.ArenaAllocator.init(allocator);
             defer pass.deinit();
             const tmp = pass.allocator();
-            const view_img = if (variant == 0) try makeThinnedView(tmp, line_img) else try makeDarkenedView(tmp, line_img, 1.55);
+            const view_img = if (variant == 0) try makeThinnedView(tmp, line_img, true) else try makeDarkenedView(tmp, line_img, 1.55);
             const view = try recognitionView(tmp, best_m, view_img, bbox);
             const info = try lineToInputTensorDetailed(tmp, best_m, view.image);
             const fwd = try forwardLine(allocator, best_m, view.image, info, parallel_bidir);
