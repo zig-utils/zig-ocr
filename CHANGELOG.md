@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.8.21 (2026-12-28)
+
+[Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.20...v0.8.21)
+
+- Remove clipped, lowercase "Name:" headings with a leading stroke. Keep capitalized surnames and names followed by commas intact.
+- Repair interrupted strokes in grayscale scans and restrict Kraken stroke repair to textured backgrounds.
+- Improve Greek and Latin print recognition with a wider model and separate recurrent features. Document results across 636 scans.
+
 ## v0.8.20 (2026-12-28)
 
 [Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.19...v0.8.20)
