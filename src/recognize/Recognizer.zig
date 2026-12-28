@@ -977,6 +977,17 @@ fn solidColumn(src: Image.GrayImage, x: u32, paper: i16, range: u8) bool {
     return true;
 }
 
+fn horizontalStride(net: *const Network) usize {
+    var stride: usize = 1;
+    for (net.layers) |layer| switch (layer) {
+        .conv2d => |c| stride *|= c.spec.sx,
+        .maxpool => |m| stride *|= m.sx,
+        .lstm => break,
+        else => {},
+    };
+    return stride;
+}
+
 // A run of paper at either end becomes extra recurrent timesteps, even
 // though it contains no glyphs. Keep a pooling stride of context around
 // the ink. The input and its page coordinates must describe the same crop.
@@ -986,13 +997,7 @@ fn cropLine(tmp: std.mem.Allocator, net: *const Network, src: Image.GrayImage, b
 
     const target_h = if (net.input_height == 1 and net.input_channels > 3) net.input_channels else net.input_height;
     if (target_h == 0 or target_h > Image.max_image_dim) return original;
-    var stride: usize = 1;
-    for (net.layers) |layer| switch (layer) {
-        .conv2d => |c| stride *|= c.spec.sx,
-        .maxpool => |m| stride *|= m.sx,
-        .lstm => break,
-        else => {},
-    };
+    const stride = horizontalStride(net);
     if (stride == 1 or stride > Image.max_image_dim) return original;
 
     const lo, const hi = std.mem.minMax(u8, src.pixels);
@@ -1223,6 +1228,9 @@ fn readingScore(confidence: u8, entropy: f32) f32 {
 }
 
 const Prediction = struct {
+    // Borrowed from the line arena, only used for comparisons within
+    // the current line. Keep the exact view selected by stroke recovery.
+    source: ?Image.GrayImage = null,
     dec: ctc.DecodedSequence,
     steps: usize,
     scaled_w: u32,
@@ -1240,6 +1248,10 @@ fn predictAtPitch(allocator: std.mem.Allocator, net: *const Network, image: Imag
     const h = if (net.input_height == 1 and net.input_channels > 3) net.input_channels else net.input_height;
     const width = if (wider) try @import("tesseract_scale.zig").expandedWidth(image, @intCast(h)) else null;
     const info = try tensorAtPitch(tmp, net, image, width);
+    return predictTensor(allocator, net, image, info, opts);
+}
+
+fn predictTensor(allocator: std.mem.Allocator, net: *const Network, image: Image.GrayImage, info: LineTensorInfo, opts: ReadOptions) !Prediction {
     const fwd = try forwardLine(allocator, net, image, info, opts.threads != 1);
     defer fwd.logits.deinit(allocator);
     const logits = fwd.logits;
@@ -1249,7 +1261,7 @@ fn predictAtPitch(allocator: std.mem.Allocator, net: *const Network, image: Imag
         .lexicon_weight = opts.lexicon_weight,
         .norm_form = opts.norm_form,
     });
-    return .{ .dec = dec, .steps = logits.shape.w, .scaled_w = info.scaled_w, .pad_px = info.pad_px };
+    return .{ .source = image, .dec = dec, .steps = logits.shape.w, .scaled_w = info.scaled_w, .pad_px = info.pad_px };
 }
 
 fn predictView(allocator: std.mem.Allocator, net: *const Network, view: LineView, opts: ReadOptions) !Prediction {
@@ -1368,6 +1380,67 @@ test "only the displaced peak can confirm a single baseline substitution" {
     try std.testing.expect(!strongerSubstitution(&.{weak}, &.{strong}));
 }
 
+// Move ink within the existing zero padding. Never resample it or
+// change the number of recurrent frames when testing a pooling origin.
+fn placeInk(src: LineTensorInfo, dst: Tensor, left: usize) void {
+    const width = src.tensor.shape.w;
+    std.debug.assert(left + src.scaled_w <= width and dst.data.len == src.tensor.data.len);
+    @memset(dst.data, 0);
+    for (0..dst.data.len / width) |row| {
+        const start = row * width;
+        @memcpy(dst.data[start + left ..][0..src.scaled_w], src.tensor.data[start + src.pad_px ..][0..src.scaled_w]);
+    }
+}
+
+test "pooling origins preserve every row and clear the prior placement" {
+    const a = std.testing.allocator;
+    const input = try Tensor.init(a, .{ .n = 1, .c = 1, .h = 2, .w = 6 });
+    defer input.deinit(a);
+    const dst = try Tensor.init(a, input.shape);
+    defer dst.deinit(a);
+    @memcpy(input.data, &[_]f32{ 0, 0, 1, 2, 0, 0, 0, 0, 3, 4, 0, 0 });
+    const src: LineTensorInfo = .{ .tensor = input, .pad_px = 2, .scaled_w = 2 };
+    placeInk(src, dst, 4);
+    try std.testing.expectEqualSlices(f32, &.{ 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 3, 4 }, dst.data);
+    placeInk(src, dst, 1);
+    try std.testing.expectEqualSlices(f32, &.{ 0, 1, 2, 0, 0, 0, 0, 3, 4, 0, 0, 0 }, dst.data);
+}
+
+fn integratedEntropy(prediction: Prediction) f64 {
+    return @as(f64, @floatFromInt(prediction.steps)) * prediction.dec.entropy;
+}
+
+// A baseline change also shifts glyphs relative to the strided layers.
+// If the original scale wins with the original text at a different
+// pooling origin, its low peak alone cannot justify a substitution.
+// Probe both sides at quarter and half strides for the recurrent context.
+fn recoversAtSameScale(a: std.mem.Allocator, net: *const Network, initial: Prediction, candidate: Prediction, opts: ReadOptions, score: f32) !bool {
+    // On two confident, token-aligned readings, fewer blank frames
+    // can raise the mean even as total uncertainty falls. In that
+    // case the stronger peak already has independent support.
+    if (initial.dec.confidence >= 80 and integratedEntropy(candidate) < integratedEntropy(initial)) return false;
+    const stride = horizontalStride(net);
+    const pad: usize = initial.pad_px;
+    if (stride < 2 or stride / 2 > pad) return false;
+    const image = initial.source orelse return false;
+    var pass = std.heap.ArenaAllocator.init(a);
+    defer pass.deinit();
+    const tmp = pass.allocator();
+    const input = try tensorAtPitch(tmp, net, image, initial.scaled_w);
+    const dst = try Tensor.init(tmp, input.tensor.shape);
+    for ([_]usize{ stride / 4, stride / 2 }) |delta| {
+        if (delta == 0) continue;
+        for ([_]usize{ pad - delta, pad + delta }) |left| {
+            placeInk(input, dst, left);
+            const probe = try predictTensor(a, net, image, .{ .tensor = dst, .pad_px = @intCast(left), .scaled_w = input.scaled_w }, opts);
+            defer probe.dec.deinit(a);
+            if (readingScore(probe.dec.confidence, probe.dec.entropy) > score and
+                std.mem.eql(u8, probe.dec.text, initial.dec.text)) return true;
+        }
+    }
+    return false;
+}
+
 // The baseline probes have one or two rows of context on each side.
 // Check the intervening pitch in both vertical alignments. This is
 // supporting evidence only: never project these rows onto the page.
@@ -1436,7 +1509,8 @@ fn predictResolved(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Net
     // on a shorter transcription. For larger changes require a second
     // reading of the complete sequence at an even higher score.
     if (net.norm_mode == .kraken_invert and chosen.entropy > dec.entropy and
-        !std.mem.eql(u8, dec.text, chosen.text) and !strongerSubstitution(dec.spans, chosen.spans) and
+        !std.mem.eql(u8, dec.text, chosen.text) and
+        (!strongerSubstitution(dec.spans, chosen.spans) or try recoversAtSameScale(a, net, initial.prediction, result.prediction, opts, best)) and
         (chosen.spans.len < dec.spans.len or !try confirmsIntermediatePitch(a, tmp, net, views[1], opts, chosen.text, best)))
     {
         result.prediction.dec.deinit(a);
