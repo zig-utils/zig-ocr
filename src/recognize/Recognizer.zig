@@ -1355,7 +1355,10 @@ fn predictStrip(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Networ
 
     if (!signed and !std.mem.eql(u8, dec.text, other.text)) {
         const narrow = src.width < 2 * src.height;
-        const action = baselineChoice(narrow, dec.confidence, dec.spans.len, other.confidence, other.spans.len, gain);
+        const action = if (dec.confidence >= 80 and changesSeveralTokens(dec.spans, other.spans))
+            BaselineChoice.accept
+        else
+            baselineChoice(narrow, dec.confidence, dec.spans.len, other.confidence, other.spans.len, gain);
         switch (action) {
             .keep => {
                 other.deinit(a);
@@ -1421,6 +1424,33 @@ fn predictStrip(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Networ
     }
     dec.deinit(a);
     return alt;
+}
+
+// One uncertain token can hide in an otherwise strong mean posterior.
+// When several positions change without losing any tokens, the score
+// gain measures a broader change. Keep one- and two-token strips on
+// the narrow-glyph path. A shared first ID does not imply equal tokens.
+fn changesSeveralTokens(before: []const ctc.CharSpan, after: []const ctc.CharSpan) bool {
+    if (before.len < 3 or before.len != after.len) return false;
+    var changed = false;
+    for (before, after) |left, right| {
+        if (left.label == right.label and left.mapping == right.mapping) continue;
+        if (changed) return true;
+        changed = true;
+    }
+    return false;
+}
+
+test "scale comparison distinguishes multiple replacements from one change or a deletion" {
+    const token: ctc.CharSpan = .{ .label = 1, .mapping = 0, .start_t = 0, .end_t = 1, .prob = 0.9 };
+    const before = [_]ctc.CharSpan{ token, token, token };
+    var after = before;
+    after[0].mapping = 1;
+    try std.testing.expect(!changesSeveralTokens(&before, &after));
+    after[1].mapping = 2;
+    try std.testing.expect(changesSeveralTokens(&before, &after));
+    try std.testing.expect(!changesSeveralTokens(before[0..2], after[0..2]));
+    try std.testing.expect(!changesSeveralTokens(&before, after[0..2]));
 }
 
 const BaselineChoice = enum { keep, accept, balance, confirm, check_loss };
