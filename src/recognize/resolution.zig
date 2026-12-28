@@ -370,3 +370,64 @@ test "weak ink lift respects scan polarity, coverage and endpoints" {
     @memset(src.pixels[8..], 220);
     try std.testing.expect(try liftInk(a, src, .root) == null);
 }
+
+// On worn ribbon and thermal print the darkest samples can be isolated
+// dots. If the half-contrast core covers less than a tenth of the strip
+// and the surrounding quarter-contrast ink is at least as abundant,
+// measure the strokes using the weaker endpoint before resampling.
+pub fn sparseInk(a: std.mem.Allocator, src: GrayImage, tone: Tone) !?GrayImage {
+    if (src.height < 12 or src.width < 2 * src.height) return null;
+    const paper = paperLevel(src) orelse return null;
+    const lo, const hi = std.mem.minMax(u8, src.pixels);
+    const range: u32 = hi - lo;
+    var core: u64 = 0;
+    var surround: u64 = 0;
+    for (src.pixels) |v| {
+        const ink: u32 = @abs(@as(i16, paper) - v);
+        if (2 * ink >= range) {
+            core += 1;
+        } else if (4 * ink >= range) {
+            surround += 1;
+        }
+    }
+    if (core == 0 or 10 * core >= src.pixels.len or surround < core) return null;
+
+    // The signed transform locates the writing via extrema in the
+    // background. Keep its lowest sixteenth at the paper endpoint.
+    const offset = if (tone == .root) range else 0;
+    const span = 8 * range - offset;
+    var lut: [256]u8 = undefined;
+    for (lo..@as(usize, hi) + 1) |i| {
+        const d: u32 = @intCast(if (paper == hi) hi - i else i - lo);
+        const level: u8 = @intCast(@min(255, (255 * (16 * d -| offset) + span / 2) / span));
+        lut[i] = if (paper == hi) 255 - level else level;
+    }
+    const dst = try GrayImage.init(a, src.width, src.height);
+    for (src.pixels, dst.pixels) |px, *v| v.* = lut[px];
+    return dst;
+}
+
+test "a weak stroke population sets the endpoint only for sparse cores" {
+    const a = std.testing.allocator;
+    var img = try GrayImage.initFill(a, 32, 12, 240);
+    defer img.deinit(a);
+    @memset(img.rowMut(1)[0..12], 16);
+    try std.testing.expect(try sparseInk(a, img, .root) == null);
+    @memset(img.rowMut(2)[0..12], 184);
+    img.rowMut(3)[0] = 226;
+    for (0..2) |inverted| {
+        const signed_view = (try sparseInk(a, img, .root)).?;
+        defer signed_view.deinit(a);
+        const baseline_view = (try sparseInk(a, img, .screen)).?;
+        defer baseline_view.deinit(a);
+        const paper: u8 = if (inverted == 0) 255 else 0;
+        try std.testing.expectEqual(paper, signed_view.row(3)[0]);
+        try std.testing.expectEqual(255 - paper, signed_view.row(1)[0]);
+        try std.testing.expectEqual(109, @abs(@as(i16, paper) - signed_view.row(2)[0]));
+        try std.testing.expectEqual(128, @abs(@as(i16, paper) - baseline_view.row(2)[0]));
+        for (img.pixels) |*px| px.* = 255 - px.*;
+    }
+    @memset(img.pixels[128..192], 16);
+    @memset(img.pixels[192..320], 184);
+    try std.testing.expect(try sparseInk(a, img, .screen) == null);
+}

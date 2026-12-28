@@ -1993,6 +1993,33 @@ fn predictContrast(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Net
 }
 
 fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
+    const original = try predictWithMargin(a, tmp, line, net, src, box, opts);
+    const before = original.prediction.dec;
+    errdefer before.deinit(a);
+    if (net.input_width != 0 or readingScore(before.confidence, before.entropy) >= 95) return original;
+    const tone: resolution.Tone = switch (net.norm_mode) {
+        .kraken_invert => if (net.seg_type == .baselines and net.one_channel_mode == 'L') .screen else return original,
+        .tesseract_signed => .root,
+    };
+    const adjusted = try resolution.sparseInk(tmp, src, tone) orelse return original;
+    const candidate = predictWithMargin(a, tmp, line, net, adjusted, box, opts) catch |err| switch (err) {
+        error.InvalidDimensions, error.ImageTooLarge => return original,
+        else => return err,
+    };
+    const after = candidate.prediction.dec;
+    const quality = readingScore(after.confidence, after.entropy);
+    const limit = if (tone == .screen) 0.75 * before.entropy else before.entropy;
+    if (after.text.len != 0 and quality >= 95 and quality > readingScore(before.confidence, before.entropy) + 3 and
+        after.entropy < limit and !dropsCompanion(before.spans, after.spans))
+    {
+        before.deinit(a);
+        return candidate;
+    }
+    after.deinit(a);
+    return original;
+}
+
+fn predictWithMargin(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
     const original = try predictOnStrip(a, tmp, line, net, src, box, opts);
     errdefer original.prediction.dec.deinit(a);
     if (net.input_width != 0 or src.height < 8 or src.width < src.height) return original;
