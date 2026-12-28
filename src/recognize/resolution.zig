@@ -568,3 +568,76 @@ test "extra body requires separated full stems rather than a dot or a connected 
     @memset(img.rowMut(6)[1..8], 240);
     try std.testing.expect(!hasExtraBody(img, 1));
 }
+
+const Mark = struct {
+    area: u64 = 0,
+    left: u32 = std.math.maxInt(u32),
+    right: u32 = 0,
+    top: u32 = std.math.maxInt(u32),
+    end: u32 = 0,
+
+    fn compact(self: Mark) bool {
+        if (self.area == 0) return false;
+        const w = self.right - self.left;
+        const h = self.end - self.top;
+        return @min(w, h) >= 2 and @max(w, h) <= 2 * @min(w, h) and 2 * self.area > @as(u64, w) * h;
+    }
+};
+
+// A gap in a broken digit can be as tall as the gap between two
+// punctuation marks. Require both pieces to have dense, aligned cores
+// before measuring them independently of their grayscale fringes.
+pub fn pairedMarks(src: GrayImage) ?Narrow {
+    if (src.height < 8 or src.width < 3 or src.width > 2 * src.height) return null;
+    const b = strokeBounds(src) orelse return null;
+    const h = b.end - b.top;
+    if (h < 8 or 3 * (b.right - b.left) >= 2 * h) return null;
+
+    var marks = [_]Mark{ .{}, .{} };
+    var index: usize = 0;
+    for (b.top..b.end) |row| {
+        const y: u32 = @intCast(row);
+        for (src.row(y)[b.left..b.right], b.left..) |px, col| {
+            if (2 * @abs(@as(i16, b.paper) - px) < b.range) continue;
+            if (marks[index].area != 0 and 4 * (y -| marks[index].end) >= h) {
+                if (index != 0) return null;
+                index += 1;
+            }
+            const x: u32 = @intCast(col);
+            const m = &marks[index];
+            m.area += 1;
+            m.left = @min(m.left, x);
+            m.right = @max(m.right, x + 1);
+            m.top = @min(m.top, y);
+            m.end = y + 1;
+        }
+    }
+    const upper, const lower = marks;
+    if (!upper.compact() or !lower.compact()) return null;
+    if (@max(upper.area, lower.area) > 2 * @min(upper.area, lower.area)) return null;
+    const offset = @abs(@as(i64, upper.left + upper.right) - (lower.left + lower.right));
+    if (offset > @min(upper.right - upper.left, lower.right - lower.left)) return null;
+    return .{ .top = b.top, .end = b.end, .paper = 255 };
+}
+
+test "paired marks exclude open strokes, detached stems and misaligned fragments" {
+    const a = std.testing.allocator;
+    var img = try GrayImage.initFill(a, 12, 20, 220);
+    defer img.deinit(a);
+    for (2..6) |y| @memset(img.rowMut(@intCast(y))[3..7], 43);
+    for (14..18) |y| @memset(img.rowMut(@intCast(y))[4..8], 43);
+    for (0..2) |_| {
+        const extent = pairedMarks(img).?;
+        try std.testing.expectEqual(16, extent.end - extent.top);
+        for (img.pixels) |*v| v.* = 255 - v.*;
+    }
+    for (14..18) |y| @memset(img.rowMut(@intCast(y))[5..7], 220);
+    try std.testing.expect(pairedMarks(img) == null);
+    for (14..18) |y| {
+        @memset(img.rowMut(@intCast(y))[4..7], 220);
+        @memset(img.rowMut(@intCast(y))[7..11], 43);
+    }
+    try std.testing.expect(pairedMarks(img) == null);
+    for (6..15) |y| img.rowMut(@intCast(y))[6] = 43;
+    try std.testing.expect(pairedMarks(img) == null);
+}

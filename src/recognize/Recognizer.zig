@@ -2053,7 +2053,7 @@ fn predictContrast(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Net
 }
 
 fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
-    const original = try predictIsolated(a, tmp, line, net, src, box, opts);
+    const original = try predictMarks(a, tmp, line, net, src, box, opts);
     const before = original.prediction.dec;
     errdefer before.deinit(a);
     if (net.input_width != 0 or net.norm_mode != .kraken_invert or net.one_channel_mode != 'L' or
@@ -2098,6 +2098,56 @@ test "a recovered token must preserve every existing multi-ID mapping in order" 
     try std.testing.expect(!preservesTokens(&.{x}, &.{ y, y }));
     try std.testing.expect(!preservesTokens(&.{ x, y }, &.{ y, x, x }));
     try std.testing.expect(!preservesTokens(&.{x}, &.{ x, y, y }));
+}
+
+// Resizing a pair of small marks can make their fringes look like a
+// continuous stem. Measure the half-coverage contour before scaling and
+// require the same single codec entry on two different line heights.
+fn predictMarks(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
+    const original = try predictIsolated(a, tmp, line, net, src, box, opts);
+    const dec = original.prediction.dec;
+    errdefer dec.deinit(a);
+    if (net.input_width != 0 or dec.spans.len > 2 or readingScore(dec.confidence, dec.entropy) >= 95) return original;
+    const margin: u32 = switch (net.norm_mode) {
+        .kraken_invert => if (net.seg_type == .baselines and net.one_channel_mode == 'L') 4 else return original,
+        .tesseract_signed => 2,
+    };
+    const extent = resolution.pairedMarks(src) orelse return original;
+    const ink = try resolution.contour(tmp, src, .half) orelse return original;
+    const first = try extent.context(tmp, ink, margin) orelse return original;
+    const second = try extent.context(tmp, ink, margin + 2) orelse return original;
+    if (first.height == second.height) return original;
+
+    var retained: ?LinePrediction = null;
+    defer if (retained) |v| v.prediction.dec.deinit(a);
+    for ([_]Image.GrayImage{ first, second }) |img| {
+        const sample = predictSparseInk(a, tmp, line, net, img, box, opts) catch |err| switch (err) {
+            error.InvalidDimensions, error.ImageTooLarge => return original,
+            else => return err,
+        };
+        const next = sample.prediction.dec;
+        if (next.spans.len != 1 or std.mem.eql(u8, next.text, dec.text)) {
+            next.deinit(a);
+            return original;
+        }
+        if (retained) |previous| {
+            const prior = previous.prediction.dec;
+            if (prior.spans[0].label != next.spans[0].label or prior.spans[0].mapping != next.spans[0].mapping) {
+                next.deinit(a);
+                return original;
+            }
+            if (readingScore(prior.confidence, prior.entropy) >= readingScore(next.confidence, next.entropy)) {
+                next.deinit(a);
+                continue;
+            }
+            prior.deinit(a);
+        }
+        retained = sample;
+    }
+    const result = retained.?;
+    retained = null;
+    dec.deinit(a);
+    return result;
 }
 
 fn predictIsolated(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
