@@ -1311,6 +1311,36 @@ fn predictSample(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Netwo
     return .{ .prediction = try predictScale(a, net, view.image, opts), .box = view.box };
 }
 
+// When two tokens collapse to one, the remaining token alone sets
+// the entire score. Compare its posterior on both grids. In a repeated
+// pair, the stronger of the two original peaks can explain the survivor.
+fn dropsCompanion(before: []const ctc.CharSpan, after: []const ctc.CharSpan) bool {
+    if (before.len != 2 or after.len != 1) return false;
+    const kept = after[0];
+    for (before) |token| {
+        if (token.label == kept.label and token.mapping == kept.mapping and
+            kept.prob <= token.prob + 0.03) return true;
+    }
+    return false;
+}
+
+test "scale comparison does not credit a surviving peak for dropping its companion" {
+    const a: ctc.CharSpan = .{ .label = 2, .mapping = 5, .start_t = 2, .end_t = 3, .prob = 0.98 };
+    var b = a;
+    b.mapping = 6;
+    b.prob = 0.54;
+    var peak = a;
+    peak.prob = 1;
+    try std.testing.expect(dropsCompanion(&.{ a, b }, &.{peak}));
+    try std.testing.expect(dropsCompanion(&.{ b, a }, &.{peak}));
+    try std.testing.expect(dropsCompanion(&.{ a, a }, &.{peak}));
+    peak.mapping = b.mapping;
+    try std.testing.expect(!dropsCompanion(&.{ a, b }, &.{peak}));
+    try std.testing.expect(!dropsCompanion(&.{ b, b }, &.{peak}));
+    try std.testing.expect(!dropsCompanion(&.{a}, &.{a}));
+    try std.testing.expect(!dropsCompanion(&.{ a, b }, &.{ a, b }));
+}
+
 fn predictResolved(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
     const initial = try predictStrip(a, tmp, net, src, box, opts);
     const dec = initial.prediction.dec;
@@ -1349,7 +1379,7 @@ fn predictResolved(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Net
     // Only relax the score margin if both Tesseract grids independently
     // decode the same sequence. Neither measurement may change its text.
     const margin: f32 = if (net.norm_mode == .tesseract_signed and confirmed) 0 else 3;
-    if (best <= score + margin) {
+    if (best <= score + margin or dropsCompanion(dec.spans, result.prediction.dec.spans)) {
         result.prediction.dec.deinit(a);
         return initial;
     }
