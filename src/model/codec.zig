@@ -214,6 +214,26 @@ pub const Codec = struct {
         return if (best.len == 0) null else best;
     }
 
+    /// Whether the encoder would drop most of this word. Count Unicode
+    /// scalars, not bytes or network IDs. A token may span several of either.
+    pub fn mostlyUnknown(self: Codec, a: std.mem.Allocator, word: []const u8) !bool {
+        const text = try unicode.normalize(a, word, self.norm_form);
+        defer a.free(text);
+        var missing: usize = 0;
+        var known: usize = 0;
+        var i: usize = 0;
+        while (i < text.len) {
+            if (self.matchText(text[i..])) |m| {
+                known += try std.unicode.utf8CountCodepoints(m.text);
+                i += m.len;
+            } else {
+                missing += 1;
+                i += try std.unicode.utf8ByteSequenceLength(text[i]);
+            }
+        }
+        return missing > known;
+    }
+
     /// Encode UTF-8 string into 1-based CTC label IDs (skipping unknown characters cleanly).
     pub fn encode(self: Codec, allocator: std.mem.Allocator, text: []const u8) ![]u32 {
         return self.encodeOrdered(allocator, text, false);
@@ -576,4 +596,17 @@ test "training orders RTL tokens without reversing digits or component IDs" {
     const visual = try codec.encodeVisual(a, "אב12ג");
     defer a.free(visual);
     try std.testing.expectEqualSlices(u32, &.{ 4, 5, 6, 2, 3 }, visual);
+}
+
+test "word coverage follows normalized token boundaries, including multi-ID labels" {
+    const a = std.testing.allocator;
+    const codec = try Codec.initFromMappings(a, &.{
+        .{ .text = "ch", .ids = &.{ 1, 2 } },
+        .{ .text = "à", .ids = &.{3} },
+    }, 4, .nfc, .kraken);
+    defer codec.deinit(a);
+    try std.testing.expect(!try codec.mostlyUnknown(a, "chαβ"));
+    try std.testing.expect(!try codec.mostlyUnknown(a, "a\u{300}β"));
+    try std.testing.expect(try codec.mostlyUnknown(a, "chαβγ"));
+    try std.testing.expect(try codec.mostlyUnknown(a, "cα"));
 }
