@@ -127,7 +127,9 @@ or bottom. A fragment must contain several strokes, be separated by a gap
 and leave substantial text in the center. In single-line mode, sparse
 fragments require a wider gap. The recognizer clears them to paper while
 keeping the margins. It crops denser fragments and maps word boxes to
-the retained rows.
+the retained rows. On long binary strips, at least four disconnected
+flecks near a side edge can indicate gutter noise. The recognizer
+requires a full line height of clear paper between them and the text.
 
 For long bilevel lines with variable-width Kraken models, the recognizer
 also checks whether shifting columns brings the strokes into horizontal
@@ -163,11 +165,26 @@ the decoded positions still map to the source. On high-resolution
 bilevel print, unusually broad strokes can close the openings in letters.
 Tesseract can also compare a reading with lighter stroke edges.
 
+When a grayscale strip needs at least 2× vertical enlargement,
+Tesseract can compare a second reading of uncertain small print.
+For dense ink it lightens stroke edges. For a stem cut off at the side
+it subdivides the pixels before interpolation. Otherwise it allows one
+extra row of paper at each edge. All three preserve the source box.
+
+Two similar gaps around a short midline symbol can disappear from an
+otherwise confident reading. Tesseract compares the original with a
+view that widens the gaps when they stand out from letter spacing.
+The second reading must keep every glyph and existing space, add an
+internal space and score within three points of the first or better.
+Word boxes map through the inserted columns to the original scan.
+
 Kraken grayscale baseline models can compare a second crop with equal
 paper margins above and below the ink. The recognizer measures the text
 band before resizing and rejects crops with a gap through the middle.
 A margin can contain isolated dust. Larger detached marks prevent the
-crop. Word boxes exclude synthetic padding.
+crop. On strips shorter than 16 pixels, the recognizer keeps all rows
+and can extend the paper around the ink to cover the three-pixel
+support of the Lanczos filter. Word boxes exclude synthetic padding.
 
 On forms, a solid border sometimes touches bold letters. Both engines
 can compare a reading with the border removed, keeping stem ends that

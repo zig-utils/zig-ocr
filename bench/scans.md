@@ -519,3 +519,63 @@ shift cannot turn into ink. We also checked both axes for tall inputs.
 Tesseract ran in full with the border comparison. The last polarity check
 could change 19 crops and we ran those again on both engines. Region totals
 were checked against every page total. No labels or scores were corrected.
+
+## Small print, isolated symbols and gutter fragments
+
+We compared `adee510` with `fb669bd` on the same 636 scans and 54,234
+regions using raw greedy output from modern print and English.
+A page exceeds the threshold when its edit count exceeds its own
+count at `bf73959`. All empty and conflicting references still count.
+
+| Engine | Edits before → after | CER before → after | Exact regions before → after | Pages above threshold | Excess edits |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Kraken | 142,426 → 141,497 | 28.67% → 28.48% | 26,884 → 27,306 | 2 → 1 | 10 → 1 |
+| Tesseract | 133,683 → 132,699 | 26.91% → 26.71% | 32,137 → 32,600 | 10 → 1 | 25 → 2 |
+
+| Set | Kraken edits before → after | Tesseract edits before → after |
+| --- | ---: | ---: |
+| FUNSD training | 18,301 → 17,632 | 10,229 → 9,670 |
+| FUNSD test | 7,862 → 7,622 | 4,756 → 4,484 |
+| GT4HistComment | 34,126 → 34,118 | 44,320 → 44,266 |
+| SROIE test | 82,137 → 82,125 | 74,378 → 74,279 |
+
+Against `adee510`, Kraken improved on 149 pages and worsened on 48.
+Tesseract improved on 205 and worsened on 22. Neither engine put
+a new page above the older threshold.
+
+* Completing the paper margins on short Kraken strips saved 25 edits
+  on `88547278_88547279`. Three came from labeled regions and 22 from
+  regions with blank references. The latter measure output length.
+* Tesseract recovered `Approval`, `Circle-K` and `BRAND` on small forms.
+  The spacing comparison changed 20 receipt readings. All 20 became
+  exact matches, including `SR = GST @6%` on `X51006414592`.
+* Separating scattered gutter fragments reduced Tesseract's edit
+  count on `bsb10234118_0501` from 501 to 477. Its threshold is 497.
+
+### Two pages still above threshold
+
+Kraken reads the three printed names on `sophokle1v3soph_0007` as
+`HERMANN SAUPPE`, `CARL SINTENIS` and `MORIZ HAUPT`. The references
+are `133142Ν 8A977Ν`, `6411. 81NINNIS` and an empty string. These
+readings score 32 edits against a threshold of 31.
+
+The English Tesseract model has no Greek letters. The single reference
+on `cu31924087948174_0061` contains 20. English scored 22 edits against
+a threshold of 20. Supplying the [Greek model](#mixed-language-historical-lines) alongside English
+reduced this to one. The last glyph decoded as U+0375 instead of U+002C.
+Across all 3,364 historical lines that separate run scored 21,334 edits
+and 856 exact lines. Compared with English alone, 58 pages improved
+and two worsened. On `cu31924087948174_0035` the paired models scored
+127 edits against 123 for English and a threshold of 124.
+
+### Verification
+
+We used Accelerate with fast optimization for the initial Kraken
+run and size optimization for the final rechecks and Tesseract run.
+Both engines covered every region. After the gutter change, Tesseract
+repeated the full run and Kraken repeated all 3,201 bilevel strips
+within the gutter detector's dimension limits. The final fast build
+reproduced 4,100 transcriptions covering all regions whose edit counts
+changed and all regions on each engine's initially flagged pages.
+Single-worker checks reproduced the batch text on 869 readings and
+all 1,361 projected word boxes stayed within the source images.
