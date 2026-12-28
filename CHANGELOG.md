@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.8.24 (2026-12-28)
+
+[Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.23...v0.8.24)
+
+- Handle clipped lowercase name labels when the printed colon loses its upper dot.
+- Improve line recognition using stroke contours, local paper levels and alignment across sampling scales.
+- Separate broken form borders from the writing and preserve isolated strokes in uneven margins.
+
 ## v0.8.23 (2026-12-28)
 
 [Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.22...v0.8.23)
