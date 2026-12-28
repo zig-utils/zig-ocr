@@ -328,11 +328,12 @@ fn marginPaper(input: Tensor) Paper {
     return .unknown;
 }
 
-// The caller owns the per-view arena. Invert in image space so the opposite
-// polarity gets its own stroke extrema, quantization and convolution border.
-fn forwardLine(tmp: std.mem.Allocator, net: *const Network, image: Image.GrayImage, input: Tensor, parallel_bidir: bool) !Network.ForwardOutput {
+// Keep network activations out of the per-view arena. Inference frees each
+// layer after computing the next one, returning only the winning logits.
+fn forwardLine(allocator: std.mem.Allocator, net: *const Network, image: Image.GrayImage, input: Tensor, parallel_bidir: bool) !Network.ForwardOutput {
     const opts = Network.ForwardOptions{ .parallel_bidir = parallel_bidir };
-    const normal = try net.forwardWithOptions(tmp, input, null, opts);
+    const normal = try net.forwardWithOptions(allocator, input, null, opts);
+    errdefer normal.logits.deinit(allocator);
     try net.validateRecognition(normal.logits);
     if (net.norm_mode != .tesseract_signed) return normal;
 
@@ -341,11 +342,20 @@ fn forwardLine(tmp: std.mem.Allocator, net: *const Network, image: Image.GrayIma
     const used = if (net.codec.book) |b| b.used else null;
     const mean = nonBlankMean(normal.logits, used);
     if (paper == .unknown and mean >= 0.7) return normal;
-    const negative = try image.clone(tmp);
+    const negative = try image.clone(allocator);
+    defer negative.deinit(allocator);
     for (negative.pixels) |*px| px.* = 255 - px.*;
-    const inverted = try net.forwardWithOptions(tmp, try lineToInputTensor(tmp, net, negative), null, opts);
+    const input_negative = try lineToInputTensor(allocator, net, negative);
+    defer input_negative.deinit(allocator);
+    const inverted = try net.forwardWithOptions(allocator, input_negative, null, opts);
+    errdefer inverted.logits.deinit(allocator);
     try net.validateRecognition(inverted.logits);
-    return if (nonBlankMean(inverted.logits, used) > mean) inverted else normal;
+    if (nonBlankMean(inverted.logits, used) > mean) {
+        normal.logits.deinit(allocator);
+        return inverted;
+    }
+    inverted.logits.deinit(allocator);
+    return normal;
 }
 
 /// Generate a stroke-thinned morphological view (blended 3x3 grayscale dilation)
@@ -1217,7 +1227,8 @@ fn predictScale(allocator: std.mem.Allocator, net: *const Network, image: Image.
     defer pass.deinit();
     const tmp = pass.allocator();
     const info = try lineToInputTensorDetailed(tmp, net, image);
-    const fwd = try forwardLine(tmp, net, image, info.tensor, opts.threads != 1);
+    const fwd = try forwardLine(allocator, net, image, info.tensor, opts.threads != 1);
+    defer fwd.logits.deinit(allocator);
     const logits = fwd.logits;
     const dec = try ctc.decode(allocator, logits.data, logits.shape.c, logits.shape.w, net.codec, .{
         .beam_width = opts.beam_width,
@@ -1448,7 +1459,8 @@ fn recognizeHorizontal(
         const dark_img = try makeDarkenedView(tmp, line_img, 1.65);
         const view = try recognitionView(tmp, pri_net, dark_img, bbox);
         const info = try lineToInputTensorDetailed(tmp, pri_net, view.image);
-        const fwd = try forwardLine(tmp, pri_net, view.image, info.tensor, parallel_bidir);
+        const fwd = try forwardLine(allocator, pri_net, view.image, info.tensor, parallel_bidir);
+        defer fwd.logits.deinit(allocator);
         const T = fwd.logits.shape.w;
         const dec = try ctc.decode(allocator, fwd.logits.data, fwd.logits.shape.c, T, pri_net.codec, .{
             .beam_width = opts.beam_width,
@@ -1486,7 +1498,8 @@ fn recognizeHorizontal(
                 defer pass.deinit();
                 const tmp = pass.allocator();
                 const info = try lineToInputTensorDetailed(tmp, net, ub_img);
-                const fwd = try forwardLine(tmp, net, ub_img, info.tensor, parallel_bidir);
+                const fwd = try forwardLine(allocator, net, ub_img, info.tensor, parallel_bidir);
+                defer fwd.logits.deinit(allocator);
                 const dec = try ctc.decode(allocator, fwd.logits.data, fwd.logits.shape.c, fwd.logits.shape.w, net.codec, .{
                     .beam_width = opts.beam_width,
                     .lexicon = opts.lexicon,
@@ -1530,7 +1543,8 @@ fn recognizeHorizontal(
             const view_img = if (variant == 0) try makeThinnedView(tmp, line_img) else try makeDarkenedView(tmp, line_img, 1.55);
             const view = try recognitionView(tmp, best_m, view_img, bbox);
             const info = try lineToInputTensorDetailed(tmp, best_m, view.image);
-            const fwd = try forwardLine(tmp, best_m, view.image, info.tensor, parallel_bidir);
+            const fwd = try forwardLine(allocator, best_m, view.image, info.tensor, parallel_bidir);
+            defer fwd.logits.deinit(allocator);
             const dec = try ctc.decode(allocator, fwd.logits.data, fwd.logits.shape.c, fwd.logits.shape.w, best_m.codec, .{
                 .beam_width = opts.beam_width,
                 .lexicon = opts.lexicon,
@@ -1605,7 +1619,8 @@ fn recognizeHorizontal(
             defer pass.deinit();
             const tmp = pass.allocator();
             const info = try lineToInputTensorDetailed(tmp, htr_net, line_img);
-            const fwd = try forwardLine(tmp, htr_net, line_img, info.tensor, parallel_bidir);
+            const fwd = try forwardLine(allocator, htr_net, line_img, info.tensor, parallel_bidir);
+            defer fwd.logits.deinit(allocator);
             const T = fwd.logits.shape.w;
             const hdec = try ctc.decode(tmp, fwd.logits.data, fwd.logits.shape.c, T, htr_net.codec, .{
                 .beam_width = opts.beam_width,
@@ -2273,6 +2288,28 @@ test "polarity confidence excludes blank frames and counts repeated labels" {
     try std.testing.expectEqual(0, nonBlankMean(t, null));
 }
 
+test "line inference releases convolution activations between layers" {
+    const a = std.testing.allocator;
+    const codec = try @import("../model/codec.zig").Codec.initFromCorpus(a, &.{"ab"}, .nfc);
+    const block = "Cr1,1,16 Cr1,1,16 Cr1,1,16 Cr1,1,16 ";
+    const spec = "[1,4,256,1 " ++ block ++ block ++ block ++ "S1(1x0)1,3 O1c3]";
+    var net = try Network.initFromVgsl(a, spec, codec, 1);
+    defer net.deinit(a);
+    var image = try Image.GrayImage.initFill(a, 256, 4, 255);
+    defer image.deinit(a);
+    @memset(image.rowMut(1)[40..200], 0);
+
+    // Each convolution produces 64 KiB. Allow space for adjacent activations,
+    // convolution scratch, input preparation and decoding, never all 12 layers.
+    var limited = std.heap.DebugAllocator(.{ .enable_memory_limit = true }){};
+    defer std.testing.expect(limited.deinit() == .ok) catch @panic("leak");
+    limited.requested_memory_limit = 384 * 1024;
+    const allocator = limited.allocator();
+    const result = try predictScale(allocator, &net, image, .{ .threads = 1 });
+    defer result.dec.deinit(allocator);
+    try std.testing.expectEqual(256, result.steps);
+}
+
 test "a confident inverted line with dark margins is scored in both polarities" {
     const a = std.testing.allocator;
     const codec = try @import("../model/codec.zig").Codec.initFromCorpus(a, &.{"ab"}, .nfc);
@@ -2292,7 +2329,8 @@ test "a confident inverted line with dark margins is scored in both polarities" 
         defer arena.deinit();
         const tmp = arena.allocator();
         const input = try lineToInputTensor(tmp, &net, image);
-        const fwd = try forwardLine(tmp, &net, image, input, false);
+        const fwd = try forwardLine(a, &net, image, input, false);
+        defer fwd.logits.deinit(a);
         const decoded = try ctc.decode(tmp, fwd.logits.data, 3, 9, net.codec, .{});
         try std.testing.expectEqualStrings("a", decoded.text);
         for (image.pixels) |*px| px.* = 255 - px.*;
@@ -2423,7 +2461,8 @@ test "four light margins keep a weak glyph even when a negative scores higher" {
     @memset(image.rowMut(1)[2..7], 0);
     const input = try lineToInputTensor(tmp, &net, image);
     try std.testing.expectEqual(Paper.light, marginPaper(input));
-    const fwd = try forwardLine(tmp, &net, image, input, false);
+    const fwd = try forwardLine(a, &net, image, input, false);
+    defer fwd.logits.deinit(a);
     try std.testing.expect(nonBlankMean(fwd.logits, null) < 0.7);
     const decoded = try ctc.decode(tmp, fwd.logits.data, 3, 9, net.codec, .{});
     try std.testing.expectEqualStrings("a", decoded.text);
