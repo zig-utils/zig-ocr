@@ -680,6 +680,45 @@ fn lineNeedsHtrRescue(words: []const seg_types.WordBox, line_conf: u8) bool {
     return false;
 }
 
+// A dotted rule may decode as a long run of the same letter on a
+// thinned or darkened view. Do not promote it on the alphabetic bonus.
+// German compounds can legitimately repeat a letter three times.
+fn repeatedLetterRun(word: []const u8) bool {
+    if (word.len < 4) return false;
+    const view = std.unicode.Utf8View.init(word) catch return false;
+    var it = view.iterator();
+    var previous: u21 = 0;
+    var run: usize = 0;
+    while (it.nextCodepoint()) |cp| {
+        const lower = unicode.toLowerCodepoint(cp);
+        run = if (lower == previous) run + 1 else 1;
+        previous = lower;
+        if (run == 4) switch (lower) {
+            'a'...'z', 'ß'...'ö', 'ø'...'ÿ', 'ſ' => return true,
+            else => {},
+        };
+    }
+    return false;
+}
+
+test "candidate fusion keeps the decoder reading when another view repeats a stroke" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    for ([_][]const u8{ "Emmewmmmme", "Emmmmemmmmmmmemeemeemmmmmmmeemm", "eeeeee", "Müüüü" }) |loop| {
+        const fused = try fuseCandidateTokens(a, arena.allocator(), "A", 95, &.{loop}, &.{90}, null);
+        defer a.free(fused);
+        try std.testing.expectEqualStrings("A", fused);
+        // Keep an original decoding verbatim, including a run of letters.
+        const raw = try fuseCandidateTokens(a, arena.allocator(), loop, 95, &.{loop}, &.{90}, null);
+        defer a.free(raw);
+        try std.testing.expectEqualStrings(loop, raw);
+    }
+    const valid = try fuseCandidateTokens(a, arena.allocator(), "Anna ? 124444", 80, &.{"Amma Schifffahrt 124444"}, &.{90}, null);
+    defer a.free(valid);
+    try std.testing.expectEqualStrings("Anna Schifffahrt 124444", valid);
+}
+
 /// Token-level multi-model / multi-view consensus fusion.
 /// When multiple models/views decode the same line (e.g. printed `deu` + handwritten `McCATMuS`),
 /// picks the strongest token per position using exact lexicon hits, token cleanliness, confidence,
@@ -729,6 +768,7 @@ fn fuseCandidateTokens(
             if (std.mem.eql(u8, atok, chosen)) continue;
 
             const a_exact = if (lex) |l| l.hasExactWord(atok) else false;
+            if (!a_exact and repeatedLetterRun(atok)) continue;
             const a_clean = isCleanAlphaWord(atok);
             // Native German models (`deu`) preserve umlauts (`ä`/`ö`/`ü`/`ß`) far better than
             // multilingual HTR models (`Ahlbäumer` vs `Ahlbkumer`, `Abhöh` vs `Abhoh`).
