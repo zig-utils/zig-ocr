@@ -1311,3 +1311,43 @@ On form `88547278_88547279`, zig-ocr with the Tesseract model made 20 fewer
 edits than PSM 13 on nonempty references and 66 more on empty ones. Region
 123 visibly contains “quotation”. Reading it exactly adds nine insertions
 against the empty reference. All these edits count in the raw results.
+
+## Digit spacing and straight stems
+
+The fast Accelerate build at `a6cbbd2` and the previous run at `416f05b`
+used identical crops, models, line mode and beam width one. Each reader
+processed 54,234 regions and 496,768 reference characters on 636 pages.
+The last column compares page edit counts with the previous build.
+
+| Model | Edits | New CER | Exact regions | Better / equal / worse pages |
+|---|---:|---:|---:|---:|
+| Kraken | 137,171 → 136,941 | 27.566% | 28,571 → 28,664 | 66 / 570 / 0 |
+| Tesseract | 129,511 → 129,473 | 26.063% | 33,864 → 33,901 | 31 / 605 / 0 |
+
+* With a wide horizontal pitch Kraken can read zeros as capital letters.
+  With a narrow pitch Tesseract can interpret a dot as a comma. The
+  reader locates a detached mark near the baseline and measures the
+  height and spacing of the groups on either side. It accepts a complete
+  numeric reading only if the same model agrees on two distinct grids
+  and preserves all previously recognized digits and their codec entries.
+  A mark cut off below the baseline cannot establish a decimal point.
+* A dot can blur into a straight stem with no serif. The Kraken reader
+  checks for a dip in ink along the stroke axis and rejects a broad cap
+  or crossbar. Processing flared stems first lets it retain earlier
+  confirmed letters in mixed cases such as `registration`.
+
+Kraken reduced errors on 20 training and 13 test form regions and
+recovered 73 exact receipt readings, including 42 cases of `O.OO`
+read correctly as `0.00`. Tesseract reduced errors on one training form
+region and 37 receipt regions. The historical lines
+were unchanged for both models. No region gained edits. All 144 changed
+readings matched on a single worker. Including one additional historical
+region per engine, all 180 checked word boxes stayed inside their crops.
+
+Kraken still missed 25,570 regions and Tesseract missed 20,333.
+Both missed 17,565. Case alone accounts for 2,903 Kraken and 4,508
+Tesseract mismatches. All reference conflicts remain in the scores.
+The historical page `sophokle1v3soph_0011`
+still scores 72 edits above `6f245e2` on each model. As before, these
+scans have been used for error analysis and do not measure generalization
+to unseen documents.
