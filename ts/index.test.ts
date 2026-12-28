@@ -10,6 +10,7 @@ import {
   OcrModel,
   preprocessStripBytes,
   projectInkBytes,
+  projectInkRowsBytes,
   segmentBytes,
   segmentStampBytes,
   Status,
@@ -192,4 +193,17 @@ it('measures vertical ink only in the requested rectangle', () => {
   expect(() => projectInkBytes(png, { ...region, x: 0xffffffff })).toThrow(OcrError)
   expect(() => projectInkBytes(png, { ...region, height: 5 })).toThrow(OcrError)
   expect(() => projectInkBytes(new Uint8Array([1]), region)).toThrow(OcrError)
+})
+
+it('projects row sums across unequal bands while excluding ink outside the region', () => {
+  const png = makeSyntheticGrayPng(8, 6, (x, y) => y === 3 ? x * 30 : y === 4 ? 255 : 0)
+  const region = { x: 2, y: 3, width: 5, height: 2 }
+  expect([...projectInkRowsBytes(png, region)]).toEqual([675, 0])
+  expect([...projectInkRowsBytes(png, region, 150, 2)]).toEqual([150, 30, 0, 0])
+  expect([...projectInkRowsBytes(png, region, 150, 5)]).toEqual([90, 60, 30, 0, 0, 0, 0, 0, 0, 0])
+  for (const bands of [0, -1, 1.5, 6, NaN])
+    expect(() => projectInkRowsBytes(png, region, 150, bands)).toThrow(RangeError)
+  expect(() => projectInkRowsBytes(png, { ...region, width: 8192, height: 8192 })).toThrow(RangeError)
+  expect(() => projectInkRowsBytes(png, { ...region, y: 5 })).toThrow(OcrError)
+  expect(() => projectInkRowsBytes(new Uint8Array([1]), region)).toThrow(OcrError)
 })

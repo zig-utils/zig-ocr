@@ -208,6 +208,22 @@ zig_ocr_status ocr_project_ink_bytes_v1(
   size_t width
 );
 
+/* Sum max(white - gray, 0) along each row, split into vertical bands.
+ * Band i begins at floor(i * width / bands) relative to x. Supply
+ * height * bands uint32_t entries in row-major order, 1 <= bands <= width.
+ * On failure the output is unchanged. */
+zig_ocr_status ocr_project_ink_rows_bytes_v1(
+  const uint8_t *img_bytes,
+  size_t img_len,
+  uint32_t x,
+  uint32_t y,
+  uint32_t width,
+  uint8_t white,
+  uint32_t bands,
+  uint32_t *sums,
+  size_t count
+);
+
 /* Fixed-pitch stamp hypotheses in a pixel rectangle. Pitch is in pixels
  * (4..1024), 3 <= min_cells <= max_cells <= 12. Free JSON with ocr_string_free_v1. */
 typedef struct {

@@ -1148,6 +1148,30 @@ export fn ocr_project_ink_bytes_v1(
     return .ok;
 }
 
+export fn ocr_project_ink_rows_bytes_v1(
+    img_bytes: ?[*]const u8,
+    img_len: usize,
+    x: u32,
+    y: u32,
+    width: u32,
+    white: u8,
+    bands: u32,
+    sums: ?[*]u32,
+    count: usize,
+) Status {
+    clearLastError();
+    const bytes = img_bytes orelse return failure(.invalid_argument);
+    const out = sums orelse return failure(.invalid_argument);
+    if (img_len == 0 or bands == 0 or bands > width or width > ocr.image.Image.max_image_dim or
+        count == 0 or count > ocr.image.Image.max_image_pixels or count % bands != 0 or
+        count / bands > ocr.image.Image.max_image_dim) return failure(.invalid_argument);
+    const a = capiAllocator();
+    const img = ocr.image.detect.loadGrayFromBytes(a, bytes[0..img_len]) catch |err| return mapError(err);
+    defer img.deinit(a);
+    img.projectInkRows(x, y, width, white, bands, out[0..count]) catch |err| return mapError(err);
+    return .ok;
+}
+
 const StampOptions = extern struct {
     x: u32,
     y: u32,

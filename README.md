@@ -81,6 +81,10 @@ const columns = projectInkBytes(scan, { x: 100, y: 50, width: 320, height: 40 },
 
 The rectangle must fit in the image. In Zig, call `GrayImage.projectInk` directly on a decoded page. In C, pass a buffer of `width` unsigned 32-bit integers to `ocr_project_ink_bytes_v1`.
 
+Use `projectInkRowsBytes(scan, region, white, bands)` for row sums. By default it returns one sum per row. To follow a sloping line, divide each row into vertical bands in a single decode. Pass an integer from 1 through `region.width`. Band `i` starts at `floor(i * region.width / bands)` pixels from the left edge. Read its sum at `rows[y * bands + i]` where `y` is relative to the top of the rectangle.
+
+The Zig method `GrayImage.projectInkRows` and C function `ocr_project_ink_rows_bytes_v1` take a caller-owned buffer of `height * bands` unsigned 32-bit integers. Both check the full rectangle before writing.
+
 ### Fixed-pitch form stamps
 
 Use `segmentStampBytes` to locate serial numbers on a form. Supply a rectangle and the estimated spacing between glyph centres in pixels. Set `minCells` and `maxCells` to restrict run length within 3 to 12 cells. The defaults are 5 and 8.
