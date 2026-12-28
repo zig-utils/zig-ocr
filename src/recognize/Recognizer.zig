@@ -1317,6 +1317,32 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
 }
 
 fn predictStrip(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
+    const initial = try predictInk(a, tmp, net, src, box, opts);
+    errdefer initial.prediction.dec.deinit(a);
+    const dec = initial.prediction.dec;
+    const score = readingScore(dec.confidence, dec.entropy);
+    if (score >= 95 or net.input_width != 0) return initial;
+    switch (net.norm_mode) {
+        .kraken_invert => if (net.seg_type != .baselines or net.one_channel_mode != 'L') return initial,
+        // Tesseract already adds context around short, isolated glyphs.
+        // Require a wider sample to infer a common line height.
+        .tesseract_signed => if (src.width < 2 * src.height) return initial,
+    }
+    const band = line_band.compact(src, box) orelse return initial;
+    const alt = predictInk(a, tmp, net, band.image, band.box, opts) catch |err| switch (err) {
+        error.InvalidDimensions, error.ImageTooLarge => return initial,
+        else => return err,
+    };
+    const other = alt.prediction.dec;
+    if (other.text.len != 0 and readingScore(other.confidence, other.entropy) > score + 3) {
+        dec.deinit(a);
+        return alt;
+    }
+    other.deinit(a);
+    return initial;
+}
+
+fn predictInk(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
     const initial = try predictPrint(a, tmp, net, src, box, opts);
     errdefer initial.prediction.dec.deinit(a);
     const dec = initial.prediction.dec;

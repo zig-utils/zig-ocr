@@ -8,6 +8,37 @@ pub const Band = struct {
     box: BBox,
 };
 
+/// When margins consume more than a third of a strip, the model can
+/// see a much smaller writing body than its training scale. Borrow the
+/// rows around ALL foreground, including detached dots and accents.
+pub fn compact(src: GrayImage, box: BBox) ?Band {
+    if (src.height < 8 or src.width < src.height) return null;
+    const lo, const hi = std.mem.minMax(u8, src.pixels);
+    if (hi - lo < 48) return null;
+    const mid = (@as(u16, lo) + hi) / 2;
+    var total: u64 = 0;
+    for (src.pixels) |px| total += px;
+    const dark = total >= @as(u64, mid) * src.pixels.len;
+    var top = src.height;
+    var end: u32 = 0;
+    var rows: u32 = 0;
+    for (0..src.height) |y| {
+        var count: u32 = 0;
+        for (src.row(@intCast(y))) |px| count += @intFromBool((px <= mid) == dark);
+        if (count == 0) continue;
+        top = @min(top, @as(u32, @intCast(y)));
+        end = @intCast(y + 1);
+        if (count >= 2 and 12 * count >= src.width and 5 * count < 4 * src.width) rows += 1;
+    }
+    const height = end -| top;
+    if (height < 5 or 3 * height > 2 * src.height or 4 * rows < 3 * height) return null;
+    const margin = (height + 3) / 6;
+    const first = top -| margin;
+    const last = @min(src.height, end + margin);
+    if (last - first >= src.height) return null;
+    return slice(src, box, first, last);
+}
+
 fn edgeDepth(src: GrayImage, ink: u8, bottom: bool, comptime sparse: bool) u32 {
     // A neighboring line must cross the edge in several distinct strokes.
     // Preserve isolated dots, short rules and thin borders. Stop at the
@@ -134,6 +165,10 @@ pub fn center(src: GrayImage, box: BBox) Band {
     if ((top == 0 and bottom == 0) or !hasCenter(src, ink)) return original;
 
     const end = src.height - bottom;
+    return slice(src, box, top, end);
+}
+
+fn slice(src: GrayImage, box: BBox, top: u32, end: u32) Band {
     const y0 = @as(u64, top) * box.h / src.height;
     const y1 = (@as(u64, end) * box.h + src.height - 1) / src.height;
     var mapped = box;
@@ -365,5 +400,30 @@ test "scattered gutter ink needs a full height of paper separating it from real 
         src.rowMut(14)[44] = ink;
         src.rowMut(14)[155] = ink;
         try std.testing.expect(try clearFragments(a, src) == null);
+    }
+}
+
+test "compact borrows an oversized line's ink and maps its margins outward" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.init(a, 60, 24);
+    defer src.deinit(a);
+    const box: BBox = .{ .x = 9, .y = 10, .w = 120, .h = 49 };
+    for ([_]u8{ 20, 235 }) |ink| {
+        @memset(src.pixels, 255 - ink);
+        for (8..20) |y| {
+            const row = src.rowMut(@intCast(y));
+            for (0..6) |x| @memset(row[10 * x ..][0..3], ink);
+        }
+        const view = compact(src, box).?;
+        try std.testing.expectEqual(16, view.image.height);
+        try std.testing.expectEqual(src.row(6).ptr, view.image.pixels.ptr);
+        try std.testing.expectEqual(BBox{ .x = 9, .y = 22, .w = 120, .h = 33 }, view.box);
+        try std.testing.expect(compact(view.image, box) == null);
+        // A detached dot must expand the band, even at the edge.
+        src.rowMut(0)[4] = ink;
+        try std.testing.expect(compact(src, box) == null);
+        @memset(src.pixels, 255 - ink);
+        for (6..10) |y| @memset(src.rowMut(@intCast(y)), ink);
+        try std.testing.expect(compact(src, box) == null);
     }
 }
