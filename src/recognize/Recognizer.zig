@@ -1347,13 +1347,14 @@ fn predictStrip(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Networ
     const alt = try predictBand(a, tmp, net, band, opts) orelse return initial;
     const other = alt.prediction.dec;
     errdefer other.deinit(a);
+    if (signed) return chooseTesseractScale(a, tmp, net, src, box, opts, ink, band.image.height, initial, alt);
     const gain = readingScore(other.confidence, other.entropy) - score;
     if (other.text.len == 0 or gain <= 3) {
         other.deinit(a);
         return initial;
     }
 
-    if (!signed and !std.mem.eql(u8, dec.text, other.text)) {
+    if (!std.mem.eql(u8, dec.text, other.text)) {
         const narrow = src.width < 2 * src.height;
         const action = if (dec.confidence >= 80 and changesSeveralTokens(dec.spans, other.spans))
             BaselineChoice.accept
@@ -1392,38 +1393,70 @@ fn predictStrip(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Networ
         }
     }
 
-    // Changing line height can increase confidence just by moving a
-    // stroke onto another pooling cell. Confirm a modest gain on an
-    // independent grid when magnifying or replacing a confident line.
-    if (signed and gain <= 10 and !std.mem.eql(u8, dec.text, other.text)) {
-        const magnified = band.image.height < src.height;
-        if (magnified or dec.confidence >= 90) {
-            // Extra context checks subpixel placement during enlargement.
-            // When reducing the input it only discards more stroke detail.
-            const target = if (net.input_height == 1 and net.input_channels > 3) net.input_channels else net.input_height;
-            if (magnified and src.height >= target) {
-                other.deinit(a);
-                return initial;
-            }
-            // Extra spaces need horizontal gap evidence in predictLine.
-            const probe = if (magnified)
-                try ink.halfHeight(tmp, src, box)
-            else
-                ink.compact(src, box);
-            if (probe == null or probe.?.image.height == band.image.height or spacing.confirms(dec.text, other.text)) {
-                other.deinit(a);
-                return initial;
-            }
-            const check = try predictBand(a, tmp, net, probe.?, opts);
-            defer if (check) |result| result.prediction.dec.deinit(a);
-            if (check == null or !std.mem.eql(u8, check.?.prediction.dec.text, other.text)) {
-                other.deinit(a);
-                return initial;
-            }
-        }
-    }
     dec.deinit(a);
     return alt;
+}
+
+fn resolvesScale(confidence: u8, tokens: usize, retained_tokens: usize, gain: f32, retained_gain: f32) bool {
+    // Do not increase mean confidence by dropping an uncertain token.
+    return confidence >= 90 and tokens >= retained_tokens and gain > 7 and gain > retained_gain;
+}
+
+test "a third scale must improve the strongest accepted reading without losing tokens" {
+    try std.testing.expect(resolvesScale(96, 6, 6, 13, 10));
+    try std.testing.expect(!resolvesScale(99, 5, 6, 13, 10));
+    try std.testing.expect(!resolvesScale(96, 6, 6, 10, 10));
+    try std.testing.expect(!resolvesScale(96, 6, 6, 7, 3));
+    try std.testing.expect(!resolvesScale(76, 6, 6, 13, 10));
+}
+
+// The caller frees the initial and balanced predictions on error. Keep
+// the spans and coordinate mapping from the winning grid on success.
+fn chooseTesseractScale(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions, ink: line_band.Ink, sampling_height: u32, initial: LinePrediction, alt: LinePrediction) !LinePrediction {
+    const dec = initial.prediction.dec;
+    const other = alt.prediction.dec;
+    const score = readingScore(dec.confidence, dec.entropy);
+    const gain = readingScore(other.confidence, other.entropy) - score;
+    const changed = other.text.len != 0 and !std.mem.eql(u8, dec.text, other.text);
+    const magnified = sampling_height < src.height;
+    const target = if (net.input_height == 1 and net.input_channels > 3) net.input_channels else net.input_height;
+    // Moving a stroke to another pooling cell can inflate confidence.
+    // Check close calls on a different grid before replacing the original.
+    const verify = changed and gain > 3 and gain <= 10 and (magnified or dec.confidence >= 90);
+    // With weak evidence on an enlarged line the probe may itself be the
+    // best reading. Avoid further reduction of already downsampled text.
+    const resolve = changed and dec.confidence < 90 and src.height < target;
+    var accept = other.text.len != 0 and gain > 3 and !verify;
+    const check: ?LinePrediction = blk: {
+        if (!verify and !resolve) break :blk null;
+        if (magnified and src.height >= target) break :blk null;
+        // Extra spaces require horizontal gap evidence in predictLine.
+        if (spacing.confirms(dec.text, other.text)) break :blk null;
+        const probe = if (magnified)
+            try ink.halfHeight(tmp, src, box) orelse break :blk null
+        else
+            ink.compact(src, box);
+        if (probe.image.height == sampling_height) break :blk null;
+        break :blk try predictBand(a, tmp, net, probe, opts);
+    };
+    if (check) |third| {
+        const reading = third.prediction.dec;
+        if (verify and std.mem.eql(u8, reading.text, other.text)) accept = true;
+        const winner = if (accept) other else dec;
+        const improvement = readingScore(reading.confidence, reading.entropy) - score;
+        if (resolve and reading.text.len != 0 and resolvesScale(reading.confidence, reading.spans.len, winner.spans.len, improvement, if (accept) gain else 0)) {
+            other.deinit(a);
+            dec.deinit(a);
+            return third;
+        }
+        reading.deinit(a);
+    }
+    if (accept) {
+        dec.deinit(a);
+        return alt;
+    }
+    other.deinit(a);
+    return initial;
 }
 
 // One uncertain token can hide in an otherwise strong mean posterior.
