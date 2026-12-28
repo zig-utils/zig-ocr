@@ -923,3 +923,79 @@ Tesseract regions with at least one difference. For example, Kraken
 still reads `REVISED` as `REVDED` on `0060136394` and Tesseract reads
 `35.03` as `3.8` on `X51006556603`. The contradictory labels on identical
 crops described above also remain in the sample.
+
+## Pooling alignment and low-contrast ink
+
+We compared the fast Accelerate build of `88738b1` with `fd574f7` on
+the same 636 scans. The 22 Kraken and four Tesseract flags are the pages
+that worsened between `6f245e2` and `fd574f7`. A flagged page recovers
+when its raw edit count returns to or below its `6f245e2` count.
+
+| Engine | Raw edits | Exact regions | Better / equal / worse pages vs `fd574f7` | Flags cleared | All above `6f245e2` |
+|---|---:|---:|---:|---:|---:|
+| Kraken | 137,750 → 137,678 | 28,259 → 28,324 | 42 / 593 / 1 | 18 / 22 | 5 |
+| Tesseract | 129,837 → 129,831 | 33,660 → 33,662 | 4 / 632 / 0 | 4 / 4 | 0 |
+
+Of the 23 Kraken regions that worsened on flagged pages, 18 returned
+to or beat their earlier edit counts and 12 matched exactly.
+All four Tesseract regions returned to or beat their earlier edit counts.
+Two matched exactly.
+
+### What changed
+
+Kraken can put the same stem in different pooling windows when
+baseline margins change. For a disputed substitution the comparison
+now tests the original reading at other horizontal positions inside
+the existing padding. It also checks vertical alignment and whether
+the apparent change in letter case follows the scale change. Only
+the original, unshifted passes can supply text or word coordinates.
+Measuring the core before including faint edges keeps a two-row dash
+from setting the body height. On `0060036622`, this restored `-`
+where Kraken had read `w`.
+
+For isolated horizontal strokes, Kraken can estimate scale from the
+width of the connected ink. Relative to `3a33885`, this last change
+reduced edits in 53 regions, increased them in one and changed another
+eight transcriptions without changing their edit counts. Tesseract's
+raw text, confidence and entropy stayed identical at CLI precision.
+
+The one new page loss was region 44 on `71206427`. The 10 × 7 crop
+shows a horizontal stroke. Kraken returned `-` where it previously
+returned nothing. The reference is empty, so we counted one insertion.
+
+Tesseract now accounts for faint ink when disconnected fragments
+become a single confident glyph. This restored `@` on `71563825`
+and preserved `(d)` on `0001477983`. If clipping at the paper level
+lengthens the time axis, a weak replacement has to keep a majority
+of the probability at the next pooling position. This recovered
+`SDN` on `X51005806718`. On `X51006008083`, `16:32.00` became
+`15:32.00`, still one punctuation mark away from `15:32:00`.
+
+### Remaining regressions
+
+Each of the four remaining flagged Kraken pages is one edit above
+its `6f245e2` count. On `0001123541`, an improvement elsewhere on the
+page offsets one of the two losses below. Region numbers start at zero.
+
+| Engine | Page | Region | Reference | `6f245e2` | `fd574f7` | `88738b1` |
+|---|---|---:|---|---|---|---|
+| Kraken | `0001123541` | 54 | `Status` | `status` | `statur` | `statur` |
+| Kraken | `0001123541` | 179 | `Responder/` | `Respondorf` | `Rospondorf` | `Rospondorf` |
+| Kraken | `0001438955` | 4 | `BRAND SMOKER` | `BRAND SMOKED:` | `BRAND SHOKED:` | `BRAND SHOKED:` |
+| Kraken | `93455715` | 142 | `H.` | `H.` | `M.` | `M.` |
+| Kraken | `83443897` | 30 | `11,` | `I1,` | `Il,` | `Il,` |
+
+### Verification
+
+Each engine read all 54,234 regions with beam width one. The benchmark
+kept the raw transcriptions and all 496,768 reference characters. A
+single-worker rerun covered every changed transcription and every prior
+region loss on the flagged pages. All 111 readings agreed with batch mode
+and all 116 word boxes stayed inside the source crops.
+
+25,910 Kraken regions and 20,572 Tesseract regions still differ from
+the references. Rechecking the grayscale pixels confirmed one pair
+of identical inputs with incompatible references, regions 79 and 82
+of `sophoclesplaysa05campgoog_0112`. Their references are six edits
+apart. The alphabet check again found missing
+components in 161 Kraken and 2,301 Tesseract reference regions.
