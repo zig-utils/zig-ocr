@@ -1587,11 +1587,40 @@ fn holdsAlignment(a: std.mem.Allocator, net: *const Network, reading: Prediction
     return true;
 }
 
+fn supportsPitch(before: ctc.DecodedSequence, target: ctc.DecodedSequence, probe: ctc.DecodedSequence) bool {
+    if (!std.mem.eql(u8, target.text, probe.text)) return false;
+    if (readingScore(probe.confidence, probe.entropy) <= readingScore(target.confidence, target.entropy)) return false;
+    // An improvement on other tokens cannot confirm a weaker peak.
+    if (substitutionIndex(before.spans, probe.spans)) |i| return probe.spans[i].prob > before.spans[i].prob;
+    return true;
+}
+
+test "independent pitch evidence requires both the sequence and the displaced peak" {
+    var left = [_]ctc.CharSpan{.{ .label = 3, .start_t = 0, .end_t = 0, .prob = 0.9 }};
+    var right = left;
+    right[0].label = 4;
+    var old_text = [_]u8{'c'};
+    var new_text = [_]u8{'e'};
+    const before: ctc.DecodedSequence = .{ .text = &old_text, .spans = &left, .confidence = 90, .entropy = 0.1 };
+    const target: ctc.DecodedSequence = .{ .text = &new_text, .spans = &right, .confidence = 90, .entropy = 0.05 };
+    var probe = target;
+    probe.entropy = 0.01;
+    try std.testing.expect(!supportsPitch(before, target, probe));
+    var stronger = right;
+    stronger[0].prob = 0.95;
+    probe.spans = &stronger;
+    probe.confidence = 95;
+    try std.testing.expect(supportsPitch(before, target, probe));
+    try std.testing.expect(!supportsPitch(before, before, probe));
+    try std.testing.expect(!supportsPitch(before, target, target));
+}
+
 // The baseline probes have one or two rows of context on each side.
 // Check the intervening pitch in both vertical alignments. This is
 // supporting evidence only: never project these rows onto the page.
-fn confirmsIntermediatePitch(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Network, outer: line_band.Band, opts: ReadOptions, before: []const ctc.CharSpan, text: []const u8, score: f32) !bool {
+fn confirmsIntermediatePitch(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Network, outer: line_band.Band, opts: ReadOptions, before: ctc.DecodedSequence, target: ctc.DecodedSequence, required: enum { either, both }) !bool {
     const img = outer.image;
+    var matches: usize = 0;
     for (0..2) |offset| {
         var band = outer;
         band.image.height -= 1;
@@ -1603,14 +1632,11 @@ fn confirmsIntermediatePitch(a: std.mem.Allocator, tmp: std.mem.Allocator, net: 
         };
         const dec = probe.prediction.dec;
         defer dec.deinit(a);
-        if (readingScore(dec.confidence, dec.entropy) <= score or !std.mem.eql(u8, dec.text, text)) continue;
-        // An improvement on other tokens cannot confirm a weaker peak.
-        if (substitutionIndex(before, dec.spans)) |i| {
-            if (dec.spans[i].prob <= before[i].prob) continue;
-        }
-        return true;
+        if (!supportsPitch(before, target, dec)) continue;
+        matches += 1;
+        if (required == .either) return true;
     }
-    return false;
+    return matches == 2;
 }
 
 fn predictResolved(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
@@ -1673,13 +1699,18 @@ fn predictResolved(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Net
     if (net.norm_mode == .kraken_invert and chosen.entropy > dec.entropy and
         !std.mem.eql(u8, dec.text, chosen.text))
     {
-        // When a stronger substitution is not independently supported,
-        // require another pitch to confirm the complete sequence.
+        // Both vertical alignments must agree to overturn a peak that
+        // also won at another horizontal origin. Apply that comparison
+        // symmetrically when only one outer grid supports a substitution.
         const stronger = strongerSubstitution(dec.spans, chosen.spans) and
-            (shared_majority or !caseFollowsScale(net, initial.prediction, result.prediction)) and
-            !try recoversAtSameScale(a, net, initial.prediction, result.prediction, opts, best);
-        const supported = stronger or (chosen.spans.len >= dec.spans.len and
-            try confirmsIntermediatePitch(a, tmp, net, views[1], opts, dec.spans, chosen.text, best));
+            (shared_majority or !caseFollowsScale(net, initial.prediction, result.prediction));
+        const supported = if (!stronger)
+            chosen.spans.len >= dec.spans.len and
+                try confirmsIntermediatePitch(a, tmp, net, views[1], opts, dec, chosen, .either)
+        else if (try recoversAtSameScale(a, net, initial.prediction, result.prediction, opts, best))
+            try confirmsIntermediatePitch(a, tmp, net, views[1], opts, dec, chosen, .both)
+        else
+            shared_majority or !try confirmsIntermediatePitch(a, tmp, net, views[1], opts, dec, dec, .both);
         if (!supported or try losesAlignment(a, net, initial.prediction, result.prediction, opts)) {
             chosen.deinit(a);
             return initial;
