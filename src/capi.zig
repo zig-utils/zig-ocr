@@ -1126,6 +1126,28 @@ test "partial C result releases every initialized word on failure" {
     }.run, .{page});
 }
 
+export fn ocr_project_ink_bytes_v1(
+    img_bytes: ?[*]const u8,
+    img_len: usize,
+    x: u32,
+    y: u32,
+    height: u32,
+    white: u8,
+    columns: ?[*]u32,
+    width: usize,
+) Status {
+    clearLastError();
+    const bytes = img_bytes orelse return failure(.invalid_argument);
+    const out = columns orelse return failure(.invalid_argument);
+    if (img_len == 0 or width == 0 or width > ocr.image.Image.max_image_dim or height == 0)
+        return failure(.invalid_argument);
+    const a = capiAllocator();
+    const img = ocr.image.detect.loadGrayFromBytes(a, bytes[0..img_len]) catch |err| return mapError(err);
+    defer img.deinit(a);
+    img.projectInk(x, y, height, white, out[0..width]) catch |err| return mapError(err);
+    return .ok;
+}
+
 const StampOptions = extern struct {
     x: u32,
     y: u32,

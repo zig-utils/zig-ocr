@@ -9,6 +9,7 @@ import {
   OcrLexicon,
   OcrModel,
   preprocessStripBytes,
+  projectInkBytes,
   segmentBytes,
   segmentStampBytes,
   Status,
@@ -178,4 +179,17 @@ it('locates fixed-pitch cells, preserves context and validates bounds', () => {
   expect(() => segmentStampBytes(png, { ...opts, x: -1 })).toThrow(RangeError)
   expect(() => segmentStampBytes(png, { ...opts, width: 201 })).toThrow(OcrError)
   expect(() => segmentStampBytes(png, { ...opts, minCells: 10 })).toThrow(OcrError)
+})
+
+it('measures vertical ink only in the requested rectangle', () => {
+  const png = makeSyntheticGrayPng(7, 6, (x, y) =>
+    y < 2 || y > 4 ? 0 : x === 3 ? 100 : x === 4 ? 210 : 255)
+  const region = { x: 2, y: 2, width: 4, height: 3 }
+  expect([...projectInkBytes(png, region)]).toEqual([0, 465, 135, 0])
+  expect([...projectInkBytes(png, region, 200)]).toEqual([0, 300, 0, 0])
+  expect(() => projectInkBytes(png, region, 256)).toThrow(RangeError)
+  expect(() => projectInkBytes(png, { ...region, width: 0 })).toThrow(RangeError)
+  expect(() => projectInkBytes(png, { ...region, x: 0xffffffff })).toThrow(OcrError)
+  expect(() => projectInkBytes(png, { ...region, height: 5 })).toThrow(OcrError)
+  expect(() => projectInkBytes(new Uint8Array([1]), region)).toThrow(OcrError)
 })

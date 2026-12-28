@@ -97,6 +97,7 @@ const symbols = {
   ocr_result_free_v1: { args: [FFIType.ptr], returns: FFIType.void },
   ocr_segment_file_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.u8, FFIType.u8, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
   ocr_segment_bytes_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.u8, FFIType.u8, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
+  ocr_project_ink_bytes_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.u32, FFIType.u32, FFIType.u32, FFIType.u8, FFIType.ptr, FFIType.u64], returns: FFIType.i32 },
   ocr_segment_stamps_bytes_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
   ocr_preprocess_file_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.u64, FFIType.u32, FFIType.ptr], returns: FFIType.i32 },
   ocr_preprocess_bytes_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.u32, FFIType.ptr, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
@@ -851,11 +852,27 @@ export function cleanFormName(raw: string): string {
   return takeOwnedString(outPtr, outLen)
 }
 
-export interface StampRegion {
+export interface ImageRegion {
   x: number
   y: number
   width: number
   height: number
+}
+
+/** Column sums of max(white - gray, 0) within a rectangle of an encoded image. */
+export function projectInkBytes(bytes: Uint8Array, region: ImageRegion, white = 255): Uint32Array {
+  const { x, y, width, height } = region
+  if (!bytes.byteLength || ![x, y, width, height, white].every(Number.isInteger)
+    || x < 0 || y < 0 || x > 0xFFFFFFFF || y > 0xFFFFFFFF || white < 0 || white > 255
+    || width < 1 || height < 1 || width > 32768 || height > 32768)
+    throw new RangeError('Expected image bytes, a nonempty pixel region and an 8-bit white level')
+  const columns = new Uint32Array(width)
+  const status = lib.symbols.ocr_project_ink_bytes_v1(ptr(bytes), bytes.byteLength, x, y, height, white, ptr(columns), width)
+  if (status !== Status.ok) throw new OcrError(status, lastError())
+  return columns
+}
+
+export interface StampRegion extends ImageRegion {
   /** Approximate distance between consecutive glyph centres, in pixels. */
   pitch: number
   minCells?: number

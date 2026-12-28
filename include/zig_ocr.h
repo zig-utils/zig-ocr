@@ -194,6 +194,20 @@ zig_ocr_status ocr_segment_bytes_v1(
   size_t *out_len
 );
 
+/* Sum max(white - gray, 0) down each column, starting at (x, y).
+ * Caller supplies width writable uint32_t entries. The entire rectangle
+ * must fit in the decoded image. On failure columns is unchanged. */
+zig_ocr_status ocr_project_ink_bytes_v1(
+  const uint8_t *img_bytes,
+  size_t img_len,
+  uint32_t x,
+  uint32_t y,
+  uint32_t height,
+  uint8_t white,
+  uint32_t *columns,
+  size_t width
+);
+
 /* Fixed-pitch stamp hypotheses in a pixel rectangle. Pitch is in pixels
  * (4..1024), 3 <= min_cells <= max_cells <= 12. Free JSON with ocr_string_free_v1. */
 typedef struct {

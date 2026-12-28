@@ -8,6 +8,13 @@ int main(void) {
   /* Version symbol links and returns valid encoded semver (0 for 0.0.0 is allowed pre-release). */
   (void)ocr_version_v1();
 
+  const uint8_t gray[] = "P5\n3 2\n255\n" "\x00\x30\xff\x00\x60\x80";
+  uint32_t sums[2] = {0, 0};
+  if (ocr_project_ink_bytes_v1(gray, sizeof gray - 1, 1, 0, 2, 200, sums, 2) != ZIG_OCR_OK ||
+      sums[0] != 256 || sums[1] != 72) return 1;
+  if (ocr_project_ink_bytes_v1(gray, sizeof gray - 1, 2, 0, 2, 200, sums, 2) != ZIG_OCR_INVALID_ARGUMENT ||
+      sums[0] != 256 || sums[1] != 72) return 1;
+
   /* Clean form name through C ABI. */
   const char *raw = "me: Abbing Vorname: Elisabeth Wohnu";
   char *cleaned = NULL;

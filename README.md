@@ -68,6 +68,19 @@ For TIFF input, `--all-pages` writes a JSON array, one TSV or CSV table with one
 
 Each nonblank JSONL input line supplies `{"path":"scan.png"}` for recognition or `{"src":"scan.png","dst":"clean.png"}` for preprocessing. Recognition batches require JSON output. The ordered `results` array includes a zero-based `index` and one-based source `line` for each job, including invalid jobs. Records at or above the 1 MiB reader capacity return `RecordTooLong`. At most two jobs per worker are buffered, with a maximum of 32 batch workers. Rejected strips report `ok=false` and `rejected_sliver=true` in recognition JSON. Bun exposes `rejectedSliver`. File batches in the v1 ABI use newline separators, so Bun rejects empty paths and paths containing CR, LF or NUL.
 
+### Measuring spaces between letters
+
+Use `projectInkBytes` on an encoded page to measure the ink in each column of a line. The returned `Uint32Array` starts at the left edge of the rectangle. Each pixel contributes `max(white - gray, 0)` to its column. The default white level is 255. Lower it to ignore a pale background.
+
+```ts
+import { projectInkBytes } from 'zig-ocr'
+
+const scan = await Bun.file('form.png').bytes()
+const columns = projectInkBytes(scan, { x: 100, y: 50, width: 320, height: 40 }, 225)
+```
+
+The rectangle must fit in the image. In Zig, call `GrayImage.projectInk` directly on a decoded page. In C, pass a buffer of `width` unsigned 32-bit integers to `ocr_project_ink_bytes_v1`.
+
 ### Fixed-pitch form stamps
 
 Use `segmentStampBytes` to locate serial numbers on a form. Supply a rectangle and the estimated spacing between glyph centres in pixels. Set `minCells` and `maxCells` to restrict run length within 3 to 12 cells. The defaults are 5 and 8.
