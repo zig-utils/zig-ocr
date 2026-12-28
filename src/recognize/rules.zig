@@ -165,7 +165,7 @@ pub const Margin = struct {
 // A scan cut through a table border can leave a single row of
 // incomplete, disconnected samples. At small print sizes that row
 // shifts the baseline even when none of it reaches half contrast.
-pub fn separateMargin(a: std.mem.Allocator, src: GrayImage) !?Margin {
+pub fn separateMargin(a: std.mem.Allocator, src: GrayImage, mode: enum { baseline, signed }) !?Margin {
     const w = src.width;
     const h = src.height;
     if (h < 8 or w < h) return null;
@@ -175,6 +175,20 @@ pub fn separateMargin(a: std.mem.Allocator, src: GrayImage) !?Margin {
     var sum: u64 = 0;
     for (src.pixels) |px| sum += px;
     const paper: i16 = if (2 * sum > (@as(u64, hi) + lo) * src.pixels.len) hi else lo;
+
+    if (mode == .baseline) {
+        const top = projectedDepth(src, .top, paper, range);
+        const bottom = projectedDepth(src, .bottom, paper, range);
+        if (top + bottom != 0) {
+            var clean = try src.clone(a);
+            @memset(clean.pixels[0 .. top * w], @intCast(paper));
+            @memset(clean.pixels[(h - bottom) * w ..], @intCast(paper));
+            return .{ .image = clean, .separated = false };
+        }
+        // A single row needs more horizontal evidence than a rule
+        // supported by multiple rows.
+        if (w < 4 * h) return null;
+    }
 
     // A single clipped edge is distinct from text boxed on both sides.
     var boundary: ?Edge = null;
@@ -200,10 +214,18 @@ pub fn separateMargin(a: std.mem.Allocator, src: GrayImage) !?Margin {
     }
     if (8 * near >= w or 2 * inner_mass >= outer_mass) return null;
 
+    if (!hasBody(src, edge, 1, paper, range)) return null;
+    var clean = try src.clone(a);
+    @memset(clean.rowMut(y), @intCast(paper));
+    return .{ .image = clean, .separated = 8 * next < w };
+}
+
+fn hasBody(src: GrayImage, edge: Edge, start: u32, paper: i16, range: u16) bool {
+    const h = src.height;
     // Require repeated stroke edges inside the strip. An isolated rule
     // or a single flat mark does not establish a separate writing body.
     var body: usize = 0;
-    for (1..h) |offset| {
+    for (start..h) |offset| {
         const row = src.row(edge.y(h, @intCast(offset)));
         var last = 2 * @abs(paper - row[0]) >= range;
         var transitions: usize = 0;
@@ -215,10 +237,69 @@ pub fn separateMargin(a: std.mem.Allocator, src: GrayImage) !?Margin {
         }
         body += @intFromBool(transitions >= 3);
     }
-    if (4 * body < h) return null;
-    var clean = try src.clone(a);
-    @memset(clean.rowMut(y), @intCast(paper));
-    return .{ .image = clean, .separated = 8 * next < w };
+    return 4 * body >= h;
+}
+
+// A slightly slanted line distributes its ink between adjacent rows.
+// Measure their combined horizontal coverage before deciding whether
+// the rows are part of a glyph. Require a gap on the text side.
+fn projectedDepth(src: GrayImage, edge: Edge, paper: i16, range: u16) u32 {
+    const w = src.width;
+    const h = src.height;
+    if (w < 2 * h) return 0;
+    var dense: u32 = 0;
+    var partial = false;
+    var peak: u32 = 0;
+    for (0..h / 4) |offset| {
+        const end: u32 = @intCast(offset + 1);
+        var count: u32 = 0;
+        for (src.row(edge.y(h, end - 1))) |v| count += @intFromBool(2 * @abs(paper - v) >= range);
+        if (4 * count < w) continue;
+        dense += 1;
+        partial = partial or count < w;
+        peak = @max(peak, count);
+        if (dense < 2 or !partial or 2 * peak < w) continue;
+        var gap: u32 = 0;
+        for (src.row(edge.y(h, end))) |v| gap += @intFromBool(4 * @abs(paper - v) >= range);
+        if (8 * gap > w) continue;
+        var covered: u32 = 0;
+        for (0..w) |x| {
+            for (0..end) |y| {
+                if (2 * @abs(paper - src.row(edge.y(h, @intCast(y)))[x]) >= range) {
+                    covered += 1;
+                    break;
+                }
+            }
+        }
+        if (8 * covered >= 7 * w and hasBody(src, edge, end + 1, paper, range)) return end;
+    }
+    return 0;
+}
+
+test "a sloped underline is measured across rows and keeps page coordinates" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 40, 12, 255);
+    defer src.deinit(a);
+    for (2..7) |y| {
+        const row = src.rowMut(@intCast(y));
+        @memset(row[3..7], 0);
+        @memset(row[14..18], 0);
+    }
+    @memset(src.rowMut(10)[0..22], 0);
+    @memset(src.rowMut(9)[20..], 0);
+    for (0..2) |_| {
+        const result = (try separateMargin(a, src, .baseline)).?;
+        defer result.image.deinit(a);
+        try std.testing.expectEqual(src.height, result.image.height);
+        try std.testing.expectEqualSlices(u8, src.pixels[0..360], result.image.pixels[0..360]);
+        try std.testing.expect(std.mem.allEqual(u8, result.image.pixels[360..], src.row(0)[0]));
+        for (src.pixels) |*v| v.* = 255 - v.*;
+    }
+    @memset(src.rowMut(8)[0..10], 0);
+    try std.testing.expect(try separateMargin(a, src, .baseline) == null);
+    @memset(src.rowMut(8), 255);
+    @memset(src.rowMut(9)[30..], 255);
+    try std.testing.expect(try separateMargin(a, src, .baseline) == null);
 }
 
 test "fractional border needs inward paper and a separate text body" {
@@ -229,14 +310,14 @@ test "fractional border needs inward paper and a separate text body" {
         if (x % 4 != 0) px.* = 200;
     }
     src.rowMut(6)[6] = 0;
-    try std.testing.expect(try separateMargin(a, src) == null);
+    try std.testing.expect(try separateMargin(a, src, .signed) == null);
     for (3..8) |y| {
         const row = src.rowMut(@intCast(y));
         @memset(row[4..7], 0);
         @memset(row[14..16], 0);
     }
     for (0..2) |_| {
-        const result = (try separateMargin(a, src)).?;
+        const result = (try separateMargin(a, src, .signed)).?;
         defer result.image.deinit(a);
         try std.testing.expect(result.separated);
         try std.testing.expect(std.mem.allEqual(u8, result.image.row(0), src.row(1)[0]));
@@ -245,10 +326,10 @@ test "fractional border needs inward paper and a separate text body" {
         for (src.pixels) |*px| px.* = 255 - px.*;
     }
     @memset(src.rowMut(9), 120);
-    try std.testing.expect(try separateMargin(a, src) == null);
+    try std.testing.expect(try separateMargin(a, src, .signed) == null);
     @memset(src.rowMut(9), 240);
     @memset(src.rowMut(1)[0..6], 0);
-    try std.testing.expect(try separateMargin(a, src) == null);
+    try std.testing.expect(try separateMargin(a, src, .signed) == null);
 }
 
 pub fn separate(a: std.mem.Allocator, src: GrayImage) !?GrayImage {

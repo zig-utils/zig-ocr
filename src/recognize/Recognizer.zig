@@ -1928,13 +1928,13 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
         // A short baseline sample has too little horizontal context to
         // distinguish a border from a wide glyph or a detached accent.
         if (net.seg_type != .baselines or net.one_channel_mode != 'L' or
-            src.width < 4 * src.height or 5 * src.height > net.input_height) return original;
+            src.width < 2 * src.height or 5 * src.height > net.input_height) return original;
     } else {
         const height = if (net.input_height == 1 and net.input_channels > 3) net.input_channels else net.input_height;
         if (3 * src.height > 2 * height) return original;
     }
     if (isBitonal(src)) return original;
-    const margin = try @import("rules.zig").separateMargin(tmp, src) orelse return original;
+    const margin = try @import("rules.zig").separateMargin(tmp, src, if (baseline) .baseline else .signed) orelse return original;
     const candidate = predictOnStrip(a, tmp, line, net, margin.image, box, opts) catch |err| switch (err) {
         error.InvalidDimensions, error.ImageTooLarge => return original,
         else => return err,
