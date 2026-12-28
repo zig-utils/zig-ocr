@@ -2053,9 +2053,59 @@ fn predictContrast(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Net
 }
 
 fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
-    if (net.norm_mode == .tesseract_signed and net.input_width == 0)
-        return predictDiagonal(a, tmp, line, net, src, box, opts);
-    return predictTittle(a, tmp, line, net, src, box, opts);
+    const signed = net.norm_mode == .tesseract_signed;
+    const original = if (signed and net.input_width == 0)
+        try predictDiagonal(a, tmp, line, net, src, box, opts)
+    else
+        try predictTittle(a, tmp, line, net, src, box, opts);
+    const before = original.prediction.dec;
+    errdefer before.deinit(a);
+    if (net.input_width != 0 or (!signed and (net.seg_type != .baselines or net.one_channel_mode != 'L'))) return original;
+    const figures = @import("figures.zig");
+    const mark = figures.measure(src, before.text) orelse return original;
+
+    // Wide ovals can resolve as capitals on a baseline model. On the
+    // signed input grid, a narrow dot can occupy too few horizontal
+    // samples to separate it from a comma. Check two pitches, keeping
+    // the original source coordinates for projection in both cases.
+    const widths = if (signed)
+        [_]u32{ (7 * src.width + 3) / 6, (4 * src.width + 1) / 3 }
+    else
+        [_]u32{ (5 * src.width + 3) / 6, (3 * src.width + 2) / 4 };
+    if (widths[0] == widths[1] or widths[0] == src.width) return original;
+    var probe: ?Prediction = null;
+    defer if (probe) |first| first.dec.deinit(a);
+    for (widths) |width| {
+        const sample = src.resizeLanczos3(tmp, width, src.height) catch |err| switch (err) {
+            error.InvalidDimensions, error.ImageTooLarge => return original,
+            else => return err,
+        };
+        const view = predictSparseInk(a, tmp, line, net, sample, box, opts) catch |err| switch (err) {
+            error.InvalidDimensions, error.ImageTooLarge => return original,
+            else => return err,
+        };
+        const next = view.prediction.dec;
+        if (!figures.supports(net.codec, before, next, mark)) {
+            next.deinit(a);
+            return original;
+        }
+        if (probe) |first| {
+            if (first.scaled_w == view.prediction.scaled_w) {
+                next.deinit(a);
+                return original;
+            }
+            for (first.dec.spans, next.spans) |left, right| {
+                if (left.label != right.label or left.mapping != right.mapping) {
+                    next.deinit(a);
+                    return original;
+                }
+            }
+            before.deinit(a);
+            return view;
+        }
+        probe = view.prediction;
+    }
+    return original;
 }
 
 fn predictDiagonal(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
