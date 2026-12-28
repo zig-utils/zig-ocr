@@ -226,3 +226,23 @@ cat antiqua-val.lst thermal-val.lst documents-val.lst scans-val.lst \
 This combines 1,536 new lines and 1,192 earlier training examples.
 Use the 632 validation lines for checkpoint selection. Reserve the
 240 lines in `antiqua-test.lst` for evaluation.
+
+## Modern print weight transfer
+
+To rebuild the distributed modern print checkpoint, run the following
+from the repository root with NumPy 2.4.6. Use the thermal checkpoint
+from before the alphabet extension. Antiqua was fine-tuned from that
+exact checkpoint and kept all its existing label IDs.
+
+```sh
+work=$(mktemp -d)
+git show b2b1156:models/modern-print.safetensors > "$work/thermal.safetensors"
+python3 models/training/transfer.py "$work/thermal.safetensors" \
+  models/antiqua.safetensors "$work/modern-print.safetensors"
+shasum -a 256 "$work/modern-print.safetensors"
+```
+
+[transfer.py](transfer.py) checks both inputs, interpolates the shared
+weights (85% thermal, 15% Antiqua) in FP32, and rounds once to FP16.
+It copies the extended alphabet and its 13 additional classifier rows
+from Antiqua. It verifies the output SHA-256 before writing the file.
