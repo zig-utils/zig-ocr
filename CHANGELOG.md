@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.8.23 (2026-12-28)
+
+[Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.22...v0.8.23)
+
+- Separate words joined by dotted rules and keep adjacent address text out of name recognition.
+- Recognize clipped lowercase name labels ending in a dash while preserving initials and hyphenated names.
+- Recover faint grayscale strokes before resampling and check frame entropy before replacing a Kraken reading.
+
 ## v0.8.22 (2026-12-28)
 
 [Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.21...v0.8.22)
