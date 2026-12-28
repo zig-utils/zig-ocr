@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.8.30 (2026-12-28)
+
+[Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.29...v0.8.30)
+
+- Keep a typed comma between a surname and a given name when the original has no space. Continue to discard text in the neighboring address column.
+- Separate wrapped rows before resizing, recover sparse ink on faded lines and keep upright letters in stacked labels.
+
 ## v0.8.29 (2026-12-28)
 
 [Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.28...v0.8.29)
