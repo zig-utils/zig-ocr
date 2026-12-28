@@ -118,3 +118,68 @@ test "half-pixel measurements preserve polarity and source coordinates" {
         for (src.pixels) |*v| v.* = 255 - v.*;
     }
 }
+
+pub const Tone = enum { screen, root };
+
+// Stretch weak strokes before resampling. A linear black/white stretch
+// cannot recover coverage when only a few pixels reach the ink endpoint.
+// Keep both endpoints fixed, including on light-on-dark scans.
+pub fn liftInk(a: std.mem.Allocator, src: GrayImage, tone: Tone) !?GrayImage {
+    if (src.width < 3 or src.height < 5) return null;
+    const paper = paperLevel(src) orelse return null;
+    const lo, const hi = std.mem.minMax(u8, src.pixels);
+    const range: u32 = hi - lo;
+    var paper_count: usize = 0;
+    var core: u64 = 0;
+    var faint: u64 = 0;
+    for (src.pixels) |v| {
+        const ink: u32 = @abs(@as(i16, paper) - v);
+        if (ink == 0) paper_count += 1;
+        if (2 * ink >= range) core += ink else faint += ink;
+    }
+    // On flat backgrounds gray is often just antialiasing. Lanczos
+    // enlargement also keeps weak edges, so only add a second layer
+    // there if most of the ink mass is below half contrast.
+    if (2 * paper_count >= src.pixels.len or faint == 0) return null;
+    if (tone == .screen and faint <= core) return null;
+
+    var lut: [256]u8 = undefined;
+    for (0..range + 1) |i| {
+        const d: u32 = @intCast(i);
+        const lifted: u8 = @intCast(switch (tone) {
+            .screen => (d * (2 * range - d) + range / 2) / range,
+            .root => @as(u32, @intFromFloat(@sqrt(@as(f32, @floatFromInt(d * range))) + 0.5)),
+        });
+        const v = @as(u8, @intCast(d));
+        lut[if (paper == hi) hi - v else lo + v] = if (paper == hi) hi - lifted else lo + lifted;
+    }
+    const dst = try GrayImage.init(a, src.width, src.height);
+    for (src.pixels, dst.pixels) |v, *out| out.* = lut[v];
+    return dst;
+}
+
+test "weak ink lift respects scan polarity, coverage and endpoints" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 4, 5, 170);
+    defer src.deinit(a);
+    src.rowMut(0)[0] = 20;
+    src.rowMut(0)[1] = 220;
+    for ([_]Tone{ .screen, .root }, [_]u8{ 132, 120 }) |tone, expected| {
+        for (0..2) |flip| {
+            const dst = (try liftInk(a, src, tone)).?;
+            defer dst.deinit(a);
+            try std.testing.expectEqualSlices(u8, src.pixels[0..2], dst.pixels[0..2]);
+            try std.testing.expectEqual(if (flip == 0) expected else 255 - expected, dst.pixels[2]);
+            try std.testing.expectEqual(if (flip == 0) @as(u8, 170) else 85, src.pixels[2]);
+            for (src.pixels) |*v| v.* = 255 - v.*;
+        }
+    }
+    // With the same polarity and texture, solid cores now outweigh
+    // the gray edges. Only the baseline screen must be suppressed.
+    @memset(src.pixels[2..7], 20);
+    try std.testing.expect(try liftInk(a, src, .screen) == null);
+    const dense = (try liftInk(a, src, .root)).?;
+    defer dense.deinit(a);
+    @memset(src.pixels[8..], 220);
+    try std.testing.expect(try liftInk(a, src, .root) == null);
+}

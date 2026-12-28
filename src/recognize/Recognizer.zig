@@ -1431,8 +1431,38 @@ fn predictEdges(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Networ
     return initial;
 }
 
-fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
+fn predictContrast(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
     const initial = try predictEdges(a, tmp, net, src, box, opts);
+    const dec = initial.prediction.dec;
+    errdefer dec.deinit(a);
+    const score = readingScore(dec.confidence, dec.entropy);
+    if (net.input_width != 0 or score >= 95) return initial;
+    const tone: resolution.Tone = switch (net.norm_mode) {
+        .kraken_invert => if (net.seg_type == .baselines and net.one_channel_mode == 'L') .screen else return initial,
+        .tesseract_signed => .root,
+    };
+    const lifted = try resolution.liftInk(tmp, src, tone) orelse return initial;
+    const candidate = predictEdges(a, tmp, net, lifted, box, opts) catch |err| switch (err) {
+        error.InvalidDimensions, error.ImageTooLarge => return initial,
+        else => return err,
+    };
+    const other = candidate.prediction.dec;
+    // Darkening affects the blank posterior as well as the peak heights.
+    // Require a clear fall in uncertainty on enlarged baseline scans.
+    const limit = if (tone == .screen) 0.75 * dec.entropy else dec.entropy;
+    if (other.text.len != 0 and other.entropy < limit and
+        readingScore(other.confidence, other.entropy) > score + 3 and
+        !dropsCompanion(dec.spans, other.spans))
+    {
+        dec.deinit(a);
+        return candidate;
+    }
+    other.deinit(a);
+    return initial;
+}
+
+fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
+    const initial = try predictContrast(a, tmp, net, src, box, opts);
     errdefer initial.prediction.dec.deinit(a);
     if (net.input_width != 0 or net.norm_mode != .tesseract_signed) return initial;
     const dec = initial.prediction.dec;
