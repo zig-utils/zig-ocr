@@ -2069,14 +2069,17 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
         [_]u32{ (7 * src.width + 3) / 6, (4 * src.width + 1) / 3 }
     else
         [_]u32{ (5 * src.width + 3) / 6, (3 * src.width + 2) / 4 };
-    if (widths[0] == widths[1] or widths[0] == src.width) return original;
+    if (mark.faint == null and (widths[0] == widths[1] or widths[0] == src.width)) return original;
     var probe: ?Prediction = null;
     defer if (probe) |first| first.dec.deinit(a);
-    for (widths) |width| {
-        const sample = src.resizeLanczos3(tmp, width, src.height) catch |err| switch (err) {
-            error.InvalidDimensions, error.ImageTooLarge => return original,
-            else => return err,
-        };
+    for (widths, 0..) |width, index| {
+        const sample = if (mark.faint != null)
+            try mark.spread(tmp, src, index == 1)
+        else
+            src.resizeLanczos3(tmp, width, src.height) catch |err| switch (err) {
+                error.InvalidDimensions, error.ImageTooLarge => return original,
+                else => return err,
+            };
         const view = predictSparseInk(a, tmp, line, net, sample, box, opts) catch |err| switch (err) {
             error.InvalidDimensions, error.ImageTooLarge => return original,
             else => return err,
@@ -2087,7 +2090,11 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
             return original;
         }
         if (probe) |first| {
-            if (first.scaled_w == view.prediction.scaled_w) {
+            const same_grid = if (mark.faint == null)
+                first.scaled_w == view.prediction.scaled_w
+            else
+                sameSource(first.source, view.prediction.source);
+            if (same_grid) {
                 next.deinit(a);
                 return original;
             }
@@ -2103,6 +2110,12 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
         probe = view.prediction;
     }
     return original;
+}
+
+fn sameSource(left: ?Image.GrayImage, right: ?Image.GrayImage) bool {
+    const a = left orelse return true;
+    const b = right orelse return true;
+    return a.width == b.width and std.mem.eql(u8, a.pixels, b.pixels);
 }
 
 fn predictIsolatedShape(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
@@ -2143,13 +2156,9 @@ fn predictIsolatedShape(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.
         }
         if (probe) |prior| {
             // Trimming excess paper can collapse both views to one grid.
-            if (first_source) |first| {
-                if (pred.source) |second| {
-                    if (first.width == second.width and std.mem.eql(u8, first.pixels, second.pixels)) {
-                        after.deinit(a);
-                        return original;
-                    }
-                }
+            if (sameSource(first_source, pred.source)) {
+                after.deinit(a);
+                return original;
             }
             if (prior.label != token.label or prior.mapping != token.mapping) {
                 after.deinit(a);
