@@ -8,10 +8,43 @@ pub const Band = struct {
     box: BBox,
 };
 
+pub const Ink = struct {
+    top: u32,
+    end: u32,
+    paper: u8,
+
+    fn margin(self: Ink) u32 {
+        return (self.end - self.top + 3) / 6;
+    }
+
+    pub fn compact(self: Ink, src: GrayImage, box: BBox) Band {
+        const m = self.margin();
+        return slice(src, box, self.top -| m, @min(src.height, self.end + m));
+    }
+
+    /// Keep one row for edge uncertainty, one for interpolation and one
+    /// for background. Retain real paper where available. Any additional
+    /// rows belong to the model input only, never to the page coordinates.
+    pub fn balanced(self: Ink, tmp: std.mem.Allocator, src: GrayImage, box: BBox) !?Band {
+        const m = @max(3, self.margin());
+        const top = self.top -| m;
+        const end = @min(src.height, self.end + m);
+        const above = m -| self.top;
+        const below = m -| (src.height - self.end);
+        if (above + below == 0 and end - top == src.height) return null;
+        var band = slice(src, box, top, end);
+        if (above + below != 0) {
+            _ = @import("../image/Image.zig").validateDimensions(src.width, end - top + above + below) catch return null;
+            band.image = try band.image.pad(tmp, 0, above, 0, below, self.paper);
+        }
+        return band;
+    }
+};
+
 /// When margins consume more than a third of a strip, the model can
 /// see a much smaller writing body than its training scale. Borrow the
 /// rows around ALL foreground, including detached dots and accents.
-pub fn compact(src: GrayImage, box: BBox) ?Band {
+pub fn measure(src: GrayImage) ?Ink {
     if (src.height < 8 or src.width < src.height) return null;
     const lo, const hi = std.mem.minMax(u8, src.pixels);
     if (hi - lo < 48) return null;
@@ -32,11 +65,7 @@ pub fn compact(src: GrayImage, box: BBox) ?Band {
     }
     const height = end -| top;
     if (height < 5 or 3 * height > 2 * src.height or 4 * rows < 3 * height) return null;
-    const margin = (height + 3) / 6;
-    const first = top -| margin;
-    const last = @min(src.height, end + margin);
-    if (last - first >= src.height) return null;
-    return slice(src, box, first, last);
+    return .{ .top = top, .end = end, .paper = if (dark) hi else lo };
 }
 
 fn edgeDepth(src: GrayImage, ink: u8, bottom: bool, comptime sparse: bool) u32 {
@@ -414,16 +443,35 @@ test "compact borrows an oversized line's ink and maps its margins outward" {
             const row = src.rowMut(@intCast(y));
             for (0..6) |x| @memset(row[10 * x ..][0..3], ink);
         }
-        const view = compact(src, box).?;
+        const view = measure(src).?.compact(src, box);
         try std.testing.expectEqual(16, view.image.height);
         try std.testing.expectEqual(src.row(6).ptr, view.image.pixels.ptr);
         try std.testing.expectEqual(BBox{ .x = 9, .y = 22, .w = 120, .h = 33 }, view.box);
-        try std.testing.expect(compact(view.image, box) == null);
+        try std.testing.expect(measure(view.image) == null);
         // A detached dot must expand the band, even at the edge.
         src.rowMut(0)[4] = ink;
-        try std.testing.expect(compact(src, box) == null);
+        try std.testing.expect(measure(src) == null);
         @memset(src.pixels, 255 - ink);
         for (6..10) |y| @memset(src.rowMut(@intCast(y)), ink);
-        try std.testing.expect(compact(src, box) == null);
+        try std.testing.expect(measure(src) == null);
+    }
+}
+
+test "balanced scale fills missing paper without projecting it onto the page" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.init(a, 32, 12);
+    defer src.deinit(a);
+    const box: BBox = .{ .x = 5, .y = 8, .w = 64, .h = 24 };
+    for ([_]u8{ 20, 235 }) |ink| {
+        const paper = 255 - ink;
+        @memset(src.pixels, paper);
+        for (5..11) |y| @memset(src.rowMut(@intCast(y))[4..10], ink);
+        src.rowMut(11)[8] = if (ink == 20) 220 else 35;
+        const band = (try measure(src).?.balanced(a, src, box)).?;
+        defer band.image.deinit(a);
+        try std.testing.expectEqual(12, band.image.height);
+        try std.testing.expectEqualSlices(u8, src.pixels[64..], band.image.pixels[0..320]);
+        for (band.image.pixels[320..]) |px| try std.testing.expectEqual(paper, px);
+        try std.testing.expectEqual(BBox{ .x = 5, .y = 12, .w = 64, .h = 20 }, band.box);
     }
 }

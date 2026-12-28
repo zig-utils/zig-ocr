@@ -1341,18 +1341,46 @@ fn predictStrip(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Networ
         // Require a wider sample to infer a common line height.
         .tesseract_signed => if (src.width < 2 * src.height) return initial,
     }
-    const band = line_band.compact(src, box) orelse return initial;
-    const alt = predictInk(a, tmp, net, band.image, band.box, opts) catch |err| switch (err) {
-        error.InvalidDimensions, error.ImageTooLarge => return initial,
+    const ink = line_band.measure(src) orelse return initial;
+    const signed = net.norm_mode == .tesseract_signed;
+    const band = if (signed) try ink.balanced(tmp, src, box) orelse return initial else ink.compact(src, box);
+    const alt = try predictBand(a, tmp, net, band, opts) orelse return initial;
+    const other = alt.prediction.dec;
+    errdefer other.deinit(a);
+    const gain = readingScore(other.confidence, other.entropy) - score;
+    if (other.text.len == 0 or gain <= 3) {
+        other.deinit(a);
+        return initial;
+    }
+
+    // Tesseract already fills missing context during normalization.
+    // Cutting down real margins magnifies edge noise. A modest gain is
+    // useful for centering, but insufficient evidence for magnification.
+    if (signed and gain <= 10) {
+        if (band.image.height < src.height) {
+            other.deinit(a);
+            return initial;
+        }
+        // Check a confident incumbent against a second sampling grid
+        // before accepting a change driven by synthetic paper.
+        if (dec.confidence >= 90 and !std.mem.eql(u8, dec.text, other.text)) {
+            const check = try predictBand(a, tmp, net, ink.compact(src, box), opts);
+            defer if (check) |result| result.prediction.dec.deinit(a);
+            if (check == null or !std.mem.eql(u8, check.?.prediction.dec.text, other.text)) {
+                other.deinit(a);
+                return initial;
+            }
+        }
+    }
+    dec.deinit(a);
+    return alt;
+}
+
+fn predictBand(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Network, band: line_band.Band, opts: ReadOptions) !?LinePrediction {
+    return predictInk(a, tmp, net, band.image, band.box, opts) catch |err| switch (err) {
+        error.InvalidDimensions, error.ImageTooLarge => null,
         else => return err,
     };
-    const other = alt.prediction.dec;
-    if (other.text.len != 0 and readingScore(other.confidence, other.entropy) > score + 3) {
-        dec.deinit(a);
-        return alt;
-    }
-    other.deinit(a);
-    return initial;
 }
 
 fn predictInk(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
