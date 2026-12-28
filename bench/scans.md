@@ -791,3 +791,69 @@ As a final check we reran the complete benchmark with one Accelerate
 build of `e533a3c` using fast optimization. All 108,468 engine and region
 pairs matched the reported raw text, confidence and entropy at CLI
 precision. This second pass included every crop for both engines.
+
+## Posterior evidence and weak grayscale strokes
+
+The comparison starts at `a2e9cce`. All 61 Kraken and 58 Tesseract
+flags came from comparing that revision with `d084592`. A flagged page
+recovers if its raw edit count is back at or below its `d084592` count.
+The final column also counts pages that crossed above that threshold
+for the first time in this comparison.
+
+| Engine | Edits | Exact regions | Pages better / equal / worse vs `a2e9cce` | Flags recovered | All above `d084592` |
+|---|---:|---:|---:|---:|---:|
+| Kraken | 138,067 → 137,778 | 28,194 → 28,246 | 137 / 449 / 50 | 21 / 61 | 49 |
+| Tesseract | 131,054 → 129,917 | 33,293 → 33,628 | 276 / 311 / 49 | 29 / 58 | 42 |
+
+Of the recovered pages, 4 for Kraken and 21 for Tesseract improved
+beyond their `d084592` scores. Another 9 Kraken and 13 Tesseract pages
+crossed above those scores. Compared with `a2e9cce`, Kraken lost
+49 previously exact regions and Tesseract lost 99. The net counts
+include those losses.
+
+The decoder compares the same token's posterior before and after a
+two-token reading collapses to one. Dropping a weak companion can
+inflate the mean even when the surviving token gains no evidence.
+Kraken also checks uncertainty across all frames before changing text
+at a different sampling pitch. For example, on `0000989556` this
+restored `PHOENIX` in region 2 and `N/A` in region 25.
+
+Before resampling a textured grayscale crop, the recognizer can raise
+the coverage of weak strokes while preserving black and white levels.
+Kraken uses the milder curve only when faint pixels carry most of the
+ink. Both engines require a higher reading score and lower frame
+entropy to switch. A denser image can still merge symbols. In region 13
+of `0001477983`, Tesseract changed a correct `(d)` to `@`.
+
+### What the reference text measures
+
+These counts use all 496,768 reference characters, including case and
+punctuation. Tesseract had 4,066 receipt regions where letter case was
+the only difference, accounting for 30,150 edits. On `X51005621482`,
+region 39 visibly starts with `All goods sold`, as Tesseract reads it.
+The reference is uppercase. Region 36 contains a full line starting with
+`invoices.` but its reference contains only `INVOICES`. On
+`sophokle1v3soph_0011`, region 33 ends at `zer-` while the reference
+continues onto subsequent lines. Region numbers start at zero.
+
+Comparing canonically decomposed characters against each model's
+output alphabet found at least one unavailable component in 161 Kraken
+regions and 2,301 Tesseract regions. Of the latter, 2,101 are historical
+lines. This check only measures coverage. It does not change any score.
+
+### Verification on the 636 scans
+
+We ran all 54,234 regions with both engines using the Accelerate debug
+build of `6f245e2`. The earlier `a2e9cce` scores used fast optimization.
+We kept the same crop pixels, models, beam width and raw scoring.
+The optimizer was repeatedly terminated during compilation, so this
+comparison does not establish parity between optimization modes.
+
+Single-worker checks covered all changed transcriptions and all regions
+that had worsened on the flagged pages. All 2,396 readings matched the
+batch text, and all 3,685 word boxes stayed within their source crops.
+Across the full set, 25,988 Kraken and 20,606 Tesseract readings still
+differed from the references. Of the 156 individual Kraken regressions
+on the original flagged pages, 40 returned to or beat their earlier edit
+counts. For Tesseract, 26 of 153 did so. Improvements elsewhere on the
+same page can offset an individual error in the page total.
