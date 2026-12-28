@@ -26,7 +26,16 @@ pub const Ink = struct {
     /// for background. Retain real paper where available. Any additional
     /// rows belong to the model input only, never to the page coordinates.
     pub fn balanced(self: Ink, tmp: std.mem.Allocator, src: GrayImage, box: BBox) !?Band {
-        const m = @max(3, self.margin());
+        return self.withMargin(tmp, src, box, @max(3, self.margin()));
+    }
+
+    /// Sample with an equal total height of paper and ink. This provides
+    /// a second grid independent of the tighter three-quarter ink band.
+    pub fn halfHeight(self: Ink, tmp: std.mem.Allocator, src: GrayImage, box: BBox) !?Band {
+        return self.withMargin(tmp, src, box, (self.end - self.top + 1) / 2);
+    }
+
+    fn withMargin(self: Ink, tmp: std.mem.Allocator, src: GrayImage, box: BBox, m: u32) !?Band {
         const top = self.top -| m;
         const end = @min(src.height, self.end + m);
         const above = m -| self.top;
@@ -474,4 +483,17 @@ test "balanced scale fills missing paper without projecting it onto the page" {
         for (band.image.pixels[320..]) |px| try std.testing.expectEqual(paper, px);
         try std.testing.expectEqual(BBox{ .x = 5, .y = 12, .w = 64, .h = 20 }, band.box);
     }
+}
+
+test "half-height verification requires a distinct view and preserves original margins" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 32, 16, 250);
+    defer src.deinit(a);
+    const box: BBox = .{ .x = 5, .y = 8, .w = 32, .h = 16 };
+    for (4..12) |y| @memset(src.rowMut(@intCast(y))[6..14], 10);
+    const ink = measure(src).?;
+    try std.testing.expect(try ink.halfHeight(a, src, box) == null);
+    const tighter = (try ink.balanced(a, src, box)).?;
+    try std.testing.expectEqual(14, tighter.image.height);
+    try std.testing.expectEqual(src.row(1).ptr, tighter.image.pixels.ptr);
 }

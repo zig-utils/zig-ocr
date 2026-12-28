@@ -1353,18 +1353,29 @@ fn predictStrip(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Networ
         return initial;
     }
 
-    // Tesseract already fills missing context during normalization.
-    // Cutting down real margins magnifies edge noise. A modest gain is
-    // useful for centering, but insufficient evidence for magnification.
-    if (signed and gain <= 10) {
-        if (band.image.height < src.height) {
-            other.deinit(a);
-            return initial;
-        }
-        // Check a confident incumbent against a second sampling grid
-        // before accepting a change driven by synthetic paper.
-        if (dec.confidence >= 90 and !std.mem.eql(u8, dec.text, other.text)) {
-            const check = try predictBand(a, tmp, net, ink.compact(src, box), opts);
+    // Changing line height can increase confidence just by moving a
+    // stroke onto another pooling cell. Confirm a modest gain on an
+    // independent grid when magnifying or replacing a confident line.
+    if (signed and gain <= 10 and !std.mem.eql(u8, dec.text, other.text)) {
+        const magnified = band.image.height < src.height;
+        if (magnified or dec.confidence >= 90) {
+            // Extra context checks subpixel placement during enlargement.
+            // When reducing the input it only discards more stroke detail.
+            const target = if (net.input_height == 1 and net.input_channels > 3) net.input_channels else net.input_height;
+            if (magnified and src.height >= target) {
+                other.deinit(a);
+                return initial;
+            }
+            // Extra spaces need horizontal gap evidence in predictLine.
+            const probe = if (magnified)
+                try ink.halfHeight(tmp, src, box)
+            else
+                ink.compact(src, box);
+            if (probe == null or probe.?.image.height == band.image.height or spacing.confirms(dec.text, other.text)) {
+                other.deinit(a);
+                return initial;
+            }
+            const check = try predictBand(a, tmp, net, probe.?, opts);
             defer if (check) |result| result.prediction.dec.deinit(a);
             if (check == null or !std.mem.eql(u8, check.?.prediction.dec.text, other.text)) {
                 other.deinit(a);
