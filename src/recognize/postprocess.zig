@@ -83,7 +83,7 @@ fn separateDottedNames(line: []u8) void {
 
 fn isNameAbbreviation(word: []const u8) bool {
     if (isSingleLetterToken(word) and (std.ascii.isUpper(word[0]) or word[0] >= 0xC0)) return true;
-    for ([_][]const u8{ "v", "j", "jun", "jr", "sen", "sr", "Dr", "Prof", "jur", "med", "phil", "Fr", "Heinr" }) |abbr| {
+    for ([_][]const u8{ "v", "j", "jun", "jr", "sen", "sr", "Dr", "Prof", "Dipl.Ing", "Dipl.-Ing", "Ing", "jur", "med", "phil", "Fr", "Heinr" }) |abbr| {
         if (std.mem.eql(u8, word, abbr)) return true;
     }
     return false;
@@ -191,6 +191,23 @@ fn startsAddressColumn(token: []const u8) bool {
         std.ascii.eqlIgnoreCase(label, "wohnme") or std.ascii.eqlIgnoreCase(label, "mopnung"));
 }
 
+// Preserve an isolated hyphen only in a compound surname followed by
+// a given name. A stroke before a label or a lone given name can be
+// the printed rule between fields.
+fn isNameWord(token: []const u8) bool {
+    if (startsAddressColumn(token) or std.ascii.eqlIgnoreCase(token, "Vorname")) return false;
+    const view = std.unicode.Utf8View.init(token) catch return false;
+    var it = view.iterator();
+    const first = it.nextCodepoint() orelse return false;
+    if (unicode.toLowerCodepoint(first) == first) return false;
+    var letters: usize = 1;
+    while (it.nextCodepointSlice()) |letter| {
+        if (!hasAnyLetter(letter)) return false;
+        letters += 1;
+    }
+    return letters >= 3;
+}
+
 fn stripInlineFormTokens(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
@@ -221,6 +238,7 @@ fn stripInlineFormTokens(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
                 std.mem.eql(u8, t, "ıme.") or std.mem.eql(u8, t, "ime.") or
                 // A faint crossbar on the final e also reads as c.
                 std.mem.eql(u8, t, "ame.") or std.mem.eql(u8, t, "amc.") or
+                std.mem.eql(u8, t, "ıme-") or std.mem.eql(u8, t, "ımc-") or
                 std.mem.eql(u8, t, "me-") or std.mem.eql(u8, t, "ame-") or
                 std.ascii.eqlIgnoreCase(bare, "m") or std.ascii.eqlIgnoreCase(bare, "n") or
                 std.ascii.eqlIgnoreCase(bare, "ne") or std.ascii.eqlIgnoreCase(bare, "ae") or
@@ -277,6 +295,11 @@ fn stripInlineFormTokens(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
         }
         // Drop standalone OCR punctuation/dash/quote debris tokens containing zero letters (`=&`, `‘—`, `2——`, `/`, `‚`)
         if (!hasAnyLetter(t)) {
+            if (std.mem.eql(u8, t, "-") and i + 2 < tokens.items.len and
+                isNameWord(out.items) and isNameWord(tokens.items[i + 1]) and isNameWord(tokens.items[i + 2]))
+            {
+                try out.appendSlice(allocator, " -");
+            }
             i += 1;
             continue;
         }
@@ -424,6 +447,23 @@ test "cleanFormNameReading matches nsdap-registry test suite and archival edge c
     const a = std.testing.allocator;
     const cases = [_][2][]const u8{
         .{ "me: Abbing Vorname: Elisabeth", "Abbing Elisabeth" },
+        .{ "me: ‚Müller - Weiß Paul ", "Müller - Weiß Paul" },
+        .{ "Öster - Adler Änne", "Öster - Adler Änne" },
+        .{ "Meyer - Paul", "Meyer Paul" },
+        .{ "Meyer - Paul Wohnung: Berlin", "Meyer Paul" },
+        .{ "Meyer - Vorname Paul", "Meyer Paul" },
+        .{ "Meyer -- Weiß Paul", "Meyer Weiß Paul" },
+        .{ "Meyer - A. Paul", "Meyer A. Paul" },
+        .{ "Meyer Paul - Berlin", "Meyer Paul Berlin" },
+        .{ "Schmidt Paul Dipl.Ing.", "Schmidt Paul Dipl.Ing." },
+        .{ "Schmidt Paul Dipl.-Ing.", "Schmidt Paul Dipl.-Ing." },
+        .{ "Schmidt Paul Dipl. Ing.", "Schmidt Paul Dipl. Ing." },
+        .{ "Schmidt Paul Dipl.Ing", "Schmidt Paul Dipl.Ing" },
+        .{ "ıme- Bauer Franz", "Bauer Franz" },
+        .{ "ımc- Bauer Franz", "Bauer Franz" },
+        .{ "ıme-Bauer Franz", "ıme-Bauer Franz" },
+        .{ "Ime- Bauer Franz", "Ime- Bauer Franz" },
+        .{ "ımc- Bauer", "ımc- Bauer" },
         .{ "ame. Berger Heinrich", "Berger Heinrich" },
         .{ "amc. Berger Heinrich", "Berger Heinrich" },
         .{ "amc. ‚ohilles Anneliese", "ohilles Anneliese" },
