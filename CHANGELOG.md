@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.8.32 (2026-12-28)
+
+[Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.31...v0.8.32)
+
+- Prevent a noisy alternate view from replacing a decoded initial with repeated strokes. Preserve original readings, dictionary matches and German triple letters.
+- Compare multiple scales for isolated narrow glyphs and recover missing characters between separate groups of strokes in Kraken lines.
+
 ## v0.8.31 (2026-12-28)
 
 [Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.30...v0.8.31)
