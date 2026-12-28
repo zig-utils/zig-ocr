@@ -147,7 +147,7 @@ fn isBitonal(image: Image.GrayImage) bool {
     return true;
 }
 
-fn scaleLine(a: std.mem.Allocator, net: *const Network, work: Image.GrayImage, legacy_1d: bool, wider: bool) !Image.GrayImage {
+fn scaleLine(a: std.mem.Allocator, net: *const Network, work: Image.GrayImage, legacy_1d: bool, width: ?u32) !Image.GrayImage {
     const h = if (legacy_1d) net.input_channels else net.input_height;
     const w = net.input_width;
     if (h > Image.max_image_dim or w > Image.max_image_dim or work.width == 0 or work.height == 0) return error.InvalidDimensions;
@@ -156,7 +156,7 @@ fn scaleLine(a: std.mem.Allocator, net: *const Network, work: Image.GrayImage, l
         if (h == 0) return error.InvalidDimensions;
         const target_h: u32 = @intCast(h);
         const scale = @import("tesseract_scale.zig");
-        const new_w = if (wider) try scale.expandedWidth(work, target_h) else scale.scaledWidth(work, target_h);
+        const new_w = width orelse scale.scaledWidth(work, target_h);
         // Lanczos ringing creates extra extrema in the contrast scanline.
         // Use area coverage for reductions and linear interpolation near
         // native size and above, following the pixScale filter selection.
@@ -212,10 +212,10 @@ fn krakenPaper(a: std.mem.Allocator, image: Image.GrayImage) !?Image.GrayImage {
 /// Prepare a cropped line image as a `[1, C, H, W]` tensor matching the network's exact training transform,
 /// also returning `scaled_w` and `pad_px` so CTC word bounding boxes map back with pixel precision.
 pub fn lineToInputTensorDetailed(allocator: std.mem.Allocator, net: *const Network, line_img: Image.GrayImage) !LineTensorInfo {
-    return tensorAtPitch(allocator, net, line_img, false);
+    return tensorAtPitch(allocator, net, line_img, null);
 }
 
-fn tensorAtPitch(allocator: std.mem.Allocator, net: *const Network, line_img: Image.GrayImage, wider: bool) !LineTensorInfo {
+fn tensorAtPitch(allocator: std.mem.Allocator, net: *const Network, line_img: Image.GrayImage, width: ?u32) !LineTensorInfo {
     const paper = if (net.norm_mode == .kraken_invert) try krakenPaper(allocator, line_img) else null;
     defer if (paper) |p| p.deinit(allocator);
     const source = paper orelse line_img;
@@ -227,7 +227,7 @@ fn tensorAtPitch(allocator: std.mem.Allocator, net: *const Network, line_img: Im
     const work = bin_opt orelse source;
 
     const legacy_1d = (net.input_height == 1 and net.input_channels > 3);
-    const scaled = try scaleLine(allocator, net, work, legacy_1d, wider);
+    const scaled = try scaleLine(allocator, net, work, legacy_1d, width);
     defer scaled.deinit(allocator);
 
     const scaled_w = scaled.width;
@@ -334,7 +334,8 @@ fn marginPaper(input: Tensor) Paper {
 
 // Keep network activations out of the per-view arena. Inference frees each
 // layer after computing the next one, returning only the winning logits.
-fn forwardLine(allocator: std.mem.Allocator, net: *const Network, image: Image.GrayImage, input: Tensor, parallel_bidir: bool) !Network.ForwardOutput {
+fn forwardLine(allocator: std.mem.Allocator, net: *const Network, image: Image.GrayImage, info: LineTensorInfo, parallel_bidir: bool) !Network.ForwardOutput {
+    const input = info.tensor;
     const opts = Network.ForwardOptions{ .parallel_bidir = parallel_bidir };
     const normal = try net.forwardWithOptions(allocator, input, null, opts);
     errdefer normal.logits.deinit(allocator);
@@ -349,7 +350,9 @@ fn forwardLine(allocator: std.mem.Allocator, net: *const Network, image: Image.G
     const negative = try image.clone(allocator);
     defer negative.deinit(allocator);
     for (negative.pixels) |*px| px.* = 255 - px.*;
-    const input_negative = try lineToInputTensor(allocator, net, negative);
+    // Both polarities share one CTC time axis. Inferring the pitch again
+    // here could silently discard the finer grid and shift word boxes.
+    const input_negative = (try tensorAtPitch(allocator, net, negative, info.scaled_w)).tensor;
     defer input_negative.deinit(allocator);
     const inverted = try net.forwardWithOptions(allocator, input_negative, null, opts);
     errdefer inverted.logits.deinit(allocator);
@@ -1234,8 +1237,10 @@ fn predictAtPitch(allocator: std.mem.Allocator, net: *const Network, image: Imag
     var pass = std.heap.ArenaAllocator.init(allocator);
     defer pass.deinit();
     const tmp = pass.allocator();
-    const info = try tensorAtPitch(tmp, net, image, wider);
-    const fwd = try forwardLine(allocator, net, image, info.tensor, opts.threads != 1);
+    const h = if (net.input_height == 1 and net.input_channels > 3) net.input_channels else net.input_height;
+    const width = if (wider) try @import("tesseract_scale.zig").expandedWidth(image, @intCast(h)) else null;
+    const info = try tensorAtPitch(tmp, net, image, width);
+    const fwd = try forwardLine(allocator, net, image, info, opts.threads != 1);
     defer fwd.logits.deinit(allocator);
     const logits = fwd.logits;
     const dec = try ctc.decode(allocator, logits.data, logits.shape.c, logits.shape.w, net.codec, .{
@@ -1542,7 +1547,7 @@ fn recognizeHorizontal(
         const dark_img = try makeDarkenedView(tmp, line_img, 1.65);
         const view = try recognitionView(tmp, pri_net, dark_img, bbox);
         const info = try lineToInputTensorDetailed(tmp, pri_net, view.image);
-        const fwd = try forwardLine(allocator, pri_net, view.image, info.tensor, parallel_bidir);
+        const fwd = try forwardLine(allocator, pri_net, view.image, info, parallel_bidir);
         defer fwd.logits.deinit(allocator);
         const T = fwd.logits.shape.w;
         const dec = try ctc.decode(allocator, fwd.logits.data, fwd.logits.shape.c, T, pri_net.codec, .{
@@ -1581,7 +1586,7 @@ fn recognizeHorizontal(
                 defer pass.deinit();
                 const tmp = pass.allocator();
                 const info = try lineToInputTensorDetailed(tmp, net, ub_img);
-                const fwd = try forwardLine(allocator, net, ub_img, info.tensor, parallel_bidir);
+                const fwd = try forwardLine(allocator, net, ub_img, info, parallel_bidir);
                 defer fwd.logits.deinit(allocator);
                 const dec = try ctc.decode(allocator, fwd.logits.data, fwd.logits.shape.c, fwd.logits.shape.w, net.codec, .{
                     .beam_width = opts.beam_width,
@@ -1626,7 +1631,7 @@ fn recognizeHorizontal(
             const view_img = if (variant == 0) try makeThinnedView(tmp, line_img) else try makeDarkenedView(tmp, line_img, 1.55);
             const view = try recognitionView(tmp, best_m, view_img, bbox);
             const info = try lineToInputTensorDetailed(tmp, best_m, view.image);
-            const fwd = try forwardLine(allocator, best_m, view.image, info.tensor, parallel_bidir);
+            const fwd = try forwardLine(allocator, best_m, view.image, info, parallel_bidir);
             defer fwd.logits.deinit(allocator);
             const dec = try ctc.decode(allocator, fwd.logits.data, fwd.logits.shape.c, fwd.logits.shape.w, best_m.codec, .{
                 .beam_width = opts.beam_width,
@@ -1702,7 +1707,7 @@ fn recognizeHorizontal(
             defer pass.deinit();
             const tmp = pass.allocator();
             const info = try lineToInputTensorDetailed(tmp, htr_net, line_img);
-            const fwd = try forwardLine(allocator, htr_net, line_img, info.tensor, parallel_bidir);
+            const fwd = try forwardLine(allocator, htr_net, line_img, info, parallel_bidir);
             defer fwd.logits.deinit(allocator);
             const T = fwd.logits.shape.w;
             const hdec = try ctc.decode(tmp, fwd.logits.data, fwd.logits.shape.c, T, htr_net.codec, .{
@@ -2411,11 +2416,14 @@ test "a confident inverted line with dark margins is scored in both polarities" 
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
         const tmp = arena.allocator();
-        const input = try lineToInputTensor(tmp, &net, image);
-        const fwd = try forwardLine(a, &net, image, input, false);
-        defer fwd.logits.deinit(a);
-        const decoded = try ctc.decode(tmp, fwd.logits.data, 3, 9, net.codec, .{});
-        try std.testing.expectEqualStrings("a", decoded.text);
+        for ([_]u32{ 9, 11 }) |width| {
+            const input = try tensorAtPitch(tmp, &net, image, width);
+            const fwd = try forwardLine(a, &net, image, input, false);
+            defer fwd.logits.deinit(a);
+            try std.testing.expectEqual(width, fwd.logits.shape.w);
+            const decoded = try ctc.decode(tmp, fwd.logits.data, 3, width, net.codec, .{});
+            try std.testing.expectEqualStrings("a", decoded.text);
+        }
         for (image.pixels) |*px| px.* = 255 - px.*;
     }
 }
@@ -2542,8 +2550,8 @@ test "four light margins keep a weak glyph even when a negative scores higher" {
     @memcpy(head.bias, &[_]f32{ 3.5, 0, 0 });
     var image = try Image.GrayImage.initFill(tmp, 9, 3, 255);
     @memset(image.rowMut(1)[2..7], 0);
-    const input = try lineToInputTensor(tmp, &net, image);
-    try std.testing.expectEqual(Paper.light, marginPaper(input));
+    const input = try lineToInputTensorDetailed(tmp, &net, image);
+    try std.testing.expectEqual(Paper.light, marginPaper(input.tensor));
     const fwd = try forwardLine(a, &net, image, input, false);
     defer fwd.logits.deinit(a);
     try std.testing.expect(nonBlankMean(fwd.logits, null) < 0.7);
@@ -2556,8 +2564,8 @@ test "four light margins keep a weak glyph even when a negative scores higher" {
     try std.testing.expect(nonBlankMean(inverted.logits, null) > nonBlankMean(fwd.logits, null));
     const wrong = try ctc.decode(tmp, inverted.logits.data, 3, 9, net.codec, .{});
     try std.testing.expectEqualStrings("b", wrong.text);
-    @memset(input.data[0..9], -1);
-    try std.testing.expectEqual(Paper.unknown, marginPaper(input));
+    @memset(input.tensor.data[0..9], -1);
+    try std.testing.expectEqual(Paper.unknown, marginPaper(input.tensor));
 }
 
 test "binomial integration retains precision through row cache wraparound" {
