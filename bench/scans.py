@@ -1,6 +1,7 @@
 """Score raw line recognition on public scans. See scans.md for inputs."""
 import argparse
 from collections import Counter, defaultdict
+from contextlib import nullcontext
 import io
 import json
 from pathlib import Path
@@ -62,20 +63,24 @@ def crops(source, stats):
     stats["pages"] = len(pages)
 
 
-def score_batch(args, folder, labels, stats, by_page):
+def predict_batch(args, folder, count):
     jobs = folder / "jobs.jsonl"
     with jobs.open("w", encoding="utf-8") as out:
-        for index in range(len(labels)):
+        for index in range(count):
             print(json.dumps({"path": str(folder / f"{index}.png")}), file=out)
     command = [args.ocr, "read", "--batch", jobs, "--mode", "line",
                "--threads", str(args.threads), "--beam-width", "1"]
     for model in args.model:
         command.extend(["-m", model])
     results = json.loads(subprocess.check_output(command))["results"]
-    for i, ((page, ref), result) in enumerate(zip(labels, results, strict=True)):
+    for i, result in enumerate(results):
         if result["index"] != i or not result["ok"]:
             raise RuntimeError(result)
-        text = result["raw_text"]
+        yield result["raw_text"]
+
+
+def score_batch(labels, transcripts, stats, by_page):
+    for (page, ref), text in zip(labels, transcripts, strict=True):
         scores = dict(regions=1, empty_references=int(not ref), characters=len(ref),
                       exact=int(ref == text), edits=Levenshtein.distance(ref, text),
                       lowercase_edits=Levenshtein.distance(ref.lower(), text.lower()),
@@ -85,20 +90,45 @@ def score_batch(args, folder, labels, stats, by_page):
             by_page[page].update(scores)
 
 
+def reference_engine(engine, models):
+    if engine == "zig":
+        return nullcontext()
+    if len(models) != 1:
+        raise ValueError("An upstream comparison requires exactly one model")
+    if __package__:
+        from . import upstream
+    else:
+        import upstream
+
+    if engine == "kraken":
+        return upstream.kraken(models[0])
+    return upstream.tesseract(models[0], raw=engine == "tesseract-raw")
+
+
 def evaluate(args, source):
     stats = Counter(degenerate=0)
     by_page = defaultdict(Counter) if args.by_page else None
-    with TemporaryDirectory() as tmp:
+    with reference_engine(args.engine, args.model) as predict, TemporaryDirectory() as tmp:
         folder = Path(tmp)
         labels = []
+        texts = []
+
+        def flush():
+            transcripts = predict_batch(args, folder, len(labels)) if predict is None else texts
+            score_batch(labels, transcripts, stats, by_page)
+            labels.clear()
+            texts.clear()
+
         for page, image, text in crops(source, stats):
-            image.save(folder / f"{len(labels)}.png", compress_level=1)
+            if predict is None:
+                image.save(folder / f"{len(labels)}.png", compress_level=1)
+            else:
+                texts.append(predict(image))
             labels.append((page, text))
             if len(labels) == 400:
-                score_batch(args, folder, labels, stats, by_page)
-                labels.clear()
+                flush()
         if labels:
-            score_batch(args, folder, labels, stats, by_page)
+            flush()
     if not stats["characters"]:
         raise ValueError("No reference text found. Check the input archive and split.")
     stats["cer"] = stats["edits"] / stats["characters"]
@@ -111,6 +141,9 @@ def evaluate(args, source):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ocr", default="zig-out/bin/ocr")
+    parser.add_argument("--engine", default="zig",
+                        choices=["zig", "kraken", "tesseract", "tesseract-raw"],
+                        help="Run zig-ocr or an upstream line recognizer on the same crops")
     parser.add_argument("--model", action="append", required=True)
     parser.add_argument("--threads", type=int, default=3)
     parser.add_argument("--by-page", action="store_true",
@@ -124,7 +157,8 @@ def main():
         source = commentaries(args.source)
     else:
         source = forms(args.source, args.corpus)
-    print(json.dumps(dict(corpus=args.corpus, models=args.model, **evaluate(args, source))))
+    print(json.dumps(dict(engine=args.engine, corpus=args.corpus, models=args.model,
+                          **evaluate(args, source))))
 
 
 if __name__ == "__main__":

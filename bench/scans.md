@@ -36,6 +36,28 @@ that page, including regions processed in different batches. Compare the
 `edits` counts for matching page identifiers across two runs. Summing those
 counts also works for pages with no reference characters.
 
+### Upstream recognizers
+
+Use the same four corpus and file arguments with each engine. The optional
+Python packages run only in the benchmark. For example, on the form test split
+run the following commands in the benchmark environment.
+
+```sh
+python3 -m pip install kraken==7.3 tesserocr==2.13.0
+python3 bench/scans.py --engine kraken --model models/modern-print.safetensors test "$data/forms.zip"
+for engine in tesseract tesseract-raw; do
+  python3 bench/scans.py --engine "$engine" --model "$data/eng.traineddata" test "$data/forms.zip"
+done
+```
+
+Kraken uses its CPU recognition task with one full-image bounding box per
+crop, as in its CLI's `--no-segmentation` mode. Tesseract uses its LSTM
+engine with single-line segmentation (PSM 7) or raw-line segmentation
+(PSM 13). The binding returns a final line feed which the runner removes.
+The runner keeps spaces and empty predictions. Report each mode separately
+and record the native library version with
+`python3 -c 'import tesserocr; print(tesserocr.tesseract_version())'`.
+
 ## Protocol
 
 Convert each page to grayscale and crop using the supplied coordinates as
