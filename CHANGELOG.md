@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.8.25 (2026-12-28)
+
+[Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.24...v0.8.25)
+
+- Remove detached lowercase name-label remnants with a faint final letter and colon when two name tokens follow.
+
 ## v0.8.24 (2026-12-28)
 
 [Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.23...v0.8.24)
