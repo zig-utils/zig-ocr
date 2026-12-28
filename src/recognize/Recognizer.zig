@@ -1341,6 +1341,33 @@ test "scale comparison does not credit a surviving peak for dropping its compani
     try std.testing.expect(!dropsCompanion(&.{ a, b }, &.{ a, b }));
 }
 
+// A change of margin alters the number of blank frames. Compare the
+// competing peaks directly when the alignment differs at just one token.
+// A codec entry can share its leading class with another entry.
+fn strongerSubstitution(before: []const ctc.CharSpan, after: []const ctc.CharSpan) bool {
+    if (before.len != after.len) return false;
+    var changed = false;
+    for (before, after) |left, right| {
+        if (left.label == right.label and left.mapping == right.mapping) continue;
+        if (changed or right.prob <= left.prob) return false;
+        changed = true;
+    }
+    return changed;
+}
+
+test "only the displaced peak can confirm a single baseline substitution" {
+    const weak: ctc.CharSpan = .{ .label = 2, .mapping = 4, .start_t = 1, .end_t = 2, .prob = 0.6 };
+    var strong = weak;
+    strong.prob = 0.96;
+    var replacement = strong;
+    replacement.mapping = 7;
+    try std.testing.expect(strongerSubstitution(&.{ weak, strong }, &.{ replacement, strong }));
+    try std.testing.expect(!strongerSubstitution(&.{ strong, weak }, &.{ replacement, strong }));
+    try std.testing.expect(!strongerSubstitution(&.{ weak, weak }, &.{ replacement, replacement }));
+    try std.testing.expect(!strongerSubstitution(&.{ weak, weak }, &.{replacement}));
+    try std.testing.expect(!strongerSubstitution(&.{weak}, &.{strong}));
+}
+
 fn predictResolved(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
     const initial = try predictStrip(a, tmp, net, src, box, opts);
     const dec = initial.prediction.dec;
@@ -1380,13 +1407,10 @@ fn predictResolved(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Net
     // decode the same sequence. Neither measurement may change its text.
     const margin: f32 = if (net.norm_mode == .tesseract_signed and confirmed) 0 else 3;
     const chosen = result.prediction.dec;
-    // Kraken's two margin probes change pitch on the same grayscale
-    // source. A stronger peak on a few frames can hide unresolved ink
-    // elsewhere, including frames that collapsed to blank. Require the
-    // full frame distribution to support changing the transcription.
-    const less_certain = net.norm_mode == .kraken_invert and
-        chosen.entropy > dec.entropy and !std.mem.eql(u8, dec.text, chosen.text);
-    if (best <= score + margin or less_certain or dropsCompanion(dec.spans, chosen.spans)) {
+    const unconfirmed = net.norm_mode == .kraken_invert and
+        chosen.entropy > dec.entropy and !std.mem.eql(u8, dec.text, chosen.text) and
+        !strongerSubstitution(dec.spans, chosen.spans);
+    if (best <= score + margin or unconfirmed or dropsCompanion(dec.spans, chosen.spans)) {
         result.prediction.dec.deinit(a);
         return initial;
     }
