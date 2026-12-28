@@ -1266,13 +1266,35 @@ const LinePrediction = struct {
     box: seg_types.BBox,
 };
 
+// A single white sample in a thresholded outline may be the entire
+// counter of a small letter. Kraken's Lanczos interpolation already
+// preserves that edge. Require a spread of paper levels before treating
+// a local trough as a dropout in a grayscale baseline scan.
+fn hasPaperTexture(src: Image.GrayImage) bool {
+    if (src.height < 20 or src.width < 6) return false;
+    var samples: IntensitySamples = .{};
+    var sum: u64 = 0;
+    for (src.pixels) |value| {
+        samples.add(value);
+        sum += value;
+    }
+    const lo = samples.rank(0);
+    const hi = samples.rank(samples.count - 1);
+    if (2 * sum < (@as(u64, lo) + hi) * samples.count) std.mem.reverse(u32, &samples.bins);
+    // Use the same paper quartile as normalizeScan. The middle of
+    // the histogram can still contain antialiased edges of dense type.
+    return samples.rank(9 * samples.count / 10) - samples.rank(3 * samples.count / 4) >= 2;
+}
+
 fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
     const view = try recognitionView(tmp, net, src, box);
     const first = try predictView(a, net, view, opts);
     errdefer first.dec.deinit(a);
     const original: LinePrediction = .{ .prediction = first, .box = view.box };
     const score = readingScore(first.dec.confidence, first.dec.entropy);
-    if (net.norm_mode != .tesseract_signed or net.input_width != 0 or score >= 95) return original;
+    if (net.input_width != 0 or score >= 95) return original;
+    if (net.norm_mode == .kraken_invert and
+        (net.seg_type != .baselines or net.one_channel_mode != 'L' or !hasPaperTexture(src))) return original;
 
     // Restore interrupted strokes before level estimation and resampling.
     // The reconstructed ink can change the crop, so retain the selected
@@ -2686,5 +2708,24 @@ test "body scale removes only synthetic padding and keeps peripheral marks" {
         const prediction = try predictView(a, &net, view, .{ .threads = 1 });
         defer prediction.dec.deinit(a);
         try std.testing.expect(prediction.steps > 0);
+    }
+}
+
+test "paper spread distinguishes grayscale scans from solid outlines on either polarity" {
+    const a = std.testing.allocator;
+    var image = try Image.GrayImage.init(a, 64, 32);
+    defer image.deinit(a);
+    for ([_]u8{ 0, 255 }) |ink| {
+        const paper = 255 - ink;
+        @memset(image.pixels, paper);
+        for (4..28) |y| @memset(image.rowMut(@intCast(y))[10..24], ink);
+        try std.testing.expect(!hasPaperTexture(image));
+        for (0..image.height) |y| @memset(image.rowMut(@intCast(y))[32..62], if (ink == 0) 254 else 1);
+        try std.testing.expect(!hasPaperTexture(image));
+        // Smooth letter edges can occupy the middle of the histogram.
+        for (0..image.height) |y| @memset(image.rowMut(@intCast(y))[32..62], if (ink == 0) 224 else 31);
+        try std.testing.expect(!hasPaperTexture(image));
+        for (0..image.height) |y| @memset(image.rowMut(@intCast(y))[24..32], if (ink == 0) 224 else 31);
+        try std.testing.expect(hasPaperTexture(image));
     }
 }
