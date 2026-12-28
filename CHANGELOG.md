@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.8.29 (2026-12-28)
+
+[Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.28...v0.8.29)
+
+- Measure horizontal ink on each row, with optional vertical bands for tilted text and rules.
+- Add the same single-decode measurement to the C ABI and Bun with `projectInkRowsBytes`.
+
 ## v0.8.28 (2026-12-28)
 
 [Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.27...v0.8.28)
