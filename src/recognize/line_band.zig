@@ -54,6 +54,18 @@ pub const Ink = struct {
 /// see a much smaller writing body than its training scale. Borrow the
 /// rows around ALL foreground, including detached dots and accents.
 pub fn measure(src: GrayImage) ?Ink {
+    return measureScale(src, false);
+}
+
+/// Baseline centering uses a twelve-row minimum for its stroke profile.
+/// On shorter type a one-sided margin can displace the ink even when
+/// it already fills two thirds of the image. Only retry if the crop
+/// actually removes paper outside the target three-quarter ink band.
+pub fn baselineScale(src: GrayImage) ?Ink {
+    return measureScale(src, true);
+}
+
+fn measureScale(src: GrayImage, baseline: bool) ?Ink {
     if (src.height < 8 or src.width < src.height) return null;
     const lo, const hi = std.mem.minMax(u8, src.pixels);
     if (hi - lo < 48) return null;
@@ -73,8 +85,13 @@ pub fn measure(src: GrayImage) ?Ink {
         if (count >= 2 and 12 * count >= src.width and 5 * count < 4 * src.width) rows += 1;
     }
     const height = end -| top;
-    if (height < 5 or 3 * height > 2 * src.height or 4 * rows < 3 * height) return null;
-    return .{ .top = top, .end = end, .paper = if (dark) hi else lo };
+    if (height < 5 or 4 * rows < 3 * height) return null;
+    const ink: Ink = .{ .top = top, .end = end, .paper = if (dark) hi else lo };
+    if (3 * height > 2 * src.height) {
+        if (!baseline or height >= 12 or 4 * height > 3 * src.height) return null;
+        if (@max(top, src.height - end) <= ink.margin()) return null;
+    }
+    return ink;
 }
 
 fn edgeDepth(src: GrayImage, ink: u8, bottom: bool, comptime sparse: bool) u32 {
@@ -496,4 +513,19 @@ test "half-height verification requires a distinct view and preserves original m
     const tighter = (try ink.balanced(a, src, box)).?;
     try std.testing.expectEqual(14, tighter.image.height);
     try std.testing.expectEqual(src.row(1).ptr, tighter.image.pixels.ptr);
+}
+
+test "off-center short baseline has excess paper on only one side" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 36, 14, 255);
+    defer src.deinit(a);
+    for (4..14) |y| @memset(src.rowMut(@intCast(y))[6..14], 0);
+    try std.testing.expect(measure(src) == null);
+    const box: BBox = .{ .x = 2, .y = 5, .w = 36, .h = 14 };
+    const view = baselineScale(src).?.compact(src, box);
+    try std.testing.expectEqual(12, view.image.height);
+    try std.testing.expectEqual(7, view.box.y);
+    @memset(src.pixels, 255);
+    for (2..12) |y| @memset(src.rowMut(@intCast(y))[6..14], 0);
+    try std.testing.expect(baselineScale(src) == null);
 }

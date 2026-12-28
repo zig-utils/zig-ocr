@@ -1341,8 +1341,8 @@ fn predictStrip(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Networ
         // Require a wider sample to infer a common line height.
         .tesseract_signed => if (src.width < 2 * src.height) return initial,
     }
-    const ink = line_band.measure(src) orelse return initial;
     const signed = net.norm_mode == .tesseract_signed;
+    const ink = (if (signed) line_band.measure(src) else line_band.baselineScale(src)) orelse return initial;
     const band = if (signed) try ink.balanced(tmp, src, box) orelse return initial else ink.compact(src, box);
     const alt = try predictBand(a, tmp, net, band, opts) orelse return initial;
     const other = alt.prediction.dec;
@@ -1351,6 +1351,42 @@ fn predictStrip(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Networ
     if (other.text.len == 0 or gain <= 3) {
         other.deinit(a);
         return initial;
+    }
+
+    if (!signed and !std.mem.eql(u8, dec.text, other.text)) {
+        const narrow = src.width < 2 * src.height;
+        const action = baselineChoice(narrow, dec.confidence, dec.spans.len, other.confidence, other.spans.len, gain);
+        switch (action) {
+            .keep => {
+                other.deinit(a);
+                return initial;
+            },
+            .accept => {},
+            .balance, .confirm, .check_loss => {
+                const context = try ink.balanced(tmp, src, box);
+                const probe = if (context) |view| try predictBand(a, tmp, net, view, opts) else null;
+                // A null context means the full view was already centered.
+                const check = if (probe) |result| result.prediction.dec else dec;
+                if (action == .balance and check.confidence > 50 and
+                    readingScore(check.confidence, check.entropy) > score + 3 and check.text.len != 0)
+                {
+                    other.deinit(a);
+                    dec.deinit(a);
+                    return probe.?;
+                }
+                defer if (probe) |result| result.prediction.dec.deinit(a);
+                const corroborated = switch (action) {
+                    .confirm => std.mem.eql(u8, check.text, other.text),
+                    .check_loss => !std.mem.eql(u8, check.text, dec.text),
+                    .balance => false,
+                    else => unreachable,
+                };
+                if (!corroborated) {
+                    other.deinit(a);
+                    return initial;
+                }
+            },
+        }
     }
 
     // Changing line height can increase confidence just by moving a
@@ -1385,6 +1421,29 @@ fn predictStrip(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Networ
     }
     dec.deinit(a);
     return alt;
+}
+
+const BaselineChoice = enum { keep, accept, balance, confirm, check_loss };
+
+/// Removing a faint token can raise the mean posterior of the survivors.
+/// Count CTC spans rather than UTF-8 bytes or individual codec IDs. On
+/// narrow strips the ink may be a single glyph, so check its full context.
+fn baselineChoice(narrow: bool, confidence: u8, count: usize, next_confidence: u8, next_count: usize, gain: f32) BaselineChoice {
+    if (next_confidence <= 50) return .keep;
+    if (narrow and next_count < count and gain <= 10) return .keep;
+    if (narrow and confidence < 80 and (next_count == count or gain <= 10)) return .balance;
+    if (next_count > count) return .accept;
+    if (confidence >= 90) return .confirm;
+    if (confidence >= 80 and (narrow or next_count < count)) return .check_loss;
+    return .accept;
+}
+
+test "scale changes account for lost baseline tokens and narrow glyphs" {
+    try std.testing.expectEqual(.keep, baselineChoice(true, 68, 3, 74, 2, 6));
+    try std.testing.expectEqual(.balance, baselineChoice(true, 68, 3, 92, 3, 24));
+    try std.testing.expectEqual(.confirm, baselineChoice(false, 94, 4, 99, 4, 5));
+    try std.testing.expectEqual(.check_loss, baselineChoice(false, 86, 4, 99, 3, 13));
+    try std.testing.expectEqual(.accept, baselineChoice(false, 90, 3, 99, 4, 9));
 }
 
 fn predictBand(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Network, band: line_band.Band, opts: ReadOptions) !?LinePrediction {
