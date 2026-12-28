@@ -579,3 +579,74 @@ reproduced 4,100 transcriptions covering all regions whose edit counts
 changed and all regions on each engine's initially flagged pages.
 Single-worker checks reproduced the batch text on 869 readings and
 all 1,361 projected word boxes stayed within the source images.
+
+## Text scale, sideways identifiers and mixed alphabets
+
+We compared `a05a7fa` with `de9fb8e` on the same 636 scans, 54,234
+regions and 496,768 reference characters. The main comparison uses
+raw greedy output from Kraken modern print and Tesseract English.
+All references count, including blanks and conflicting transcripts.
+
+| Engine | Edits before → after | CER before → after | Exact regions before → after | Pages better / worse |
+| --- | ---: | ---: | ---: | ---: |
+| Kraken | 141,497 → 139,121 | 28.48% → 28.01% | 27,306 → 27,875 | 173 / 10 |
+| Tesseract | 132,699 → 132,574 | 26.71% → 26.69% | 32,600 → 32,650 | 72 / 30 |
+
+| Set | Kraken edits before → after | Tesseract edits before → after |
+| --- | ---: | ---: |
+| FUNSD training | 17,632 → 15,831 | 9,670 → 9,594 |
+| FUNSD test | 7,622 → 7,053 | 4,484 → 4,456 |
+| GT4HistComment | 34,118 → 34,117 | 44,266 → 44,267 |
+| SROIE test | 82,125 → 82,120 | 74,279 → 74,257 |
+
+The tighter line view recovered `VICEROY` and `STRENGTH` on
+`0001239897` for Kraken and `PROFESSIONAL` on `83573282` for
+Tesseract. On `0060165115`, wide margins and a form edge obscured
+the orientation of a sideways identifier. Both engines now read
+`2505430204`. Kraken previously read `1` and Tesseract read `|`.
+
+A higher model score can still favor the wrong text. Tesseract recovered
+`RESEARCH` on `00836244` and lost it on `00838511_00838525`.
+Kraken improved on 1,013 regions and worsened on 150, including
+65 former exact matches. Tesseract improved on 142 and worsened
+on 61, including 22 former exact matches.
+
+Against the original `bf73959` threshold, Kraken improved on 628
+pages and tied on seven. Tesseract improved on 627 and tied on
+eight. The [two pages above threshold](#two-pages-still-above-threshold)
+are unchanged. Kraken scored 32 against 31 on the three names.
+English scored 22 against 20 on the Greek line.
+
+### English and ancient Greek together
+
+We also repeated the [paired model run](#mixed-language-historical-lines)
+on all 3,364 historical lines across 76 pages. Both runs used
+`--mode line -m eng.traineddata -m grc.traineddata --beam-width 1`.
+
+| Output | Edits before → after | Exact lines before → after |
+| --- | ---: | ---: |
+| Raw | 21,334 → 15,537 | 856 → 935 |
+| Displayed | 35,281 → 15,468 | 770 → 943 |
+
+Against the previous paired run, raw edits decreased on 48 pages
+and increased by one on `bsb10234118_0019`. Against current English
+alone, the pair improved 62 pages and worsened two. The pair still
+exceeds the original English threshold on `cu31924087948174_0035`
+with 127 edits against 124. It reads the title `AJAX.` as `ΑἸΑΧ.`.
+
+On `cu31924087948174_0061`, spelling votes previously changed the
+displayed Greek text to `vadss dpwyol tijs Αἴαντος͵`. The displayed
+and raw readings now agree on `ναὸς ἀρωγοὶ τῆς Αἴαντος͵`. Displayed
+errors fell from 16 to one. The last character remains U+0375
+where the reference uses U+002C.
+
+### Verification of the scale and alphabet changes
+
+Both primary models ran on every region with Accelerate and fast
+optimization. After the orientation change we repeated all 441
+eligible tall regions with each engine. Only the sideways identifier
+changed. The final build reproduced 2,246 primary readings covering
+every changed edit count, every tall region and the flagged pages.
+It also reproduced all 3,364 paired readings. Single-worker and batch
+output agreed on all 5,610 readings. All 25,984 projected word boxes
+stayed inside the source images.

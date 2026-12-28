@@ -119,8 +119,17 @@ In single-line mode, an unrectified tall strip with repeated separated
 glyphs or dense stroke crossings can contain a sideways page identifier.
 The recognizer evaluates both quarter turns and projects the selected
 word boxes back into the source coordinates. A tall shape alone cannot
-trigger rotation. Card preprocessing and page segmentation retain their
-own orientation handling.
+trigger rotation. If broad paper margins obscure the stroke pattern,
+the recognizer repeats the orientation check on the ink bounds. It
+can exclude an isolated scanner rule at the edge. Card preprocessing
+and page segmentation retain their own orientation handling.
+
+Excess paper above and below the text can shrink letters during
+resizing. On uncertain lines, variable-width Tesseract and grayscale
+Kraken baseline models can compare a tighter view that keeps all ink,
+including detached punctuation. The recognizer uses that view only
+when its nonempty reading improves the entropy-adjusted confidence
+by more than three points.
 
 On bilevel strips, both engines check for a second line cut off at the top
 or bottom. A fragment must contain several strokes, be separated by a gap
@@ -209,6 +218,22 @@ Tesseract recognition limits empty side margins to one horizontal sampling strid
 Tesseract models use the [scaled line width and center-row contrast estimate](https://github.com/tesseract-ocr/tesseract/blob/main/src/lstm/networkio.cpp). When all four margins are light, recognition retains the original polarity. Ambiguous margins trigger an [opposite polarity](https://github.com/tesseract-ocr/tesseract/blob/main/src/lstm/lstmrecognizer.cpp) check if the mean winning probability on nonblank frames is below 0.7. When all four margins are dark, the engine checks both polarities regardless of confidence. The higher-scoring output goes to CTC decoding. This can add a second inference pass.
 
 Older safetensors exports marked `tesseract_signed` still use zero horizontal padding. New conversions record `tesseract_int_input` to preserve integer input rounding and clipping. Earlier exports without this field use floating-point input. To recover integer input behavior for a previously converted model, convert the original integer traineddata again.
+
+### Mixed alphabets on one line
+
+For a line containing both English and ancient Greek, supply both models
+with `--mode line -m eng.traineddata -m grc.traineddata`. A single
+model can only output characters covered by its codec.
+
+When models share an input normalization mode but have complementary
+alphabets, the recognizer compares words at the same image position.
+The overlap must cover more than half of each word. A run can replace
+the original words when each codec lacks most of the other reading's
+characters and the local confidence gain covers the model's deficit
+on the whole line plus seven points. The selected words keep their
+own boxes and confidence scores. The original spacing stays in
+`raw_text`. Text cleanup skips positional spelling votes between
+these alphabets, even when word boundaries disagree.
 
 ### Reading order
 
