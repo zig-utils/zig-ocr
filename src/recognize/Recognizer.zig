@@ -1379,7 +1379,14 @@ fn predictResolved(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Net
     // Only relax the score margin if both Tesseract grids independently
     // decode the same sequence. Neither measurement may change its text.
     const margin: f32 = if (net.norm_mode == .tesseract_signed and confirmed) 0 else 3;
-    if (best <= score + margin or dropsCompanion(dec.spans, result.prediction.dec.spans)) {
+    const chosen = result.prediction.dec;
+    // Kraken's two margin probes change pitch on the same grayscale
+    // source. A stronger peak on a few frames can hide unresolved ink
+    // elsewhere, including frames that collapsed to blank. Require the
+    // full frame distribution to support changing the transcription.
+    const less_certain = net.norm_mode == .kraken_invert and
+        chosen.entropy > dec.entropy and !std.mem.eql(u8, dec.text, chosen.text);
+    if (best <= score + margin or less_certain or dropsCompanion(dec.spans, chosen.spans)) {
         result.prediction.dec.deinit(a);
         return initial;
     }
