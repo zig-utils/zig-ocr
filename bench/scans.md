@@ -999,3 +999,95 @@ of identical inputs with incompatible references, regions 79 and 82
 of `sophoclesplaysa05campgoog_0112`. Their references are six edits
 apart. The alphabet check again found missing
 components in 161 Kraken and 2,301 Tesseract reference regions.
+
+## Contours, form rules and stroke alignment
+
+At `15571d4`, both engines read every supplied region again. The comparison
+uses the same models, beam width one and raw Unicode scoring as `88738b1`.
+The five Kraken pages each started one edit above their `6f245e2` total.
+Four were outstanding from the previous comparison. The fifth was
+`71206427`.
+
+| Engine | Raw edits | Exact regions | Better / equal / worse pages vs `88738b1` | Better / equal / worse pages vs `6f245e2` |
+|---|---:|---:|---:|---:|
+| Kraken | 137,678 → 137,556 | 28,324 → 28,348 | 36 / 600 / 0 | 89 / 547 / 0 |
+| Tesseract | 129,831 → 129,823 | 33,662 → 33,668 | 8 / 628 / 0 | 52 / 584 / 0 |
+
+Compared with `88738b1`, 48 Kraken regions and eight Tesseract regions
+improved. No region increased its edit count. All gains were on forms.
+Kraken removed 104 edits on FUNSD training and 18 on FUNSD test.
+Tesseract removed seven and one respectively.
+
+| Kraken page | `6f245e2` | `88738b1` | `15571d4` |
+|---|---:|---:|---:|
+| `0001123541` | 219 | 220 | 218 |
+| `0001438955` | 63 | 64 | 61 |
+| `71206427` | 16 | 17 | 16 |
+| `93455715` | 52 | 53 | 52 |
+| `83443897` | 81 | 82 | 80 |
+
+### How the readings changed
+
+* On small print, changing the baseline scale can change a single decoded
+  label. Kraken now checks the stronger stroke cores against half coverage
+  and the midpoint between those thresholds. On `0012602424` the outer
+  thresholds both gave `Fext` but the midpoint gave `Pext`. Rejecting
+  the unstable replacement kept `Next`.
+* A clipped rule can shift the apparent writing body even when the rule
+  consists of faint disconnected segments. Both engines compare the
+  original with a reading that isolates the rule in the same rectangle.
+  Tesseract recovered `Lorillard` on `92091873` and `in` on `87125460`.
+  For slanted rules, Kraken measures horizontal coverage across neighboring
+  rows and checks for a gap before the writing.
+* When a short isolated stroke has much more paper above than below it,
+  equal padding leaves it off center. Kraken now balances the paper around
+  the stroke while retaining all source pixels. On `81749056_9057` this
+  changed `--` to `-`.
+
+### Region evidence
+
+The table lists every region that lost ground between `6f245e2` and
+`88738b1` on the five pages. Region numbers start at zero.
+
+| Page | Region | Reference | `6f245e2` | `88738b1` | `15571d4` |
+|---|---:|---|---|---|---|
+| `0001123541` | 54 | `Status` | `status` | `statur` | `statur` |
+| `0001123541` | 179 | `Responder/` | `Respondorf` | `Rospondorf` | `Responderf` |
+| `0001438955` | 4 | `BRAND SMOKER` | `BRAND SMOKED:` | `BRAND SHOKED:` | `BRAND SMOKED:` |
+| `71206427` | 44 | empty | empty | `-` | `-` |
+| `93455715` | 142 | `H.` | `H.` | `M.` | `H.` |
+| `83443897` | 30 | `11,` | `I1,` | `Il,` | `11,` |
+
+Four regions returned to or beat their earlier edit counts. Two now
+match exactly. On `0001438955`, region 19 also recovered `(105)`.
+On `71206427`, separating a slanted underline restored `SUMMARY` from
+`SUIMARY` in region 3. Both engines still read the visible dash in
+region 44. The empty reference makes that one insertion.
+
+Two other readings matched temporarily at the intermediate build
+`dd9ca21`. On `0011845203` the final reading was `☑` for `-`, and on
+`71341634` it was `64` for `84`. Both cost one edit, the same as at
+`88738b1`.
+
+### Verification and limits
+
+Each engine read 54,234 regions with 496,768 reference characters on
+636 scans. The four-worker benchmark used the fast build and beam width
+one. Single-worker checks covered all 64 changed readings plus two
+unchanged losses on the five flagged pages. Both `15571d4` and the
+subsequent 0.8.24 build at `3599e36` reproduced all 66 readings. All 72
+word boxes stayed within their crops.
+
+| Remaining differences | Kraken | Tesseract |
+|---|---:|---:|
+| Output on an empty reference | 960 | 962 |
+| Empty output on a nonempty reference | 31 | 6 |
+| Matched after lowercasing only | 2,900 | 4,506 |
+| Other mismatches | 21,995 | 15,092 |
+| **Total** | **25,886** | **20,566** |
+
+Both engines missed 17,651 of the same regions. The grayscale check
+again found two pixel-identical lines with incompatible references six
+edits apart. A deterministic reader given only those pixels must incur
+at least six edits across the pair. The codec check found missing
+Unicode components in 161 Kraken and 2,301 Tesseract reference regions.
