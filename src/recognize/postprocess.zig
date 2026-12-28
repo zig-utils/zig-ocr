@@ -182,6 +182,15 @@ fn stripLeadingLabelPrefix(s: []const u8) ?[]const u8 {
     return s[rest..];
 }
 
+fn startsAddressColumn(token: []const u8) bool {
+    const colon = std.mem.indexOfScalar(u8, token, ':');
+    const label = token[0 .. colon orelse token.len];
+    if (std.ascii.eqlIgnoreCase(label, "wohnung") or std.ascii.eqlIgnoreCase(label, "vohnung")) return true;
+    // On degraded scans require the printed colon for weaker matches.
+    return colon != null and (std.ascii.eqlIgnoreCase(label, "wohnune") or
+        std.ascii.eqlIgnoreCase(label, "wohnme") or std.ascii.eqlIgnoreCase(label, "mopnung"));
+}
+
 fn stripInlineFormTokens(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
@@ -194,6 +203,9 @@ fn stripInlineFormTokens(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
     var i: usize = 0;
     while (i < tokens.items.len) {
         const t = tokens.items[i];
+        // Discard the address before the lexicon can turn the heading
+        // or a street into an extra given name.
+        if (startsAddressColumn(t) and std.mem.indexOfScalar(u8, out.items, ' ') != null) break;
         const bare = std.mem.trimEnd(u8, t, ".:;,");
         // Strip leading left-margin form-label stub tokens (`e`, `me`, `ne`, `ae`, `ai`, `ei`, `aei`, `aer`)
         // or short occupation abbreviations (`Kfm.`, `Ang.`, `Arb.`, `Ing.`) when >= 2 full name tokens follow.
@@ -433,6 +445,15 @@ test "cleanFormNameReading matches nsdap-registry test suite and archival edge c
         .{ "Huber..Otto", "Huber..Otto" },
         .{ "Hub....er Ernst", "Hub....er Ernst" },
         .{ "M....Walter", "M....Walter" },
+        .{ "Müller Hans | Wohnung: Berlin", "Müller Hans" },
+        .{ "Müller Hans Paul Wohnung:Berlin", "Müller Hans Paul" },
+        .{ "Huber....Ernst..... Wohnune: C", "Huber Ernst" },
+        .{ "Huber Ernst Wohnme: Be", "Huber Ernst" },
+        .{ "Huber Ernst Vohnung", "Huber Ernst" },
+        .{ "Wohnung Karl", "Wohnung Karl" },
+        .{ "Huber Ernst Wohnunger", "Huber Ernst Wohnunger" },
+        .{ "Huber Ernst Wehner", "Huber Ernst Wehner" },
+        .{ "Huber Ernst | Hans", "Huber Ernst Hans" },
         .{ "Zimmer Erich wom", "Zimmer Erich" },
         .{ "Zimmer Fritz ı", "Zimmer Fritz" },
         .{ "AbelAlbert", "Abel Albert" },
