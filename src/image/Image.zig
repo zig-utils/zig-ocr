@@ -67,6 +67,18 @@ pub const GrayImage = struct {
         return self.pixels[start .. start + self.width];
     }
 
+    /// Sum the darkness below a white level in each column of a rectangle.
+    /// The destination length sets the width. At the image dimension limit
+    /// even a full column of black pixels fits in a u32.
+    pub fn projectInk(self: GrayImage, x: u32, y: u32, h: u32, white: u8, columns: []u32) !void {
+        if (x >= self.width or y >= self.height or h == 0 or h > self.height - y or
+            columns.len == 0 or columns.len > self.width - x) return error.InvalidArgument;
+        @memset(columns, 0);
+        for (y..y + h) |line| {
+            for (columns, self.row(@intCast(line))[x..][0..columns.len]) |*sum, value| sum.* += white -| value;
+        }
+    }
+
     pub fn crop(self: GrayImage, allocator: std.mem.Allocator, x0: u32, y0: u32, w: u32, h: u32) !GrayImage {
         if (x0 >= self.width or y0 >= self.height or w == 0 or h == 0) return error.InvalidDimensions;
         const cw = @min(w, self.width - x0);
@@ -457,4 +469,17 @@ test "area reduction accounts for fractional horizontal and vertical coverage" {
     const small = try img.reduceArea(a, 2, 2);
     defer small.deinit(a);
     try std.testing.expectEqualSlices(u8, &.{ 40, 160, 80, 200 }, small.pixels);
+}
+
+test "column projection checks bounds before writing and includes the final row" {
+    const a = std.testing.allocator;
+    const img = try GrayImage.init(a, 3, 3);
+    defer img.deinit(a);
+    @memcpy(img.pixels, &[_]u8{ 0, 0, 0, 0, 10, 230, 0, 0, 90 });
+    var result = [_]u32{ 100, 100 };
+    try img.projectInk(1, 1, 2, 200, &result);
+    try std.testing.expectEqualSlices(u32, &.{ 390, 110 }, &result);
+    try std.testing.expectError(error.InvalidArgument, img.projectInk(2, 1, 1, 200, &result));
+    try std.testing.expectError(error.InvalidArgument, img.projectInk(1, 1, 0xffffffff, 200, &result));
+    try std.testing.expectEqualSlices(u32, &.{ 390, 110 }, &result);
 }
