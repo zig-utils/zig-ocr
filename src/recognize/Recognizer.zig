@@ -903,10 +903,18 @@ fn normalizeScan(a: std.mem.Allocator, src: Image.GrayImage, max_filtered_range:
     return out;
 }
 
+fn separateTesseractInk(tmp: std.mem.Allocator, src: Image.GrayImage) !?Image.GrayImage {
+    const islands = try line_band.clearEdgeIslands(tmp, src);
+    errdefer if (islands) |img| img.deinit(tmp);
+    const ruled = try @import("rules.zig").separate(tmp, islands orelse src) orelse return islands;
+    if (islands) |img| img.deinit(tmp);
+    return ruled;
+}
+
 fn recognitionView(tmp: std.mem.Allocator, net: *const Network, input: Image.GrayImage, bounds: seg_types.BBox) !LineView {
     const band = line_band.center(input, bounds);
     const cleaned = if (net.norm_mode == .tesseract_signed)
-        try @import("rules.zig").separate(tmp, band.image)
+        try separateTesseractInk(tmp, band.image)
     else
         null;
     errdefer if (cleaned) |img| img.deinit(tmp);

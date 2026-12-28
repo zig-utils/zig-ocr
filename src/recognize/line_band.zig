@@ -215,3 +215,83 @@ test "sparse clipped strokes retain the margin and detached accents survive" {
         try std.testing.expect(try clearFragments(a, src) == null);
     }
 }
+
+fn edgeRow(src: GrayImage, bottom: bool, depth: u32) []const u8 {
+    return src.row(if (bottom) src.height - 1 - depth else depth);
+}
+
+fn columnDepth(src: GrayImage, ink: u8, bottom: bool, x: u32, limit: u32) u32 {
+    var depth = limit;
+    while (depth != 0) : (depth -= 1) {
+        if (edgeRow(src, bottom, depth - 1)[x] == ink) return depth;
+    }
+    return 0;
+}
+
+/// A few pixels of an adjacent line can occupy the very first or last
+/// row without forming a complete band. Tesseract uses these extrema to
+/// set the scale of every glyph. Only clear islands that touch the cut,
+/// with a local paper gap below them (above for the bottom edge).
+pub fn clearEdgeIslands(a: std.mem.Allocator, src: GrayImage) !?GrayImage {
+    const ink = foreground(src) orelse return null;
+    if (!hasCenter(src, ink)) return null;
+    const limit = src.height / 12;
+    const gap = (src.height + 5) / 6;
+    const margin = src.height / 20;
+    var out: ?GrayImage = null;
+    for ([_]bool{ false, true }) |bottom| {
+        const edge = edgeRow(src, bottom, 0);
+        if (std.mem.findScalar(u8, edge, ink) == null) continue;
+        var x: u32 = 0;
+        while (x < src.width) {
+            const start = x;
+            var depth: u32 = 0;
+            while (x < src.width) : (x += 1) {
+                const d = columnDepth(src, ink, bottom, x, limit);
+                if (d == 0) break;
+                depth = @max(depth, d);
+            }
+            const end = x;
+            if (x < src.width) x += 1;
+            if (depth == 0 or end - start > src.height / 2 or
+                std.mem.findScalar(u8, edge[start..end], ink) == null) continue;
+            const left = start -| margin;
+            const right = @min(src.width, end + margin);
+            for (depth..depth + gap) |y| {
+                const row = edgeRow(src, bottom, @intCast(y));
+                if (std.mem.findScalar(u8, row[left..right], ink) != null) break;
+            } else {
+                if (out == null) out = try src.clone(a);
+                for (0..depth) |y| {
+                    const row: u32 = @intCast(if (bottom) src.height - 1 - y else y);
+                    @memset(out.?.rowMut(row)[start..end], 255 - ink);
+                }
+            }
+        }
+    }
+    return out;
+}
+
+test "clear isolated edge fragments without erasing accents or punctuation" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.init(a, 180, 48);
+    defer src.deinit(a);
+    for ([_]u8{ 0, 255 }) |ink| {
+        @memset(src.pixels, 255 - ink);
+        for (15..33) |y| @memset(src.rowMut(@intCast(y))[20..150], ink);
+        // An accent over a nearby stem, a tall mark and a floating dot.
+        @memset(src.rowMut(0)[35..39], ink);
+        for (8..16) |y| @memset(src.rowMut(@intCast(y))[38..41], ink);
+        for (0..6) |y| @memset(src.rowMut(@intCast(y))[72..75], ink);
+        @memset(src.rowMut(2)[95..98], ink);
+        try std.testing.expect(try clearEdgeIslands(a, src) == null);
+        @memset(src.rowMut(0)[120..124], ink);
+        @memset(src.rowMut(47)[45..47], ink);
+        const clean = (try clearEdgeIslands(a, src)).?;
+        defer clean.deinit(a);
+        try std.testing.expectEqual(ink, src.row(0)[121]);
+        @memset(src.rowMut(0)[120..124], 255 - ink);
+        @memset(src.rowMut(47)[45..47], 255 - ink);
+        try std.testing.expectEqualSlices(u8, src.pixels, clean.pixels);
+    }
+}
