@@ -2013,6 +2013,54 @@ fn predictContrast(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Net
 }
 
 fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
+    const original = try predictIsolated(a, tmp, line, net, src, box, opts);
+    const before = original.prediction.dec;
+    errdefer before.deinit(a);
+    if (net.input_width != 0 or net.norm_mode != .kraken_invert or net.one_channel_mode != 'L' or
+        net.seg_type != .baselines or src.height > net.input_height or !resolution.hasExtraBody(src, before.spans.len)) return original;
+
+    // A very wide letter can consume a whole recurrent window without
+    // producing a peak. Test a shorter horizontal pitch on the complete
+    // strip. Keep the original page rectangle for the time-to-page map.
+    const reduced = try src.resizeLanczos3(tmp, (src.width * 3 + 2) / 4, src.height);
+    const sample = predictSparseInk(a, tmp, line, net, reduced, box, opts) catch |err| switch (err) {
+        error.ImageTooLarge, error.InvalidDimensions => return original,
+        else => return err,
+    };
+    const after = sample.prediction.dec;
+    if (readingScore(after.confidence, after.entropy) >= 90 and after.entropy < before.entropy and
+        preservesTokens(before.spans, after.spans))
+    {
+        before.deinit(a);
+        return sample;
+    }
+    after.deinit(a);
+    return original;
+}
+
+// Require one insertion, with every old codec entry preserved in order.
+// The class alone cannot distinguish mappings with a common prefix.
+fn preservesTokens(before: []const ctc.CharSpan, after: []const ctc.CharSpan) bool {
+    if (before.len == 0 or after.len != before.len + 1) return false;
+    var i: usize = 0;
+    for (after) |token| {
+        if (i < before.len and token.label == before[i].label and token.mapping == before[i].mapping) i += 1;
+    }
+    return i == before.len;
+}
+
+test "a recovered token must preserve every existing multi-ID mapping in order" {
+    const x = ctc.CharSpan{ .label = 4, .mapping = 5, .start_t = 0, .end_t = 1, .prob = 1 };
+    var y = x;
+    y.mapping = 6;
+    try std.testing.expect(preservesTokens(&.{x}, &.{ y, x }));
+    try std.testing.expect(preservesTokens(&.{ x, y }, &.{ x, x, y }));
+    try std.testing.expect(!preservesTokens(&.{x}, &.{ y, y }));
+    try std.testing.expect(!preservesTokens(&.{ x, y }, &.{ y, x, x }));
+    try std.testing.expect(!preservesTokens(&.{x}, &.{ x, y, y }));
+}
+
+fn predictIsolated(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
     const original = try predictSparseInk(a, tmp, line, net, src, box, opts);
     const dec = original.prediction.dec;
     errdefer dec.deinit(a);

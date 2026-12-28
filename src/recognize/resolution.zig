@@ -449,11 +449,16 @@ pub const Narrow = struct {
     }
 };
 
-// A tight single-glyph box gives a narrow stem the height of a full
-// line. Require measurable paper on all sides: a stroke clipped by the
-// crop cannot establish either the aspect ratio or the baseline.
-pub fn narrow(src: GrayImage) ?Narrow {
-    if (src.width < 3 or src.height < 14 or src.width > 4 * src.height) return null;
+const Core = struct {
+    top: u32,
+    end: u32,
+    left: u32,
+    right: u32,
+    range: u8,
+    paper: u8,
+};
+
+fn strokeBounds(src: GrayImage) ?Core {
     const paper = paperLevel(src) orelse return null;
     const lo, const hi = std.mem.minMax(u8, src.pixels);
     var top = src.height;
@@ -469,9 +474,19 @@ pub fn narrow(src: GrayImage) ?Narrow {
             right = @max(right, @as(u32, @intCast(x + 1)));
         }
     }
-    if (top == 0 or left == 0 or end == src.height or right == src.width) return null;
-    if (end -| top < 12 or 3 * (right - left) >= 2 * (end - top)) return null;
-    return .{ .top = top, .end = end, .paper = paper };
+    if (end <= top) return null;
+    return .{ .top = top, .end = end, .left = left, .right = right, .paper = paper, .range = hi - lo };
+}
+
+// A tight single-glyph box gives a narrow stem the height of a full
+// line. Require measurable paper on all sides: a stroke clipped by the
+// crop cannot establish either the aspect ratio or the baseline.
+pub fn narrow(src: GrayImage) ?Narrow {
+    if (src.width < 3 or src.height < 14 or src.width > 4 * src.height) return null;
+    const b = strokeBounds(src) orelse return null;
+    if (b.top == 0 or b.left == 0 or b.end == src.height or b.right == src.width) return null;
+    if (b.end - b.top < 12 or 3 * (b.right - b.left) >= 2 * (b.end - b.top)) return null;
+    return .{ .top = b.top, .end = b.end, .paper = b.paper };
 }
 
 test "narrow glyph context balances the core without clipping grayscale edges" {
@@ -494,4 +509,62 @@ test "narrow glyph context balances the core without clipping grayscale edges" {
     img.rowMut(4)[0] = 239;
     @memset(img.rowMut(3)[1..12], 0);
     try std.testing.expect(narrow(img) == null);
+}
+
+// Count column groups separated by paper at half coverage. A serif,
+// tittle or fleck by itself does not account for an entire token.
+pub fn hasExtraBody(src: GrayImage, tokens: usize) bool {
+    if (src.width < 3 or src.height < 4 or src.width > 4 * src.height or tokens == 0 or
+        tokens >= (src.width + 1) / 2) return false;
+    const b = strokeBounds(src) orelse return false;
+    const top = b.top;
+    const end = b.end;
+    const left = b.left;
+    const right = b.right;
+    const range = b.range;
+    const paper = b.paper;
+    const height = end -| top;
+    if (height < 4 or 3 * (right - left) < 2 * height) return false;
+    var groups: usize = 0;
+    var first = end;
+    var bottom: u32 = 0;
+    var mass: usize = 0;
+    for (left..right + 1) |x| {
+        const previous = mass;
+        if (x < right) {
+            for (top..end) |y| {
+                if (2 * @abs(@as(i16, paper) - src.row(@intCast(y))[x]) < range) continue;
+                first = @min(first, @as(u32, @intCast(y)));
+                bottom = @max(bottom, @as(u32, @intCast(y + 1)));
+                mass += 1;
+            }
+        }
+        if (mass > previous) continue;
+        if (mass >= 3 and 2 * (bottom - first) >= height) {
+            groups += 1;
+            if (groups > tokens) return true;
+        }
+        first = end;
+        bottom = 0;
+        mass = 0;
+    }
+    return false;
+}
+
+test "extra body requires separated full stems rather than a dot or a connected crossbar" {
+    const a = std.testing.allocator;
+    var img = try GrayImage.initFill(a, 20, 12, 240);
+    defer img.deinit(a);
+    for (1..11) |y| @memset(img.rowMut(@intCast(y))[12..15], 40);
+    for (6..11) |y| @memset(img.rowMut(@intCast(y))[1..8], 40);
+    for (0..2) |_| {
+        try std.testing.expect(hasExtraBody(img, 1));
+        try std.testing.expect(!hasExtraBody(img, 2));
+        for (img.pixels) |*v| v.* = 255 - v.*;
+    }
+    @memset(img.rowMut(8)[8..12], 40);
+    try std.testing.expect(!hasExtraBody(img, 1));
+    @memset(img.rowMut(8)[8..12], 240);
+    @memset(img.rowMut(6)[1..8], 240);
+    try std.testing.expect(!hasExtraBody(img, 1));
 }
