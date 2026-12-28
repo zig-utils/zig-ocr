@@ -786,3 +786,8 @@ again after the fringe change. Single-worker verification covered the
 flagged pages and changed readings, with additional checks for the last
 80 Kraken and 24 Tesseract changes. All 16,656 comparisons matched batch
 text and all 19,061 word boxes stayed inside their source images.
+
+As a final check we reran the complete benchmark with one Accelerate
+build of `e533a3c` using fast optimization. All 108,468 engine and region
+pairs matched the reported raw text, confidence and entropy at CLI
+precision. This second pass included every crop for both engines.
