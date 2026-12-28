@@ -1360,8 +1360,28 @@ fn predictResolved(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Net
 fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
     const initial = try predictResolved(a, tmp, net, src, box, opts);
     errdefer initial.prediction.dec.deinit(a);
-    if (net.input_width != 0 or net.norm_mode != .tesseract_signed) return initial;
+    if (net.input_width != 0) return initial;
     const dec = initial.prediction.dec;
+    if (net.norm_mode == .kraken_invert) {
+        // A rule clipped by the crop can change both the outer bounds
+        // and the scale of every glyph. Recompute them from the same
+        // physical strip with the supported stem ends reconstructed.
+        if (net.seg_type != .baselines or net.one_channel_mode != 'L' or isBitonal(src)) return initial;
+        const score = readingScore(dec.confidence, dec.entropy);
+        if (score >= 95) return initial;
+        const clean = try @import("rules.zig").separateClipped(tmp, src) orelse return initial;
+        const candidate = predictResolved(a, tmp, net, clean, box, opts) catch |err| switch (err) {
+            error.InvalidDimensions, error.ImageTooLarge => return initial,
+            else => return err,
+        };
+        const other = candidate.prediction.dec;
+        if (other.text.len != 0 and readingScore(other.confidence, other.entropy) > score + 3) {
+            dec.deinit(a);
+            return candidate;
+        }
+        other.deinit(a);
+        return initial;
+    }
     if (dec.text.len == 0) return initial;
     const expanded = try spacing.expand(tmp, line, src, box) orelse return initial;
     var bounds = box;

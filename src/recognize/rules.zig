@@ -26,6 +26,10 @@ const Ink = struct {
     mid: u16,
     paper: u8,
 
+    fn quarter(self: Ink) Ink {
+        return .{ .paper = self.paper, .mid = (self.mid + 2 * @as(u16, self.paper)) / 2 };
+    }
+
     fn contains(self: Ink, px: u8) bool {
         return if (2 * @as(u16, self.paper) > self.mid)
             2 * @as(u16, px) < self.mid
@@ -65,13 +69,27 @@ const Edge = enum {
     }
 };
 
-const Mode = enum { isolated, full_width };
+const Mode = enum { isolated, full_width, clipped };
 
 const Rule = struct {
     depth: u32 = 0,
     touches: bool = false,
 
     fn detect(src: GrayImage, ink: Ink, edge: Edge, mode: Mode) Rule {
+        if (mode == .clipped) {
+            // When a crop cuts through a rule, the last scanline may
+            // have only fractional ink coverage. Require one continuous
+            // run at quarter contrast, almost spanning the strip, with
+            // evidence of paper immediately inside it. A fully saturated
+            // border is already handled by the full-width pass.
+            const pixels = src.row(edge.y(src.height, 0));
+            const row = Row.measure(pixels, ink.quarter());
+            if (row.runs != 1 or 8 * row.count < 7 * src.width) return .{};
+            if (Row.measure(pixels, ink).count == src.width) return .{};
+            const inside = Row.measure(src.row(edge.y(src.height, 1)), ink);
+            if (4 * inside.count >= 3 * src.width) return .{};
+            return .{ .depth = 1, .touches = true };
+        }
         // Look for a thin, nearly continuous line close to the edge.
         // Text can interrupt the rule where the strokes meet.
         var first = src.height;
@@ -149,9 +167,28 @@ pub fn separateFullWidth(a: std.mem.Allocator, src: GrayImage) !?GrayImage {
     return split(a, src, .full_width);
 }
 
+/// A partially sampled border in the outermost row of grayscale text.
+pub fn separateClipped(a: std.mem.Allocator, src: GrayImage) !?GrayImage {
+    return split(a, src, .clipped);
+}
+
+// A horizontal rule can meet the side of a table cell. Leaving that
+// column in the image makes it a full-height stem. Only remove a rule
+// that crosses every row and is separated from the text by paper.
+fn clearCorner(src: GrayImage, out: *GrayImage, ink: Ink, top: u32, end: u32, x: u32, inside: u32) void {
+    const soft = ink.quarter();
+    for (0..src.height) |y| {
+        const row = src.row(@intCast(y));
+        if (!soft.contains(row[x])) return;
+        if (y >= top and y < end and soft.contains(row[inside])) return;
+    }
+    for (0..src.height) |y| out.rowMut(@intCast(y))[x] = ink.paper;
+}
+
 fn split(a: std.mem.Allocator, src: GrayImage, mode: Mode) !?GrayImage {
     switch (mode) {
         .isolated => if (src.height < 12 or 2 * src.width < 3 * src.height) return null,
+        .clipped => if (src.height < 8 or src.width < src.height) return null,
         .full_width => if (src.height < 10 or src.width < src.height) return null,
     }
     const lo, const hi = std.mem.minMax(u8, src.pixels);
@@ -163,7 +200,7 @@ fn split(a: std.mem.Allocator, src: GrayImage, mode: Mode) !?GrayImage {
     if (mode == .isolated and 5 * @min(dark, src.pixels.len - dark) > 2 * src.pixels.len) return null;
     // In a tightly boxed bold word the minority color can be paper.
     // A solid paper row is a margin, never a rule to reconstruct.
-    if (mode == .full_width) {
+    if (mode != .isolated) {
         if (edgePaper(src, lo, hi)) |paper| {
             if (paper != ink.paper) return null;
         }
@@ -184,6 +221,11 @@ fn split(a: std.mem.Allocator, src: GrayImage, mode: Mode) !?GrayImage {
     var out = try src.clone(a);
     top.clear(&out, ink, .top);
     bottom.clear(&out, ink, .bottom);
+    if (mode == .clipped) {
+        const end = src.height - bottom.depth;
+        clearCorner(src, &out, ink, top.depth, end, 0, 1);
+        clearCorner(src, &out, ink, top.depth, end, src.width - 1, src.width - 2);
+    }
     return out;
 }
 
@@ -257,4 +299,54 @@ test "a white margin beside heavy print is not a reversed border" {
         try std.testing.expect(try separateFullWidth(a, src) == null);
         for (src.pixels) |*v| v.* = 255 - v.*;
     }
+}
+
+test "partially sampled edge rules preserve stems but reject interrupted serifs" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.init(a, 32, 10);
+    defer src.deinit(a);
+    for ([_]u8{ 0, 255 }) |ink| {
+        const paper = 255 - ink;
+        for ([_]Edge{ .top, .bottom }) |edge| {
+            @memset(src.pixels, paper);
+            const outer = src.rowMut(edge.y(src.height, 0));
+            @memset(outer[2..], 128);
+            try std.testing.expect(try separateClipped(a, src) == null);
+            for (1..8) |i| {
+                const row = src.rowMut(edge.y(src.height, @intCast(i)));
+                for (0..4) |x| @memset(row[3 + x * 7 ..][0..2], ink);
+            }
+            const out = (try separateClipped(a, src)).?;
+            defer out.deinit(a);
+            try std.testing.expectEqual(ink, out.row(edge.y(src.height, 0))[3]);
+            try std.testing.expectEqual(paper, out.row(edge.y(src.height, 0))[7]);
+            try std.testing.expectEqual(128, outer[7]);
+            outer[7] = paper;
+            try std.testing.expect(try separateClipped(a, src) == null);
+        }
+    }
+}
+
+test "clipped table corners require a continuous side and a clear gutter" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 32, 10, 255);
+    defer src.deinit(a);
+    @memset(src.rowMut(0), 130);
+    for (0..10) |y| {
+        const row = src.rowMut(@intCast(y));
+        row[0] = 120;
+        row[31] = 120;
+        if (y >= 3 and y < 8) {
+            for (0..4) |i| @memset(row[4 + i * 6 ..][0..2], 0);
+        }
+    }
+    src.rowMut(5)[30] = 0;
+    const out = (try separateClipped(a, src)).?;
+    defer out.deinit(a);
+    try std.testing.expectEqual(255, out.row(5)[0]);
+    try std.testing.expectEqual(120, out.row(5)[31]);
+    src.rowMut(2)[0] = 255;
+    const broken = (try separateClipped(a, src)).?;
+    defer broken.deinit(a);
+    try std.testing.expectEqual(120, broken.row(5)[0]);
 }
