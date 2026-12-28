@@ -461,3 +461,61 @@ still compare against the original single-model baseline at `bf73959`.
 | --- | ---: | ---: | ---: | ---: |
 | Kraken Antiqua | 128,971 | 25.96% | 26,638 | 8 |
 | Tesseract English and Greek | 111,264 | 22.40% | 32,030 | 10 |
+
+## Line margins, stroke spacing and form borders
+
+Compare `45258df` with `960fefc` on the same 636 pages, 54,234 regions
+and 496,768 reference code points. These are development measurements.
+We used the same modern print weights, Tesseract English weights, greedy
+decoding and raw scoring, including case, punctuation and empty labels.
+The page threshold is still the edit count at `bf73959`.
+
+| Engine | Edits before → after | CER before → after | Exact regions before → after | Pages above threshold | Excess edits |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Kraken | 143,460 → 142,426 | 28.88% → 28.67% | 26,563 → 26,884 | 5 → 2 | 17 → 10 |
+| Tesseract | 134,244 → 133,683 | 27.02% → 26.91% | 31,897 → 32,137 | 12 → 10 | 38 → 25 |
+
+| Set | Kraken edits before → after | Kraken pages above threshold | Tesseract edits before → after | Tesseract pages above threshold |
+| --- | ---: | ---: | ---: | ---: |
+| FUNSD training | 18,586 → 18,301 | 1 | 10,346 → 10,229 | 5 |
+| FUNSD test | 7,923 → 7,862 | 0 | 4,782 → 4,756 | 0 |
+| GT4HistComment | 34,143 → 34,126 | 1 | 44,338 → 44,320 | 2 |
+| SROIE test | 82,808 → 82,137 | 0 | 74,778 → 74,378 | 3 |
+
+Kraken improved on 312 pages and worsened on 93.
+Tesseract improved on 268 pages and worsened on 64.
+Those counts compare against `45258df`. Neither engine added a page
+above the older threshold. Kraken recovered `Wecklein1894_0007`,
+`bsb10234118_0015` and `X51005724609`. Tesseract recovered
+`bsb10234118_0010` and `X51006647933`.
+
+### What the recognizers read
+
+* On `X51005724609` Kraken confused digits and capital letters in two
+  amounts. Balancing the paper margins changed both readings from
+  `IOO.OO` to `100.00`. It also recovered `01` from `OI`.
+* On `X51006647933` the finer Tesseract sampling grid recovered
+  `RM25.00`, `RM78.30` and `RM4.70`. On `X51006414592` it recovered
+  the 6 in `SR = GST @6%` but still omits the spaces around the equals
+  sign. On `0060308251` separating a rule from the text recovered
+  `T.` and `Nicotine`.
+* A solid margin can look like a form rule when heavy print covers
+  more than half the crop. Checking paper polarity at all four edges
+  preserved Tesseract's reading of `36` on `bsb10234118_0050`.
+* Kraken's remaining historical regression is on `sophokle1v3soph_0007`.
+  Centering the line recovered the visible name `MORIZ HAUPT`. Its
+  reference is empty, so that reading still costs 11 edits. The other
+  remaining Kraken page, `88547278_88547279`, has 96 empty references.
+  Compared with `bf73959` Kraken saved 22 edits on its labeled regions
+  and added 31 on its empty ones.
+
+### Verification
+
+Each engine ran on all 54,234 regions. After the margin run, the final
+form-rule comparison reran all 1,961 possible Kraken candidates. A rule
+must reach every column of the line. We checked that each bilevel strip
+eligible for vertical alignment had a paper-only column, which a vertical
+shift cannot turn into ink. We also checked both axes for tall inputs.
+Tesseract ran in full with the border comparison. The last polarity check
+could change 19 crops and we ran those again on both engines. Region totals
+were checked against every page total. No labels or scores were corrected.

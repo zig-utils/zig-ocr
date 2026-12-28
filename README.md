@@ -156,6 +156,24 @@ highlights. Both engines keep the repaired reading and its coordinate
 mapping only if the text is nonempty and the adjusted score improves
 by more than three points.
 
+For uncertain grayscale text with closely spaced stems, Tesseract can
+sample 25% more columns than the proportional width. It resamples from
+the original grid in one step. Both polarities use the same width so
+the decoded positions still map to the source. On high-resolution
+bilevel print, unusually broad strokes can close the openings in letters.
+Tesseract can also compare a reading with lighter stroke edges.
+
+Kraken grayscale baseline models can compare a second crop with equal
+paper margins above and below the ink. The recognizer measures the text
+band before resizing and rejects crops with a gap through the middle.
+A margin can contain isolated dust. Larger detached marks prevent the
+crop. Word boxes exclude synthetic padding.
+
+On forms, a solid border sometimes touches bold letters. Both engines
+can compare a reading with the border removed, keeping stem ends that
+continue through two neighboring rows. These extra passes can increase
+latency. They use the same three-point margin and nonempty text check.
+
 On textured grayscale scans, the recognizer checks local variation
 before stretching the contrast. Smoothing applies to faint Kraken input
 and can also apply at higher contrast for Tesseract, whose center-row
