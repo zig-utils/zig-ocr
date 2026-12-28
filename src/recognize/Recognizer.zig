@@ -2176,6 +2176,30 @@ fn predictIsolated(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.A
     return replacement;
 }
 
+// A second scale may reinforce the original token too. A confirming
+// Tesseract view must beat the strongest reading of that same entry.
+const TokenSupport = struct {
+    token: ctc.CharSpan,
+    score: f32,
+
+    fn observe(self: *TokenSupport, spans: []const ctc.CharSpan, quality: f32) void {
+        if (spans.len == 1 and spans[0].label == self.token.label and spans[0].mapping == self.token.mapping)
+            self.score = @max(self.score, quality);
+    }
+};
+
+test "support across line heights keeps the strongest complete mapping" {
+    const x = ctc.CharSpan{ .label = 4, .mapping = 5, .start_t = 0, .end_t = 1, .prob = 1 };
+    var other = x;
+    other.mapping = 6;
+    var support = TokenSupport{ .token = x, .score = 40 };
+    support.observe(&.{x}, 55);
+    support.observe(&.{x}, 50);
+    support.observe(&.{other}, 70);
+    support.observe(&.{ x, other }, 80);
+    try std.testing.expectEqual(55, support.score);
+}
+
 // The body height of an isolated glyph is ambiguous. Check the central
 // estimate and two neighboring scales. Keep the best complete pass only
 // if a distinct grid independently decodes the same codec entry.
@@ -2185,6 +2209,7 @@ fn predictNarrow(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.All
         if (sample) |v| v.prediction.dec.deinit(a);
     };
     const score = readingScore(original.confidence, original.entropy);
+    var support = TokenSupport{ .token = original.spans[0], .score = score };
     var best = score + 10;
     var winner: ?usize = null;
     var height = src.height;
@@ -2199,6 +2224,7 @@ fn predictNarrow(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.All
         samples[i] = sample;
         const dec = sample.prediction.dec;
         const quality = readingScore(dec.confidence, dec.entropy);
+        if (net.norm_mode == .tesseract_signed) support.observe(dec.spans, quality);
         if (quality > best) {
             best = quality;
             winner = i;
@@ -2215,7 +2241,7 @@ fn predictNarrow(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.All
         // Extra paper can move the signed contrast scanline. Its second
         // measurement must independently reduce frame uncertainty.
         if (net.norm_mode == .tesseract_signed and
-            (readingScore(probe.confidence, probe.entropy) <= score + 3 or probe.entropy >= original.entropy)) continue;
+            (readingScore(probe.confidence, probe.entropy) <= support.score + 3 or probe.entropy >= original.entropy)) continue;
         const result = samples[index];
         samples[index] = null;
         return result;
