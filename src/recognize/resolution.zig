@@ -158,6 +158,48 @@ pub fn liftInk(a: std.mem.Allocator, src: GrayImage, tone: Tone) !?GrayImage {
     return dst;
 }
 
+// A few white specks can push the brightest sample past the actual
+// paper level. Estimate paper from the same quartile as normalizeScan,
+// then apply the root curve inside the measured ink range. The paper
+// tail maps to one level instead of being amplified into stroke edges.
+// Only used on textured scans already eligible for liftInk.
+pub fn liftFromPaper(a: std.mem.Allocator, src: GrayImage) !?GrayImage {
+    if (src.width < 3 or src.height < 5) return null;
+    const paper = paperLevel(src) orelse return null;
+    const lo, const hi = std.mem.minMax(u8, src.pixels);
+    const dark_ink = paper == hi;
+    const level = src.percentile(if (dark_ink) 75 else 25);
+    const offset = @abs(level - @as(f64, @floatFromInt(paper)));
+    if (offset == 0) return null;
+    const range = @as(f64, @floatFromInt(hi - lo)) - offset;
+    if (range <= 0) return null;
+    var lut: [256]u8 = undefined;
+    for (lo..@as(usize, hi) + 1) |i| {
+        const distance = @as(f64, @floatFromInt(if (dark_ink) hi - i else i - lo));
+        const ink: u8 = @intFromFloat(@round(offset + @sqrt(range * @max(0, distance - offset))));
+        lut[i] = if (dark_ink) hi - ink else lo + ink;
+    }
+    const dst = try GrayImage.init(a, src.width, src.height);
+    for (src.pixels, dst.pixels) |v, *out| out.* = lut[v];
+    return dst;
+}
+
+test "paper anchored lift suppresses bright outliers without moving the ink endpoint" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 4, 5, 210);
+    defer src.deinit(a);
+    @memcpy(src.rowMut(0), &[_]u8{ 250, 230, 160, 10 });
+    for (0..2) |flip| {
+        const dst = (try liftFromPaper(a, src)).?;
+        defer dst.deinit(a);
+        const expected = if (flip == 0) [_]u8{ 210, 210, 110, 10 } else [_]u8{ 45, 45, 145, 245 };
+        try std.testing.expectEqualSlices(u8, &expected, dst.row(0));
+        for (src.pixels) |*v| v.* = 255 - v.*;
+    }
+    @memset(src.rowMut(0)[0..2], 210);
+    try std.testing.expect(try liftFromPaper(a, src) == null);
+}
+
 test "weak ink lift respects scan polarity, coverage and endpoints" {
     const a = std.testing.allocator;
     var src = try GrayImage.initFill(a, 4, 5, 170);

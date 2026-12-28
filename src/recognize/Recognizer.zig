@@ -1524,34 +1524,41 @@ test "signed contrast accounts for uncertainty per token when ink merges or scal
 }
 
 fn predictContrast(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
-    const initial = try predictEdges(a, tmp, net, src, box, opts);
-    const dec = initial.prediction.dec;
-    errdefer dec.deinit(a);
-    const score = readingScore(dec.confidence, dec.entropy);
-    if (net.input_width != 0 or score >= 95) return initial;
+    var best = try predictEdges(a, tmp, net, src, box, opts);
+    errdefer best.prediction.dec.deinit(a);
+    if (net.input_width != 0) return best;
     const tone: resolution.Tone = switch (net.norm_mode) {
-        .kraken_invert => if (net.seg_type == .baselines and net.one_channel_mode == 'L') .screen else return initial,
+        .kraken_invert => if (net.seg_type == .baselines and net.one_channel_mode == 'L') .screen else return best,
         .tesseract_signed => .root,
     };
-    const lifted = try resolution.liftInk(tmp, src, tone) orelse return initial;
-    const candidate = predictEdges(a, tmp, net, lifted, box, opts) catch |err| switch (err) {
-        error.InvalidDimensions, error.ImageTooLarge => return initial,
-        else => return err,
-    };
-    const other = candidate.prediction.dec;
-    // Darkening affects the blank posterior as well as the peak heights.
-    // Require a clear fall in uncertainty on enlarged baseline scans.
-    const limit = if (tone == .screen) 0.75 * dec.entropy else dec.entropy;
-    if (other.text.len != 0 and other.entropy < limit and
-        readingScore(other.confidence, other.entropy) > score + 3 and
-        !dropsCompanion(dec.spans, other.spans) and
-        (net.norm_mode != .tesseract_signed or !dilutesUncertainty(initial.prediction, candidate.prediction)))
-    {
-        dec.deinit(a);
-        return candidate;
+    const passes: usize = if (tone == .root) 2 else 1;
+    for (0..passes) |pass| {
+        const dec = best.prediction.dec;
+        const score = readingScore(dec.confidence, dec.entropy);
+        if (score >= 95) break;
+        const lifted = (if (pass == 0)
+            try resolution.liftInk(tmp, src, tone)
+        else
+            try resolution.liftFromPaper(tmp, src)) orelse break;
+        const candidate = predictEdges(a, tmp, net, lifted, box, opts) catch |err| switch (err) {
+            error.InvalidDimensions, error.ImageTooLarge => break,
+            else => return err,
+        };
+        const other = candidate.prediction.dec;
+        // Darkening affects blank frames as well as the peaks. Demand
+        // lower uncertainty, and only trust clipping at the estimated
+        // paper level if the result reaches the normal stopping score.
+        const limit = if (tone == .screen) 0.75 * dec.entropy else dec.entropy;
+        const quality = readingScore(other.confidence, other.entropy);
+        if (other.text.len != 0 and other.entropy < limit and quality > score + 3 and
+            (pass == 0 or quality >= 95) and !dropsCompanion(dec.spans, other.spans) and
+            (tone != .root or !dilutesUncertainty(best.prediction, candidate.prediction)))
+        {
+            dec.deinit(a);
+            best = candidate;
+        } else other.deinit(a);
     }
-    other.deinit(a);
-    return initial;
+    return best;
 }
 
 fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
