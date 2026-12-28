@@ -2054,10 +2054,7 @@ fn predictContrast(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Net
 
 fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
     const signed = net.norm_mode == .tesseract_signed;
-    const original = if (signed and net.input_width == 0)
-        try predictDiagonal(a, tmp, line, net, src, box, opts)
-    else
-        try predictTittle(a, tmp, line, net, src, box, opts);
+    const original = try predictIsolatedShape(a, tmp, line, net, src, box, opts);
     const before = original.prediction.dec;
     errdefer before.deinit(a);
     if (net.input_width != 0 or (!signed and (net.seg_type != .baselines or net.one_channel_mode != 'L'))) return original;
@@ -2108,19 +2105,21 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
     return original;
 }
 
-fn predictDiagonal(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
-    const original = try predictBodies(a, tmp, line, net, src, box, opts);
+fn predictIsolatedShape(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
+    const original = try predictTittle(a, tmp, line, net, src, box, opts);
     const dec = original.prediction.dec;
     errdefer dec.deinit(a);
-    if (dec.spans.len != 1) return original;
-    const view = try @import("diagonal.zig").normalize(tmp, src, box) orelse return original;
+    const signed = net.norm_mode == .tesseract_signed;
+    if (net.input_width != 0 or dec.spans.len != 1 or
+        (!signed and (net.seg_type != .baselines or net.one_channel_mode != 'L'))) return original;
+    const view = try @import("isolated.zig").normalize(tmp, src, box, signed) orelse return original;
 
-    // Changing the paper margin also changes which samples Tesseract
-    // uses for contrast. Require the same complete token on both grids.
+    // Changing the paper margin also changes the contrast samples and
+    // recurrent pitch. Require the same complete token on both grids.
     var probe: ?ctc.CharSpan = null;
     var first_source: ?Image.GrayImage = null;
-    for ([_]u32{ 2, 3 }) |margin| {
-        const sample = try view.image.pad(tmp, margin, margin, margin, margin, 255);
+    for (view.margins) |margin| {
+        const sample = try view.image.pad(tmp, margin, margin, margin, margin, view.paper);
         const local = seg_types.BBox{ .x = 0, .y = 0, .w = sample.width, .h = sample.height };
         const reading = predictMarks(a, tmp, line, net, sample, local, opts) catch |err| switch (err) {
             error.ImageTooLarge, error.InvalidDimensions => return original,
@@ -2133,6 +2132,15 @@ fn predictDiagonal(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.A
             return original;
         }
         const token = after.spans[0];
+        // A continuous flagged shaft provides evidence for a numeral.
+        // It cannot justify an unrelated punctuation or letter change.
+        if (view.stem) {
+            const text = token.text(net.codec);
+            if (text.len != 1 or !std.ascii.isDigit(text[0])) {
+                after.deinit(a);
+                return original;
+            }
+        }
         if (probe) |prior| {
             // Trimming excess paper can collapse both views to one grid.
             if (first_source) |first| {
@@ -2147,7 +2155,7 @@ fn predictDiagonal(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.A
                 after.deinit(a);
                 return original;
             }
-            // The signed input preparation may already have cropped
+            // The input preparation may already have cropped
             // some paper. Only the remaining margins affect projection.
             const crop = reading.box;
             if (crop.w == 0 or crop.x > margin or 2 * crop.x + crop.w != sample.width or reading.mapping != null) {

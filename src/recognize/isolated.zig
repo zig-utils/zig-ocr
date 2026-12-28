@@ -1,0 +1,256 @@
+//! Source-grid geometry and paper margins for isolated glyphs.
+//! Retain the horizontal ink extent for projection after normalization.
+const std = @import("std");
+const Image = @import("../image/Image.zig");
+const GrayImage = Image.GrayImage;
+const BBox = @import("../segment/types.zig").BBox;
+
+const Core = struct {
+    src: GrayImage,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    paper: u8,
+    range: u32,
+
+    fn ink(self: Core, x: u32, y: u32) u32 {
+        return @abs(@as(i16, self.paper) - self.src.row(self.y + y)[self.x + x]);
+    }
+
+    fn project(self: Core, box: BBox) BBox {
+        const x0 = @as(u64, self.x) * box.w / self.src.width;
+        const x1 = (@as(u64, self.x + self.w) * box.w + self.src.width - 1) / self.src.width;
+        var mapped = box;
+        mapped.x +|= @intCast(x0);
+        mapped.w = @intCast(x1 - x0);
+        return mapped;
+    }
+
+    // A left-facing flag over a continuous shaft can resemble a
+    // bracket at full line height. The cap must extend left of the
+    // shaft but not right, ruling out a horizontal top bar.
+    fn flagged(self: Core) bool {
+        const h = self.h;
+        if (h < 12 or self.w < 2 or 4 * self.w > 3 * h) return false;
+        const middle = 5 * h / 12;
+        const foot = h - h / 6;
+        var head: Extent = .{};
+        var shaft: Extent = .{};
+        var base: Extent = .{};
+        var support: [max_height]u32 = @splat(0);
+        for (0..h) |row| {
+            const y: u32 = @intCast(row);
+            var stroke: Extent = .{};
+            for (0..self.w) |col| {
+                const x: u32 = @intCast(col);
+                if (3 * self.ink(x, y) < self.range) continue;
+                stroke.include(x);
+                if (y >= middle and y < foot) support[col] += 1;
+            }
+            if (stroke.end == 0) return false;
+            const zone = if (y < middle) &head else if (y < foot) &shaft else &base;
+            zone.include(stroke.start);
+            zone.include(stroke.end - 1);
+        }
+        const width = shaft.end - shaft.start;
+        if (3 * width > h or head.start >= shaft.start or head.end > shaft.end or head.end + 1 < shaft.end) return false;
+        if (base.start >= shaft.end or base.end + 1 < shaft.end) return false;
+        // Allow one weak sample, but require a shared column through
+        // the shaft. A curved side can otherwise look equally narrow.
+        if (std.mem.max(u32, support[shaft.start..shaft.end]) + 1 < foot - middle) return false;
+        var peak: u32 = 0;
+        var flag: u32 = 0;
+        for (0..middle) |y| {
+            for (head.start..shaft.start) |x| {
+                if (3 * self.ink(@intCast(x), @intCast(y)) < self.range) continue;
+                if (y == 0) peak += 1;
+                flag += 1;
+            }
+        }
+        return flag >= 2 and peak < width;
+    }
+
+    // Check the rim and both counters before using half-turn symmetry
+    // to resolve a slash merging with the outline of an oval.
+    fn balanced(self: Core) bool {
+        const w = self.w;
+        const h = self.h;
+        const r = self.range;
+        var difference: u64 = 0;
+        for (0..h) |i| {
+            const y: u32 = @intCast(i);
+            for (0..w) |j| {
+                const x: u32 = @intCast(j);
+                difference += @abs(@as(i64, self.ink(x, y)) - self.ink(w - 1 - x, h - 1 - y));
+            }
+        }
+        if (4 * difference > @as(u64, w) * h * r) return false;
+
+        // Opposing sides must persist through the middle half of the
+        // symbol. An open diagonal can otherwise look just as symmetric.
+        for ([_]bool{ false, true }) |flip| {
+            var side: u64 = 0;
+            for (h / 4..h - h / 4) |i| {
+                var peak: u32 = 0;
+                for (0..w / 4) |j| {
+                    const x: u32 = @intCast(j);
+                    peak = @max(peak, self.ink(if (flip) w - 1 - x else x, @intCast(i)));
+                }
+                side += peak;
+            }
+            if (side * 2 < r * (h - 2 * (h / 4))) return false;
+            var rim: u64 = 0;
+            for (w / 3..w - w / 3) |i| {
+                var peak: u32 = 0;
+                for (0..h / 4) |j| {
+                    const y: u32 = @intCast(j);
+                    peak = @max(peak, self.ink(@intCast(i), if (flip) h - 1 - y else y));
+                }
+                rim += peak;
+            }
+            if (rim * 4 < r * (w - 2 * (w / 3))) return false;
+
+            // In the upper half, the open counter is to the left of
+            // the slash. A half turn must reproduce that distribution.
+            var counter: u64 = 0;
+            var stroke: u64 = 0;
+            for (h / 4..h / 2) |i| {
+                const y: u32 = @intCast(i);
+                for (w / 4..w / 2) |j| {
+                    const x: u32 = @intCast(j);
+                    counter += if (flip) self.ink(w - 1 - x, h - 1 - y) else self.ink(x, y);
+                    stroke += if (flip) self.ink(x, h - 1 - y) else self.ink(w - 1 - x, y);
+                }
+            }
+            const area = @as(u64, r) * (h / 2 - h / 4) * (w / 2 - w / 4);
+            if (3 * counter > area or 10 * stroke <= 10 * counter + area) return false;
+        }
+        return true;
+    }
+};
+
+const max_height = 96;
+const Extent = struct {
+    start: u32 = max_height,
+    end: u32 = 0,
+    fn include(self: *Extent, x: u32) void {
+        self.start = @min(self.start, x);
+        self.end = @max(self.end, x + 1);
+    }
+};
+
+pub const View = struct {
+    image: GrayImage,
+    box: BBox,
+    margins: [2]u32 = .{ 2, 3 },
+    paper: u8 = 255,
+    stem: bool = false,
+};
+
+pub fn normalize(a: std.mem.Allocator, src: GrayImage, box: BBox, signed: bool) !?View {
+    if (src.width < 2 or src.height < 8 or src.height > max_height or src.width > 2 * src.height) return null;
+    const lo, const hi = std.mem.minMax(u8, src.pixels);
+    const range = hi - lo;
+    if (range < 64) return null;
+    var sum: u64 = 0;
+    for (src.pixels) |v| sum += v;
+    const paper = if (2 * sum > (@as(u64, lo) + hi) * src.pixels.len) hi else lo;
+    var left = src.width;
+    var right: u32 = 0;
+    var top = src.height;
+    var end: u32 = 0;
+    for (0..src.height) |y| {
+        for (src.row(@intCast(y)), 0..) |v, x| {
+            if (3 * @abs(@as(i16, paper) - v) < range) continue;
+            top = @min(top, @as(u32, @intCast(y)));
+            end = @intCast(y + 1);
+            left = @min(left, @as(u32, @intCast(x)));
+            right = @max(right, @as(u32, @intCast(x + 1)));
+        }
+    }
+    const w = right -| left;
+    const h = end -| top;
+    const core = Core{ .src = src, .x = left, .y = top, .w = w, .h = h, .paper = paper, .range = range };
+    if (signed and src.height <= 48 and h >= 8 and w >= 6 and w <= h and 2 * w >= h and core.balanced())
+        return try oval(a, core, box);
+    if (!core.flagged()) return null;
+    // Restore the missing side bearings as well as the line height.
+    // Both grids retain the original samples and vary only the paper.
+    return .{
+        .image = try src.crop(a, left, top, w, h),
+        .box = core.project(box),
+        .paper = paper,
+        .margins = .{ (3 * h + 4) / 8, (h + 1) / 2 },
+        .stem = true,
+    };
+}
+
+fn oval(a: std.mem.Allocator, core: Core, box: BBox) !View {
+    const w = core.w;
+    const h = core.h;
+    const balanced = try GrayImage.init(a, w, h);
+    defer balanced.deinit(a);
+    for (balanced.pixels, 0..) |*pixel, i| {
+        const x: u32 = @intCast(i % w);
+        const y: u32 = @intCast(i / w);
+        pixel.* = @intCast(255 - (core.ink(x, y) + core.ink(w - 1 - x, h - 1 - y)) / 2);
+    }
+    // Sample a narrow pitch while retaining the original vertical
+    // resolution. Carry the measured ink bounds through to projection.
+    return .{ .image = try balanced.resizeLanczos3(a, (2 * h + 2) / 5, h), .box = core.project(box) };
+}
+
+test "a diagonal needs two counters and a rim, in either polarity" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 18, 18, 242);
+    defer src.deinit(a);
+    const box = BBox{ .x = 51, .y = 17, .w = 36, .h = 36 };
+    for (0..14) |y| {
+        const row = src.rowMut(@intCast(y + 2))[3..15];
+        row[11 - (y * 12 / 14)] = 12;
+        row[11 - ((y * 11 + 6) / 13)] = 12;
+    }
+    try std.testing.expect(try normalize(a, src, box, true) == null);
+    for (0..14) |y| {
+        const row = src.rowMut(@intCast(y + 2))[3..15];
+        if (y == 0 or y == 13) @memset(row, 12);
+        row[0] = 12;
+        row[11] = 12;
+    }
+    for (0..2) |_| {
+        const view = (try normalize(a, src, box, true)).?;
+        defer view.image.deinit(a);
+        try std.testing.expectEqual(@as(u32, 57), view.box.x);
+        try std.testing.expectEqual(@as(u32, 24), view.box.w);
+        try std.testing.expectEqual(@as(u32, 14), view.image.height);
+        for (src.pixels) |*p| p.* = 255 - p.*;
+    }
+    for (3..15) |y| @memset(src.rowMut(@intCast(y))[4..14], 242);
+    try std.testing.expect(try normalize(a, src, box, true) == null);
+}
+
+test "a left flag needs a continuous shaft and preserves its page interval" {
+    const a = std.testing.allocator;
+    var img = try GrayImage.initFill(a, 18, 20, 230);
+    defer img.deinit(a);
+    const box = BBox{ .x = 19, .y = 7, .w = 36, .h = 40 };
+    for (2..18) |y| @memset(img.rowMut(@intCast(y))[9..11], 20);
+    @memset(img.rowMut(3)[7..9], 20);
+    @memset(img.rowMut(4)[6..9], 20);
+    for (0..2) |_| {
+        const view = (try normalize(a, img, box, false)).?;
+        defer view.image.deinit(a);
+        try std.testing.expect(view.stem);
+        try std.testing.expectEqual(@as(u32, 31), view.box.x);
+        try std.testing.expectEqual(@as(u32, 10), view.box.w);
+        try std.testing.expectEqual([2]u32{ 6, 8 }, view.margins);
+        try std.testing.expectEqual(img.pixels[0], view.paper);
+        for (img.pixels) |*pixel| pixel.* = 255 - pixel.*;
+    }
+    @memset(img.rowMut(2)[6..14], 20);
+    try std.testing.expect(try normalize(a, img, box, false) == null);
+    @memset(img.rowMut(2)[6..14], 230);
+    @memset(img.rowMut(8)[9..11], 230);
+    try std.testing.expect(try normalize(a, img, box, false) == null);
+}
