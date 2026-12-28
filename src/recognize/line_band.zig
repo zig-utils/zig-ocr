@@ -16,7 +16,10 @@ fn edgeDepth(src: GrayImage, ink: u8, bottom: bool, comptime sparse: bool) u32 {
     var gap: u32 = 0;
     var outer: u32 = 0;
     const gap_rows = if (sparse) @max(3, src.height / 16) else @max(2, src.height / 32);
-    for (0..src.height / 3) |i| {
+    // The outer third bounds the rows we may discard. A separator that
+    // begins at that boundary needs its full run of paper as evidence.
+    const max_depth = src.height / 3;
+    for (0..max_depth + gap_rows) |i| {
         const depth: u32 = @intCast(i);
         const row = src.row(if (bottom) src.height - 1 - depth else depth);
         var coverage: u32 = 0;
@@ -114,6 +117,29 @@ test "neighboring fragments are excluded on both polarities with outward page ro
         try std.testing.expectEqual(src.row(4).ptr, band.image.pixels.ptr);
         try std.testing.expectEqual(BBox{ .x = 10, .y = 27, .w = 200, .h = 41 }, band.box);
         for (src.pixels) |*px| px.* = 255 - px.*;
+    }
+}
+
+test "a separator may extend past the outer third but the discarded ink may not" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.init(a, 144, 36);
+    defer src.deinit(a);
+    const box: BBox = .{ .x = 5, .y = 9, .w = 144, .h = 36 };
+    for ([_]u8{ 0, 255 }) |ink| {
+        for ([_]bool{ false, true }) |bottom| {
+            @memset(src.pixels, 255 - ink);
+            for (0..12) |i| {
+                const y: u32 = @intCast(if (bottom) 35 - i else i);
+                for (0..6) |x| @memset(src.rowMut(y)[12 + 16 * x ..][0..3], ink);
+            }
+            for (15..21) |y| @memset(src.rowMut(@intCast(y))[30..110], ink);
+            const band = center(src, box);
+            try std.testing.expectEqual(24, band.image.height);
+            try std.testing.expectEqual(if (bottom) box.y else box.y + 12, band.box.y);
+            try std.testing.expect(std.mem.allEqual(u8, band.image.row(if (bottom) 23 else 0), 255 - ink));
+            @memset(src.rowMut(if (bottom) 23 else 12)[30..110], ink);
+            try std.testing.expectEqual(box, center(src, box).box);
+        }
     }
 }
 
