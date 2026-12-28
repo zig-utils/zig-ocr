@@ -1357,31 +1357,48 @@ fn predictResolved(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Net
     return result;
 }
 
-fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
+fn predictEdges(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
     const initial = try predictResolved(a, tmp, net, src, box, opts);
     errdefer initial.prediction.dec.deinit(a);
     if (net.input_width != 0) return initial;
     const dec = initial.prediction.dec;
-    if (net.norm_mode == .kraken_invert) {
-        // A rule clipped by the crop can change both the outer bounds
-        // and the scale of every glyph. Recompute them from the same
-        // physical strip with the supported stem ends reconstructed.
-        if (net.seg_type != .baselines or net.one_channel_mode != 'L' or isBitonal(src)) return initial;
-        const score = readingScore(dec.confidence, dec.entropy);
-        if (score >= 95) return initial;
-        const clean = try @import("rules.zig").separateClipped(tmp, src) orelse return initial;
-        const candidate = predictResolved(a, tmp, net, clean, box, opts) catch |err| switch (err) {
-            error.InvalidDimensions, error.ImageTooLarge => return initial,
-            else => return err,
-        };
-        const other = candidate.prediction.dec;
-        if (other.text.len != 0 and readingScore(other.confidence, other.entropy) > score + 3) {
-            dec.deinit(a);
-            return candidate;
-        }
-        other.deinit(a);
-        return initial;
+    const score = readingScore(dec.confidence, dec.entropy);
+    if (score >= 95) return initial;
+    var isolated_edges: ?usize = null;
+    const clean = switch (net.norm_mode) {
+        .kraken_invert => blk: {
+            // A clipped rule affects both the bounds and the scale of
+            // every glyph. Recompute them after reconstructing stem ends.
+            if (net.seg_type != .baselines or net.one_channel_mode != 'L' or isBitonal(src)) return initial;
+            break :blk try @import("rules.zig").separateClipped(tmp, src) orelse return initial;
+        },
+        .tesseract_signed => blk: {
+            const height = if (net.input_height == 1 and net.input_channels > 3) net.input_channels else net.input_height;
+            const view = try @import("small_print.zig").attenuateFringe(tmp, src, height) orelse return initial;
+            isolated_edges = view.isolated_edges;
+            break :blk view.image;
+        },
+    };
+    const candidate = predictResolved(a, tmp, net, clean, box, opts) catch |err| switch (err) {
+        error.InvalidDimensions, error.ImageTooLarge => return initial,
+        else => return err,
+    };
+    const other = candidate.prediction.dec;
+    // One isolated edge cannot account for several missing tokens.
+    const retained = if (isolated_edges) |n| other.spans.len >= dec.spans.len -| n else true;
+    if (retained and other.text.len != 0 and readingScore(other.confidence, other.entropy) > score + 3) {
+        dec.deinit(a);
+        return candidate;
     }
+    other.deinit(a);
+    return initial;
+}
+
+fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
+    const initial = try predictEdges(a, tmp, net, src, box, opts);
+    errdefer initial.prediction.dec.deinit(a);
+    if (net.input_width != 0 or net.norm_mode != .tesseract_signed) return initial;
+    const dec = initial.prediction.dec;
     if (dec.text.len == 0) return initial;
     const expanded = try spacing.expand(tmp, line, src, box) orelse return initial;
     var bounds = box;

@@ -128,3 +128,72 @@ test "dense antialiased print retains isolated stems and solid interiors on both
         for (src.pixels) |*px| px.* = 255 - px.*;
     }
 }
+
+pub const EdgeView = struct {
+    image: GrayImage,
+    isolated_edges: usize,
+};
+
+/// The last source sample is repeated when Tesseract enlarges a line.
+/// A weak fringe there can turn into a stroke after interpolation and
+/// scanline contrast normalization. Require a local minimum toward the
+/// body of the text and a peak below a third of the full ink range.
+/// Compare a softer rendering without cropping any source columns.
+pub fn attenuateFringe(a: std.mem.Allocator, src: GrayImage, target: usize) !?EdgeView {
+    if (src.height < 5 or src.height > target or src.width < src.height) return null;
+    const lo, const hi = std.mem.minMax(u8, src.pixels);
+    const range: u16 = hi - lo;
+    if (range < 32) return null;
+    var total: u64 = 0;
+    for (src.pixels) |v| total += v;
+    const midpoint = (@as(u64, lo) + hi) * src.pixels.len;
+    if (2 * total == midpoint) return null;
+    const paper: i16 = if (2 * total > midpoint) hi else lo;
+    var result: ?GrayImage = null;
+    var count: usize = 0;
+    for ([_]bool{ false, true }) |right| {
+        const start = if (right) src.width - 2 else 0;
+        const inside = if (right) src.width - 3 else 2;
+        var peak: u16 = 0;
+        var valley: u16 = 0;
+        for (0..src.height) |y| {
+            const row = src.row(@intCast(y));
+            peak = @max(peak, @abs(paper - row[start]), @abs(paper - row[start + 1]));
+            valley = @max(valley, @abs(paper - row[inside]));
+        }
+        if (8 * peak < range or 3 * peak > range or 2 * valley > peak) continue;
+        if (result == null) result = try src.clone(a);
+        count += 1;
+        // Weight each sample by its fractional ink coverage. Preserve
+        // the original contrast of every pixel outside the fringe.
+        for (0..src.height) |y| {
+            for (result.?.rowMut(@intCast(y))[start..][0..2]) |*px| {
+                const ink: u16 = @abs(paper - px.*);
+                const coverage: u8 = @intCast((ink * ink + range / 2) / range);
+                px.* = if (paper == hi) hi - coverage else lo + coverage;
+            }
+        }
+    }
+    return .{ .image = result orelse return null, .isolated_edges = count };
+}
+
+test "fringe weighting preserves full strokes, nearby ink and both polarities" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 16, 8, 255);
+    defer src.deinit(a);
+    for (1..7) |y| @memset(src.rowMut(@intCast(y))[5..8], 0);
+    src.rowMut(4)[1] = 191;
+    src.rowMut(4)[14] = 0;
+    for ([_]u8{ 239, 16 }) |expected| {
+        const view = (try attenuateFringe(a, src, 8)).?;
+        defer view.image.deinit(a);
+        try std.testing.expectEqual(1, view.isolated_edges);
+        try std.testing.expectEqual(expected, view.image.row(4)[1]);
+        try std.testing.expectEqualSlices(u8, src.row(4)[2..], view.image.row(4)[2..]);
+        for (src.pixels) |*v| v.* = 255 - v.*;
+    }
+    src.rowMut(4)[2] = 191;
+    try std.testing.expect(try attenuateFringe(a, src, 8) == null);
+    src.rowMut(4)[2] = 255;
+    try std.testing.expect(try attenuateFringe(a, src, 7) == null);
+}
