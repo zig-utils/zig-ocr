@@ -132,6 +132,13 @@ fn stripLeadingLabelPrefix(s: []const u8) ?[]const u8 {
             std.mem.eql(u8, head, "iame") or std.mem.eql(u8, head, "lame") or
             std.mem.eql(u8, head, "rame");
     }
+    // The wide card prints "Zuname:" against a dotted rule. Its initial
+    // can fall outside the line. Preserve comma-separated surnames.
+    if (!match and punct == ':') {
+        match = std.ascii.eqlIgnoreCase(head, "zuname") or
+            std.ascii.eqlIgnoreCase(head, "uname") or
+            std.ascii.eqlIgnoreCase(head, "vame");
+    }
     if (!match and (punct == ':' or punct == ';')) {
         // 1-2 UTF-8 letters followed by `:` or `;` (e.g. `e:`, `Ae:`, `ä:`), NEVER stripping `Dr,` / `v,`!
         var cp_count: usize = 0;
@@ -407,6 +414,11 @@ test "cleanFormNameReading matches nsdap-registry test suite and archival edge c
         .{ "Abbing Vormname: Elisabeth", "Abbing Elisabeth" },
         .{ "Adam Vormame Emma", "Adam Emma" },
         .{ "Abel Elfriede oh", "Abel Elfriede" },
+        .{ "uname:......Betty Adam", "Betty Adam" },
+        .{ "Zuname:....Erika Meyer", "Erika Meyer" },
+        .{ "Vame: Müller Franz", "Müller Franz" },
+        .{ "Uname, Paul", "Uname, Paul" },
+        .{ "Vame, Max", "Vame, Max" },
         .{ "Egon A c h", "Egon Ach" },
         .{ "A d a m i Paul", "Adami Paul" },
         .{ "Aame Albert Walter", "Albert Walter" },
