@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.8.22 (2026-12-28)
+
+[Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.21...v0.8.22)
+
+- Strip printed Zuname headings and clipped variants before names on dotted rules. Preserve comma-separated surnames.
+- Improve sampling of small type and faint strokes, wide margins and line boundaries in Tesseract and Kraken.
+- Compare complementary alphabets by word position and document the results on 636 scans.
+
 ## v0.8.21 (2026-12-28)
 
 [Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.20...v0.8.21)
