@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.8.19 (2026-12-28)
+
+[Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.18...v0.8.19)
+
+- Reduce temporary memory for full-page Sauvola and nlbin filters by keeping sums per column. Both filters matched their previous output pixel for pixel on 122 archive scans.
+- Improve recognition of sideways lines, low-resolution print and form fields. Keep neighboring strokes and table rules out of line height estimates.
+- Add an optional Greek and Latin print checkpoint and document recognition gains and regressions on 636 scans.
+
 ## v0.8.18 (2026-12-27)
 
 [Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.17...v0.8.18)
