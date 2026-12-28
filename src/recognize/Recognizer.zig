@@ -1380,7 +1380,7 @@ fn predictStrip(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Networ
                 }
                 defer if (probe) |result| result.prediction.dec.deinit(a);
                 const corroborated = switch (action) {
-                    .confirm => std.mem.eql(u8, check.text, other.text),
+                    .confirm => confirmsBaseline(check.text, other.text),
                     .check_loss => !std.mem.eql(u8, check.text, dec.text),
                     .balance => false,
                     else => unreachable,
@@ -1395,6 +1395,24 @@ fn predictStrip(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Networ
 
     dec.deinit(a);
     return alt;
+}
+
+// Changing the amount of paper also changes the number of recurrent
+// steps before and after the ink. An extra boundary space in the probe
+// carries no evidence against the compact reading. Never discard a
+// space in the candidate or change the sequence returned by the decoder.
+fn confirmsBaseline(probe: []const u8, candidate: []const u8) bool {
+    return std.mem.eql(u8, probe, candidate) or
+        (candidate.len != 0 and std.mem.eql(u8, std.mem.trim(u8, probe, " "), candidate));
+}
+
+test "baseline corroboration distinguishes edge paper from internal gaps and marks" {
+    try std.testing.expect(confirmsBaseline(" AB CD ", "AB CD"));
+    try std.testing.expect(confirmsBaseline(" AB", " AB"));
+    try std.testing.expect(!confirmsBaseline("AB", " AB"));
+    try std.testing.expect(!confirmsBaseline("AB CD", "ABCD"));
+    try std.testing.expect(!confirmsBaseline("AB.", "AB"));
+    try std.testing.expect(!confirmsBaseline(" ", ""));
 }
 
 fn resolvesScale(confidence: u8, tokens: usize, retained_tokens: usize, gain: f32, retained_gain: f32) bool {
