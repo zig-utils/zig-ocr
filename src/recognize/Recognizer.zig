@@ -815,6 +815,7 @@ test "form label requires visual and decoder agreement without discarding a know
         try std.testing.expectEqual(0, formValueOffset(img, s, s, null));
 }
 
+const word_models = @import("word_models.zig");
 const line_band = @import("line_band.zig");
 const LineView = struct {
     image: Image.GrayImage,
@@ -1490,6 +1491,8 @@ fn recognizeHorizontal(
     const hetero_page = (opts.mode != .line and has_printed and has_htr);
     const use_printed_page_fusion = (opts.mode != .line and (same_family or hetero_page));
 
+    const compare_words = opts.mode == .line and models.len > 1 and same_family;
+    var line_views: std.ArrayList(word_models.View) = .empty;
     const parallel_bidir = opts.threads != 1;
     var lazy_soft_img: ?Image.GrayImage = null;
     var lazy_soft_computed = false;
@@ -1542,11 +1545,14 @@ fn recognizeHorizontal(
             // On full-page printed ensembles (e.g. `deu` + Fraktur `deu_latf`), record spatial
             // per-word boxes for every printed model AND prevent Fraktur fallback from winning the
             // whole line by dropping modern typewriter words or digits!
-            if (use_printed_page_fusion) {
+            if (use_printed_page_fusion or compare_words) {
                 const vw = try projectWordBoxes(sa, dec.spans, T, info.scaled_w, info.pad_px, net.codec, view.box, line_idx, opts.norm_form);
                 if (view.mapping) |map| map.restore(vw);
-                if (vw.len > 0) try page_word_views.append(sa, .{ .words = vw, .conf = dec.confidence });
-
+                if (compare_words) {
+                    try line_views.append(sa, .{ .words = vw, .codec = net.codec, .confidence = dec.confidence });
+                } else if (vw.len > 0) try page_word_views.append(sa, .{ .words = vw, .conf = dec.confidence });
+            }
+            if (use_printed_page_fusion) {
                 var alnum_n: usize = 0;
                 for (cand_clean) |ch| {
                     if (std.ascii.isAlphanumeric(ch) or ch >= 0x80) alnum_n += 1;
@@ -1808,8 +1814,12 @@ fn recognizeHorizontal(
         allocator.free(words);
     }
 
+    const agreement: word_models.Result = if (compare_words)
+        try word_models.combine(allocator, sa, dec.text, words, best_net.codec, dec.confidence, line_views.items)
+    else
+        .shared;
     // Preserve the decoder reading unless multiple views contributed words.
-    const raw_text = if (did_spatial_fuse) blk: {
+    const raw_text = if (agreement == .changed) agreement.changed else if (did_spatial_fuse) blk: {
         var joined: std.ArrayList(u8) = .empty;
         errdefer joined.deinit(allocator);
         for (words, 0..) |w, wi| {
@@ -1836,7 +1846,7 @@ fn recognizeHorizontal(
     else
         try postprocess.normalizeWhitespace(allocator, raw_text);
 
-    const fused_base = if (opts.mode == .line) blk: {
+    const fused_base = if (opts.mode == .line and agreement == .shared) blk: {
         defer allocator.free(cleaned_base);
         break :blk try fuseCandidateTokens(allocator, sa, cleaned_base, dec.confidence, alt_cleans.items, alt_confs.items, opts.lexicon);
     } else cleaned_base;
@@ -1860,7 +1870,7 @@ fn recognizeHorizontal(
 
     // Only spatial fusion replaces the decoder’s token confidence.
     var line_conf: u8 = dec.confidence;
-    if (did_spatial_fuse and words.len > 0) {
+    if ((did_spatial_fuse or agreement == .changed) and words.len > 0) {
         var wsum: u64 = 0;
         for (words) |w| wsum += w.conf;
         line_conf = @intCast(std.math.clamp(wsum / words.len, 0, 100));
