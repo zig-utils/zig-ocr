@@ -67,6 +67,40 @@ fn hasCenter(src: GrayImage, ink: u8) bool {
     return false;
 }
 
+// Broken gutter ink sits against a cut edge across a wide strip of
+// unprinted paper. Require four disconnected vertical runs so a colon,
+// an ellipsis, a bullet or an isolated stroke cannot qualify.
+fn gutter(src: GrayImage, ink: u8, right: bool) u32 {
+    if (src.height < 20 or src.width < 4 * src.height) return 0;
+    var end: u32 = 0;
+    var count: u32 = 0;
+    var depth: u32 = 0;
+    while (depth < src.height + src.height / 3) : (depth += 1) {
+        const x = if (right) src.width - depth - 1 else depth;
+        const before = count;
+        for (0..src.height) |y| count += @intFromBool(src.row(@intCast(y))[x] == ink);
+        if (count > 2 * src.height) return 0;
+        if (count != before) {
+            if (depth >= src.height / 3 or (before == 0 and depth > src.height / 8)) return 0;
+            end = depth + 1;
+        } else if (end == 0) {
+            if (depth >= src.height / 8) return 0;
+        } else if (depth + 1 - end >= src.height) {
+            const start = if (right) src.width - end else 0;
+            var runs: u32 = 0;
+            var active = false;
+            for (0..src.height) |y| {
+                const row = src.row(@intCast(y))[start..][0..end];
+                const next = std.mem.findScalar(u8, row, ink) != null;
+                runs += @intFromBool(next and !active);
+                active = next;
+            }
+            return if (runs >= 4) end else 0;
+        }
+    }
+    return 0;
+}
+
 /// A few clipped descenders can distort the stroke height and slope.
 /// Keep the paper margin around the main line on the original grid.
 /// The caller owns the returned copy. The source remains untouched.
@@ -74,8 +108,17 @@ pub fn clearFragments(a: std.mem.Allocator, src: GrayImage) !?GrayImage {
     const ink = foreground(src) orelse return null;
     const top = edgeDepth(src, ink, false, true);
     const bottom = edgeDepth(src, ink, true, true);
-    if ((top == 0 and bottom == 0) or !hasCenter(src, ink)) return null;
-    const out = try src.clone(a);
+    const left = gutter(src, ink, false);
+    const right = gutter(src, ink, true);
+    if ((top + bottom + left + right == 0) or !hasCenter(src, ink)) return null;
+    var out = try src.clone(a);
+    if (left + right != 0) {
+        for (0..src.height) |y| {
+            const row = out.rowMut(@intCast(y));
+            @memset(row[0..left], 255 - ink);
+            @memset(row[src.width - right ..], 255 - ink);
+        }
+    }
     @memset(out.pixels[0 .. top * src.width], 255 - ink);
     @memset(out.pixels[(src.height - bottom) * src.width ..], 255 - ink);
     return out;
@@ -293,5 +336,34 @@ test "clear isolated edge fragments without erasing accents or punctuation" {
         @memset(src.rowMut(0)[120..124], 255 - ink);
         @memset(src.rowMut(47)[45..47], 255 - ink);
         try std.testing.expectEqualSlices(u8, src.pixels, clean.pixels);
+    }
+}
+
+test "scattered gutter ink needs a full height of paper separating it from real text" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.init(a, 200, 40);
+    defer src.deinit(a);
+    for ([_]u8{ 0, 255 }) |ink| {
+        @memset(src.pixels, 255 - ink);
+        for (10..30) |y| @memset(src.rowMut(@intCast(y))[45..155], ink);
+        for ([_]u32{ 4, 15, 22 }) |y| {
+            src.rowMut(y)[4] = ink;
+            src.rowMut(y)[195] = ink;
+        }
+        try std.testing.expect(try clearFragments(a, src) == null);
+        src.rowMut(35)[2] = ink;
+        src.rowMut(35)[198] = ink;
+        const cleaned = (try clearFragments(a, src)).?;
+        defer cleaned.deinit(a);
+        try std.testing.expectEqual(ink, src.row(35)[2]);
+        for (0..src.height) |y| {
+            const row = cleaned.row(@intCast(y));
+            try std.testing.expect(std.mem.allEqual(u8, row[0..45], 255 - ink));
+            try std.testing.expect(std.mem.allEqual(u8, row[155..], 255 - ink));
+            try std.testing.expectEqualSlices(u8, src.row(@intCast(y))[45..155], row[45..155]);
+        }
+        src.rowMut(14)[44] = ink;
+        src.rowMut(14)[155] = ink;
+        try std.testing.expect(try clearFragments(a, src) == null);
     }
 }
