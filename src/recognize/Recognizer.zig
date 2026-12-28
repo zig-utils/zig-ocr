@@ -1261,6 +1261,36 @@ fn predictView(allocator: std.mem.Allocator, net: *const Network, view: LineView
     return full;
 }
 
+const LinePrediction = struct {
+    prediction: Prediction,
+    box: seg_types.BBox,
+};
+
+fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
+    const view = try recognitionView(tmp, net, src, box);
+    const first = try predictView(a, net, view, opts);
+    errdefer first.dec.deinit(a);
+    const original: LinePrediction = .{ .prediction = first, .box = view.box };
+    const score = readingScore(first.dec.confidence, first.dec.entropy);
+    if (net.norm_mode != .tesseract_signed or net.input_width != 0 or score >= 95) return original;
+
+    // Restore interrupted strokes before level estimation and resampling.
+    // The reconstructed ink can change the crop, so retain the selected
+    // view's mapping as well as the decoder's time axis.
+    const repaired = try @import("stroke_gaps.zig").repair(tmp, src) orelse return original;
+    const other = try recognitionView(tmp, net, repaired, box);
+    const alt = predictView(a, net, other, opts) catch |err| switch (err) {
+        error.InvalidDimensions => return original,
+        else => return err,
+    };
+    if (alt.dec.text.len != 0 and readingScore(alt.dec.confidence, alt.dec.entropy) > score + 3) {
+        first.dec.deinit(a);
+        return .{ .prediction = alt, .box = other.box };
+    }
+    alt.dec.deinit(a);
+    return original;
+}
+
 fn recognizeHorizontal(
     allocator: std.mem.Allocator,
     models: []const *const Network,
@@ -1361,8 +1391,8 @@ fn recognizeHorizontal(
             var pass = std.heap.ArenaAllocator.init(allocator);
             defer pass.deinit();
             const tmp = pass.allocator();
-            const view = try recognitionView(tmp, net, view_img, bbox);
-            const info = try predictView(allocator, net, view, opts);
+            const view = try predictLine(allocator, tmp, net, view_img, bbox, opts);
+            const info = view.prediction;
             const T = info.steps;
             const dec = info.dec;
             errdefer dec.deinit(allocator);
