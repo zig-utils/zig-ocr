@@ -133,10 +133,10 @@ def check_kraken_transcriptions():
              for name in ("text", "date", "digits", "greeting", "letters-test-0")]
     # Held-out bilevel and grayscale samples include a decimal, punctuation,
     # and a slash absent from the first-stage classifier.
-    cases.extend((fixtures / f"scans-test-{i}", "modern-print") for i in (4, 16, 27, 41))
+    cases.extend((fixtures / f"scans-test-{i}", "modern-print") for i in (4, 16, 27, 41, 49))
     # Every newly trained field symbol must survive both greedy and beam decoding.
     cases.extend((fixtures / f"documents-test-{i}", "modern-print")
-                 for i in (0, 4, 9, 14, 36, 44, 48))
+                 for i in (0, 4, 9, 14, 29, 36, 44, 48))
     # Monospaced fields cover letter/digit confusion, decimal marks,
     # deliberate spaces and uninterrupted digit sequences.
     cases.extend((fixtures / f"thermal-test-{i}", "modern-print")

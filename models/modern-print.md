@@ -22,8 +22,9 @@ The base was Kraken's [Gallicorpora+_best.safetensors](https://github.com/mittag
 Changes include expanding the classifier from 161 to 163 classes to encode
 `W` and `w`, then to 164 to include `/`. The field adaptation adds
 `$`, `%`, `+`, `=`, `@`, `☐` and `☑`, bringing the total to 171 classes.
-All stages fine-tuned the network on synthetic modern print and converted
-the selected weights to FP16.
+The final checkpoint combines the thermal stage with its [Antiqua](antiqua.md)
+descendant. It has 184 classes including the CTC blank. Both adaptations
+used synthetic training lines.
 
 ## Training
 
@@ -99,8 +100,21 @@ for split in latin letters scans documents thermal; do
 done
 ```
 
-The distributed FP16 file has SHA-256
+The thermal stage FP16 file has SHA-256
 `a3d8510d3c5bb372a38d61301274d243c0b0f9b4df22ba7527b7c09af19e39d6`.
+
+### Extended print alphabet
+
+Follow the [weight transfer recipe](training/README.md#modern-print-weight-transfer)
+to reproduce the distributed checkpoint. The original thermal classifier
+lacked 13 labels available in Antiqua. The two checkpoints share a network
+and label order, so the transfer keeps all 13 new rows and interpolates
+the common parameters with 15% weight on Antiqua. A larger transfer
+reduced exact matches on forms. We compared candidates on the scan
+benchmark, so those results are development measurements.
+
+The distributed FP16 file has SHA-256
+`43baaf580e7da8228a969e71222c5c31a1c07a5f55656d75c288ac6e943e6100`.
 
 ## Evaluation
 
@@ -136,3 +150,21 @@ Low-resolution lines improved from 183 to 184 exact matches out of 200,
 with 2.91% CER. The two clean sets retained 40/40 and 79/80 exact matches.
 These results use the trainer's evaluation transform. The scan benchmark
 also exercises input preparation in the recognition CLI.
+
+We regenerated the synthetic sets to compare the two checkpoints on
+identical inputs with `ocr eval`. The thermal set differs from the earlier
+run above. Counts are exact lines and percentages are CER.
+
+| Synthetic set | Thermal stage | Distributed checkpoint |
+| --- | ---: | ---: |
+| Phrases and numbers | 40/40, 0.00% | 40/40, 0.00% |
+| Random letters | 79/80, 0.12% | 79/80, 0.12% |
+| Low resolution | 184/200, 2.91% | 185/200, 2.77% |
+| Small fields | 224/240, 1.49% | 224/240, 1.55% |
+| Thermal | 183/200, 1.04% | 183/200, 1.04% |
+| Greek and Latin | 31/240, 58.97% | 31/240, 58.80% |
+
+The CLI recovered `5900` and `then` at beam widths 1 and 5. It lost
+`96=292` and `23854` at both widths. On real scans, the largest gain
+was on receipts, while development forms had more edits. The model
+rarely emits the additional symbols. Use Antiqua for polytonic Greek.

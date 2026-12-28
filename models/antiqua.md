@@ -14,7 +14,7 @@ training distributions.
 
 ## Source and license
 
-This checkpoint adapts [modern print](modern-print.md), derived from
+This checkpoint adapts the [thermal stage](modern-print.md#thermal-and-monospaced-print) of modern print, derived from
 [Gallicorpora+](https://zenodo.org/records/7410529) by Ariane Pinche and
 Simon Gabay (2022). The original and both adaptations are licensed under
 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Retain attribution
@@ -31,7 +31,8 @@ Latin stages and [Greek and Latin print](training/README.md#greek-and-latin-prin
 In the same working directory, run the following with the Accelerate build.
 
 ```sh
-base="$source_dir/../modern-print.safetensors"
+base=thermal.safetensors
+git -C "$source_dir" show b2b1156:models/modern-print.safetensors > "$base"
 echo "a3d8510d3c5bb372a38d61301274d243c0b0f9b4df22ba7527b7c09af19e39d6  $base" | shasum -a 256 -c -
 "$ocr" train --base "$base" -t mixed.lst -e valid.lst -o greek \
   --epochs 3 --warmup 32 --lrate 0.00018 --ema 0.997 --threads 3
