@@ -246,3 +246,132 @@ test "a narrow upright stroke still needs directional evidence after trimming" {
     defer crop.deinit(a);
     try std.testing.expect(!isSideways(crop));
 }
+
+/// A stack of upright glyphs uses the same reading order as a horizontal
+/// line, but the axes of the individual glyphs must not be exchanged.
+pub const Stack = struct {
+    image: GrayImage,
+    cells: []BBox,
+    pitch: u32,
+
+    pub fn deinit(self: Stack, a: std.mem.Allocator) void {
+        self.image.deinit(a);
+        a.free(self.cells);
+    }
+
+    pub fn sourceWord(self: Stack, src: GrayImage, word: BBox, box: BBox) BBox {
+        const first = @min(word.x / self.pitch, self.cells.len - 1);
+        const last = @min((word.x +| (word.w -| 1)) / self.pitch, self.cells.len - 1);
+        var bounds = self.cells[first];
+        var right = bounds.x + bounds.w;
+        for (self.cells[first .. last + 1]) |cell| {
+            bounds.x = @min(bounds.x, cell.x);
+            right = @max(right, cell.x + cell.w);
+            bounds.h = cell.y + cell.h - bounds.y;
+        }
+        bounds.w = right - bounds.x;
+        return sourceBox(src, bounds, box);
+    }
+};
+
+pub fn uprightStack(a: std.mem.Allocator, src: GrayImage) !?Stack {
+    if (src.width < 4 or src.height < 3 * src.width) return null;
+    const lo, const hi = std.mem.minMax(u8, src.pixels);
+    if (hi - lo < 32) return null;
+    const mid = (@as(u16, lo) + hi) / 2;
+    var dark: usize = 0;
+    for (src.pixels) |px| dark += @intFromBool(px <= mid);
+    const mask = Mask{ .image = src, .mid = mid, .dark = dark * 2 <= src.pixels.len };
+    var cells: std.ArrayList(BBox) = .empty;
+    defer cells.deinit(a);
+    var left = src.width;
+    var right: u32 = 0;
+    var height: u32 = 0;
+    var shortest = src.height;
+    var tallest: u32 = 0;
+    var narrow: usize = 0;
+    var longest_gap: u32 = 0;
+    for (0..src.height + 1) |i| {
+        const y: u32 = @intCast(i);
+        var occupied = false;
+        if (y < src.height) {
+            for (src.row(y), 0..) |px, x| {
+                if (!mask.ink(px)) continue;
+                left = @min(left, @as(u32, @intCast(x)));
+                right = @max(right, @as(u32, @intCast(x + 1)));
+                occupied = true;
+            }
+        }
+        if (occupied) {
+            height += 1;
+            continue;
+        }
+        if (height == 0) continue;
+        const top = y - height;
+        const width = right - left;
+        // A thin rule crossing the entire edge is not a glyph cell.
+        if (!((top == 0 or y == src.height) and width == src.width and 4 * height <= src.width)) {
+            if (height < 3 or 3 * height < src.width or height > src.width) return null;
+            if (cells.getLastOrNull()) |prev| {
+                const gap = top - (prev.y + prev.h);
+                if (gap < 2 or left >= prev.x + prev.w or prev.x >= right) return null;
+                longest_gap = @max(longest_gap, gap);
+            }
+            try cells.append(a, .{ .x = left, .y = top, .w = width, .h = height });
+            shortest = @min(shortest, height);
+            tallest = @max(tallest, height);
+            narrow += @intFromBool(width <= height);
+        }
+        height = 0;
+        left = src.width;
+        right = 0;
+    }
+    if (cells.items.len < 4 or 4 * narrow < 3 * cells.items.len or
+        2 * tallest > 3 * shortest or longest_gap > tallest) return null;
+
+    // Use a square em plus one sample of tracking. Copy directly from
+    // the scan to avoid resampling strokes that are only one pixel wide.
+    const pitch = tallest + 1;
+    for (cells.items) |cell| if (cell.w > pitch) return null;
+    const w = pitch * @as(u32, @intCast(cells.items.len));
+    _ = @import("../image/Image.zig").validateDimensions(w, tallest) catch return null;
+    var result = try GrayImage.initFill(a, w, tallest, if (mask.dark) hi else lo);
+    errdefer result.deinit(a);
+    for (cells.items, 0..) |cell, i| {
+        const x0 = @as(i32, @intCast(cell.x)) - @as(i32, @intCast((pitch - cell.w + 1) / 2));
+        const x: u32 = @intCast(@max(0, x0));
+        const pad: u32 = @intCast(@max(0, -x0));
+        const n = @min(pitch - pad, src.width - x);
+        const y0 = cell.y -| ((tallest - cell.h) / 2);
+        for (0..@min(tallest, src.height - y0)) |j| {
+            const row = src.row(y0 + @as(u32, @intCast(j)));
+            @memcpy(result.rowMut(@intCast(j))[i * pitch + pad ..][0..n], row[x..][0..n]);
+        }
+    }
+    return .{ .image = result, .cells = try cells.toOwnedSlice(a), .pitch = pitch };
+}
+
+test "stacked upright cells stay upright and project words to the scanned column" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 10, 42, 255);
+    defer src.deinit(a);
+    @memset(src.rowMut(0), 0);
+    for (0..5) |i| {
+        const y: u32 = @intCast(3 + 8 * i);
+        @memset(src.rowMut(y)[3..7], 0);
+        for (1..5) |j| src.rowMut(y + @as(u32, @intCast(j)))[3] = 0;
+    }
+    const box = BBox{ .x = 10, .y = 20, .w = 20, .h = 84 };
+    for (0..2) |_| {
+        const stack = (try uprightStack(a, src)).?;
+        defer stack.deinit(a);
+        try std.testing.expectEqual(30, stack.image.width);
+        try std.testing.expectEqualSlices(u8, src.row(3)[2..8], stack.image.row(0)[6..12]);
+        try std.testing.expectEqualSlices(u8, src.row(7)[2..8], stack.image.row(4)[24..30]);
+        const word = BBox{ .x = 6, .y = 0, .w = 12, .h = 5 };
+        try std.testing.expectEqual(BBox{ .x = 16, .y = 42, .w = 8, .h = 26 }, stack.sourceWord(src, word, box));
+        for (src.pixels) |*v| v.* = 255 - v.*;
+    }
+    for (0..5) |i| @memset(src.rowMut(@intCast(3 + 8 * i))[1..9], 0);
+    try std.testing.expect(try uprightStack(a, src) == null);
+}

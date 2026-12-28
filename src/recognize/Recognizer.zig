@@ -1200,6 +1200,26 @@ fn recognizeLineWithSoft(
     if (opts.mode != .line or soft_src_img != null or unbanded_line_img != null or line_img.pixels.len == 0)
         return recognizeHorizontal(allocator, models, line_img, soft_src_img, unbanded_line_img, bbox, line_idx, opts);
 
+    // Upright vertical lettering needs translation into reading order,
+    // whereas rotated margin text needs a quarter turn of the whole strip.
+    if (line_img.height >= 3 * line_img.width) {
+        for (models) |net| {
+            if (net.input_width != 0) break;
+        } else if (try sideways.uprightStack(allocator, line_img)) |stack| {
+            defer stack.deinit(allocator);
+            const local = seg_types.BBox{ .x = 0, .y = 0, .w = stack.image.width, .h = stack.image.height };
+            const candidate = recognizeStrip(allocator, models, stack.image, local, line_idx, opts) catch |err| switch (err) {
+                error.ImageTooLarge, error.InvalidDimensions => null,
+                else => return err,
+            };
+            if (candidate) |reading| {
+                var result = reading;
+                result.bbox = bbox;
+                for (result.words) |*word| word.bbox = stack.sourceWord(line_img, word.bbox, bbox);
+                return result;
+            }
+        }
+    }
     if (canTurnLine(models, line_img))
         return recognizeTurned(allocator, models, line_img, bbox, line_idx, opts);
     if (sideways.inset(line_img)) |b| {
