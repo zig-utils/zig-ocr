@@ -76,10 +76,20 @@ fn strokeViews(a: std.mem.Allocator, band: line_band.Band, core: line_band.Ink, 
     var views: Views = undefined;
     var filled: usize = 0;
     errdefer for (views[0..filled]) |v| v.image.deinit(a);
+    // Keep the original sampling phase when the stroke is already
+    // centered to within one source row (the uncertainty of the
+    // half-contrast edges). Otherwise center on the stroke, keeping
+    // the entire original rectangle.
+    const below = img.height - core.end;
+    const imbalance = @max(core.top, below) - @min(core.top, below);
     for (&views, [_]u32{ 3, 4 }) |*view, ratio| {
         const extra = ratio * width - img.height;
+        const above = if (imbalance <= 2)
+            extra / 2
+        else
+            @min(extra, ((extra + below) -| core.top) / 2);
         view.* = .{
-            .image = try img.pad(a, 0, extra / 2, 0, extra - extra / 2, core.paper),
+            .image = try img.pad(a, 0, above, 0, extra - above, core.paper),
             .box = band.box,
         };
         filled += 1;
@@ -148,6 +158,26 @@ test "antialiasing does not promote a two-row stroke to a text body" {
     }
     for (4..6) |y| src.rowMut(@intCast(y))[5] = 255;
     try std.testing.expect(try baseline(a, src, box, 120) == null);
+}
+
+test "stroke padding balances asymmetric paper without clipping the source" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 12, 10, 255);
+    defer src.deinit(a);
+    const box: BBox = .{ .x = 1, .y = 3, .w = 12, .h = 10 };
+    for ([_]u32{ 1, 7 }) |y| {
+        @memset(src.pixels, 255);
+        @memset(src.rowMut(y)[3..9], 0);
+        @memset(src.rowMut(y + 1)[3..9], 0);
+        const views = (try baseline(a, src, box, 100)).?;
+        for (views) |view| {
+            defer view.image.deinit(a);
+            const mid = view.image.height / 2;
+            const offset = (mid - 1 - y) * src.width;
+            try std.testing.expectEqualSlices(u8, src.pixels, view.image.pixels[offset..][0..src.pixels.len]);
+            try std.testing.expectEqual(box, view.box);
+        }
+    }
 }
 
 test "enlarged baseline keeps detached gray marks and maps only physical rows" {
