@@ -1422,6 +1422,43 @@ test "only the displaced peak can confirm a single baseline substitution" {
     try std.testing.expect(!strongerSubstitution(&.{weak}, &.{strong}));
 }
 
+// Changing the amount of paper around a line also changes the
+// apparent cap height. A smaller glyph can look like its lowercase
+// counterpart (and vice versa). That peak needs another pitch to
+// distinguish a case change from the change of scale itself.
+fn sameLetterAtReducedHeight(larger: []const u8, smaller: []const u8) bool {
+    const big = std.unicode.Utf8View.init(larger) catch return false;
+    const small = std.unicode.Utf8View.init(smaller) catch return false;
+    var upper = big.iterator();
+    var lower = small.iterator();
+    const first = upper.nextCodepoint() orelse return false;
+    const other = lower.nextCodepoint() orelse return false;
+    return first != other and unicode.toLowerCodepoint(first) == other and
+        std.mem.eql(u8, larger[upper.i..], smaller[lower.i..]);
+}
+
+fn caseFollowsScale(net: *const Network, before: Prediction, after: Prediction) bool {
+    const i = substitutionIndex(before.dec.spans, after.dec.spans) orelse return false;
+    if (before.dec.spans[i].prob <= 0.5) return false;
+    const old = before.dec.spans[i].text(net.codec);
+    const new = after.dec.spans[i].text(net.codec);
+    const src = before.source orelse return false;
+    const dst = after.source orelse return false;
+    if (src.height < dst.height) return sameLetterAtReducedHeight(old, new);
+    if (src.height > dst.height) return sameLetterAtReducedHeight(new, old);
+    return false;
+}
+
+test "case comparisons preserve marks and codec suffixes" {
+    try std.testing.expect(sameLetterAtReducedHeight("Ä", "ä"));
+    try std.testing.expect(sameLetterAtReducedHeight("Σ", "σ"));
+    try std.testing.expect(sameLetterAtReducedHeight("A\u{301}", "a\u{301}"));
+    try std.testing.expect(!sameLetterAtReducedHeight("A\u{301}", "a"));
+    try std.testing.expect(!sameLetterAtReducedHeight("w", "W"));
+    try std.testing.expect(!sameLetterAtReducedHeight("M", "n"));
+    try std.testing.expect(!sameLetterAtReducedHeight("1", "1"));
+}
+
 // Move ink within the existing zero padding. Never resample it or
 // change the number of recurrent frames when testing a pooling origin.
 fn placeInk(src: LineTensorInfo, dst: Tensor, left: usize) void {
@@ -1553,7 +1590,7 @@ fn holdsAlignment(a: std.mem.Allocator, net: *const Network, reading: Prediction
 // The baseline probes have one or two rows of context on each side.
 // Check the intervening pitch in both vertical alignments. This is
 // supporting evidence only: never project these rows onto the page.
-fn confirmsIntermediatePitch(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Network, outer: line_band.Band, opts: ReadOptions, text: []const u8, score: f32) !bool {
+fn confirmsIntermediatePitch(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Network, outer: line_band.Band, opts: ReadOptions, before: []const ctc.CharSpan, text: []const u8, score: f32) !bool {
     const img = outer.image;
     for (0..2) |offset| {
         var band = outer;
@@ -1566,7 +1603,12 @@ fn confirmsIntermediatePitch(a: std.mem.Allocator, tmp: std.mem.Allocator, net: 
         };
         const dec = probe.prediction.dec;
         defer dec.deinit(a);
-        if (readingScore(dec.confidence, dec.entropy) > score and std.mem.eql(u8, dec.text, text)) return true;
+        if (readingScore(dec.confidence, dec.entropy) <= score or !std.mem.eql(u8, dec.text, text)) continue;
+        // An improvement on other tokens cannot confirm a weaker peak.
+        if (substitutionIndex(before, dec.spans)) |i| {
+            if (dec.spans[i].prob <= before[i].prob) continue;
+        }
+        return true;
     }
     return false;
 }
@@ -1591,6 +1633,7 @@ fn predictResolved(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Net
     errdefer if (winner) |prev| prev.prediction.dec.deinit(a);
     var best = score;
     var confirmed = false;
+    var shared_majority = false;
     for (views) |band| {
         const sample = predictSample(a, tmp, net, band, opts) catch |err| switch (err) {
             error.InvalidDimensions, error.ImageTooLarge => continue,
@@ -1598,7 +1641,20 @@ fn predictResolved(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Net
         };
         const other = sample.prediction.dec;
         const quality = readingScore(other.confidence, other.entropy);
-        if (winner) |prev| confirmed = std.mem.eql(u8, prev.prediction.dec.text, other.text);
+        if (winner) |prev| {
+            const first = prev.prediction.dec;
+            confirmed = std.mem.eql(u8, first.text, other.text);
+            // The same text can come from different codec paths. Check
+            // the changed mapping itself on both baseline grids.
+            if (confirmed and net.norm_mode == .kraken_invert and first.spans.len == other.spans.len) {
+                if (substitutionIndex(dec.spans, first.spans)) |i| {
+                    const x = first.spans[i];
+                    const y = other.spans[i];
+                    shared_majority = x.label == y.label and x.mapping == y.mapping and
+                        x.prob > 0.5 and y.prob > 0.5;
+                }
+            }
+        }
         if (other.text.len != 0 and (winner == null or quality > best)) {
             if (winner) |prev| prev.prediction.dec.deinit(a);
             best = quality;
@@ -1620,9 +1676,10 @@ fn predictResolved(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Net
         // When a stronger substitution is not independently supported,
         // require another pitch to confirm the complete sequence.
         const stronger = strongerSubstitution(dec.spans, chosen.spans) and
+            (shared_majority or !caseFollowsScale(net, initial.prediction, result.prediction)) and
             !try recoversAtSameScale(a, net, initial.prediction, result.prediction, opts, best);
         const supported = stronger or (chosen.spans.len >= dec.spans.len and
-            try confirmsIntermediatePitch(a, tmp, net, views[1], opts, chosen.text, best));
+            try confirmsIntermediatePitch(a, tmp, net, views[1], opts, dec.spans, chosen.text, best));
         if (!supported or try losesAlignment(a, net, initial.prediction, result.prediction, opts)) {
             chosen.deinit(a);
             return initial;
