@@ -1154,3 +1154,61 @@ readings differ only in case. The model alphabets lack at least one
 Unicode component in 161 and 2,301 reference regions respectively.
 The pixel comparison found the same two identical inputs with conflicting
 references on `sophoclesplaysa05campgoog_0112`.
+
+## Isolated glyphs and missing peaks
+
+The comparison with `946e58b` covers all 636 scans, 54,234 regions and
+496,768 reference characters per engine. Both fast builds used the same
+models, raw line output and beam width one. All references, including
+empty strings and conflicting transcriptions, count toward the totals.
+
+| Engine | Edits | Exact regions | Better / equal / worse pages | Better / equal / worse regions |
+|---|---:|---:|---:|---:|
+| Kraken | 137,415 → 137,223 | 28,351 → 28,535 | 103 / 533 / 0 | 192 / 54,042 / 0 |
+| Tesseract | 129,707 → 129,653 | 33,672 → 33,722 | 32 / 604 / 0 | 50 / 54,184 / 0 |
+
+### What changed
+
+* In a tight crop, scaling one narrow glyph to line height makes its
+  strokes too large. The reader estimates the missing vertical margins
+  from the ink bounds and requires a second scale to confirm a replacement.
+  Kraken recovered 48 instances of `1` previously read as `I`.
+* Two compact marks can acquire the appearance of a stem after scaling.
+  The reader measures their contours on the original grid. It checks
+  alignment and ink density to distinguish them from broken strokes, then
+  requires agreement across two line heights. This recovered 46 additional
+  exact Kraken readings and 20 additional Tesseract readings.
+* Some short Kraken strips have more separated bodies of ink than decoded
+  tokens. On a narrower grid the reader can recover one missing peak while
+  retaining all earlier codec entries in order. It recovered `of` from
+  `f` 25 times and the missing first digit of `487` on `bsb10234118_0501`.
+  An added word boundary cannot account for missing ink. Rejecting it
+  prevented `U.Price` becoming `U. Price`, leaving the original case error
+  against `U.PRICE`.
+* On a receipt the initial Tesseract comparison replaced `x` with `K`
+  because it ignored a stronger reading of `x` at an intermediate scale.
+  Confirmation now compares against the strongest support for the original
+  codec entry. The reference is `X`, so the case difference remains.
+
+### Verification and limits
+
+Kraken ran at `a1f1a27`. After the Tesseract confirmation change at
+`10ca3fa`, all 227 changed Kraken transcriptions were checked again and
+matched. Tesseract ran all 54,234 regions again at `10ca3fa`. The only
+difference from its first full run at `a1f1a27` was the receipt above.
+
+Single-worker verification covered the 227 Kraken and 51 Tesseract
+changes plus the historical region on `sophokle1v3soph_0011` for each
+engine. All readings matched the four-worker batches and all 310 word
+boxes were within their source crops. Of the changed outputs, 35 Kraken
+and one Tesseract reading had unchanged edit distance. Neither engine
+lost an exact match.
+
+Kraken still missed 25,699 regions and Tesseract missed 20,512. Both
+missed 17,571. Case alone accounts for 2,908 Kraken and 4,508 Tesseract
+misses. The models lack at least one Unicode component needed by 161
+Kraken and 2,301 Tesseract references. On `sophoclesplaysa05campgoog_0112`,
+regions 79 and 82 have identical grayscale pixels and dimensions but
+their references differ by six edits. A deterministic reader of those
+pixels alone must incur at least six edits across the pair. These
+limitations explain only part of the residual error.
