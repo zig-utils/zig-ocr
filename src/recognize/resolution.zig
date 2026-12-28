@@ -18,6 +18,40 @@ fn paperLevel(src: GrayImage) ?u8 {
     return if (2 * sum > mid) hi else lo;
 }
 
+// At high enlargement an antialiased edge can close a counter or join
+// adjacent stems. Measure the core separately from the half-coverage
+// contour in the original scan, before any enlargement or contrast lift.
+pub const Coverage = enum(u8) { half = 2, core = 3 };
+
+pub fn contour(a: std.mem.Allocator, src: GrayImage, level: Coverage) !?GrayImage {
+    const paper = paperLevel(src) orelse return null;
+    const lo, const hi = std.mem.minMax(u8, src.pixels);
+    const threshold = @as(u16, hi - lo) * @backingInt(level);
+    const dst = try GrayImage.init(a, src.width, src.height);
+    for (src.pixels, dst.pixels) |v, *pixel| {
+        pixel.* = if (4 * @abs(@as(i16, paper) - v) >= threshold) 0 else 255;
+    }
+    return dst;
+}
+
+test "core and half-coverage measurements use the observed range in both polarities" {
+    const a = std.testing.allocator;
+    const src = try GrayImage.initFill(a, 5, 3, 224);
+    defer src.deinit(a);
+    @memcpy(src.pixels[0..5], &[_]u8{ 24, 74, 75, 124, 125 });
+    for (0..2) |_| {
+        const core = (try contour(a, src, .core)).?;
+        defer core.deinit(a);
+        const half = (try contour(a, src, .half)).?;
+        defer half.deinit(a);
+        try std.testing.expectEqualSlices(u8, &.{ 0, 0, 255, 255, 255 }, core.row(0));
+        try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 255 }, half.row(0));
+        for (src.pixels) |*v| v.* = 255 - v.*;
+    }
+    @memset(src.pixels, 128);
+    try std.testing.expect(try contour(a, src, .core) == null);
+}
+
 // A flat stroke has no measurable text body. Enlarging its thickness
 // to a letter height can turn its antialiasing into full-size stems.
 // Use the horizontal extent of a single connected core to sample a

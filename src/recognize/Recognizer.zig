@@ -1639,6 +1639,27 @@ fn confirmsIntermediatePitch(a: std.mem.Allocator, tmp: std.mem.Allocator, net: 
     return matches == 2;
 }
 
+// A change in baseline pitch can change which gray edges meet. When
+// the grids disagree on a label, trust a core reading only if the
+// original half-coverage contour reproduces its entire sequence.
+fn predictContours(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions, chosen: ctc.DecodedSequence) !?LinePrediction {
+    const core = try resolution.contour(tmp, src, .core) orelse return null;
+    const candidate = try predictStrip(a, tmp, net, core, box, opts);
+    const other = candidate.prediction.dec;
+    var keep = false;
+    defer if (!keep) other.deinit(a);
+    if (other.spans.len != chosen.spans.len or other.entropy >= chosen.entropy or
+        std.mem.eql(u8, other.text, chosen.text) or
+        readingScore(other.confidence, other.entropy) <= readingScore(chosen.confidence, chosen.entropy) + 3) return null;
+    const half = try resolution.contour(tmp, src, .half) orelse return null;
+    if (std.mem.eql(u8, half.pixels, core.pixels)) return null;
+    const probe = try predictStrip(a, tmp, net, half, box, opts);
+    defer probe.prediction.dec.deinit(a);
+    if (!std.mem.eql(u8, probe.prediction.dec.text, other.text)) return null;
+    keep = true;
+    return candidate;
+}
+
 fn predictResolved(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
     const initial = try predictStrip(a, tmp, net, src, box, opts);
     const dec = initial.prediction.dec;
@@ -1714,6 +1735,17 @@ fn predictResolved(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Net
         if (!supported or try losesAlignment(a, net, initial.prediction, result.prediction, opts)) {
             chosen.deinit(a);
             return initial;
+        }
+    }
+    if (net.norm_mode == .kraken_invert and best < 95 and substitutionIndex(dec.spans, chosen.spans) != null) {
+        const alt = predictContours(a, tmp, net, src, box, opts, chosen) catch |err| switch (err) {
+            error.InvalidDimensions, error.ImageTooLarge => null,
+            else => return err,
+        };
+        if (alt) |reading| {
+            dec.deinit(a);
+            chosen.deinit(a);
+            return reading;
         }
     }
     dec.deinit(a);
