@@ -1240,3 +1240,74 @@ regions 79 and 82 have identical grayscale pixels and dimensions but
 their references differ by six edits. A deterministic reader of those
 pixels alone must incur at least six edits across the pair. These
 limitations explain only part of the residual error.
+
+## Comparing zig-ocr with the upstream recognizers
+
+At `ae77d65` the fast Accelerate build read the same grayscale crops as
+Kraken 7.3 and Tesseract 5.5.4. Both Kraken runs and zig-ocr used
+`modern-print.safetensors`. Both Tesseract runs and zig-ocr used the
+English fast model listed above. The zig-ocr runs used line mode, beam
+width one and four workers. All six runs scored 54,234 regions on 636
+pages against 496,768 reference characters.
+
+The last column compares zig-ocr with the named upstream mode on each
+page using raw edit counts. The totals include the development forms.
+These are comparisons on the scans used to investigate recognition errors,
+so the observed gains may differ on unseen documents.
+
+| Reader | Edits (CER) | Exact regions | Pages zig-ocr won / tied / lost |
+|---|---:|---:|---:|
+| zig-ocr · Kraken | 137,171 (27.613%) | 28,571 | — |
+| Kraken box | 230,251 (46.350%) | 13,767 | 585 / 10 / 41 |
+| Kraken baseline | 149,164 (30.027%) | 25,872 | 544 / 42 / 50 |
+| zig-ocr · Tesseract | 129,511 (26.071%) | 33,864 | — |
+| Tesseract PSM 7 | 149,879 (30.171%) | 28,804 | 612 / 7 / 17 |
+| Tesseract PSM 13 | 148,843 (29.962%) | 28,672 | 622 / 7 / 7 |
+
+Each cell below gives **edits / exact regions** for one split.
+
+| Split | zig-ocr Kraken | Kraken box | Kraken baseline | zig-ocr Tesseract | PSM 7 | PSM 13 |
+|---|---:|---:|---:|---:|---:|---:|
+| FUNSD train | 14,842 / 14,615 | 40,538 / 7,925 | 19,419 / 13,313 | 8,881 / 17,576 | 13,735 / 15,883 | 13,550 / 15,816 |
+| FUNSD test | 6,669 / 5,615 | 17,478 / 2,892 | 8,332 / 5,183 | 3,935 / 6,800 | 6,633 / 6,070 | 6,196 / 6,102 |
+| SROIE | 81,668 / 7,732 | 138,668 / 2,326 | 86,622 / 6,790 | 72,526 / 8,769 | 83,737 / 6,242 | 83,347 / 6,163 |
+| GT4HistComment | 33,992 / 609 | 33,567 / 624 | 34,791 / 586 | 44,169 / 719 | 45,774 / 609 | 45,750 / 591 |
+
+Kraken's full-box mode made 425 fewer edits and matched 15 more regions
+than zig-ocr on the historical lines. Its advantage on that split is
+included in the totals. The full-box run emitted numerical warnings in
+Kraken's line normalizer. It returned a prediction for every crop and all
+predictions count. The extracted baseline mode had the lower overall CER
+of the two upstream Kraken modes.
+
+### Changes since `e01ccc8`
+
+* Strong enlargement can merge a faint dot into the stem below it.
+  On small grayscale lines the Kraken reader measures the dip in ink
+  coverage between them. It accepts a single dotted-letter change only
+  when the model agrees at two levels of separation. This saved 38 edits
+  on training forms and 14 on test forms, with 36 additional exact matches.
+* A diagonal can obscure the two openings inside a small printed oval.
+  The Tesseract reader checks for a closed rim and two openings on opposite
+  sides of the stroke. It averages opposite samples and requires the
+  same codec entry on two distinct input grids. This recovered 142 exact
+  receipt readings. Ten more readings changed at equal edit distance.
+
+Neither engine increased the error count on any region relative to
+`e01ccc8`. All 52 changed Kraken readings and 152 changed Tesseract
+readings matched on one worker. Including the historical cross-check on
+`sophokle1v3soph_0011` for each engine, all 239 checked word boxes fell
+inside their source crops. The reference conflict on that page remains.
+Both engines still score 72 edits above `6f245e2` there.
+
+### Remaining errors
+
+Kraken still missed 25,663 regions and Tesseract missed 20,370. Both
+missed 17,569. Case alone accounts for 2,904 and 4,508 misses respectively.
+For example, region 34 of `X51006311714` starts with “Dispensed medicines”
+in the scan and “DISPENSED MEDICINES” in the reference.
+
+On form `88547278_88547279`, zig-ocr with the Tesseract model made 20 fewer
+edits than PSM 13 on nonempty references and 66 more on empty ones. Region
+123 visibly contains “quotation”. Reading it exactly adds nine insertions
+against the empty reference. All these edits count in the raw results.
