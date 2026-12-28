@@ -1368,6 +1368,27 @@ test "only the displaced peak can confirm a single baseline substitution" {
     try std.testing.expect(!strongerSubstitution(&.{weak}, &.{strong}));
 }
 
+// The baseline probes have one or two rows of context on each side.
+// Check the intervening pitch in both vertical alignments. This is
+// supporting evidence only: never project these rows onto the page.
+fn confirmsIntermediatePitch(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Network, outer: line_band.Band, opts: ReadOptions, text: []const u8, score: f32) !bool {
+    const img = outer.image;
+    for (0..2) |offset| {
+        var band = outer;
+        band.image.height -= 1;
+        const start = offset * img.width;
+        band.image.pixels = img.pixels[start..][0 .. img.pixels.len - img.width];
+        const probe = predictSample(a, tmp, net, band, opts) catch |err| switch (err) {
+            error.InvalidDimensions, error.ImageTooLarge => continue,
+            else => return err,
+        };
+        const dec = probe.prediction.dec;
+        defer dec.deinit(a);
+        if (readingScore(dec.confidence, dec.entropy) > score and std.mem.eql(u8, dec.text, text)) return true;
+    }
+    return false;
+}
+
 fn predictResolved(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
     const initial = try predictStrip(a, tmp, net, src, box, opts);
     const dec = initial.prediction.dec;
@@ -1407,10 +1428,17 @@ fn predictResolved(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Net
     // decode the same sequence. Neither measurement may change its text.
     const margin: f32 = if (net.norm_mode == .tesseract_signed and confirmed) 0 else 3;
     const chosen = result.prediction.dec;
-    const unconfirmed = net.norm_mode == .kraken_invert and
-        chosen.entropy > dec.entropy and !std.mem.eql(u8, dec.text, chosen.text) and
-        !strongerSubstitution(dec.spans, chosen.spans);
-    if (best <= score + margin or unconfirmed or dropsCompanion(dec.spans, chosen.spans)) {
+    if (best <= score + margin or dropsCompanion(dec.spans, chosen.spans)) {
+        chosen.deinit(a);
+        return initial;
+    }
+    // Do not let higher peaks override increased frame uncertainty
+    // on a shorter transcription. For larger changes require a second
+    // reading of the complete sequence at an even higher score.
+    if (net.norm_mode == .kraken_invert and chosen.entropy > dec.entropy and
+        !std.mem.eql(u8, dec.text, chosen.text) and !strongerSubstitution(dec.spans, chosen.spans) and
+        (chosen.spans.len < dec.spans.len or !try confirmsIntermediatePitch(a, tmp, net, views[1], opts, chosen.text, best)))
+    {
         result.prediction.dec.deinit(a);
         return initial;
     }
