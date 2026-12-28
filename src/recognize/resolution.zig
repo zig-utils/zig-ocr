@@ -121,10 +121,15 @@ test "half-pixel measurements preserve polarity and source coordinates" {
 
 pub const Tone = enum { screen, root };
 
+pub const Lift = struct {
+    image: GrayImage,
+    faint_dominant: bool,
+};
+
 // Stretch weak strokes before resampling. A linear black/white stretch
 // cannot recover coverage when only a few pixels reach the ink endpoint.
 // Keep both endpoints fixed, including on light-on-dark scans.
-pub fn liftInk(a: std.mem.Allocator, src: GrayImage, tone: Tone) !?GrayImage {
+pub fn liftInk(a: std.mem.Allocator, src: GrayImage, tone: Tone) !?Lift {
     if (src.width < 3 or src.height < 5) return null;
     const paper = paperLevel(src) orelse return null;
     const lo, const hi = std.mem.minMax(u8, src.pixels);
@@ -155,7 +160,7 @@ pub fn liftInk(a: std.mem.Allocator, src: GrayImage, tone: Tone) !?GrayImage {
     }
     const dst = try GrayImage.init(a, src.width, src.height);
     for (src.pixels, dst.pixels) |v, *out| out.* = lut[v];
-    return dst;
+    return .{ .image = dst, .faint_dominant = faint > core };
 }
 
 // A few white specks can push the brightest sample past the actual
@@ -208,7 +213,9 @@ test "weak ink lift respects scan polarity, coverage and endpoints" {
     src.rowMut(0)[1] = 220;
     for ([_]Tone{ .screen, .root }, [_]u8{ 132, 120 }) |tone, expected| {
         for (0..2) |flip| {
-            const dst = (try liftInk(a, src, tone)).?;
+            const lift = (try liftInk(a, src, tone)).?;
+            const dst = lift.image;
+            try std.testing.expect(lift.faint_dominant);
             defer dst.deinit(a);
             try std.testing.expectEqualSlices(u8, src.pixels[0..2], dst.pixels[0..2]);
             try std.testing.expectEqual(if (flip == 0) expected else 255 - expected, dst.pixels[2]);
@@ -221,7 +228,8 @@ test "weak ink lift respects scan polarity, coverage and endpoints" {
     @memset(src.pixels[2..7], 20);
     try std.testing.expect(try liftInk(a, src, .screen) == null);
     const dense = (try liftInk(a, src, .root)).?;
-    defer dense.deinit(a);
+    defer dense.image.deinit(a);
+    try std.testing.expect(!dense.faint_dominant);
     @memset(src.pixels[8..], 220);
     try std.testing.expect(try liftInk(a, src, .root) == null);
 }

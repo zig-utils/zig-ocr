@@ -1488,10 +1488,14 @@ fn predictEdges(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Networ
 // to the decoded tokens. At half a token of extra context per token,
 // more blank frames can dilute mean entropy without resolving more ink.
 // Compare the integrated uncertainty per token on those grids.
-fn dilutesUncertainty(before: Prediction, after: Prediction) bool {
+fn dilutesUncertainty(before: Prediction, after: Prediction, faint_dominant: bool) bool {
     const b = before.dec;
     const o = after.dec;
     if (b.confidence < 80 or b.spans.len == 0 or o.spans.len == 0) return false;
+    // In a faded glyph the dark cores can be disconnected fragments.
+    // Counting those fragments as independent tokens biases the denominator
+    // against even a confident reading of the restored outline.
+    if (faint_dominant and o.spans.len == 1 and readingScore(o.confidence, o.entropy) >= 95) return false;
     const old_pitch = @as(f64, @floatFromInt(before.steps)) / @as(f64, @floatFromInt(b.spans.len));
     const new_pitch = @as(f64, @floatFromInt(after.steps)) / @as(f64, @floatFromInt(o.spans.len));
     return new_pitch >= 1.5 * old_pitch and new_pitch * o.entropy >= old_pitch * b.entropy;
@@ -1511,16 +1515,19 @@ test "signed contrast accounts for uncertainty per token when ink merges or scal
     after.dec.entropy = 0.03;
     after.steps = 9;
     after.dec.spans = tokens[0..1];
-    try std.testing.expect(dilutesUncertainty(before, after));
+    try std.testing.expect(dilutesUncertainty(before, after, false));
+    try std.testing.expect(!dilutesUncertainty(before, after, true));
+    after.dec.confidence = 94;
+    try std.testing.expect(dilutesUncertainty(before, after, true));
     after.dec.spans = &tokens;
-    try std.testing.expect(!dilutesUncertainty(before, after));
+    try std.testing.expect(!dilutesUncertainty(before, after, false));
     after.steps = 18;
     after.dec.entropy = 0.05;
-    try std.testing.expect(dilutesUncertainty(before, after));
+    try std.testing.expect(dilutesUncertainty(before, after, false));
     after.dec.entropy = 0.02;
-    try std.testing.expect(!dilutesUncertainty(before, after));
+    try std.testing.expect(!dilutesUncertainty(before, after, false));
     after.dec.spans = &.{};
-    try std.testing.expect(!dilutesUncertainty(before, after));
+    try std.testing.expect(!dilutesUncertainty(before, after, false));
 }
 
 fn predictContrast(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
@@ -1536,11 +1543,11 @@ fn predictContrast(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Net
         const dec = best.prediction.dec;
         const score = readingScore(dec.confidence, dec.entropy);
         if (score >= 95) break;
-        const lifted = (if (pass == 0)
-            try resolution.liftInk(tmp, src, tone)
+        const lift: resolution.Lift = if (pass == 0)
+            try resolution.liftInk(tmp, src, tone) orelse break
         else
-            try resolution.liftFromPaper(tmp, src)) orelse break;
-        const candidate = predictEdges(a, tmp, net, lifted, box, opts) catch |err| switch (err) {
+            .{ .image = try resolution.liftFromPaper(tmp, src) orelse break, .faint_dominant = false };
+        const candidate = predictEdges(a, tmp, net, lift.image, box, opts) catch |err| switch (err) {
             error.InvalidDimensions, error.ImageTooLarge => break,
             else => return err,
         };
@@ -1552,7 +1559,7 @@ fn predictContrast(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Net
         const quality = readingScore(other.confidence, other.entropy);
         if (other.text.len != 0 and other.entropy < limit and quality > score + 3 and
             (pass == 0 or quality >= 95) and !dropsCompanion(dec.spans, other.spans) and
-            (tone != .root or !dilutesUncertainty(best.prediction, candidate.prediction)))
+            (tone != .root or !dilutesUncertainty(best.prediction, candidate.prediction, lift.faint_dominant)))
         {
             dec.deinit(a);
             best = candidate;
