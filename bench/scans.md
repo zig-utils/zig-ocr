@@ -857,3 +857,69 @@ differed from the references. Of the 156 individual Kraken regressions
 on the original flagged pages, 40 returned to or beat their earlier edit
 counts. For Tesseract, 26 of 153 did so. Improvements elsewhere on the
 same page can offset an individual error in the page total.
+
+## Sampling pitch and grayscale coverage
+
+We compared `fd574f7` with the 636-page results for `6f245e2`.
+The 50 Kraken flags and 49 Tesseract flags are the pages whose edit
+counts had increased between `a2e9cce` and `6f245e2`. A flag clears
+when the page returns to or below its `a2e9cce` edit count. The final
+column includes every page above that level, including new losses.
+
+| Engine | Raw edits | Exact regions | Better / equal / worse pages vs `6f245e2` | Flags cleared | All above `a2e9cce` |
+|---|---:|---:|---:|---:|---:|
+| Kraken | 137,778 → 137,750 | 28,246 → 28,259 | 40 / 574 / 22 | 23 / 50 | 30 |
+| Tesseract | 129,917 → 129,837 | 33,628 → 33,660 | 44 / 588 / 4 | 9 / 49 | 40 |
+
+Of the original flags, 27 Kraken and 40 Tesseract pages remain above
+the earlier counts. Three more Kraken pages crossed above them.
+No additional Tesseract pages did. Kraken lost 21 previously exact
+regions and Tesseract lost two. The net counts include those losses.
+
+A page can improve because a different word was fixed. Among the
+individual regions that worsened on the flagged pages, 34 of 67 for
+Kraken and 8 of 81 for Tesseract returned to or beat their
+`a2e9cce` edit counts.
+
+### What changed
+
+Kraken's baseline margins change the number of frames over which
+the decoder averages uncertainty. For a single substitution it can now
+compare the two competing token probabilities directly. For other
+readings with higher frame uncertainty it requires the same or more
+tokens and a stronger reading of the complete sequence at an
+intermediate margin. The confirming pass supplies no page coordinates.
+On `0001129658`, Kraken recovered `OPERATOR` in region 142, but
+region 145 changed from `AS` to `A5`.
+
+Darkening can merge neighboring glyphs or alter the width used by
+Tesseract. When the average number of frames per token grows by at
+least half on a confident reading, the comparison also checks total
+frame entropy divided by token count. On `0001477983`, region 13 went
+from `@` back to `(d)`. On `X51006555833`, region 57 returned from
+`@.8@` to `0.80`.
+
+When the brightest samples are outliers, Tesseract can estimate
+paper from the background quartile. This second comparison alone
+removed 54 receipt edits and added 24 net exact matches relative
+to `f312479`. It recovered `6.65SR` and `5.60SR` on `X51005605287`,
+but changed `SDN` to `SON` on `X51005806718`. All region numbers are
+zero-based.
+
+### Verification
+
+We ran the fast Accelerate build of `fd574f7` on all 54,234 regions
+with each engine. The raw text, confidence and entropy matched the
+debug runs at CLI precision for all 108,468 readings. The Kraken debug
+run used `f312479` and the Tesseract debug run used `fd574f7`.
+We also ran the latter build with a single worker for every changed
+transcription and every region that had worsened on a flagged page.
+All 330 readings agreed with batch mode and all 459 word boxes fit
+inside their original crops.
+
+The counts retain all reference text and all model output, including
+case, spaces and punctuation. There are 25,975 Kraken and 20,574
+Tesseract regions with at least one difference. For example, Kraken
+still reads `REVISED` as `REVDED` on `0060136394` and Tesseract reads
+`35.03` as `3.8` on `X51006556603`. The contradictory labels on identical
+crops described above also remain in the sample.
