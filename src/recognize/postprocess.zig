@@ -124,6 +124,14 @@ fn stripLeadingLabelPrefix(s: []const u8) ?[]const u8 {
         std.ascii.eqlIgnoreCase(head, "hte") or
         std.ascii.eqlIgnoreCase(head, "te") or
         std.ascii.eqlIgnoreCase(head, "ne");
+    // A clipped left edge of "Name:" can leave a vertical stroke before
+    // "me" or "ame". Require the printed colon and a lowercase fragment
+    // so surnames like "Lame, Anna" survive.
+    if (!match and punct == ':') {
+        match = std.mem.eql(u8, head, "ıme") or std.mem.eql(u8, head, "ime") or
+            std.mem.eql(u8, head, "iame") or std.mem.eql(u8, head, "lame") or
+            std.mem.eql(u8, head, "rame");
+    }
     if (!match and (punct == ':' or punct == ';')) {
         // 1-2 UTF-8 letters followed by `:` or `;` (e.g. `e:`, `Ae:`, `ä:`), NEVER stripping `Dr,` / `v,`!
         var cp_count: usize = 0;
@@ -370,6 +378,17 @@ test "cleanFormNameReading matches nsdap-registry test suite and archival edge c
     const a = std.testing.allocator;
     const cases = [_][2][]const u8{
         .{ "me: Abbing Vorname: Elisabeth", "Abbing Elisabeth" },
+        .{ "ıme: Alberty Anneliese", "Alberty Anneliese" },
+        .{ "ime:  Alberts Luise", "Alberts Luise" },
+        .{ "iame: Albert Reta", "Albert Reta" },
+        .{ "lame: Albertsen Ernst", "Albertsen Ernst" },
+        .{ "rame: Alberts Anna", "Alberts Anna" },
+        .{ "ıme:Becker Käthe", "Becker Käthe" },
+        .{ "Ime Albert", "Ime Albert" },
+        .{ "Lame, Anna", "Lame, Anna" },
+        .{ "Lame: Anna", "Lame: Anna" },
+        .{ "lame, Anna", "lame, Anna" },
+        .{ "Becker ime: Paul", "Becker ime: Paul" },
         .{ "Ae: Arend Hermann", "Arend Hermann" },
         .{ "Achatz First name", "Achatz" },
         .{ "Alscher Ernst Wohnu", "Alscher Ernst" },
