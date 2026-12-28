@@ -240,9 +240,25 @@ git show b2b1156:models/modern-print.safetensors > "$work/thermal.safetensors"
 python3 models/training/transfer.py "$work/thermal.safetensors" \
   models/antiqua.safetensors "$work/modern-print.safetensors"
 shasum -a 256 "$work/modern-print.safetensors"
+python3 models/training/test_transfer.py
 ```
 
 [transfer.py](transfer.py) checks both inputs, interpolates the shared
 weights (85% thermal, 15% Antiqua) in FP32, and rounds once to FP16.
 It copies the extended alphabet and its 13 additional classifier rows
-from Antiqua. It verifies the output SHA-256 before writing the file.
+from Antiqua. The script checks this intermediate checkpoint against
+the SHA-256 recorded for the blended model at `020948f`.
+
+The blended model supplies the convolution layers and first bidirectional
+LSTM. For each direction in the last two LSTMs, the script places the
+200 blended units alongside 200 Antiqua units. Each group has its own
+recurrent state. Both see the same first-layer output. The final LSTM
+receives the matching forward and reverse features from the previous
+layer. All four gates use this ordering.
+
+One CTC head combines these features. Rows for Greek characters and
+combining marks use the Antiqua group. The remaining rows, including
+the blank, use the blended group. Every label competes at every time
+step. The script verifies the final SHA-256 before writing the file.
+The tests check the combined matrix products against independent gate
+and output calculations.
