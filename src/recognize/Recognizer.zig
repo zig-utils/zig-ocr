@@ -1301,8 +1301,47 @@ fn hasPaperTexture(src: Image.GrayImage) bool {
     return samples.rank(9 * samples.count / 10) - samples.rank(3 * samples.count / 4) >= 2;
 }
 
-fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
+const resolution = @import("resolution.zig");
+
+// Keep the time axis and page coordinates from the same forward pass.
+// Compare each grid directly with the incumbent, without recursively
+// repeating stroke reconstruction and the other scale searches.
+fn predictSample(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Network, band: line_band.Band, opts: ReadOptions) !LinePrediction {
+    const view = try recognitionView(tmp, net, band.image, band.box);
+    return .{ .prediction = try predictScale(a, net, view.image, opts), .box = view.box };
+}
+
+fn predictResolved(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
     const initial = try predictStrip(a, tmp, net, src, box, opts);
+    const dec = initial.prediction.dec;
+    errdefer dec.deinit(a);
+    const score = readingScore(dec.confidence, dec.entropy);
+    if (net.input_width != 0 or score >= 95 or isBitonal(src)) return initial;
+    if (net.norm_mode != .kraken_invert or net.seg_type != .baselines or net.one_channel_mode != 'L') return initial;
+    const views = try resolution.baseline(tmp, src, box, net.input_height) orelse return initial;
+    var winner: ?LinePrediction = null;
+    errdefer if (winner) |prev| prev.prediction.dec.deinit(a);
+    var best = score + 3;
+    for (views) |band| {
+        const sample = predictSample(a, tmp, net, band, opts) catch |err| switch (err) {
+            error.InvalidDimensions, error.ImageTooLarge => continue,
+            else => return err,
+        };
+        const other = sample.prediction.dec;
+        const quality = readingScore(other.confidence, other.entropy);
+        if (other.text.len != 0 and quality > best) {
+            if (winner) |prev| prev.prediction.dec.deinit(a);
+            best = quality;
+            winner = sample;
+        } else other.deinit(a);
+    }
+    if (winner == null) return initial;
+    dec.deinit(a);
+    return winner.?;
+}
+
+fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
+    const initial = try predictResolved(a, tmp, net, src, box, opts);
     errdefer initial.prediction.dec.deinit(a);
     if (net.input_width != 0 or net.norm_mode != .tesseract_signed) return initial;
     const dec = initial.prediction.dec;

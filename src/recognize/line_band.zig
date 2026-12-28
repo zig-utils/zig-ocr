@@ -35,7 +35,7 @@ pub const Ink = struct {
         return self.withMargin(tmp, src, box, (self.end - self.top + 1) / 2);
     }
 
-    fn withMargin(self: Ink, tmp: std.mem.Allocator, src: GrayImage, box: BBox, m: u32) !?Band {
+    pub fn withMargin(self: Ink, tmp: std.mem.Allocator, src: GrayImage, box: BBox, m: u32) !?Band {
         const top = self.top -| m;
         const end = @min(src.height, self.end + m);
         const above = m -| self.top;
