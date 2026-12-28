@@ -2013,6 +2013,65 @@ fn predictContrast(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Net
 }
 
 fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
+    const original = try predictSparseInk(a, tmp, line, net, src, box, opts);
+    const dec = original.prediction.dec;
+    errdefer dec.deinit(a);
+    if (net.input_width != 0 or dec.spans.len != 1 or readingScore(dec.confidence, dec.entropy) >= 90) return original;
+    if (net.norm_mode == .kraken_invert and (net.seg_type != .baselines or net.one_channel_mode != 'L')) return original;
+    const extent = resolution.narrow(src) orelse return original;
+    const replacement = try predictNarrow(a, tmp, line, net, src, box, opts, extent, dec) orelse return original;
+    dec.deinit(a);
+    return replacement;
+}
+
+// The body height of an isolated glyph is ambiguous. Check the central
+// estimate and two neighboring scales. Keep the best complete pass only
+// if a distinct grid independently decodes the same codec entry.
+fn predictNarrow(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions, extent: resolution.Narrow, original: ctc.DecodedSequence) !?LinePrediction {
+    var samples: [3]?LinePrediction = @splat(null);
+    defer for (samples) |sample| {
+        if (sample) |v| v.prediction.dec.deinit(a);
+    };
+    const score = readingScore(original.confidence, original.entropy);
+    var best = score + 10;
+    var winner: ?usize = null;
+    var height = src.height;
+    for ([_]u32{ 3, 4, 6 }, 0..) |margin, i| {
+        const img = try extent.context(tmp, src, margin) orelse continue;
+        if (img.height == height) continue;
+        height = img.height;
+        const sample = predictSparseInk(a, tmp, line, net, img, box, opts) catch |err| switch (err) {
+            error.InvalidDimensions, error.ImageTooLarge => continue,
+            else => return err,
+        };
+        samples[i] = sample;
+        const dec = sample.prediction.dec;
+        const quality = readingScore(dec.confidence, dec.entropy);
+        if (quality > best) {
+            best = quality;
+            winner = i;
+        }
+    }
+    const index = winner orelse return null;
+    const chosen = samples[index].?.prediction.dec;
+    if (chosen.spans.len != 1 or chosen.entropy >= original.entropy or std.mem.eql(u8, chosen.text, original.text)) return null;
+    for (samples, 0..) |sample, i| {
+        if (i == index) continue;
+        const probe = (sample orelse continue).prediction.dec;
+        if (probe.spans.len != 1 or probe.spans[0].label != chosen.spans[0].label or
+            probe.spans[0].mapping != chosen.spans[0].mapping) continue;
+        // Extra paper can move the signed contrast scanline. Its second
+        // measurement must independently reduce frame uncertainty.
+        if (net.norm_mode == .tesseract_signed and
+            (readingScore(probe.confidence, probe.entropy) <= score + 3 or probe.entropy >= original.entropy)) continue;
+        const result = samples[index];
+        samples[index] = null;
+        return result;
+    }
+    return null;
+}
+
+fn predictSparseInk(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
     const original = try predictWithMargin(a, tmp, line, net, src, box, opts);
     const before = original.prediction.dec;
     errdefer before.deinit(a);

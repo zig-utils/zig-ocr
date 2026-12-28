@@ -431,3 +431,67 @@ test "a weak stroke population sets the endpoint only for sparse cores" {
     @memset(img.pixels[192..320], 184);
     try std.testing.expect(try sparseInk(a, img, .screen) == null);
 }
+
+pub const Narrow = struct {
+    top: u32,
+    end: u32,
+    paper: u8,
+
+    // Recover line context without manufacturing horizontal samples or
+    // projecting the synthetic paper back into the page.
+    pub fn context(self: Narrow, a: std.mem.Allocator, src: GrayImage, eighths: u32) !?GrayImage {
+        const margin = ((self.end - self.top) * eighths + 4) / 8;
+        const above = margin -| self.top;
+        const below = margin -| (src.height - self.end);
+        if (above + below == 0) return null;
+        _ = Image.validateDimensions(src.width, src.height + above + below) catch return null;
+        return try src.pad(a, 0, above, 0, below, self.paper);
+    }
+};
+
+// A tight single-glyph box gives a narrow stem the height of a full
+// line. Require measurable paper on all sides: a stroke clipped by the
+// crop cannot establish either the aspect ratio or the baseline.
+pub fn narrow(src: GrayImage) ?Narrow {
+    if (src.width < 3 or src.height < 14 or src.width > 4 * src.height) return null;
+    const paper = paperLevel(src) orelse return null;
+    const lo, const hi = std.mem.minMax(u8, src.pixels);
+    var top = src.height;
+    var end: u32 = 0;
+    var left = src.width;
+    var right: u32 = 0;
+    for (0..src.height) |y| {
+        for (src.row(@intCast(y)), 0..) |px, x| {
+            if (2 * @abs(@as(i16, paper) - px) < hi - lo) continue;
+            top = @min(top, @as(u32, @intCast(y)));
+            end = @intCast(y + 1);
+            left = @min(left, @as(u32, @intCast(x)));
+            right = @max(right, @as(u32, @intCast(x + 1)));
+        }
+    }
+    if (top == 0 or left == 0 or end == src.height or right == src.width) return null;
+    if (end -| top < 12 or 3 * (right - left) >= 2 * (end - top)) return null;
+    return .{ .top = top, .end = end, .paper = paper };
+}
+
+test "narrow glyph context balances the core without clipping grayscale edges" {
+    const a = std.testing.allocator;
+    var img = try GrayImage.initFill(a, 12, 20, 239);
+    defer img.deinit(a);
+    for (2..18) |y| @memset(img.rowMut(@intCast(y))[4..8], 20);
+    img.pixels[0] = 188;
+    for (0..2) |_| {
+        const extent = narrow(img).?;
+        const padded = (try extent.context(a, img, 4)).?;
+        defer padded.deinit(a);
+        try std.testing.expectEqual(32, padded.height);
+        try std.testing.expectEqualSlices(u8, img.pixels, padded.pixels[6 * 12 ..][0..img.pixels.len]);
+        try std.testing.expectEqual(img.row(0)[2], padded.row(0)[2]);
+        for (img.pixels) |*v| v.* = 255 - v.*;
+    }
+    img.rowMut(4)[0] = 0;
+    try std.testing.expect(narrow(img) == null);
+    img.rowMut(4)[0] = 239;
+    @memset(img.rowMut(3)[1..12], 0);
+    try std.testing.expect(narrow(img) == null);
+}
