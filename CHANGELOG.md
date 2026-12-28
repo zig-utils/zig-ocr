@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.8.26 (2026-12-28)
+
+[Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.25...v0.8.26)
+
+- Preserve a spaced hyphen between surname parts followed by a given name.
+- Keep the printed final period on engineering titles.
+- Remove detached name labels with a dotless initial and a rule in place of the colon.
+
 ## v0.8.25 (2026-12-28)
 
 [Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.24...v0.8.25)
