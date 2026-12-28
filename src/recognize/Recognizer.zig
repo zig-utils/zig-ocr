@@ -1393,15 +1393,20 @@ test "scale comparison does not credit a surviving peak for dropping its compani
 // A change of margin alters the number of blank frames. Compare the
 // competing peaks directly when the alignment differs at just one token.
 // A codec entry can share its leading class with another entry.
-fn strongerSubstitution(before: []const ctc.CharSpan, after: []const ctc.CharSpan) bool {
-    if (before.len != after.len) return false;
-    var changed = false;
-    for (before, after) |left, right| {
+fn substitutionIndex(before: []const ctc.CharSpan, after: []const ctc.CharSpan) ?usize {
+    if (before.len != after.len) return null;
+    var changed: ?usize = null;
+    for (before, after, 0..) |left, right, i| {
         if (left.label == right.label and left.mapping == right.mapping) continue;
-        if (changed or right.prob <= left.prob) return false;
-        changed = true;
+        if (changed != null) return null;
+        changed = i;
     }
     return changed;
+}
+
+fn strongerSubstitution(before: []const ctc.CharSpan, after: []const ctc.CharSpan) bool {
+    const i = substitutionIndex(before, after) orelse return false;
+    return after[i].prob > before[i].prob;
 }
 
 test "only the displaced peak can confirm a single baseline substitution" {
@@ -1478,6 +1483,73 @@ fn recoversAtSameScale(a: std.mem.Allocator, net: *const Network, initial: Predi
     return false;
 }
 
+// A vertical shift is evidence about alignment only if neither
+// direction would cut through a stroke. Keep the grid size fixed.
+fn canShiftRows(input: Tensor, rows: usize) bool {
+    if (input.shape.c != 1 or input.shape.h <= 2 * rows) return false;
+    const n = rows * input.shape.w;
+    for (input.data[0..n], input.data[input.data.len - n ..]) |top, bottom| {
+        if (@max(top, bottom) >= 0.5) return false;
+    }
+    return true;
+}
+
+test "vertical pooling probes preserve ink touching either edge" {
+    const a = std.testing.allocator;
+    const input = try Tensor.init(a, .{ .n = 1, .c = 1, .h = 5, .w = 2 });
+    defer input.deinit(a);
+    @memcpy(input.data, &[_]f32{ 0, 0, 0, 0, 1, 1, 0, 0, 0, 0 });
+    try std.testing.expect(canShiftRows(input, 2));
+    try std.testing.expect(!canShiftRows(input, 3));
+    input.data[3] = 0.5;
+    try std.testing.expect(!canShiftRows(input, 2));
+    try std.testing.expect(canShiftRows(input, 1));
+    input.data[9] = 1;
+    try std.testing.expect(!canShiftRows(input, 1));
+}
+
+// At fivefold enlargement one or two model rows are less than half
+// a source row. A changed label or token count within that distance
+// can indicate that a stem or dot crossed a pooling boundary.
+fn losesAlignment(a: std.mem.Allocator, net: *const Network, initial: Prediction, candidate: Prediction, opts: ReadOptions) !bool {
+    const i = substitutionIndex(initial.dec.spans, candidate.dec.spans) orelse return false;
+    const original = initial.source orelse return false;
+    const proposed = candidate.source orelse return false;
+    var pass = std.heap.ArenaAllocator.init(a);
+    defer pass.deinit();
+    const tmp = pass.allocator();
+    const alt = try lineToInputTensorDetailed(tmp, net, proposed);
+    const base = try lineToInputTensorDetailed(tmp, net, original);
+    const scratch = try tmp.alloc(f32, @max(alt.tensor.data.len, base.tensor.data.len));
+    for (1..3) |rows| {
+        if (!canShiftRows(alt.tensor, rows) or !canShiftRows(base.tensor, rows)) break;
+        if (!try holdsAlignment(a, net, candidate, alt, scratch, rows, i, opts, false) and
+            try holdsAlignment(a, net, initial, base, scratch, rows, i, opts, true)) return true;
+    }
+    return false;
+}
+
+fn holdsAlignment(a: std.mem.Allocator, net: *const Network, reading: Prediction, input: LineTensorInfo, scratch: []f32, rows: usize, i: usize, opts: ReadOptions, require_majority: bool) !bool {
+    const data = input.tensor.data;
+    const n = rows * input.tensor.shape.w;
+    var shifted = input;
+    const dst = scratch[0..data.len];
+    shifted.tensor.data = dst;
+    for ([_]bool{ false, true }) |down| {
+        const offset: usize = if (down) n else 0;
+        @memset(dst, 0);
+        @memcpy(dst[offset..][0 .. data.len - n], data[n - offset ..][0 .. data.len - n]);
+        const probe = try predictTensor(a, net, reading.source.?, shifted, opts, false);
+        defer probe.dec.deinit(a);
+        const spans = probe.dec.spans;
+        if (spans.len != reading.dec.spans.len or !std.mem.eql(u8, reading.dec.text, probe.dec.text)) return false;
+        const token = reading.dec.spans[i];
+        if (spans[i].label != token.label or spans[i].mapping != token.mapping) return false;
+        if (require_majority and spans[i].prob <= 0.5) return false;
+    }
+    return true;
+}
+
 // The baseline probes have one or two rows of context on each side.
 // Check the intervening pitch in both vertical alignments. This is
 // supporting evidence only: never project these rows onto the page.
@@ -1542,16 +1614,19 @@ fn predictResolved(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Net
         chosen.deinit(a);
         return initial;
     }
-    // Do not let higher peaks override increased frame uncertainty
-    // on a shorter transcription. For larger changes require a second
-    // reading of the complete sequence at an even higher score.
     if (net.norm_mode == .kraken_invert and chosen.entropy > dec.entropy and
-        !std.mem.eql(u8, dec.text, chosen.text) and
-        (!strongerSubstitution(dec.spans, chosen.spans) or try recoversAtSameScale(a, net, initial.prediction, result.prediction, opts, best)) and
-        (chosen.spans.len < dec.spans.len or !try confirmsIntermediatePitch(a, tmp, net, views[1], opts, chosen.text, best)))
+        !std.mem.eql(u8, dec.text, chosen.text))
     {
-        result.prediction.dec.deinit(a);
-        return initial;
+        // When a stronger substitution is not independently supported,
+        // require another pitch to confirm the complete sequence.
+        const stronger = strongerSubstitution(dec.spans, chosen.spans) and
+            !try recoversAtSameScale(a, net, initial.prediction, result.prediction, opts, best);
+        const supported = stronger or (chosen.spans.len >= dec.spans.len and
+            try confirmsIntermediatePitch(a, tmp, net, views[1], opts, chosen.text, best));
+        if (!supported or try losesAlignment(a, net, initial.prediction, result.prediction, opts)) {
+            chosen.deinit(a);
+            return initial;
+        }
     }
     dec.deinit(a);
     return result;
