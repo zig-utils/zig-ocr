@@ -79,6 +79,26 @@ pub const GrayImage = struct {
         }
     }
 
+    /// Measure row ink in adjacent vertical bands, in row-major order.
+    /// Band i starts at floor(i * width / bands). A single band sums
+    /// each full row. Validate the entire rectangle before writing.
+    pub fn projectInkRows(self: GrayImage, x: u32, y: u32, w: u32, white: u8, bands: u32, sums: []u32) !void {
+        if (x >= self.width or y >= self.height or w == 0 or w > self.width - x or
+            bands == 0 or bands > w or sums.len == 0 or sums.len % bands != 0 or
+            sums.len / bands > self.height - y) return error.InvalidArgument;
+        for (0..sums.len / bands) |dy| {
+            const pixels = self.row(y + @as(u32, @intCast(dy)))[x..][0..w];
+            var left: usize = 0;
+            for (0..bands) |i| {
+                const right = (i + 1) * w / bands;
+                var sum: u32 = 0;
+                for (pixels[left..right]) |value| sum += white -| value;
+                sums[dy * bands + i] = sum;
+                left = right;
+            }
+        }
+    }
+
     pub fn crop(self: GrayImage, allocator: std.mem.Allocator, x0: u32, y0: u32, w: u32, h: u32) !GrayImage {
         if (x0 >= self.width or y0 >= self.height or w == 0 or h == 0) return error.InvalidDimensions;
         const cw = @min(w, self.width - x0);
@@ -482,4 +502,22 @@ test "column projection checks bounds before writing and includes the final row"
     try std.testing.expectError(error.InvalidArgument, img.projectInk(2, 1, 1, 200, &result));
     try std.testing.expectError(error.InvalidArgument, img.projectInk(1, 1, 0xffffffff, 200, &result));
     try std.testing.expectEqualSlices(u32, &.{ 390, 110 }, &result);
+}
+
+test "row profiles cover an offset rectangle and split uneven widths without dropping ink" {
+    const a = std.testing.allocator;
+    const img = try GrayImage.init(a, 4, 3);
+    defer img.deinit(a);
+    @memcpy(img.pixels, &[_]u8{ 0, 0, 0, 0, 0, 10, 230, 100, 0, 0, 90, 20 });
+    var result = [_]u32{ 100, 100, 100, 100 };
+    try img.projectInkRows(1, 1, 3, 200, 2, &result);
+    try std.testing.expectEqualSlices(u32, &.{ 190, 100, 200, 290 }, &result);
+    try std.testing.expectError(error.InvalidArgument, img.projectInkRows(1, 1, 3, 200, 0, &result));
+    try std.testing.expectError(error.InvalidArgument, img.projectInkRows(1, 1, 3, 200, 4, &result));
+    try std.testing.expectError(error.InvalidArgument, img.projectInkRows(1, 1, 3, 200, 2, result[0..3]));
+    try std.testing.expectError(error.InvalidArgument, img.projectInkRows(1, 2, 3, 200, 2, &result));
+    try std.testing.expectError(error.InvalidArgument, img.projectInkRows(1, 1, 0xffffffff, 200, 2, &result));
+    try std.testing.expectEqualSlices(u32, &.{ 190, 100, 200, 290 }, &result);
+    try img.projectInkRows(1, 1, 3, 200, 1, result[0..2]);
+    try std.testing.expectEqualSlices(u32, &.{ 290, 490 }, result[0..2]);
 }
