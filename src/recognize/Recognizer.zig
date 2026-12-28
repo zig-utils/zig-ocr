@@ -2069,7 +2069,7 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
     };
     const after = sample.prediction.dec;
     if (readingScore(after.confidence, after.entropy) >= 90 and after.entropy < before.entropy and
-        preservesTokens(before.spans, after.spans))
+        recoversInk(before.spans, after.spans, net.codec))
     {
         before.deinit(a);
         return sample;
@@ -2078,26 +2078,40 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
     return original;
 }
 
-// Require one insertion, with every old codec entry preserved in order.
-// The class alone cannot distinguish mappings with a common prefix.
-fn preservesTokens(before: []const ctc.CharSpan, after: []const ctc.CharSpan) bool {
+// A gap between peaks can encode a word boundary, but that cannot
+// account for an extra group of ink. Check the complete codec mapping
+// because a separator and a visible glyph can share a leading class.
+fn recoversInk(before: []const ctc.CharSpan, after: []const ctc.CharSpan, codec: @import("../model/codec.zig").Codec) bool {
     if (before.len == 0 or after.len != before.len + 1) return false;
     var i: usize = 0;
     for (after) |token| {
-        if (i < before.len and token.label == before[i].label and token.mapping == before[i].mapping) i += 1;
+        if (i < before.len and token.label == before[i].label and token.mapping == before[i].mapping) {
+            i += 1;
+        } else if (std.mem.trim(u8, token.text(codec), " \t\r\n").len == 0) return false;
     }
     return i == before.len;
 }
 
-test "a recovered token must preserve every existing multi-ID mapping in order" {
-    const x = ctc.CharSpan{ .label = 4, .mapping = 5, .start_t = 0, .end_t = 1, .prob = 1 };
+test "a recovered peak must add ink and preserve existing multi-ID mappings in order" {
+    const a = std.testing.allocator;
+    const codec = try @import("../model/codec.zig").Codec.initFromMappings(a, &.{
+        .{ .text = "A B", .ids = &.{ 1, 2 } },
+        .{ .text = " ", .ids = &.{ 1, 3 } },
+        .{ .text = "C", .ids = &.{ 1, 4 } },
+    }, 5, .nfc, .kraken);
+    defer codec.deinit(a);
+    const x = ctc.CharSpan{ .label = 1, .mapping = 0, .start_t = 0, .end_t = 1, .prob = 1 };
+    var space = x;
+    space.mapping = 1;
     var y = x;
-    y.mapping = 6;
-    try std.testing.expect(preservesTokens(&.{x}, &.{ y, x }));
-    try std.testing.expect(preservesTokens(&.{ x, y }, &.{ x, x, y }));
-    try std.testing.expect(!preservesTokens(&.{x}, &.{ y, y }));
-    try std.testing.expect(!preservesTokens(&.{ x, y }, &.{ y, x, x }));
-    try std.testing.expect(!preservesTokens(&.{x}, &.{ x, y, y }));
+    y.mapping = 2;
+    try std.testing.expect(recoversInk(&.{x}, &.{ y, x }, codec));
+    try std.testing.expect(recoversInk(&.{ x, y }, &.{ x, x, y }, codec));
+    try std.testing.expect(recoversInk(&.{ space, y }, &.{ space, x, y }, codec));
+    try std.testing.expect(!recoversInk(&.{ x, y }, &.{ x, space, y }, codec));
+    try std.testing.expect(!recoversInk(&.{x}, &.{ y, y }, codec));
+    try std.testing.expect(!recoversInk(&.{ x, y }, &.{ y, x, x }, codec));
+    try std.testing.expect(!recoversInk(&.{x}, &.{ x, y, y }, codec));
 }
 
 // Resizing a pair of small marks can make their fringes look like a
