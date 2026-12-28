@@ -21,7 +21,7 @@ fn paperLevel(src: GrayImage) ?u8 {
 // At high enlargement an antialiased edge can close a counter or join
 // adjacent stems. Measure the core separately from the half-coverage
 // contour in the original scan, before any enlargement or contrast lift.
-pub const Coverage = enum(u8) { half = 2, core = 3 };
+pub const Coverage = enum(u8) { half = 4, midpoint = 5, core = 6 };
 
 pub fn contour(a: std.mem.Allocator, src: GrayImage, level: Coverage) !?GrayImage {
     const paper = paperLevel(src) orelse return null;
@@ -29,21 +29,25 @@ pub fn contour(a: std.mem.Allocator, src: GrayImage, level: Coverage) !?GrayImag
     const threshold = @as(u16, hi - lo) * @backingInt(level);
     const dst = try GrayImage.init(a, src.width, src.height);
     for (src.pixels, dst.pixels) |v, *pixel| {
-        pixel.* = if (4 * @abs(@as(i16, paper) - v) >= threshold) 0 else 255;
+        pixel.* = if (8 * @abs(@as(i16, paper) - v) >= threshold) 0 else 255;
     }
     return dst;
 }
 
-test "core and half-coverage measurements use the observed range in both polarities" {
+test "core, midpoint and half-coverage measurements use the observed range in both polarities" {
     const a = std.testing.allocator;
     const src = try GrayImage.initFill(a, 5, 3, 224);
     defer src.deinit(a);
     @memcpy(src.pixels[0..5], &[_]u8{ 24, 74, 75, 124, 125 });
+    @memcpy(src.pixels[5..10], &[_]u8{ 98, 99, 100, 101, 102 });
     for (0..2) |_| {
         const core = (try contour(a, src, .core)).?;
         defer core.deinit(a);
         const half = (try contour(a, src, .half)).?;
         defer half.deinit(a);
+        const mid = (try contour(a, src, .midpoint)).?;
+        defer mid.deinit(a);
+        try std.testing.expectEqualSlices(u8, &.{ 0, 0, 255, 255, 255 }, mid.row(1));
         try std.testing.expectEqualSlices(u8, &.{ 0, 0, 255, 255, 255 }, core.row(0));
         try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 255 }, half.row(0));
         for (src.pixels) |*v| v.* = 255 - v.*;

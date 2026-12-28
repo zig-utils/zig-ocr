@@ -1656,6 +1656,14 @@ fn predictContours(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Net
     const probe = try predictStrip(a, tmp, net, half, box, opts);
     defer probe.prediction.dec.deinit(a);
     if (!std.mem.eql(u8, probe.prediction.dec.text, other.text)) return null;
+    // Matching endpoints can hide a change of glyph in between, e.g.
+    // when a diagonal breaks before two neighboring stems separate.
+    const mid = try resolution.contour(tmp, src, .midpoint) orelse return null;
+    if (!std.mem.eql(u8, mid.pixels, core.pixels) and !std.mem.eql(u8, mid.pixels, half.pixels)) {
+        const check = try predictStrip(a, tmp, net, mid, box, opts);
+        defer check.prediction.dec.deinit(a);
+        if (!std.mem.eql(u8, check.prediction.dec.text, other.text)) return null;
+    }
     keep = true;
     return candidate;
 }
