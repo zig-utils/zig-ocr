@@ -2172,25 +2172,43 @@ fn predictDiagonal(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.A
 }
 
 fn predictTittle(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
-    const original = try predictBodies(a, tmp, line, net, src, box, opts);
-    const before = original.prediction.dec;
-    errdefer before.deinit(a);
+    var best = try predictBodies(a, tmp, line, net, src, box, opts);
+    errdefer best.prediction.dec.deinit(a);
     if (net.norm_mode != .kraken_invert or net.input_width != 0 or net.seg_type != .baselines or
-        net.one_channel_mode != 'L' or 6 * src.height > net.input_height or before.spans.len == 0) return original;
-    const views = try @import("tittle.zig").measure(tmp, src) orelse return original;
+        net.one_channel_mode != 'L' or 6 * src.height > net.input_height or best.prediction.dec.spans.len == 0) return best;
+
+    // Test the stronger serif cue first. In mixed type, altering both
+    // kinds of stem together can displace two peaks at once. Carry each
+    // confirmed change into the next pass and preserve its codec entry.
+    const tittle = @import("tittle.zig");
+    var input = src;
+    for ([_]tittle.Stem{ .flared, .straight }) |kind| {
+        const views = try tittle.measure(tmp, input, kind) orelse continue;
+        const before = best.prediction.dec;
+        const candidate = try confirmTittle(a, tmp, line, net, views, box, opts, before) orelse continue;
+        before.deinit(a);
+        best = candidate;
+        input = views.medium;
+    }
+    return best;
+}
+
+fn confirmTittle(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, views: @import("tittle.zig").Views, box: seg_types.BBox, opts: ReadOptions, before: ctc.DecodedSequence) !?LinePrediction {
     const first = predictBodies(a, tmp, line, net, views.light, box, opts) catch |err| switch (err) {
-        error.InvalidDimensions, error.ImageTooLarge => return original,
+        error.InvalidDimensions, error.ImageTooLarge => return null,
         else => return err,
     };
     const probe = first.prediction.dec;
     defer probe.deinit(a);
-    const i = substitutionIndex(before.spans, probe.spans) orelse return original;
+    const i = substitutionIndex(before.spans, probe.spans) orelse return null;
     // The evidence is specific to a dot above a stem. Do not use the
     // altered view to justify unrelated substitutions in nearby letters.
+    const previous = before.spans[i].text(net.codec);
+    if (std.mem.eql(u8, previous, "i") or std.mem.eql(u8, previous, "j")) return null;
     const glyph = probe.spans[i].text(net.codec);
-    if (!std.mem.eql(u8, glyph, "i") and !std.mem.eql(u8, glyph, "j")) return original;
+    if (!std.mem.eql(u8, glyph, "i") and !std.mem.eql(u8, glyph, "j")) return null;
     const second = predictBodies(a, tmp, line, net, views.medium, box, opts) catch |err| switch (err) {
-        error.InvalidDimensions, error.ImageTooLarge => return original,
+        error.InvalidDimensions, error.ImageTooLarge => return null,
         else => return err,
     };
     const after = second.prediction.dec;
@@ -2198,11 +2216,10 @@ fn predictTittle(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.All
         after.spans[i].label == probe.spans[i].label and after.spans[i].mapping == probe.spans[i].mapping and
         @min(after.spans[i].prob, probe.spans[i].prob) >= 0.9)
     {
-        before.deinit(a);
         return second;
     }
     after.deinit(a);
-    return original;
+    return null;
 }
 
 fn predictBodies(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
