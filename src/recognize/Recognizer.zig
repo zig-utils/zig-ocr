@@ -147,7 +147,7 @@ fn isBitonal(image: Image.GrayImage) bool {
     return true;
 }
 
-fn scaleLine(a: std.mem.Allocator, net: *const Network, work: Image.GrayImage, legacy_1d: bool) !Image.GrayImage {
+fn scaleLine(a: std.mem.Allocator, net: *const Network, work: Image.GrayImage, legacy_1d: bool, wider: bool) !Image.GrayImage {
     const h = if (legacy_1d) net.input_channels else net.input_height;
     const w = net.input_width;
     if (h > Image.max_image_dim or w > Image.max_image_dim or work.width == 0 or work.height == 0) return error.InvalidDimensions;
@@ -156,7 +156,7 @@ fn scaleLine(a: std.mem.Allocator, net: *const Network, work: Image.GrayImage, l
         if (h == 0) return error.InvalidDimensions;
         const target_h: u32 = @intCast(h);
         const scale = @import("tesseract_scale.zig");
-        const new_w = scale.scaledWidth(work, target_h);
+        const new_w = if (wider) try scale.expandedWidth(work, target_h) else scale.scaledWidth(work, target_h);
         // Lanczos ringing creates extra extrema in the contrast scanline.
         // Use area coverage for reductions and linear interpolation near
         // native size and above, following the pixScale filter selection.
@@ -212,6 +212,10 @@ fn krakenPaper(a: std.mem.Allocator, image: Image.GrayImage) !?Image.GrayImage {
 /// Prepare a cropped line image as a `[1, C, H, W]` tensor matching the network's exact training transform,
 /// also returning `scaled_w` and `pad_px` so CTC word bounding boxes map back with pixel precision.
 pub fn lineToInputTensorDetailed(allocator: std.mem.Allocator, net: *const Network, line_img: Image.GrayImage) !LineTensorInfo {
+    return tensorAtPitch(allocator, net, line_img, false);
+}
+
+fn tensorAtPitch(allocator: std.mem.Allocator, net: *const Network, line_img: Image.GrayImage, wider: bool) !LineTensorInfo {
     const paper = if (net.norm_mode == .kraken_invert) try krakenPaper(allocator, line_img) else null;
     defer if (paper) |p| p.deinit(allocator);
     const source = paper orelse line_img;
@@ -223,7 +227,7 @@ pub fn lineToInputTensorDetailed(allocator: std.mem.Allocator, net: *const Netwo
     const work = bin_opt orelse source;
 
     const legacy_1d = (net.input_height == 1 and net.input_channels > 3);
-    const scaled = try scaleLine(allocator, net, work, legacy_1d);
+    const scaled = try scaleLine(allocator, net, work, legacy_1d, wider);
     defer scaled.deinit(allocator);
 
     const scaled_w = scaled.width;
@@ -1223,10 +1227,14 @@ const Prediction = struct {
 };
 
 fn predictScale(allocator: std.mem.Allocator, net: *const Network, image: Image.GrayImage, opts: ReadOptions) !Prediction {
+    return predictAtPitch(allocator, net, image, opts, false);
+}
+
+fn predictAtPitch(allocator: std.mem.Allocator, net: *const Network, image: Image.GrayImage, opts: ReadOptions, wider: bool) !Prediction {
     var pass = std.heap.ArenaAllocator.init(allocator);
     defer pass.deinit();
     const tmp = pass.allocator();
-    const info = try lineToInputTensorDetailed(tmp, net, image);
+    const info = try tensorAtPitch(tmp, net, image, wider);
     const fwd = try forwardLine(allocator, net, image, info.tensor, opts.threads != 1);
     defer fwd.logits.deinit(allocator);
     const logits = fwd.logits;
@@ -1288,6 +1296,29 @@ fn hasPaperTexture(src: Image.GrayImage) bool {
 
 fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
     const view = try recognitionView(tmp, net, src, box);
+    const initial = try predictStrokes(a, tmp, net, src, box, view, opts);
+    errdefer initial.prediction.dec.deinit(a);
+    const dec = initial.prediction.dec;
+    const score = readingScore(dec.confidence, dec.entropy);
+    if (net.norm_mode != .tesseract_signed or net.input_width != 0 or score >= 95 or
+        isBitonal(src) or !@import("tesseract_scale.zig").canExpand(src)) return initial;
+
+    // An uncertain reading can have merged adjacent stems after pooling.
+    // Compare a finer grid on the same crop and retain its time axis and
+    // scaled width together for projection back to the original image.
+    const alt = predictAtPitch(a, net, view.image, opts, true) catch |err| switch (err) {
+        error.InvalidDimensions, error.ImageTooLarge => return initial,
+        else => return err,
+    };
+    if (alt.dec.text.len != 0 and readingScore(alt.dec.confidence, alt.dec.entropy) > score + 3) {
+        dec.deinit(a);
+        return .{ .prediction = alt, .box = view.box };
+    }
+    alt.dec.deinit(a);
+    return initial;
+}
+
+fn predictStrokes(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, view: LineView, opts: ReadOptions) !LinePrediction {
     const first = try predictView(a, net, view, opts);
     errdefer first.dec.deinit(a);
     const original: LinePrediction = .{ .prediction = first, .box = view.box };

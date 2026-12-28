@@ -66,7 +66,7 @@ test "fractional scaling truncates sample coordinates and rounds intensities" {
 // one letter height. After pooling, adjacent stems can enter the same
 // recurrent step. Check both short horizontal runs and sustained vertical
 // strokes so that dots, crossbars and handwriting do not set the pitch.
-fn condensed(src: GrayImage) bool {
+fn closelySpaced(src: GrayImage, comptime retry: bool) bool {
     if (src.height < 16 or src.width < src.height) return false;
     const lo, const hi = std.mem.minMax(u8, src.pixels);
     if (hi - lo < 32) return false;
@@ -84,19 +84,28 @@ fn condensed(src: GrayImage) bool {
         end = @intCast(y + 1);
     }
     const height = end -| top;
-    if (height < 16) return false;
+    if (height < (if (retry) 10 else 16)) return false;
     var dense_rows: u32 = 0;
     for (top..end) |y| {
         var prev = false;
         var runs: u32 = 0;
+        var coverage: u32 = 0;
         for (src.row(@intCast(y))) |px| {
             const ink = (px <= midpoint) == ink_dark;
+            coverage += @intFromBool(ink);
             runs += @intFromBool(ink and !prev);
             prev = ink;
         }
-        dense_rows += @intFromBool(runs * height >= 3 * src.width);
+        // For a second reading we need evidence of repeated strokes,
+        // but not the full density that forces a wider initial grid.
+        const packed_row = if (retry)
+            runs >= 3 and coverage * 8 >= src.width and 2 * runs * height >= 3 * src.width
+        else
+            runs * height >= 3 * src.width;
+        dense_rows += @intFromBool(packed_row);
     }
     if (2 * dense_rows < height) return false;
+    if (retry) return true;
 
     // At least half of that density must persist through four fifths
     // of the text band. Require several stems to establish a pitch.
@@ -114,11 +123,24 @@ fn condensed(src: GrayImage) bool {
 
 pub fn scaledWidth(src: GrayImage, h: u32) u32 {
     const width = @max(1, (src.width * h + src.height / 2) / src.height);
-    if (width >= @import("../image/Image.zig").max_image_dim or !condensed(src)) return width;
+    if (width >= @import("../image/Image.zig").max_image_dim or !closelySpaced(src, false)) return width;
     // Increase the sample pitch by half, moving three stems per letter
     // height toward two. Resample once on the final network grid.
     const wider = (3 * width + 1) / 2;
     _ = @import("../image/Image.zig").validateDimensions(wider, h) catch return width;
+    return wider;
+}
+
+pub fn canExpand(src: GrayImage) bool {
+    return closelySpaced(src, true);
+}
+
+pub fn expandedWidth(src: GrayImage, h: u32) !u32 {
+    const width = @max(1, (src.width * h + src.height / 2) / src.height);
+    // A half step toward the 3:2 condensed grid. Resample directly
+    // from the source so that punctuation survives the scale change.
+    const wider = (5 * width + 2) / 4;
+    _ = try @import("../image/Image.zig").validateDimensions(wider, h);
     return wider;
 }
 
@@ -141,4 +163,20 @@ test "only persistent tightly spaced stems need more horizontal samples" {
         for (0..5) |i| @memset(src.rowMut(@intCast(y))[i * 16 ..][0..3], 0);
     }
     try std.testing.expectEqual(80, scaledWidth(src, 32));
+}
+
+test "intermediate stem spacing admits a finer grid without forcing it" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 80, 32, 255);
+    defer src.deinit(a);
+    for (4..28) |y| {
+        for (0..6) |i| @memset(src.rowMut(@intCast(y))[i * 13 ..][0..3], 0);
+    }
+    try std.testing.expect(canExpand(src));
+    try std.testing.expectEqual(80, scaledWidth(src, 32));
+    try std.testing.expectEqual(100, try expandedWidth(src, 32));
+    for (src.pixels) |*px| px.* = 255 - px.*;
+    try std.testing.expect(canExpand(src));
+    for (4..28) |y| @memset(src.rowMut(@intCast(y))[30..], 0);
+    try std.testing.expect(!canExpand(src));
 }
