@@ -720,3 +720,69 @@ readings, all 40 flagged engine and page combinations and both pages
 above the older threshold.
 All 5,643 single-worker readings matched batch output, and all 6,692
 word boxes stayed inside the source images.
+
+## Small text and clipped form borders
+
+We tracked the 41 Kraken and 39 Tesseract pages whose raw edit counts
+rose from `fadab63` to `d084592`. A page recovers when its new edit count
+is at or below its own `fadab63` count. The following results cover
+all 636 scans through `f8c5b17`, with the same models, greedy decoder,
+54,234 regions and 496,768 reference characters.
+
+| Engine | Flagged pages better / tied / still above fadab63 | Flagged page edits at d084592 → now | Previously worsened regions on those pages back at or below fadab63 |
+| --- | ---: | ---: | ---: |
+| Kraken | 29 / 5 / 7 | 5,251 → 5,046 | 38 of 67 |
+| Tesseract | 26 / 6 / 7 | 6,109 → 5,899 | 20 of 58 |
+
+Gains on one region can offset losses on another. Across all pages,
+50 additional Kraken pages and 53 additional Tesseract pages crossed
+above their `fadab63` counts. The total number above that revision
+rose to 57 and 60 respectively.
+
+| Engine | Edits at d084592 → now | CER | Exact regions | Better / tied / worse pages vs d084592 | Better / tied / worse pages vs fadab63 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Kraken | 138,888 → 138,067 | 27.96% → 27.79% | 27,918 → 28,194 | 194 / 381 / 61 | 201 / 378 / 57 |
+| Tesseract | 132,485 → 131,054 | 26.67% → 26.38% | 32,667 → 33,293 | 342 / 236 / 58 | 342 / 234 / 60 |
+
+Kraken improved 1,093 regions and worsened 594, including 281 former
+exact matches. Tesseract improved 1,673 and worsened 660, including
+324 former exact matches. All punctuation, spacing, case differences
+and empty references count.
+
+### What changed in recognition
+
+* On small grayscale baselines, a row of paper can span several input
+  samples. Kraken measures the outer gray edges and compares two
+  margins while keeping the source coordinates of the retained rows.
+  An extra boundary space in a supporting reading no longer prevents
+  agreement on the compact reading. Neither output is edited.
+* A crop through a table rule can leave only a fractional row of ink.
+  Kraken checks for a continuous edge, reconstructs supported stem ends
+  and distinguishes a separated side border from a letter. This recovered
+  `DAYTON`, `COMPOUND` and `SUPPLIER`.
+* Tesseract measures grayscale edges on a finer grid before the integer
+  crop and scale decisions. When a weak outer sample is separated from
+  the letter body, it also compares a view weighted by fractional ink
+  coverage. This recovered `TESTED` and `AND` without stripping punctuation.
+  The selected reading keeps its complete decoder spans and time axis.
+
+### Remaining errors and verification
+
+The printed models still make confident errors. On `0060308251`,
+Tesseract lost the period from `A.` and misread an ampersand. Some
+reference errors also penalize legible text. On `88547278_88547279`,
+zero-based regions 123, 133 and 147 visibly contain `quotation`, `those`
+and `acceptance`. Tesseract reads all three, and all three references
+are empty. On `sophoclesplaysa05campgoog_0112`, regions 79 and 82
+have identical grayscale pixels and references six edits apart. A
+deterministic recognizer given those pixels alone must incur at least
+six edits across the pair.
+
+We ran both engines on the full corpus with Accelerate. For the final
+Kraken border change, we rechecked the geometry of every region and
+reran 3,423 possible inputs, including all potential quarter turns.
+That pass changed 80 raw readings. Tesseract ran on all 54,234 regions
+again after the fringe change. Single-worker verification covered the
+flagged pages and changed readings, with additional checks for the last
+80 Kraken and 24 Tesseract changes. All 16,656 comparisons matched batch
+text and all 19,061 word boxes stayed inside their source images.
