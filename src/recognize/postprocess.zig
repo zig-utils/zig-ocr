@@ -231,6 +231,32 @@ fn hasSurnameHyphen(first: []const u8, rest: []const []const u8) bool {
         isNameWord(first) and isNameWord(rest[1]) and isNameWord(rest[2]);
 }
 
+// In German letter spacing (Sperrschrift), ch can stay together.
+// A comma ends the run even when the decoder attaches the next word.
+// Leave its punctuation and suffix for the ordinary token cleanup.
+fn spacedWordLength(tokens: []const []const u8) usize {
+    if (!isSingleLetterToken(tokens[0])) return 0;
+    var singles: usize = 0;
+    var count: usize = 0;
+    var has_lower = false;
+    for (tokens[0..@min(12, tokens.len)]) |token| {
+        const end = std.mem.indexOfScalar(u8, token, ',') orelse token.len;
+        const unit = token[0..end];
+        if (isSingleLetterToken(unit)) {
+            const cp = std.unicode.utf8Decode(unit) catch break;
+            if (unicode.toLowerCodepoint(cp) == cp) {
+                has_lower = true;
+            } else if (has_lower) break;
+            singles += 1;
+        } else if (std.mem.eql(u8, unit, "ch")) {
+            has_lower = true;
+        } else break;
+        count += 1;
+        if (end < token.len) break;
+    }
+    return if (count >= 3 and singles >= 2) count else 0;
+}
+
 fn stripInlineFormTokens(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
@@ -242,7 +268,25 @@ fn stripInlineFormTokens(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
 
     var i: usize = 0;
     while (i < tokens.items.len) {
-        const t = tokens.items[i];
+        var t = tokens.items[i];
+        const run = spacedWordLength(tokens.items[i..]);
+        const joined = if (run > 0) try std.mem.concat(allocator, u8, tokens.items[i..][0..run]) else null;
+        defer if (joined) |word| allocator.free(word);
+        if (joined) |word| {
+            t = word;
+            i += run - 1;
+            // When the entire surname is spaced the comma can occupy
+            // its own cell. Loose punctuation elsewhere is often noise.
+            if (out.items.len == 0 and i + 2 < tokens.items.len and
+                std.mem.eql(u8, tokens.items[i + 1], ",") and isNameWord(word) and
+                isNameWord(tokens.items[i + 2]) and !isColumnLabel(tokens.items[i + 2]))
+            {
+                try out.appendSlice(allocator, word);
+                try out.append(allocator, ',');
+                i += 2;
+                continue;
+            }
+        }
         // Discard the address before the lexicon can turn the heading
         // or a street into an extra given name.
         if (startsAddressColumn(t) and hasNamePair(out.items)) break;
@@ -273,20 +317,6 @@ fn stripInlineFormTokens(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
         {
             i += 1;
             continue;
-        }
-        // Collapse German typewriter Sperrschrift (letter-spaced words: `A c h` -> `Ach`, `A d a m i` -> `Adami`)
-        // when >= 3 consecutive single-letter tokens appear in a row.
-        if (isSingleLetterToken(t)) {
-            var run_end = i + 1;
-            while (run_end < tokens.items.len and run_end - i < 12 and isSingleLetterToken(tokens.items[run_end])) {
-                run_end += 1;
-            }
-            if (run_end - i >= 3) {
-                if (out.items.len > 0) try out.append(allocator, ' ');
-                for (tokens.items[i..run_end]) |lt| try out.appendSlice(allocator, lt);
-                i = run_end;
-                continue;
-            }
         }
         if (std.ascii.eqlIgnoreCase(bare, "vorname") or
             std.ascii.eqlIgnoreCase(bare, "vormname") or
@@ -578,6 +608,19 @@ test "cleanFormNameReading matches nsdap-registry test suite and archival edge c
         .{ "Berger me- Elke", "Berger me- Elke" },
         .{ "Egon A c h", "Egon Ach" },
         .{ "A d a m i Paul", "Adami Paul" },
+        .{ "Name: A p p e l, Maria", "Appel, Maria" },
+        .{ "B ä r, Änne Wohnung: Berlin", "Bär, Änne" },
+        .{ "A p p e l,Maria Wohnung: Berlin", "Appel,Maria" },
+        .{ "A p p e l , Maria", "Appel, Maria" },
+        .{ "Müller , Ernst", "Müller Ernst" },
+        .{ "M ü l l e r , Vorname: Ernst", "Müller Ernst" },
+        .{ "A b , Paul", "A b Paul" },
+        .{ "Müller Paul , Berlin", "Müller Paul Berlin" },
+        .{ "A l b r e ch t Otto", "Albrecht Otto" },
+        .{ "B u ch, Emma", "Buch, Emma" },
+        .{ "A ch Peter", "A ch Peter" },
+        .{ "A l b e r t I", "Albert I" },
+        .{ "A d a m K a r l", "Adam Karl" },
         .{ "Aame Albert Walter", "Albert Walter" },
         .{ "Name Albert Walter", "Albert Walter" },
         .{ "Aame Walter", "Aame Walter" },
