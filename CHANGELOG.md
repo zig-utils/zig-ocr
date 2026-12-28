@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.8.27 (2026-12-28)
+
+[Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.26...v0.8.27)
+
+- Recognize clipped form labels before compound surnames without losing the printed hyphen.
+- Handle a degraded colon read as a question mark or asterisk after a dotless label fragment.
+
 ## v0.8.26 (2026-12-28)
 
 [Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.25...v0.8.26)
