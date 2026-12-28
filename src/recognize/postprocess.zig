@@ -191,9 +191,6 @@ fn startsAddressColumn(token: []const u8) bool {
         std.ascii.eqlIgnoreCase(label, "wohnme") or std.ascii.eqlIgnoreCase(label, "mopnung"));
 }
 
-// Preserve an isolated hyphen only in a compound surname followed by
-// a given name. A stroke before a label or a lone given name can be
-// the printed rule between fields.
 fn isNameWord(token: []const u8) bool {
     if (startsAddressColumn(token) or std.ascii.eqlIgnoreCase(token, "Vorname")) return false;
     const view = std.unicode.Utf8View.init(token) catch return false;
@@ -208,6 +205,27 @@ fn isNameWord(token: []const u8) bool {
     return letters >= 3;
 }
 
+// A typed comma can separate two complete words without a space.
+fn isCommaPair(token: []const u8, comma: usize) bool {
+    const right = std.mem.trimEnd(u8, token[comma + 1 ..], ".:;,");
+    if (isColumnLabel(right)) return false;
+    for ([_][]const u8{ token[0..comma], right }) |word| {
+        var parts = std.mem.splitScalar(u8, word, '-');
+        while (parts.next()) |part| {
+            if (!isNameWord(part)) return false;
+        }
+    }
+    return true;
+}
+
+fn hasNamePair(text: []const u8) bool {
+    if (std.mem.indexOfScalar(u8, text, ' ') != null) return true;
+    return isCommaPair(text, std.mem.indexOfScalar(u8, text, ',') orelse return false);
+}
+
+// Preserve an isolated hyphen only in a compound surname followed by
+// a given name. A stroke before a label or a lone given name can be
+// the printed rule between fields.
 fn hasSurnameHyphen(first: []const u8, rest: []const []const u8) bool {
     return rest.len >= 3 and std.mem.eql(u8, rest[0], "-") and
         isNameWord(first) and isNameWord(rest[1]) and isNameWord(rest[2]);
@@ -227,7 +245,7 @@ fn stripInlineFormTokens(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
         const t = tokens.items[i];
         // Discard the address before the lexicon can turn the heading
         // or a street into an extra given name.
-        if (startsAddressColumn(t) and std.mem.indexOfScalar(u8, out.items, ' ') != null) break;
+        if (startsAddressColumn(t) and hasNamePair(out.items)) break;
         const bare = std.mem.trimEnd(u8, t, ".:;,");
         // Strip leading left-margin form-label stub tokens (`e`, `me`, `ne`, `ae`, `ai`, `ei`, `aei`, `aer`)
         // or short occupation abbreviations (`Kfm.`, `Ang.`, `Arb.`, `Ing.`) when >= 2 full name tokens follow.
@@ -362,10 +380,9 @@ fn stripInlineFormTokens(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
             i += 1;
             continue;
         }
-        // Split comma-joined `Surname,GivenName` tokens (e.g. `Zimmer,Franz` -> `Zimmer Franz`)
-        // while keeping honorifics like `Dr,` intact.
+        // Preserve a single separator between names. Split noisy runs as before.
         if (std.mem.indexOfScalar(u8, clean_tok, ',')) |comma_i| {
-            if (comma_i >= 3 and comma_i + 1 < clean_tok.len) {
+            if (comma_i >= 3 and comma_i + 1 < clean_tok.len and !isCommaPair(clean_tok, comma_i)) {
                 const left = std.mem.trimEnd(u8, clean_tok[0..comma_i], ",.;:");
                 const right = std.mem.trimStart(u8, clean_tok[comma_i + 1 ..], ",.;: ");
                 if (left.len > 0 and hasAnyLetter(left)) {
@@ -417,12 +434,8 @@ fn isSingleLetterToken(tok: []const u8) bool {
     return false;
 }
 
-fn stripTrailingColumnToken(s: []const u8) []const u8 {
-    const trimmed = std.mem.trimEnd(u8, s, " ");
-    const last_sp = std.mem.lastIndexOfScalar(u8, trimmed, ' ') orelse return trimmed;
-    const prefix = std.mem.trimEnd(u8, trimmed[0..last_sp], " ");
-    const tail = std.mem.trimEnd(u8, trimmed[last_sp + 1 ..], ".:;,/-");
-    const drop = std.ascii.eqlIgnoreCase(tail, "wohnung") or
+fn isColumnLabel(tail: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(tail, "wohnung") or
         std.ascii.eqlIgnoreCase(tail, "wohnun") or
         std.ascii.eqlIgnoreCase(tail, "wohnur") or
         std.ascii.eqlIgnoreCase(tail, "wohne") or
@@ -440,9 +453,17 @@ fn stripTrailingColumnToken(s: []const u8) []const u8 {
         std.ascii.eqlIgnoreCase(tail, "ortzer") or
         std.ascii.eqlIgnoreCase(tail, "orts") or
         std.ascii.eqlIgnoreCase(tail, "first") or
-        std.ascii.eqlIgnoreCase(tail, "wo") or
+        std.ascii.eqlIgnoreCase(tail, "wo");
+}
+
+fn stripTrailingColumnToken(s: []const u8) []const u8 {
+    const trimmed = std.mem.trimEnd(u8, s, " ");
+    const last_sp = std.mem.lastIndexOfScalar(u8, trimmed, ' ') orelse return trimmed;
+    const prefix = std.mem.trimEnd(u8, trimmed[0..last_sp], " ");
+    const tail = std.mem.trimEnd(u8, trimmed[last_sp + 1 ..], ".:;,/-");
+    const drop = isColumnLabel(tail) or
         // Keep capital I (a generation suffix), drop common vertical-rule artifacts.
-        (std.mem.indexOfScalar(u8, prefix, ' ') != null and
+        (hasNamePair(prefix) and
             (std.mem.eql(u8, tail, "ı") or std.mem.eql(u8, tail, "i") or std.mem.eql(u8, tail, "l") or
                 std.ascii.eqlIgnoreCase(tail, "oh") or std.ascii.eqlIgnoreCase(tail, "ohn")));
     return if (drop) prefix else trimmed;
@@ -510,7 +531,18 @@ test "cleanFormNameReading matches nsdap-registry test suite and archival edge c
         .{ "Dr,Helmut Zimmer", "Dr, Helmut Zimmer" },
         .{ "=& Zimmer Henriette ‘—", "Zimmer Henriette" },
         .{ "Zimmer Erhard 2—— Woh", "Zimmer Erhard" },
-        .{ "Zimmer,Franz", "Zimmer Franz" },
+        .{ "Zimmer,Franz", "Zimmer,Franz" },
+        .{ "Name: Adomeit,Johannes", "Adomeit,Johannes" },
+        .{ "Albers,Heinrich Wohnung: Berlin", "Albers,Heinrich" },
+        .{ "Becker,Änne ı", "Becker,Änne" },
+        .{ "Müller,Anna Maria", "Müller,Anna Maria" },
+        .{ "Albers, Heinrich", "Albers, Heinrich" },
+        .{ "Zeller,,Kurt", "Zeller Kurt" },
+        .{ "Zeller,Wohnung", "Zeller" },
+        .{ "Zeller,Wohn", "Zeller" },
+        .{ "Zeller,Ortsgr.", "Zeller" },
+        .{ "Zeller,Fritz.", "Zeller,Fritz" },
+        .{ "Becker,Karl-Heinz", "Becker,Karl-Heinz" },
         .{ "Müller.......Bruno......", "Müller Bruno" },
         .{ "Huber....Änne..... Wohnung:", "Huber Änne" },
         .{ "Huber....Otto....Paul", "Huber Otto Paul" },
