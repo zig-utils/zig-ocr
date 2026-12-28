@@ -123,3 +123,126 @@ test "distinguish sideways type on either polarity from a narrow mark and stacke
         try std.testing.expectEqual(side, isSideways(src));
     }
 }
+
+const Mask = struct {
+    image: GrayImage,
+    mid: u16,
+    dark: bool,
+
+    fn ink(self: Mask, px: u8) bool {
+        return (px <= self.mid) == self.dark;
+    }
+
+    // A clipped rule can span the strip even though the letters occupy
+    // only its middle. Require a long run of paper after the edge ink.
+    fn ruleDepth(self: Mask, bottom: bool) u32 {
+        const limit = @max(2, self.image.width / 8);
+        var end: u32 = 0;
+        for (0..limit + self.image.width / 2) |i| {
+            const depth: u32 = @intCast(i);
+            const row = self.image.row(if (bottom) self.image.height - 1 - depth else depth);
+            for (row) |px| {
+                if (!self.ink(px)) continue;
+                if (depth >= limit) return 0;
+                end = depth + 1;
+                break;
+            }
+            if (end == 0) return 0;
+        }
+        return end;
+    }
+
+    fn spans(self: Mask, start: u32, end: u32, left: u32, right: u32) bool {
+        var before = false;
+        var after = false;
+        for (start..end) |y| {
+            const row = self.image.row(@intCast(y));
+            for (row[0..left]) |px| before = before or self.ink(px);
+            for (row[right..]) |px| after = after or self.ink(px);
+        }
+        return before and after;
+    }
+};
+
+/// A wide scanner margin dilutes the crossing count in isSideways.
+/// Return a smaller candidate only when the ink occupies at most half
+/// the width. The caller must still verify the direction on that grid.
+pub fn inset(src: GrayImage) ?BBox {
+    if (src.width < 8 or src.height < 2 * src.width) return null;
+    const lo, const hi = std.mem.minMax(u8, src.pixels);
+    if (hi - lo < 32) return null;
+    const mid = (@as(u16, lo) + hi) / 2;
+    var dark: usize = 0;
+    for (src.pixels) |px| dark += @intFromBool(px <= mid);
+    const mask = Mask{ .image = src, .mid = mid, .dark = dark * 2 <= src.pixels.len };
+    const start = mask.ruleDepth(false);
+    const stop = src.height - mask.ruleDepth(true);
+    var left = src.width;
+    var right: u32 = 0;
+    var top = stop;
+    var end: u32 = 0;
+    for (start..stop) |y| {
+        for (src.row(@intCast(y)), 0..) |px, x| {
+            if (!mask.ink(px)) continue;
+            left = @min(left, @as(u32, @intCast(x)));
+            right = @max(right, @as(u32, @intCast(x + 1)));
+            top = @min(top, @as(u32, @intCast(y)));
+            end = @intCast(y + 1);
+        }
+    }
+    const width = right -| left;
+    if (width < 4 or 2 * width > src.width or end -| top < 3 * width) return null;
+    // Do not drop punctuation or a detached letter. A transverse rule
+    // must extend beyond BOTH sides of the measured text.
+    if (start != 0 and !mask.spans(0, start, left, right)) return null;
+    if (stop != src.height and !mask.spans(stop, src.height, left, right)) return null;
+    const margin = (width + 3) / 6;
+    const x = left -| margin;
+    const y = @max(start, top -| margin);
+    return .{ .x = x, .y = y, .w = @min(src.width, right + margin) - x, .h = @min(stop, end + margin) - y };
+}
+
+pub fn sourceBox(src: GrayImage, crop: BBox, box: BBox) BBox {
+    const x0 = @as(u64, crop.x) * box.w / src.width;
+    const y0 = @as(u64, crop.y) * box.h / src.height;
+    const x1 = (@as(u64, crop.x + crop.w) * box.w + src.width - 1) / src.width;
+    const y1 = (@as(u64, crop.y + crop.h) * box.h + src.height - 1) / src.height;
+    return .{ .x = box.x +| @as(u32, @intCast(x0)), .y = box.y +| @as(u32, @intCast(y0)), .w = @intCast(x1 - x0), .h = @intCast(y1 - y0) };
+}
+
+test "wide scanner margins and a crossing rule do not obscure sideways type" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.init(a, 40, 120);
+    defer src.deinit(a);
+    for ([_]u8{ 0, 255 }) |ink| {
+        @memset(src.pixels, 255 - ink);
+        @memset(src.rowMut(0)[4..36], ink);
+        for (0..6) |i| {
+            const y = 30 + 10 * i;
+            for (y..y + 5) |row| @memset(src.rowMut(@intCast(row))[16..24], ink);
+        }
+        try std.testing.expect(!isSideways(src));
+        const b = inset(src).?;
+        try std.testing.expectEqual(BBox{ .x = 15, .y = 29, .w = 10, .h = 57 }, b);
+        const crop = try src.crop(a, b.x, b.y, b.w, b.h);
+        defer crop.deinit(a);
+        try std.testing.expect(isSideways(crop));
+        const page = sourceBox(src, b, .{ .x = 7, .y = 19, .w = 81, .h = 241 });
+        try std.testing.expectEqual(BBox{ .x = 37, .y = 77, .w = 21, .h = 115 }, page);
+        // A detached dot above the line must never be discarded as a rule.
+        @memset(src.rowMut(0), 255 - ink);
+        src.rowMut(0)[18] = ink;
+        try std.testing.expect(inset(src) == null);
+    }
+}
+
+test "a narrow upright stroke still needs directional evidence after trimming" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 24, 64, 255);
+    defer src.deinit(a);
+    for (10..50) |row| @memset(src.rowMut(@intCast(row))[10..14], 0);
+    const b = inset(src).?;
+    const crop = try src.crop(a, b.x, b.y, b.w, b.h);
+    defer crop.deinit(a);
+    try std.testing.expect(!isSideways(crop));
+}
