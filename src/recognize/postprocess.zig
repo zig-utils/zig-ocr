@@ -208,6 +208,11 @@ fn isNameWord(token: []const u8) bool {
     return letters >= 3;
 }
 
+fn hasSurnameHyphen(first: []const u8, rest: []const []const u8) bool {
+    return rest.len >= 3 and std.mem.eql(u8, rest[0], "-") and
+        isNameWord(first) and isNameWord(rest[1]) and isNameWord(rest[2]);
+}
+
 fn stripInlineFormTokens(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
@@ -228,7 +233,8 @@ fn stripInlineFormTokens(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
         // or short occupation abbreviations (`Kfm.`, `Ang.`, `Arb.`, `Ing.`) when >= 2 full name tokens follow.
         if (out.items.len == 0 and i + 2 < tokens.items.len and
             !(t.len == 2 and std.ascii.isUpper(t[0]) and t[1] == '.') and
-            tokens.items[i + 1].len >= 3 and tokens.items[i + 2].len >= 3 and
+            tokens.items[i + 1].len >= 3 and
+            (tokens.items[i + 2].len >= 3 or hasSurnameHyphen(tokens.items[i + 1], tokens.items[i + 2 ..])) and
             (std.ascii.eqlIgnoreCase(bare, "kfm") or std.ascii.eqlIgnoreCase(bare, "ang") or
                 std.ascii.eqlIgnoreCase(bare, "arb") or std.ascii.eqlIgnoreCase(bare, "ing") or
                 std.ascii.eqlIgnoreCase(bare, "e") or std.ascii.eqlIgnoreCase(bare, "me") or
@@ -238,6 +244,7 @@ fn stripInlineFormTokens(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
                 std.mem.eql(u8, t, "ıme.") or std.mem.eql(u8, t, "ime.") or
                 // A faint crossbar on the final e also reads as c.
                 std.mem.eql(u8, t, "ame.") or std.mem.eql(u8, t, "amc.") or
+                std.mem.eql(u8, t, "ıme?") or std.mem.eql(u8, t, "ıme*") or
                 std.mem.eql(u8, t, "ıme-") or std.mem.eql(u8, t, "ımc-") or
                 std.mem.eql(u8, t, "me-") or std.mem.eql(u8, t, "ame-") or
                 std.ascii.eqlIgnoreCase(bare, "m") or std.ascii.eqlIgnoreCase(bare, "n") or
@@ -295,9 +302,7 @@ fn stripInlineFormTokens(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
         }
         // Drop standalone OCR punctuation/dash/quote debris tokens containing zero letters (`=&`, `‘—`, `2——`, `/`, `‚`)
         if (!hasAnyLetter(t)) {
-            if (std.mem.eql(u8, t, "-") and i + 2 < tokens.items.len and
-                isNameWord(out.items) and isNameWord(tokens.items[i + 1]) and isNameWord(tokens.items[i + 2]))
-            {
+            if (hasSurnameHyphen(out.items, tokens.items[i..])) {
                 try out.appendSlice(allocator, " -");
             }
             i += 1;
@@ -459,6 +464,11 @@ test "cleanFormNameReading matches nsdap-registry test suite and archival edge c
         .{ "Schmidt Paul Dipl.-Ing.", "Schmidt Paul Dipl.-Ing." },
         .{ "Schmidt Paul Dipl. Ing.", "Schmidt Paul Dipl. Ing." },
         .{ "Schmidt Paul Dipl.Ing", "Schmidt Paul Dipl.Ing" },
+        .{ "ıme- Meier - Wolf Betty", "Meier - Wolf Betty" },
+        .{ "ıme- Meier - Wolf", "ıme- Meier Wolf" },
+        .{ "ıme* Bauer Franz", "Bauer Franz" },
+        .{ "ıme? Bauer Franz", "Bauer Franz" },
+        .{ "ıme? Bauer", "ıme? Bauer" },
         .{ "ıme- Bauer Franz", "Bauer Franz" },
         .{ "ımc- Bauer Franz", "Bauer Franz" },
         .{ "ıme-Bauer Franz", "ıme-Bauer Franz" },
