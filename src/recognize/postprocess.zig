@@ -33,6 +33,7 @@ pub fn cleanFormNameReading(allocator: std.mem.Allocator, raw: []const u8) ![]u8
     const collapsed = try normalizeWhitespace(allocator, nfc);
     defer allocator.free(collapsed);
 
+    separateDottedNames(collapsed);
     var s: []const u8 = collapsed;
 
     // 1. Strip leading form label prefix: `^(?:(?:na|a)?me|[a-zäöü]{1,2})\s*[:;,]+\s*`
@@ -59,6 +60,25 @@ pub fn cleanFormNameReading(allocator: std.mem.Allocator, raw: []const u8) ![]u8
     const keep_dot = trimmed.len < s.len and s[trimmed.len] == '.' and isNameAbbreviation(tail);
     s = if (keep_dot) s[0 .. trimmed.len + 1] else trimmed;
     return normalizeWhitespace(allocator, s);
+}
+
+// Typewritten names on a dotted rule can decode as a single token.
+// Require a full word before the rule and a capital starting the next
+// word. Keep initials, short gaps and missing letters within a word.
+fn separateDottedNames(line: []u8) void {
+    var i: usize = 0;
+    while (std.mem.indexOfPos(u8, line, i, "...")) |start| {
+        i = start + 3;
+        while (i < line.len and line[i] == '.') i += 1;
+        if (start < 3 or i == line.len) continue;
+        var left = start;
+        while (left > 0 and isLetterOrUmlautByte(line[left - 1])) left -= 1;
+        if ((std.unicode.utf8CountCodepoints(line[left..start]) catch continue) < 3) continue;
+        const width = std.unicode.utf8ByteSequenceLength(line[i]) catch continue;
+        if (i + width >= line.len or !isLetterOrUmlautByte(line[i + width])) continue;
+        const first = std.unicode.utf8Decode(line[i..][0..width]) catch continue;
+        if (unicode.toLowerCodepoint(first) != first) @memset(line[start..i], ' ');
+    }
 }
 
 fn isNameAbbreviation(word: []const u8) bool {
@@ -407,6 +427,12 @@ test "cleanFormNameReading matches nsdap-registry test suite and archival edge c
         .{ "=& Zimmer Henriette ‘—", "Zimmer Henriette" },
         .{ "Zimmer Erhard 2—— Woh", "Zimmer Erhard" },
         .{ "Zimmer,Franz", "Zimmer Franz" },
+        .{ "Müller.......Bruno......", "Müller Bruno" },
+        .{ "Huber....Änne..... Wohnung:", "Huber Änne" },
+        .{ "Huber....Otto....Paul", "Huber Otto Paul" },
+        .{ "Huber..Otto", "Huber..Otto" },
+        .{ "Hub....er Ernst", "Hub....er Ernst" },
+        .{ "M....Walter", "M....Walter" },
         .{ "Zimmer Erich wom", "Zimmer Erich" },
         .{ "Zimmer Fritz ı", "Zimmer Fritz" },
         .{ "AbelAlbert", "Abel Albert" },
