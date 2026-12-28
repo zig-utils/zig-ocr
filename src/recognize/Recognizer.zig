@@ -2053,6 +2053,40 @@ fn predictContrast(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Net
 }
 
 fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
+    const original = try predictBodies(a, tmp, line, net, src, box, opts);
+    const before = original.prediction.dec;
+    errdefer before.deinit(a);
+    if (net.norm_mode != .kraken_invert or net.input_width != 0 or net.seg_type != .baselines or
+        net.one_channel_mode != 'L' or 6 * src.height > net.input_height or before.spans.len == 0) return original;
+    const views = try @import("tittle.zig").measure(tmp, src) orelse return original;
+    const first = predictBodies(a, tmp, line, net, views.light, box, opts) catch |err| switch (err) {
+        error.InvalidDimensions, error.ImageTooLarge => return original,
+        else => return err,
+    };
+    const probe = first.prediction.dec;
+    defer probe.deinit(a);
+    const i = substitutionIndex(before.spans, probe.spans) orelse return original;
+    // The evidence is specific to a dot above a stem. Do not use the
+    // altered view to justify unrelated substitutions in nearby letters.
+    const glyph = probe.spans[i].text(net.codec);
+    if (!std.mem.eql(u8, glyph, "i") and !std.mem.eql(u8, glyph, "j")) return original;
+    const second = predictBodies(a, tmp, line, net, views.medium, box, opts) catch |err| switch (err) {
+        error.InvalidDimensions, error.ImageTooLarge => return original,
+        else => return err,
+    };
+    const after = second.prediction.dec;
+    if (substitutionIndex(before.spans, after.spans) == i and
+        after.spans[i].label == probe.spans[i].label and after.spans[i].mapping == probe.spans[i].mapping and
+        @min(after.spans[i].prob, probe.spans[i].prob) >= 0.9)
+    {
+        before.deinit(a);
+        return second;
+    }
+    after.deinit(a);
+    return original;
+}
+
+fn predictBodies(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
     const original = try predictMarks(a, tmp, line, net, src, box, opts);
     const before = original.prediction.dec;
     errdefer before.deinit(a);
