@@ -134,7 +134,18 @@ also checks whether shifting columns brings the strokes into horizontal
 alignment. It skips weak slopes and shifts that would clip more than 1%
 of the ink. Word boxes map back to the original slope. Tesseract keeps
 the original grid and separates thin horizontal form rules from touching
-letter strokes before estimating the text height.
+letter strokes before estimating the text height. A small island of ink
+at a bilevel crop boundary can also distort that estimate. Tesseract
+clears isolated edge fragments when a wide local gap separates them
+from the main line.
+
+On tightly cropped grayscale lines, tall letters or stray marks can
+cause Tesseract to add too much vertical padding. When several rows
+show repeated stems and the first reading has confidence below 95,
+the recognizer can run a second pass with margins based on the main
+body of the letters. This removes only added paper. The second reading
+must improve the confidence score adjusted for entropy by more than
+three points. This can increase recognition time on uncertain lines.
 
 On textured grayscale scans, the recognizer checks local variation
 before stretching the contrast. Smoothing applies to faint Kraken input

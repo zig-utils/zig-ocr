@@ -301,3 +301,75 @@ below baseline with modern print at `3be12d6` exceed it.
 | --- | ---: | ---: | ---: | ---: |
 | Kraken Antiqua | 128,860 | 25.94% | 26,558 | 8 |
 | Tesseract English and Greek | 112,952 | 22.74% | 31,641 | 18 |
+
+## Line margins and extended modern print
+
+Compare `b2b1156` with `b289f18` across the same 636 scans, 54,234
+regions and 496,768 reference code points. The primary runs use each
+revision's modern print checkpoint and the same English Tesseract
+weights. Both use raw, case-sensitive output and greedy decoding. All
+regions remain in the score. These scans informed model selection and
+engineering decisions, so the results measure regression on known data.
+
+| Model | Edits before → after | CER before → after | Exact regions before → after | Pages above `bf73959` before → after |
+| --- | ---: | ---: | ---: | ---: |
+| Kraken modern print | 154,453 → 154,043 | 31.09% → 31.01% | 26,456 → 26,531 | 17 → 15 |
+| Tesseract English | 135,878 → 135,193 | 27.35% → 27.21% | 31,509 → 31,698 | 21 → 14 |
+
+| Set | Kraken edits before → after | Kraken pages above baseline | Tesseract edits before → after | Tesseract pages above baseline |
+| --- | ---: | ---: | ---: | ---: |
+| Development forms | 18,232 → 18,344 | 1 | 10,508 → 10,372 | 5 |
+| Test forms | 7,838 → 7,819 | 0 | 4,848 → 4,786 | 0 |
+| Receipts | 83,063 → 82,756 | 1 | 76,064 → 75,697 | 6 |
+| Historical lines | 45,320 → 45,124 | 13 | 44,458 → 44,338 | 3 |
+
+Relative to `b2b1156`, Kraken improved on 304 pages and worsened on
+231. Five of the 17 regressions returned to or below `bf73959`, while
+`bsb10234118_0017`, `sophokle1v3soph_0047` and `X51005724609` crossed
+above it by one, one and two edits respectively. Total excess edits
+above baseline fell from 84 to 49. Tesseract improved on 312 pages and
+worsened on 84. Seven of its 21 regressions recovered, no new pages
+crossed above baseline and total excess edits fell from 73 to 42.
+
+### Effects of the changes
+
+Both engines now measure the full gap after a clipped line fragment
+even when the gap extends beyond the outer third of the crop. With the
+previous modern print model, this removed 31 edits on two historical
+lines. Tesseract also separates isolated edge ink from the main text.
+On uncertain grayscale lines it can estimate padding from the body of
+the letters and compare the two readings. These changes preserve the
+source coordinates of the text.
+
+The [modern print transfer](../models/modern-print.md#extended-print-alphabet)
+reduced historical lines containing out-of-alphabet code points after
+NFD decomposition from 716 to 106. Missing occurrences fell from 925
+to 115. Across the historical set the model emitted only two of the
+new symbols. We observed `·` five times and `ʼ` once. Receipts gained
+the most, while development forms lost accuracy.
+
+For example, on the receipt crop labeled `0.00` on page `X51005719905`,
+Kraken previously read `0.OO`. On `X51007433809` Tesseract
+previously read `10:78` for `10.75`. Both now match the reference.
+
+For a separate check we supplied Antiqua or English plus Greek on all
+3,364 historical lines, keeping the primary outputs everywhere else.
+The baseline is still the original single-model run at `bf73959`.
+
+| Historical models | All edits | CER | Exact regions | Total pages above baseline |
+| --- | ---: | ---: | ---: | ---: |
+| Kraken Antiqua | 128,573 | 25.88% | 26,623 | 8 |
+| Tesseract English and Greek | 112,213 | 22.59% | 31,831 | 12 |
+
+### Limits of the scores
+
+Lowercasing both sides for diagnosis drops receipt edits to 36,044
+for Kraken and 27,353 for Tesseract. Case differences can reflect both
+recognition failures and transcription conventions. Empty references
+contribute 5,866 Kraken edits and 6,144 Tesseract edits across all sets.
+Some of those crops contain visible text. On form `88547278_88547279`
+alone, compared with `bf73959`, Kraken made 21 fewer edits on labeled
+content and 23 more on empty references. Tesseract made 10 fewer on
+labeled content and 22 more on empty references. The
+[conflicting references](#reference-conflicts) prevent a deterministic
+recognizer from achieving zero raw edits.
