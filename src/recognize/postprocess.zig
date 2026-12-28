@@ -215,6 +215,9 @@ fn stripInlineFormTokens(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
             (std.ascii.eqlIgnoreCase(bare, "kfm") or std.ascii.eqlIgnoreCase(bare, "ang") or
                 std.ascii.eqlIgnoreCase(bare, "arb") or std.ascii.eqlIgnoreCase(bare, "ing") or
                 std.ascii.eqlIgnoreCase(bare, "e") or std.ascii.eqlIgnoreCase(bare, "me") or
+                // A clipped Name: can end in a dash from the writing rule.
+                // Require the lowercase fragment as a separate word.
+                std.mem.eql(u8, t, "me-") or std.mem.eql(u8, t, "ame-") or
                 std.ascii.eqlIgnoreCase(bare, "m") or std.ascii.eqlIgnoreCase(bare, "n") or
                 std.ascii.eqlIgnoreCase(bare, "ne") or std.ascii.eqlIgnoreCase(bare, "ae") or
                 std.ascii.eqlIgnoreCase(bare, "ai") or std.ascii.eqlIgnoreCase(bare, "ei") or
@@ -466,6 +469,12 @@ test "cleanFormNameReading matches nsdap-registry test suite and archival edge c
         .{ "Vame: Müller Franz", "Müller Franz" },
         .{ "Uname, Paul", "Uname, Paul" },
         .{ "Vame, Max", "Vame, Max" },
+        .{ "me- Berger Armin", "Berger Armin" },
+        .{ "ame- Berger Elke", "Berger Elke" },
+        .{ "Me- Berger Elke", "Me- Berger Elke" },
+        .{ "me-Berger Elke", "me-Berger Elke" },
+        .{ "me- Berger", "me- Berger" },
+        .{ "Berger me- Elke", "Berger me- Elke" },
         .{ "Egon A c h", "Egon Ach" },
         .{ "A d a m i Paul", "Adami Paul" },
         .{ "Aame Albert Walter", "Albert Walter" },
