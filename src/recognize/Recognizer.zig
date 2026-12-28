@@ -332,17 +332,52 @@ fn marginPaper(input: Tensor) Paper {
     return .unknown;
 }
 
+// Tesseract has no horizontal padding to borrow. Prepend one paper
+// column after contrast normalization so no ink or extrema are changed.
+fn leadingColumn(a: std.mem.Allocator, input: Tensor, paper: f32) !Tensor {
+    var shape = input.shape;
+    const w = shape.w;
+    if (w >= Image.max_image_dim) return error.InvalidDimensions;
+    shape.w += 1;
+    const shifted = try Tensor.init(a, shape);
+    for (0..input.data.len / w) |y| {
+        const x = y * shape.w;
+        shifted.data[x] = paper;
+        @memcpy(shifted.data[x + 1 ..][0..w], input.data[y * w ..][0..w]);
+    }
+    return shifted;
+}
+
+test "signed pooling probe moves every channel without losing the last column" {
+    const a = std.testing.allocator;
+    const input = try Tensor.init(a, .{ .n = 1, .c = 2, .h = 1, .w = 3 });
+    defer input.deinit(a);
+    @memcpy(input.data, &[_]f32{ -1, 0, 1, 1, 0, -1 });
+    for ([_]f32{ -1, 1 }) |paper| {
+        const probe = try leadingColumn(a, input, paper);
+        defer probe.deinit(a);
+        try std.testing.expectEqual(4, probe.shape.w);
+        try std.testing.expectEqualSlices(f32, &.{ paper, -1, 0, 1, paper, 1, 0, -1 }, probe.data);
+    }
+}
+
 // Keep network activations out of the per-view arena. Inference frees each
 // layer after computing the next one, returning only the winning logits.
 fn forwardLine(allocator: std.mem.Allocator, net: *const Network, image: Image.GrayImage, info: LineTensorInfo, parallel_bidir: bool) !Network.ForwardOutput {
-    const input = info.tensor;
+    return forwardAtOrigin(allocator, net, image, info, parallel_bidir, false);
+}
+
+fn forwardAtOrigin(allocator: std.mem.Allocator, net: *const Network, image: Image.GrayImage, info: LineTensorInfo, parallel_bidir: bool, shift: bool) !Network.ForwardOutput {
+    const paper = if (net.norm_mode == .tesseract_signed) marginPaper(info.tensor) else .unknown;
+    const level: f32 = if (paper == .dark) -1 else 1;
+    const input = if (shift) try leadingColumn(allocator, info.tensor, level) else info.tensor;
+    defer if (shift) input.deinit(allocator);
     const opts = Network.ForwardOptions{ .parallel_bidir = parallel_bidir };
     const normal = try net.forwardWithOptions(allocator, input, null, opts);
     errdefer normal.logits.deinit(allocator);
     try net.validateRecognition(normal.logits);
     if (net.norm_mode != .tesseract_signed) return normal;
 
-    const paper = marginPaper(input);
     if (paper == .light or std.mem.allEqual(u8, image.pixels, image.pixels[0])) return normal;
     const used = if (net.codec.book) |b| b.used else null;
     const mean = nonBlankMean(normal.logits, used);
@@ -354,7 +389,9 @@ fn forwardLine(allocator: std.mem.Allocator, net: *const Network, image: Image.G
     // here could silently discard the finer grid and shift word boxes.
     const input_negative = (try tensorAtPitch(allocator, net, negative, info.scaled_w)).tensor;
     defer input_negative.deinit(allocator);
-    const inverted = try net.forwardWithOptions(allocator, input_negative, null, opts);
+    const flipped = if (shift) try leadingColumn(allocator, input_negative, -level) else input_negative;
+    defer if (shift) flipped.deinit(allocator);
+    const inverted = try net.forwardWithOptions(allocator, flipped, null, opts);
     errdefer inverted.logits.deinit(allocator);
     try net.validateRecognition(inverted.logits);
     if (nonBlankMean(inverted.logits, used) > mean) {
@@ -1248,11 +1285,11 @@ fn predictAtPitch(allocator: std.mem.Allocator, net: *const Network, image: Imag
     const h = if (net.input_height == 1 and net.input_channels > 3) net.input_channels else net.input_height;
     const width = if (wider) try @import("tesseract_scale.zig").expandedWidth(image, @intCast(h)) else null;
     const info = try tensorAtPitch(tmp, net, image, width);
-    return predictTensor(allocator, net, image, info, opts);
+    return predictTensor(allocator, net, image, info, opts, false);
 }
 
-fn predictTensor(allocator: std.mem.Allocator, net: *const Network, image: Image.GrayImage, info: LineTensorInfo, opts: ReadOptions) !Prediction {
-    const fwd = try forwardLine(allocator, net, image, info, opts.threads != 1);
+fn predictTensor(allocator: std.mem.Allocator, net: *const Network, image: Image.GrayImage, info: LineTensorInfo, opts: ReadOptions, shift: bool) !Prediction {
+    const fwd = try forwardAtOrigin(allocator, net, image, info, opts.threads != 1, shift);
     defer fwd.logits.deinit(allocator);
     const logits = fwd.logits;
     const dec = try ctc.decode(allocator, logits.data, logits.shape.c, logits.shape.w, net.codec, .{
@@ -1432,7 +1469,7 @@ fn recoversAtSameScale(a: std.mem.Allocator, net: *const Network, initial: Predi
         if (delta == 0) continue;
         for ([_]usize{ pad - delta, pad + delta }) |left| {
             placeInk(input, dst, left);
-            const probe = try predictTensor(a, net, image, .{ .tensor = dst, .pad_px = @intCast(left), .scaled_w = input.scaled_w }, opts);
+            const probe = try predictTensor(a, net, image, .{ .tensor = dst, .pad_px = @intCast(left), .scaled_w = input.scaled_w }, opts, false);
             defer probe.dec.deinit(a);
             if (readingScore(probe.dec.confidence, probe.dec.entropy) > score and
                 std.mem.eql(u8, probe.dec.text, initial.dec.text)) return true;
@@ -1604,6 +1641,49 @@ test "signed contrast accounts for uncertainty per token when ink merges or scal
     try std.testing.expect(!dilutesUncertainty(before, after, false));
 }
 
+fn weakReplacement(left: ctc.CharSpan, right: ctc.CharSpan) bool {
+    return right.prob < 0.9 and (left.label != right.label or left.mapping != right.mapping);
+}
+
+test "weak replacements distinguish mappings that share a leading class" {
+    const original: ctc.CharSpan = .{ .label = 3, .mapping = 6, .start_t = 2, .end_t = 3, .prob = 0.8 };
+    var candidate = original;
+    try std.testing.expect(!weakReplacement(original, candidate));
+    candidate.mapping = 7;
+    try std.testing.expect(weakReplacement(original, candidate));
+    candidate.prob = 0.99;
+    try std.testing.expect(!weakReplacement(original, candidate));
+}
+
+// Clipping at the paper quartile can expand the time axis. Many strong
+// neighbors can then mask one uncertain replacement in the line mean.
+// Require that replacement to retain a majority at the next pooling
+// origin. Only the unshifted reading supplies text and word coordinates.
+fn stableReplacements(a: std.mem.Allocator, net: *const Network, before: Prediction, after: Prediction, opts: ReadOptions) !bool {
+    const original = before.dec.spans;
+    const proposed = after.dec.spans;
+    if (after.steps <= before.steps or original.len != proposed.len or horizontalStride(net) <= 1) return true;
+    for (original, proposed) |left, right| {
+        if (weakReplacement(left, right)) break;
+    } else return true;
+
+    const image = after.source orelse return false;
+    var pass = std.heap.ArenaAllocator.init(a);
+    defer pass.deinit();
+    const input = try tensorAtPitch(pass.allocator(), net, image, after.scaled_w);
+    const probe = predictTensor(a, net, image, input, opts, true) catch |err| switch (err) {
+        error.InvalidDimensions, error.ImageTooLarge => return false,
+        else => return err,
+    };
+    defer probe.dec.deinit(a);
+    if (probe.dec.spans.len != proposed.len) return false;
+    for (original, proposed, probe.dec.spans) |left, right, check| {
+        if (!weakReplacement(left, right)) continue;
+        if (check.label != right.label or check.mapping != right.mapping or check.prob <= 0.5) return false;
+    }
+    return true;
+}
+
 fn predictContrast(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
     var best = try predictEdges(a, tmp, net, src, box, opts);
     errdefer best.prediction.dec.deinit(a);
@@ -1626,6 +1706,7 @@ fn predictContrast(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Net
             else => return err,
         };
         const other = candidate.prediction.dec;
+        errdefer other.deinit(a);
         // Darkening affects blank frames as well as the peaks. Demand
         // lower uncertainty, and only trust clipping at the estimated
         // paper level if the result reaches the normal stopping score.
@@ -1633,7 +1714,8 @@ fn predictContrast(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Net
         const quality = readingScore(other.confidence, other.entropy);
         if (other.text.len != 0 and other.entropy < limit and quality > score + 3 and
             (pass == 0 or quality >= 95) and !dropsCompanion(dec.spans, other.spans) and
-            (tone != .root or !dilutesUncertainty(best.prediction, candidate.prediction, lift.faint_dominant)))
+            (tone != .root or !dilutesUncertainty(best.prediction, candidate.prediction, lift.faint_dominant)) and
+            (pass == 0 or try stableReplacements(a, net, best.prediction, candidate.prediction, opts)))
         {
             dec.deinit(a);
             best = candidate;
@@ -3066,11 +3148,14 @@ test "a confident inverted line with dark margins is scored in both polarities" 
         const tmp = arena.allocator();
         for ([_]u32{ 9, 11 }) |width| {
             const input = try tensorAtPitch(tmp, &net, image, width);
-            const fwd = try forwardLine(a, &net, image, input, false);
-            defer fwd.logits.deinit(a);
-            try std.testing.expectEqual(width, fwd.logits.shape.w);
-            const decoded = try ctc.decode(tmp, fwd.logits.data, 3, width, net.codec, .{});
-            try std.testing.expectEqualStrings("a", decoded.text);
+            for ([_]bool{ false, true }) |shift| {
+                const fwd = try forwardAtOrigin(a, &net, image, input, false, shift);
+                defer fwd.logits.deinit(a);
+                const steps = width + @as(u32, @intFromBool(shift));
+                try std.testing.expectEqual(steps, fwd.logits.shape.w);
+                const decoded = try ctc.decode(tmp, fwd.logits.data, 3, steps, net.codec, .{});
+                try std.testing.expectEqualStrings("a", decoded.text);
+            }
         }
         for (image.pixels) |*px| px.* = 255 - px.*;
     }
