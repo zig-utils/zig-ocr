@@ -529,3 +529,103 @@ test "off-center short baseline has excess paper on only one side" {
     for (2..12) |y| @memset(src.rowMut(@intCast(y))[6..14], 0);
     try std.testing.expect(baselineScale(src) == null);
 }
+
+/// A short wrapped paragraph can arrive as one bilevel strip. Only
+/// split similarly sized text bodies. Detached marks and clipped
+/// neighboring lines lack the height or the repeated stroke edges.
+pub fn wrapped(src: GrayImage, box: BBox, bands: *[3]Band) ?[]const Band {
+    const ink = foreground(src) orelse return null;
+    const h = src.height;
+    const w = src.width;
+    const gap = @max(2, h / 32);
+    var count: usize = 0;
+    var start: u32 = 0;
+    var end: u32 = 0;
+    var strokes: u32 = 0;
+    var previous_end: u32 = 0;
+    var top: u32 = 0;
+    var shortest = h;
+    var tallest: u32 = 0;
+    for (0..h + 1) |i| {
+        const y: u32 = @intCast(i);
+        if (y < h) {
+            const row = src.row(y);
+            const coverage = std.mem.countScalar(u8, row, ink);
+            if (coverage >= 2 and 100 * coverage >= w) {
+                if (end == 0) start = y;
+                end = y + 1;
+                var runs: u32 = 0;
+                var prev = false;
+                for (row) |v| {
+                    runs += @intFromBool(v == ink and !prev);
+                    prev = v == ink;
+                }
+                strokes += @intFromBool(runs >= 5);
+                continue;
+            }
+        }
+        if (end == 0 or (y < h and y + 1 - end < gap)) continue;
+        const height = end - start;
+        if (7 * height >= h and 4 * strokes >= height) {
+            if (count == bands.len) return null;
+            if (count != 0) {
+                const cut = (previous_end + start) / 2;
+                bands[count - 1] = slice(src, box, top, cut);
+                top = cut;
+            }
+            previous_end = end;
+            shortest = @min(shortest, height);
+            tallest = @max(tallest, height);
+            count += 1;
+        }
+        end = 0;
+        strokes = 0;
+    }
+    if (count < 2 or 3 * shortest < 2 * tallest) return null;
+    // A shared vertical gutter suggests parallel columns. Reading
+    // across it would interleave words from different paragraphs.
+    var blank: u32 = 0;
+    for (w / 4..w - w / 4) |x| {
+        for (0..h) |y| {
+            if (src.pixels[y * w + x] == ink) {
+                blank = 0;
+                break;
+            }
+        } else {
+            blank += 1;
+            if (blank >= tallest) return null;
+        }
+    }
+    bands[count - 1] = slice(src, box, top, h);
+    return bands[0..count];
+}
+
+test "wrapped rows keep every scanline and exclude columns, accents and clipped neighbors" {
+    const a = std.testing.allocator;
+    var img = try GrayImage.initFill(a, 240, 60, 255);
+    defer img.deinit(a);
+    const box = BBox{ .x = 7, .y = 10, .w = 480, .h = 90 };
+    var bands: [3]Band = undefined;
+    for (0..3) |i| {
+        for (i * 20 + 2..i * 20 + 18) |y| {
+            for (0..24) |x| @memset(img.rowMut(@intCast(y))[10 * x ..][0..4], 0);
+        }
+    }
+    for (0..2) |_| {
+        const parts = wrapped(img, box, &bands).?;
+        try std.testing.expectEqual(3, parts.len);
+        for (parts, 0..) |part, i| {
+            try std.testing.expectEqual(img.row(@intCast(i * 20)).ptr, part.image.pixels.ptr);
+            try std.testing.expectEqual(20, part.image.height);
+            try std.testing.expectEqual(10 + 30 * i, part.box.y);
+            try std.testing.expectEqual(30, part.box.h);
+        }
+        for (img.pixels) |*px| px.* = 255 - px.*;
+    }
+    for (0..60) |y| @memset(img.rowMut(@intCast(y))[90..130], 255);
+    try std.testing.expect(wrapped(img, box, &bands) == null);
+    @memset(img.pixels[4 * 240 .. 20 * 240], 255);
+    @memset(img.pixels[40 * 240 .. 54 * 240], 255);
+    for (22..38) |y| @memset(img.rowMut(@intCast(y))[92..128], 0);
+    try std.testing.expect(wrapped(img, box, &bands) == null);
+}

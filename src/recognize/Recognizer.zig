@@ -1212,6 +1212,71 @@ fn recognizeLineWithSoft(
             return result;
         }
     }
+    var bands: [3]line_band.Band = undefined;
+    if (line_band.wrapped(line_img, bbox, &bands)) |parts| {
+        for (models) |net| {
+            if (net.input_width != 0) break;
+        } else {
+            const original = try recognizeStrip(allocator, models, line_img, bbox, line_idx, opts);
+            errdefer original.deinit(allocator);
+            const joined = recognizeWrapped(allocator, models, parts, bbox, line_idx, opts, original) catch |err| switch (err) {
+                error.InvalidDimensions, error.ImageTooLarge => null,
+                else => return err,
+            };
+            if (joined) |result| {
+                original.deinit(allocator);
+                return result;
+            }
+            return original;
+        }
+    }
+    return recognizeStrip(allocator, models, line_img, bbox, line_idx, opts);
+}
+
+// Keep the single logical line requested by the caller. Each physical
+// row retains its own box and must independently beat the unsplit strip.
+fn recognizeWrapped(a: std.mem.Allocator, models: []const *const Network, parts: []const line_band.Band, bbox: seg_types.BBox, line_idx: u32, opts: ReadOptions, original: LineReading) !?LineReading {
+    var words: std.ArrayList(seg_types.WordBox) = .empty;
+    defer {
+        for (words.items) |word| word.deinit(a);
+        words.deinit(a);
+    }
+    var clean: std.ArrayList(u8) = .empty;
+    defer clean.deinit(a);
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(a);
+    var confidence: usize = 0;
+    var entropy: f32 = 0;
+    for (parts) |band| {
+        var row = try recognizeStrip(a, models, band.image, band.box, line_idx, opts);
+        defer row.deinit(a);
+        if (row.raw_text.len == 0 or readingScore(row.confidence, row.entropy) <= readingScore(original.confidence, original.entropy)) return null;
+        if (raw.items.len != 0) try raw.append(a, ' ');
+        try raw.appendSlice(a, row.raw_text);
+        if (clean.items.len != 0 and row.text.len != 0) try clean.append(a, ' ');
+        try clean.appendSlice(a, row.text);
+        try words.appendSlice(a, row.words);
+        a.free(row.words);
+        row.words = &.{};
+        confidence += row.confidence;
+        entropy += row.entropy;
+    }
+    const text = try clean.toOwnedSlice(a);
+    errdefer a.free(text);
+    const raw_text = try raw.toOwnedSlice(a);
+    errdefer a.free(raw_text);
+    return .{
+        .line_idx = line_idx,
+        .bbox = bbox,
+        .text = text,
+        .raw_text = raw_text,
+        .confidence = @intCast(confidence / parts.len),
+        .entropy = entropy / @as(f32, @floatFromInt(parts.len)),
+        .words = try words.toOwnedSlice(a),
+    };
+}
+
+fn recognizeStrip(allocator: std.mem.Allocator, models: []const *const Network, line_img: Image.GrayImage, bbox: seg_types.BBox, line_idx: u32, opts: ReadOptions) !LineReading {
     const cleared = try line_band.clearFragments(allocator, line_img);
     defer if (cleared) |image| image.deinit(allocator);
     const strip = cleared orelse line_img;
