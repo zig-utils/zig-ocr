@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.8.31 (2026-12-28)
+
+[Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.30...v0.8.31)
+
+- Keep the last letter and comma together in letter-spaced names, including names followed immediately by a given name.
+- Keep a contiguous ch inside spaced German words. Separate a following capital when a mixed-case word ends.
+
 ## v0.8.30 (2026-12-28)
 
 [Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.29...v0.8.30)
