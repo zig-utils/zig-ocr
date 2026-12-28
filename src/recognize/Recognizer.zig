@@ -2053,6 +2053,75 @@ fn predictContrast(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Net
 }
 
 fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
+    if (net.norm_mode == .tesseract_signed and net.input_width == 0)
+        return predictDiagonal(a, tmp, line, net, src, box, opts);
+    return predictTittle(a, tmp, line, net, src, box, opts);
+}
+
+fn predictDiagonal(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
+    const original = try predictBodies(a, tmp, line, net, src, box, opts);
+    const dec = original.prediction.dec;
+    errdefer dec.deinit(a);
+    if (dec.spans.len != 1) return original;
+    const view = try @import("diagonal.zig").normalize(tmp, src, box) orelse return original;
+
+    // Changing the paper margin also changes which samples Tesseract
+    // uses for contrast. Require the same complete token on both grids.
+    var probe: ?ctc.CharSpan = null;
+    var first_source: ?Image.GrayImage = null;
+    for ([_]u32{ 2, 3 }) |margin| {
+        const sample = try view.image.pad(tmp, margin, margin, margin, margin, 255);
+        const local = seg_types.BBox{ .x = 0, .y = 0, .w = sample.width, .h = sample.height };
+        const reading = predictMarks(a, tmp, line, net, sample, local, opts) catch |err| switch (err) {
+            error.ImageTooLarge, error.InvalidDimensions => return original,
+            else => return err,
+        };
+        var pred = reading.prediction;
+        const after = pred.dec;
+        if (after.spans.len != 1 or after.confidence < 60 or std.mem.eql(u8, after.text, dec.text)) {
+            after.deinit(a);
+            return original;
+        }
+        const token = after.spans[0];
+        if (probe) |prior| {
+            // Trimming excess paper can collapse both views to one grid.
+            if (first_source) |first| {
+                if (pred.source) |second| {
+                    if (first.width == second.width and std.mem.eql(u8, first.pixels, second.pixels)) {
+                        after.deinit(a);
+                        return original;
+                    }
+                }
+            }
+            if (prior.label != token.label or prior.mapping != token.mapping) {
+                after.deinit(a);
+                return original;
+            }
+            // The signed input preparation may already have cropped
+            // some paper. Only the remaining margins affect projection.
+            const crop = reading.box;
+            if (crop.w == 0 or crop.x > margin or 2 * crop.x + crop.w != sample.width or reading.mapping != null) {
+                after.deinit(a);
+                return original;
+            }
+            const pad = (pred.scaled_w * (margin - crop.x) + crop.w / 2) / crop.w;
+            if (2 * pad >= pred.scaled_w) {
+                after.deinit(a);
+                return original;
+            }
+            pred.pad_px += pad;
+            pred.scaled_w -= 2 * pad;
+            dec.deinit(a);
+            return .{ .prediction = pred, .box = view.box };
+        }
+        probe = token;
+        first_source = pred.source;
+        after.deinit(a);
+    }
+    return original;
+}
+
+fn predictTittle(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
     const original = try predictBodies(a, tmp, line, net, src, box, opts);
     const before = original.prediction.dec;
     errdefer before.deinit(a);
