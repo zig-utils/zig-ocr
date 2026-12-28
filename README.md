@@ -4,7 +4,7 @@ High-performance, zero-dependency OCR & HTR (Handwritten Text Recognition) libra
 
 ## Highlights
 
-- **Zero Runtime Dependencies**: Pure-Zig PNG, JPEG, multi-page TIFF, BMP, and PNM codecs, Lanczos-3 resampling, `nlbin` / O(1) integral-image Sauvola / Otsu binarization, deskew, `CenterNormalizer` dewarping, archival card-strip cleaner (with dotted-baseline suppression & microfilm edge trimming), and NFC/NFD Unicode normalization.
+- **Zero Runtime Dependencies**: Pure-Zig PNG, JPEG, multi-page TIFF, BMP, and PNM codecs, Lanczos-3 resampling, `nlbin` / sliding-window Sauvola / Otsu binarization, deskew, `CenterNormalizer` dewarping, archival card-strip cleaner (with dotted-baseline suppression & microfilm edge trimming), and NFC/NFD Unicode normalization.
 - **Triple Model Format Compatibility**:
   - **Kraken 7 `.safetensors`** (read & write with full `kraken_meta` interoperability)
   - **Legacy Kraken CoreML `.mlmodel`** (pure-Zig Protobuf v3 wire decoder — no `coremltools`)

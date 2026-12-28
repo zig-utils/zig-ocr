@@ -1,5 +1,5 @@
 //! High-speed pure-Zig document binarization:
-//! - O(1)/pixel Sauvola & Wolf-Jolion via Summed-Area Tables (integral images)
+//! - Sauvola via sliding column sums
 //! - Kraken-compatible `nlbin` (percentile stretch + local background normalization)
 //! - Global Otsu threshold
 const std = @import("std");
@@ -58,110 +58,77 @@ pub fn otsu(allocator: std.mem.Allocator, img: Image.GrayImage) !Image.GrayImage
     return out;
 }
 
-/// O(1)/pixel Sauvola adaptive binarization using 64-bit integer Summed-Area Tables.
-pub fn sauvola(allocator: std.mem.Allocator, img: Image.GrayImage, opts: SauvolaOptions) !Image.GrayImage {
+// Keep a running sum for each column in the clipped vertical window.
+// The horizontal sweep adds and removes whole columns. Sauvola also
+// needs the sum of squares, which can exceed u32 on a full page.
+fn localFilter(allocator: std.mem.Allocator, img: Image.GrayImage, opts: anytype) !Image.GrayImage {
+    const adaptive = @TypeOf(opts) == SauvolaOptions;
+    const Sums = @Vector(if (adaptive) 2 else 1, u64);
     const w: usize = img.width;
     const h: usize = img.height;
-    const stride = w + 1;
-
-    const integral = try allocator.alloc(u64, (h + 1) * stride);
-    defer allocator.free(integral);
-    const integral_sq = try allocator.alloc(u64, (h + 1) * stride);
-    defer allocator.free(integral_sq);
-    @memset(integral[0..stride], 0);
-    @memset(integral_sq[0..stride], 0);
-
-    for (0..h) |y| {
-        var row_s: u64 = 0;
-        var row_sq: u64 = 0;
-        const cur = (y + 1) * stride;
-        const prev = y * stride;
-        integral[cur] = 0;
-        integral_sq[cur] = 0;
-        const srow = img.row(@intCast(y));
-        for (0..w) |x| {
-            const v: u64 = srow[x];
-            row_s += v;
-            row_sq += v * v;
-            integral[cur + x + 1] = integral[prev + x + 1] + row_s;
-            integral_sq[cur + x + 1] = integral_sq[prev + x + 1] + row_sq;
-        }
-    }
+    const radius: usize = if (adaptive) opts.window_radius else opts.bg_radius;
+    const rx = @min(w, radius);
+    const ry = @min(h, radius);
+    const columns = try allocator.alloc(Sums, w);
+    defer allocator.free(columns);
+    @memset(columns, @splat(0));
 
     var out = try Image.GrayImage.init(allocator, img.width, img.height);
-    const rad: usize = opts.window_radius;
-    const k_f: f32 = @floatCast(opts.k);
-    const inv_r: f32 = @floatCast(1.0 / opts.r);
+    var bottom: usize = 0;
     for (0..h) |y| {
-        const y0 = if (y > rad) y - rad else 0;
-        const y1 = @min(h, y + rad + 1);
-        const y0_off = y0 * stride;
-        const y1_off = y1 * stride;
-        const dy_len = y1 - y0;
-        const srow = img.row(@intCast(y));
-        const drow = out.rowMut(@intCast(y));
-        for (0..w) |x| {
-            const x0 = if (x > rad) x - rad else 0;
-            const x1 = @min(w, x + rad + 1);
-            const inv_area: f32 = 1.0 / @as(f32, @floatFromInt((x1 - x0) * dy_len));
+        if (y > ry) {
+            for (columns, img.row(@intCast(y - ry - 1))) |*col, pixel| {
+                const v: u64 = pixel;
+                col.* -= if (adaptive) Sums{ v, v * v } else Sums{v};
+            }
+        }
+        const end = @min(h, y + ry + 1);
+        while (bottom < end) : (bottom += 1) {
+            for (columns, img.row(@intCast(bottom))) |*col, pixel| {
+                const v: u64 = pixel;
+                col.* += if (adaptive) Sums{ v, v * v } else Sums{v};
+            }
+        }
 
-            const s: f32 = @floatFromInt(integral[y1_off + x1] + integral[y0_off + x0] - integral[y0_off + x1] - integral[y1_off + x0]);
-            const sq: f32 = @floatFromInt(integral_sq[y1_off + x1] + integral_sq[y0_off + x0] - integral_sq[y0_off + x1] - integral_sq[y1_off + x0]);
-            const mean = s * inv_area;
-            const variance = @max(0.0, sq * inv_area - mean * mean);
-            const thresh = mean * (1.0 + k_f * (@sqrt(variance) * inv_r - 1.0));
-            drow[x] = if (@as(f32, @floatFromInt(srow[x])) <= thresh) 0 else 255;
+        const height = end - (y -| ry);
+        var sums: Sums = @splat(0);
+        for (columns[0..rx]) |col| sums += col;
+        for (img.row(@intCast(y)), out.rowMut(@intCast(y)), 0..) |pixel, *dst, x| {
+            if (x > rx) sums -= columns[x - rx - 1];
+            if (x + rx < w) sums += columns[x + rx];
+            const width = @min(w, x + rx + 1) - (x -| rx);
+            const area: f32 = @floatFromInt(width * height);
+            const sum: f32 = @floatFromInt(sums[0]);
+            const value: f32 = @floatFromInt(pixel);
+            if (adaptive) {
+                const inv_area = 1.0 / area;
+                const mean = sum * inv_area;
+                const sq: f32 = @floatFromInt(sums[1]);
+                const variance = @max(0.0, sq * inv_area - mean * mean);
+                const k: f32 = @floatCast(opts.k);
+                const inv_r: f32 = @floatCast(1.0 / opts.r);
+                const thresh = mean * (1.0 + k * (@sqrt(variance) * inv_r - 1.0));
+                dst.* = if (value <= thresh) 0 else 255;
+            } else {
+                const diff = value - sum / area + 220.0;
+                dst.* = @intFromFloat(std.math.clamp(@round(diff), 0.0, 255.0));
+            }
         }
     }
     return out;
 }
 
-/// Kraken-compatible nonlinear adaptive binarization (`nlbin`).
-/// Normalizes illumination via fast integer integral-image background estimation,
-/// applies percentile contrast scaling (lo..hi), and thresholds cleanly.
+/// Sauvola adaptive binarization with O(width) auxiliary storage.
+pub fn sauvola(allocator: std.mem.Allocator, img: Image.GrayImage, opts: SauvolaOptions) !Image.GrayImage {
+    return localFilter(allocator, img, opts);
+}
+
+/// Normalize illumination against a local background before applying
+/// percentile contrast scaling and thresholding.
 pub fn nlbin(allocator: std.mem.Allocator, img: Image.GrayImage, opts: NlbinOptions) !Image.GrayImage {
-    const w: usize = img.width;
-    const h: usize = img.height;
-    const stride = w + 1;
-
-    // 1. Fast local background estimate via integer integral-image box filter.
-    const integral = try allocator.alloc(u64, (h + 1) * stride);
-    defer allocator.free(integral);
-    @memset(integral[0..stride], 0);
-    for (0..h) |y| {
-        var acc: u64 = 0;
-        const cur = (y + 1) * stride;
-        const prev = y * stride;
-        integral[cur] = 0;
-        const srow = img.row(@intCast(y));
-        for (0..w) |x| {
-            acc += srow[x];
-            integral[cur + x + 1] = integral[prev + x + 1] + acc;
-        }
-    }
-
-    var flat = try Image.GrayImage.init(allocator, img.width, img.height);
+    const flat = try localFilter(allocator, img, opts);
     defer flat.deinit(allocator);
-    const rad: usize = opts.bg_radius;
-    for (0..h) |y| {
-        const y0 = if (y > rad) y - rad else 0;
-        const y1 = @min(h, y + rad + 1);
-        const y0_off = y0 * stride;
-        const y1_off = y1 * stride;
-        const dy_len = y1 - y0;
-        const srow = img.row(@intCast(y));
-        const drow = flat.rowMut(@intCast(y));
-        for (0..w) |x| {
-            const x0 = if (x > rad) x - rad else 0;
-            const x1 = @min(w, x + rad + 1);
-            const sum = integral[y1_off + x1] + integral[y0_off + x0] - integral[y0_off + x1] - integral[y1_off + x0];
-            const bg: f32 = @as(f32, @floatFromInt(sum)) / @as(f32, @floatFromInt((x1 - x0) * dy_len));
-            const diff = @as(f32, @floatFromInt(srow[x])) - bg + 220.0;
-            drow[x] = @intFromFloat(std.math.clamp(@round(diff), 0.0, 255.0));
-        }
-    }
 
-    // 2. Percentile stretch on illumination-flattened image.
     const lo = flat.percentile(opts.lo_percentile);
     const hi = flat.percentile(opts.hi_percentile);
     const span = hi - lo;
@@ -207,4 +174,49 @@ test "Sauvola, Otsu, and nlbin separate dark ink from uneven paper background" {
     defer o_out.deinit(a);
     try std.testing.expectEqual(@as(u8, 0), o_out.at(24, 15));
     try std.testing.expectEqual(@as(u8, 255), o_out.at(60, 2));
+}
+
+test "adaptive filters preserve two columns and a bold stamp within row-sized scratch space" {
+    const w = 97;
+    const h = 213;
+    var img = try Image.GrayImage.init(std.testing.allocator, w, h);
+    defer img.deinit(std.testing.allocator);
+    for (0..h) |y| {
+        for (img.rowMut(@intCast(y)), 0..) |*pixel, x| {
+            const stamp = y < 12 and (x < 7 or x >= 90);
+            const text = y % 16 < 5 and ((x >= 8 and x < 38) or (x >= 53 and x < 91));
+            pixel.* = if (stamp or text) 15 else @intCast(150 + x);
+        }
+    }
+
+    // Room for the output, a flattened image for nlbin and column sums.
+    var storage: [2 * w * h + 16 * w + 16]u8 = undefined;
+    inline for (.{ true, false }) |adaptive| {
+        var fba = std.heap.FixedBufferAllocator.init(&storage);
+        const a = fba.allocator();
+        const bin = if (adaptive) try sauvola(a, img, .{}) else try nlbin(a, img, .{});
+        defer bin.deinit(a);
+        for (img.pixels, bin.pixels) |src, dst| {
+            try std.testing.expectEqual(@as(u8, if (src == 15) 0 else 255), dst);
+        }
+    }
+}
+
+test "adaptive windows clip at the page edges even for extreme radii" {
+    const a = std.testing.allocator;
+    const img = try Image.GrayImage.init(a, 1, 3);
+    defer img.deinit(a);
+    @memcpy(img.pixels, &[_]u8{ 0, 95, 255 });
+
+    const single = try sauvola(a, img, .{ .window_radius = 0 });
+    defer single.deinit(a);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 255, 255 }, single.pixels);
+
+    const page = try sauvola(a, img, .{ .window_radius = std.math.maxInt(u32) });
+    defer page.deinit(a);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 255 }, page.pixels);
+
+    const uniform = try nlbin(a, img, .{ .bg_radius = 0 });
+    defer uniform.deinit(a);
+    try std.testing.expectEqualSlices(u8, &.{ 255, 255, 255 }, uniform.pixels);
 }
