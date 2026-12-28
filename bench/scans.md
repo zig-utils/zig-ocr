@@ -1091,3 +1091,66 @@ again found two pixel-identical lines with incompatible references six
 edits apart. A deterministic reader given only those pixels must incur
 at least six edits across the pair. The codec check found missing
 Unicode components in 161 Kraken and 2,301 Tesseract reference regions.
+
+## Wrapped rows, faded strokes and upright labels
+
+The fast build at `946e58b` used the same 636 scans, 54,234 crops,
+496,768 reference characters, models and beam width one as `15571d4`.
+The comparison uses raw Unicode edits with the original region assignments,
+including blank references and annotations that disagree with the pixels.
+
+| Engine | Edits | Exact regions | Better / equal / worse pages | Better / equal / worse regions |
+|---|---:|---:|---:|---:|
+| Kraken | 137,556 → 137,415 | 28,348 → 28,351 | 13 / 622 / 1 | 13 / 54,220 / 1 |
+| Tesseract | 129,823 → 129,707 | 33,668 → 33,672 | 15 / 620 / 1 | 16 / 54,217 / 1 |
+
+No previously exact transcription was lost. The FUNSD training split
+improved by nine edits for Kraken and seven for Tesseract. Neither
+engine changed on the test split. The receipt gains were seven and
+12 edits respectively. The historical gains were 125 and 97 edits
+after including the increase below.
+
+### What the pixels showed
+
+* A line model normalizes the whole crop to one writing height. A bilevel
+  strip with two or three rows can therefore put unrelated glyphs in the
+  same time step. The recognizer checks for substantial rows with similar
+  heights and rejects an interior column gutter. It accepts separate rows
+  when each reading beats the unsplit strip, then maps word boxes back to
+  the scan. On `sophokle1v3soph_0085` the three rows beginning with
+  `ungestörte Vorbereitung` cost 67 fewer edits for Kraken and 62 fewer
+  for Tesseract.
+* On faded receipts, a few dark pixels can set the ink endpoint. A second
+  measurement uses the surrounding weaker strokes when the core covers
+  less than a tenth of the crop and the weaker ink covers at least as much
+  area. A replacement must improve confidence and reduce uncertainty.
+  Kraken recovered `TAX TOTAL:` and Tesseract recovered `10.00` from
+  `10.60`.
+* On `0060077689`, region 20 contains upright letters stacked vertically.
+  The reader arranges the glyphs horizontally without rotating them and
+  projects each word back onto the original column. Both engines read
+  `APPROVALS` where Kraken previously returned `i` and Tesseract returned
+  nothing. The final visible `S` still costs one edit against `APPROVAL`.
+
+### The increase on a historical page
+
+Both engines added 72 edits on `sophokle1v3soph_0011`. Region 28 shows
+two German rows beginning with `streuten Aufsätzen`. Its reference is
+`AXSXTuAXSS`. Region 33 ends visually at `zer-`, but its reference
+continues for another 118 characters with the text printed in region 28.
+Each engine's new reading for region 28 is two edits from that continuation
+and 116 edits from its assigned reference. The reported totals include
+all 116 edits per engine. Region indices start at zero.
+
+### Verification
+
+Each changed transcription was read again with one worker. All 15
+Kraken and 18 Tesseract results matched the four-worker batches, and
+all 194 word boxes were within the source crops.
+
+There are still 25,883 Kraken and 20,562 Tesseract mismatches, including
+17,648 shared misses. Of these totals, 2,900 Kraken and 4,508 Tesseract
+readings differ only in case. The model alphabets lack at least one
+Unicode component in 161 and 2,301 reference regions respectively.
+The pixel comparison found the same two identical inputs with conflicting
+references on `sophoclesplaysa05campgoog_0112`.
