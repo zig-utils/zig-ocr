@@ -215,8 +215,10 @@ fn stripInlineFormTokens(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
             (std.ascii.eqlIgnoreCase(bare, "kfm") or std.ascii.eqlIgnoreCase(bare, "ang") or
                 std.ascii.eqlIgnoreCase(bare, "arb") or std.ascii.eqlIgnoreCase(bare, "ing") or
                 std.ascii.eqlIgnoreCase(bare, "e") or std.ascii.eqlIgnoreCase(bare, "me") or
-                // A clipped Name: can end in a dash from the writing rule.
-                // Require the lowercase fragment as a separate word.
+                // A clipped Name: may lose the upper dot of its colon or
+                // run into the printed rule. Require a detached lowercase
+                // fragment so Ime. and hyphenated surnames survive.
+                std.mem.eql(u8, t, "ıme.") or std.mem.eql(u8, t, "ime.") or
                 std.mem.eql(u8, t, "me-") or std.mem.eql(u8, t, "ame-") or
                 std.ascii.eqlIgnoreCase(bare, "m") or std.ascii.eqlIgnoreCase(bare, "n") or
                 std.ascii.eqlIgnoreCase(bare, "ne") or std.ascii.eqlIgnoreCase(bare, "ae") or
@@ -420,6 +422,13 @@ test "cleanFormNameReading matches nsdap-registry test suite and archival edge c
     const a = std.testing.allocator;
     const cases = [_][2][]const u8{
         .{ "me: Abbing Vorname: Elisabeth", "Abbing Elisabeth" },
+        .{ "ıme. Bauer Heinrich", "Bauer Heinrich" },
+        .{ "ime. Berger Elke", "Berger Elke" },
+        .{ "Ime. Berger Elke", "Ime. Berger Elke" },
+        .{ "ime, Berger Elke", "ime, Berger Elke" },
+        .{ "ıme. Berger", "ıme. Berger" },
+        .{ "ıme. B. Heinrich", "ıme. B. Heinrich" },
+        .{ "Berger ıme. Elke", "Berger ıme. Elke" },
         .{ "ıme: Alberty Anneliese", "Alberty Anneliese" },
         .{ "ime:  Alberts Luise", "Alberts Luise" },
         .{ "iame: Albert Reta", "Albert Reta" },
