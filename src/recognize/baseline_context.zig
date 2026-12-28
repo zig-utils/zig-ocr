@@ -19,8 +19,40 @@ fn hasMarks(rows: []const u32, height: u32) bool {
     return false;
 }
 
+// At low resolution a single faint pixel can be a stroke. Preserve
+// the whole strip and complete the three rows of paper needed for the
+// support of the Lanczos-3 kernel on each side of the ink.
+fn smallContext(a: std.mem.Allocator, src: GrayImage, box: BBox) !?Band {
+    const lo, const hi = std.mem.minMax(u8, src.pixels);
+    if (hi - lo < 32) return null;
+    var edges: u64 = 0;
+    for (src.row(0), src.row(src.height - 1)) |top, bottom| edges += @as(u16, top) + bottom;
+    const mid = (@as(u64, lo) + hi) * src.width;
+    if (edges == mid) return null;
+    const paper = if (edges > mid) hi else lo;
+    const tolerance = (hi - lo) / 16;
+    var first = src.height;
+    var end: u32 = 0;
+    for (0..src.height) |y| {
+        const row: u32 = @intCast(y);
+        for (src.row(row)) |px| {
+            if (@abs(@as(i16, paper) - px) <= tolerance) continue;
+            first = @min(first, row);
+            end = row + 1;
+            break;
+        }
+    }
+    if (end -| first < 3) return null;
+    const above = 3 -| first;
+    const below = 3 -| (src.height - end);
+    if (above + below == 0) return null;
+    _ = Image.validateDimensions(src.width, src.height + above + below) catch return null;
+    return .{ .image = try src.pad(a, 0, above, 0, below, paper), .box = box };
+}
+
 pub fn centered(a: std.mem.Allocator, src: GrayImage, box: BBox) !?Band {
-    if (src.height < 16 or src.width < src.height) return null;
+    if (src.height < 4 or src.width < src.height) return null;
+    if (src.height < 16) return smallContext(a, src, box);
     const lo, const hi = std.mem.minMax(u8, src.pixels);
     if (hi - lo < 32) return null;
     const sum = @as(u16, lo) + hi;
@@ -103,5 +135,37 @@ test "baseline context rejects a second band and protects sparse edge marks" {
     try std.testing.expect(try centered(a, src, box) == null);
     @memset(src.pixels[0 .. 14 * 128], 255);
     @memset(src.rowMut(26), 255);
+    try std.testing.expect(try centered(a, src, box) == null);
+}
+
+test "small baseline strips complete the filter support around faint ink without moving the box" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 24, 9, 240);
+    defer src.deinit(a);
+    const box: BBox = .{ .x = 7, .y = 21, .w = 96, .h = 36 };
+    for (2..8) |y| @memset(src.rowMut(@intCast(y))[5..15], 20);
+    src.rowMut(0)[3] = 220;
+    for (0..2) |_| {
+        const band = (try centered(a, src, box)).?;
+        defer band.image.deinit(a);
+        try std.testing.expectEqual(box, band.box);
+        try std.testing.expectEqual(14, band.image.height);
+        try std.testing.expectEqualSlices(u8, src.pixels, band.image.pixels[3 * 24 ..][0..src.pixels.len]);
+        try std.testing.expect(std.mem.allEqual(u8, band.image.row(0), src.pixels[0]));
+        try std.testing.expect(std.mem.allEqual(u8, band.image.row(13), src.pixels[0]));
+        try std.testing.expect(try centered(a, band.image, box) == null);
+        for (src.pixels) |*px| px.* = 255 - px.*;
+    }
+}
+
+test "small baseline strips need an unambiguous margin and a body of ink" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 32, 8, 255);
+    defer src.deinit(a);
+    const box: BBox = .{ .x = 0, .y = 0, .w = 32, .h = 8 };
+    @memset(src.rowMut(0), 0);
+    @memset(src.rowMut(4), 0);
+    try std.testing.expect(try centered(a, src, box) == null);
+    @memset(src.rowMut(0), 255);
     try std.testing.expect(try centered(a, src, box) == null);
 }
