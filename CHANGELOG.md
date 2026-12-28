@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.8.20 (2026-12-28)
+
+[Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.19...v0.8.20)
+
+- Release intermediate line recognition buffers as each layer finishes. A single worker used 199 MiB of peak resident memory on 48 historical name strips, down from 284 MiB. Text and scores were identical.
+- Improve line scale estimation on grayscale Tesseract inputs and printed identifier recognition in Kraken.
+- Extend the modern print alphabet and support transferring the extra characters between aligned checkpoints.
+
 ## v0.8.19 (2026-12-28)
 
 [Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.18...v0.8.19)
