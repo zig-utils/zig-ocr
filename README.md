@@ -147,6 +147,15 @@ body of the letters. This removes only added paper. The second reading
 must improve the confidence score adjusted for entropy by more than
 three points. This can increase recognition time on uncertain lines.
 
+Variable-width models can also retry uncertain grayscale lines after
+repairing one-pixel gaps between opposing strokes. This requires
+repeated strokes near the middle of the line and skips crops with
+a nearly solid horizontal rule near the edge. Kraken limits this pass
+to grayscale baseline models and scans with variation in the paper
+highlights. Both engines keep the repaired reading and its coordinate
+mapping only if the text is nonempty and the adjusted score improves
+by more than three points.
+
 On textured grayscale scans, the recognizer checks local variation
 before stretching the contrast. Smoothing applies to faint Kraken input
 and can also apply at higher contrast for Tesseract, whose center-row

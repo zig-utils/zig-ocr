@@ -373,3 +373,91 @@ content and 23 more on empty references. Tesseract made 10 fewer on
 labeled content and 22 more on empty references. The
 [conflicting references](#reference-conflicts) prevent a deterministic
 recognizer from achieving zero raw edits.
+
+## Broken strokes and Greek recognition
+
+Compare `020948f` with `df12119` on 636 scans, 54,234 regions and
+496,768 reference code points. The primary runs use each revision's
+modern print checkpoint and the same Tesseract English weights. We
+kept greedy decoding, case, punctuation, empty references and the
+[conflicting historical labels](#reference-conflicts). These are
+development measurements because the scans informed model selection.
+
+| Model | Edits before → after | CER before → after | Exact regions before → after | Pages above `bf73959` before → after |
+| --- | ---: | ---: | ---: | ---: |
+| Kraken modern print | 154,043 → 143,460 | 31.01% → 28.88% | 26,531 → 26,563 | 15 → 5 |
+| Tesseract English | 135,193 → 134,244 | 27.21% → 27.02% | 31,698 → 31,897 | 14 → 12 |
+
+| Set | Kraken edits before → after | Kraken pages above baseline | Tesseract edits before → after | Tesseract pages above baseline |
+| --- | ---: | ---: | ---: | ---: |
+| Development forms | 18,344 → 18,586 | 1 | 10,372 → 10,346 | 5 |
+| Test forms | 7,819 → 7,923 | 0 | 4,786 → 4,782 | 0 |
+| Receipts | 82,756 → 82,808 | 1 | 75,697 → 74,778 | 4 |
+| Historical lines | 45,124 → 34,143 | 3 | 44,338 → 44,338 | 3 |
+
+Compared with `020948f`, Kraken improved on 119 pages and worsened on
+226. Tesseract improved on 207 and worsened on 55. The older regression
+threshold uses each page's edit count at `bf73959`. Ten Kraken and two
+Tesseract pages returned to or below that threshold. Neither primary
+run added a new page above it. The remaining excess fell from 49 to 17
+edits for Kraken and from 42 to 38 for Tesseract.
+
+### What changed
+
+With unchanged line preparation, the [wider Kraken model](../models/modern-print.md#greek-and-latin-recurrent-features)
+removed 10,981 historical edits. Of those, 10,958 were on lines
+containing Greek. The model still mixes alphabets within words and
+misses combining marks. It added 349 edits on forms and 318 on receipts.
+Of the 278 form regions that got worse, 277 produced a Greek letter or
+combining mark. The two wider recurrent layers increased the FP16
+file size from 8.1 to 17.3 MB. The earlier blended model remains
+available at `020948f` for users who prioritize modern Latin forms.
+
+Both engines now compare an uncertain grayscale reading with one that
+repairs single-sample gaps between opposing ink pixels. They reject
+near-solid edge rules and require repeated strokes through the central
+band. Tesseract recovered the amounts `20.00` and `3.11` on receipts
+`X51006619506` and `X51006857137`. An isolated `1` on `X51005757282`
+still reads as `L`. Additional inference can increase latency.
+
+Kraken requires variation in the paper highlights before repairing
+strokes. The first version included gray letter edges in its estimate
+and lost the decimal in `89659.21`. Measuring the brightest quarter
+restored it. The final repair removed 269 edits and added 51 exact
+matches relative to the wider model alone. After the full runs we
+recomputed every crop eligible for this final change, including 13
+development fields, one test field and 6,620 receipt regions. No
+historical crop qualified.
+
+### Audit of the remaining regressions
+
+We rebuilt `bf73959` and reproduced the baseline totals on all five
+remaining Kraken pages and twelve remaining Tesseract pages. The
+following differences include only those pages. Negative numbers
+mean fewer edits.
+
+| Engine | Regions improved | Regions worse | Change on nonempty references | Change on empty references | Net change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Kraken | 65 | 75 | −14 | +31 | +17 |
+| Tesseract | 55 | 83 | +18 | +20 | +38 |
+
+On form `88547278_88547279` both models improved on labeled boxes
+and lost more on empty references. Some of the 96 boxes with empty
+references contain visible writing. The benchmark still charges one
+insertion for each emitted code point in these boxes.
+
+There are also clear recognition errors. On receipt `X51005724609`
+Kraken reads `IOO.OO` for `100.00`. Tesseract drops the spaces around
+the equals sign in `SR = GST @6%` on both `X51006414592` and
+`X51006913060`, and reads the 6 as an 8 on the former.
+
+### Historical specialists
+
+Historical edit counts stayed at 19,654 with Antiqua and 21,358 with
+English plus Greek. The other sets use the new primary runs. Page counts
+still compare against the original single-model baseline at `bf73959`.
+
+| Historical models | All edits | CER | Exact regions | Total pages above baseline |
+| --- | ---: | ---: | ---: | ---: |
+| Kraken Antiqua | 128,971 | 25.96% | 26,638 | 8 |
+| Tesseract English and Greek | 111,264 | 22.40% | 32,030 | 10 |
