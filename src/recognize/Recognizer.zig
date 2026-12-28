@@ -1293,7 +1293,13 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Network
     if (net.input_width != 0 or score >= 95) return initial;
     if (net.norm_mode == .kraken_invert and (net.seg_type != .baselines or net.one_channel_mode != 'L')) return initial;
 
-    const clean = try @import("rules.zig").separateFullWidth(tmp, src) orelse return initial;
+    // Rules can touch a line of any size. Resolve those before using
+    // the edge rows to estimate paper on a small grayscale strip.
+    const clean = try @import("rules.zig").separateFullWidth(tmp, src) orelse blk: {
+        if (net.norm_mode != .tesseract_signed) return initial;
+        const height = if (net.input_height == 1 and net.input_channels > 3) net.input_channels else net.input_height;
+        break :blk try @import("small_print.zig").resolve(tmp, src, height) orelse return initial;
+    };
     const alt = predictPrint(a, tmp, net, clean, box, opts) catch |err| switch (err) {
         error.InvalidDimensions, error.ImageTooLarge => return initial,
         else => return err,
