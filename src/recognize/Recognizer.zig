@@ -1483,6 +1483,46 @@ fn predictEdges(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Networ
     return initial;
 }
 
+// Changing ink coverage can move the bounds used by signed scaling or
+// fuse neighboring glyphs. Both effects stretch the frame grid relative
+// to the decoded tokens. At half a token of extra context per token,
+// more blank frames can dilute mean entropy without resolving more ink.
+// Compare the integrated uncertainty per token on those grids.
+fn dilutesUncertainty(before: Prediction, after: Prediction) bool {
+    const b = before.dec;
+    const o = after.dec;
+    if (b.confidence < 80 or b.spans.len == 0 or o.spans.len == 0) return false;
+    const old_pitch = @as(f64, @floatFromInt(before.steps)) / @as(f64, @floatFromInt(b.spans.len));
+    const new_pitch = @as(f64, @floatFromInt(after.steps)) / @as(f64, @floatFromInt(o.spans.len));
+    return new_pitch >= 1.5 * old_pitch and new_pitch * o.entropy >= old_pitch * b.entropy;
+}
+
+test "signed contrast accounts for uncertainty per token when ink merges or scale changes" {
+    const token: ctc.CharSpan = .{ .label = 2, .start_t = 1, .end_t = 2, .prob = 0.92 };
+    var tokens = [_]ctc.CharSpan{ token, token, token };
+    const before: Prediction = .{
+        .steps = 12,
+        .scaled_w = 36,
+        .pad_px = 0,
+        .dec = .{ .text = &.{}, .spans = &tokens, .confidence = 89, .entropy = 0.06 },
+    };
+    var after = before;
+    after.dec.confidence = 100;
+    after.dec.entropy = 0.03;
+    after.steps = 9;
+    after.dec.spans = tokens[0..1];
+    try std.testing.expect(dilutesUncertainty(before, after));
+    after.dec.spans = &tokens;
+    try std.testing.expect(!dilutesUncertainty(before, after));
+    after.steps = 18;
+    after.dec.entropy = 0.05;
+    try std.testing.expect(dilutesUncertainty(before, after));
+    after.dec.entropy = 0.02;
+    try std.testing.expect(!dilutesUncertainty(before, after));
+    after.dec.spans = &.{};
+    try std.testing.expect(!dilutesUncertainty(before, after));
+}
+
 fn predictContrast(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
     const initial = try predictEdges(a, tmp, net, src, box, opts);
     const dec = initial.prediction.dec;
@@ -1504,7 +1544,8 @@ fn predictContrast(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Net
     const limit = if (tone == .screen) 0.75 * dec.entropy else dec.entropy;
     if (other.text.len != 0 and other.entropy < limit and
         readingScore(other.confidence, other.entropy) > score + 3 and
-        !dropsCompanion(dec.spans, other.spans))
+        !dropsCompanion(dec.spans, other.spans) and
+        (net.norm_mode != .tesseract_signed or !dilutesUncertainty(initial.prediction, candidate.prediction)))
     {
         dec.deinit(a);
         return candidate;
