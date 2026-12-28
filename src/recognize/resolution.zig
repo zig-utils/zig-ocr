@@ -18,6 +18,41 @@ fn paperLevel(src: GrayImage) ?u8 {
     return if (2 * sum > mid) hi else lo;
 }
 
+// A flat stroke has no measurable text body. Enlarging its thickness
+// to a letter height can turn its antialiasing into full-size stems.
+// Use the horizontal extent of a single connected core to sample a
+// stroke spanning a quarter to a third of the normalized line height.
+fn strokeViews(a: std.mem.Allocator, band: line_band.Band, core: line_band.Ink, range: u8) !?Views {
+    const img = band.image;
+    var left = img.width;
+    var right: u32 = 0;
+    for (0..img.width) |x| {
+        const col: u32 = @intCast(x);
+        for (core.top..core.end) |y| {
+            if (2 * @abs(@as(i16, core.paper) - img.row(@intCast(y))[col]) < range) continue;
+            if (right != 0 and right != col) return null;
+            left = @min(left, col);
+            right = col + 1;
+            break;
+        }
+    }
+    const width = right -| left;
+    if (width < 2 * (core.end - core.top) or width > 2 * img.height or 3 * width <= img.height) return null;
+    _ = Image.validateDimensions(img.width, 4 * width) catch return null;
+    var views: Views = undefined;
+    var filled: usize = 0;
+    errdefer for (views[0..filled]) |v| v.image.deinit(a);
+    for (&views, [_]u32{ 3, 4 }) |*view, ratio| {
+        const extra = ratio * width - img.height;
+        view.* = .{
+            .image = try img.pad(a, 0, extra / 2, 0, extra - extra / 2, core.paper),
+            .box = band.box,
+        };
+        filled += 1;
+    }
+    return views;
+}
+
 // At fivefold enlargement one source row spans several network samples.
 // Measure the outer antialiased edges, not just the solid cores of stems.
 // Compare a one-row paper border with one additional row of uncertainty.
@@ -46,10 +81,11 @@ pub fn baseline(a: std.mem.Allocator, src: GrayImage, box: BBox, target: usize) 
             }
         }
     }
-    // A one- or two-row stroke plus its antialiased fringe is not
-    // a body-height estimate. Keep the original scale for those marks.
-    // Once there is a body, include even detached faint ink in the crop.
-    if (core_end -| core_top < 3) return null;
+    // For a real text body include detached faint ink in the crop.
+    if (core_end -| core_top < 3) {
+        if (core_end <= core_top) return null;
+        return strokeViews(a, band, .{ .top = core_top, .end = core_end, .paper = paper }, hi - lo);
+    }
     const ink: line_band.Ink = .{ .top = top, .end = end, .paper = paper };
     return .{
         try ink.withMargin(a, img, band.box, 1) orelse band,
@@ -58,16 +94,26 @@ pub fn baseline(a: std.mem.Allocator, src: GrayImage, box: BBox, target: usize) 
 }
 
 test "antialiasing does not promote a two-row stroke to a text body" {
-    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
     var src = try GrayImage.initFill(a, 10, 11, 255);
     defer src.deinit(a);
     for (4..6) |y| @memset(src.rowMut(@intCast(y))[2..8], 0);
     @memset(src.rowMut(6)[2..8], 218);
     const box: BBox = .{ .x = 0, .y = 0, .w = 10, .h = 11 };
     for (0..2) |_| {
-        try std.testing.expect(try baseline(a, src, box, 120) == null);
+        const views = (try baseline(a, src, box, 120)).?;
+        for (views, [_]u32{ 18, 24 }) |view, height| {
+            try std.testing.expectEqual(height, view.image.height);
+            try std.testing.expectEqual(box, view.box);
+            try std.testing.expectEqualSlices(u8, src.row(4), view.image.row(4 + (height - 11) / 2));
+            try std.testing.expectEqual(src.row(0)[0], view.image.row(0)[0]);
+        }
         for (src.pixels) |*v| v.* = 255 - v.*;
     }
+    for (4..6) |y| src.rowMut(@intCast(y))[5] = 255;
+    try std.testing.expect(try baseline(a, src, box, 120) == null);
 }
 
 test "enlarged baseline keeps detached gray marks and maps only physical rows" {
