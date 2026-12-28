@@ -795,7 +795,12 @@ test "form label requires visual and decoder agreement without discarding a know
 }
 
 const line_band = @import("line_band.zig");
-const LineView = line_band.Band;
+const LineView = struct {
+    image: Image.GrayImage,
+    box: seg_types.BBox,
+    // Borrows whole rows of image. Only added paper may be omitted.
+    body_scale: ?Image.GrayImage = null,
+};
 
 // The diagonal Haar detail of a 2x2 block cancels a smooth lighting
 // gradient and axis-aligned stroke edges. Require a median magnitude of
@@ -1079,7 +1084,43 @@ fn cropLine(tmp: std.mem.Allocator, net: *const Network, src: Image.GrayImage, b
         const row: u32 = @intCast(y);
         @memcpy(view.rowMut(above + row), src.row(row)[left..right]);
     }
-    return .{ .image = view, .box = mapped };
+    const body_scale = if (peak_runs >= 8 and above + below > 0 and !isBitonal(src))
+        textBodyScale(src, view, paper, hi - lo, left_edge, right_edge, top, bottom, peak_runs, above, below)
+    else
+        null;
+    return .{ .image = view, .box = mapped, .body_scale = body_scale };
+}
+
+// On grayscale scans a few ascenders, a deep descender or scanner noise
+// can set both margins for an entire line. Estimate the main body from
+// rows with substantial ink and repeated stems. Require a sustained band,
+// so sparse punctuation cannot establish a second scale.
+fn textBodyScale(src: Image.GrayImage, view: Image.GrayImage, paper: i16, range: u8, left: u32, right: u32, top: u32, bottom: u32, peak: u32, above: u32, below: u32) ?Image.GrayImage {
+    var first = bottom;
+    var end = top;
+    var rows: u32 = 0;
+    for (top..bottom) |y| {
+        var runs: u32 = 0;
+        var ink: u32 = 0;
+        var prev = false;
+        for (src.row(@intCast(y))[left..right]) |px| {
+            const mark = 2 * @abs(paper - px) > range;
+            ink += @intFromBool(mark);
+            runs += @intFromBool(mark and !prev);
+            prev = mark;
+        }
+        if (8 * ink < right - left or 3 * runs < peak) continue;
+        first = @min(first, @as(u32, @intCast(y)));
+        end = @intCast(y + 1);
+        rows += 1;
+    }
+    if (rows < 4 or 2 * rows < end - first) return null;
+    const context = @max(1, (end - first + 2) / 5);
+    const skip_top = above -| (context -| first);
+    const skip_bottom = below -| (context -| (src.height - end));
+    if (skip_top + skip_bottom == 0) return null;
+    const last = view.height - skip_bottom;
+    return .{ .width = view.width, .height = last - skip_top, .pixels = view.pixels[skip_top * view.width .. last * view.width] };
 }
 
 fn canTurnLine(models: []const *const Network, image: Image.GrayImage) bool {
@@ -1162,6 +1203,51 @@ fn wordCoverage(reading: LineReading) u64 {
 
 fn readingScore(confidence: u8, entropy: f32) f32 {
     return @as(f32, @floatFromInt(confidence)) - 35.0 * entropy;
+}
+
+const Prediction = struct {
+    dec: ctc.DecodedSequence,
+    steps: usize,
+    scaled_w: u32,
+    pad_px: u32,
+};
+
+fn predictScale(allocator: std.mem.Allocator, net: *const Network, image: Image.GrayImage, opts: ReadOptions) !Prediction {
+    var pass = std.heap.ArenaAllocator.init(allocator);
+    defer pass.deinit();
+    const tmp = pass.allocator();
+    const info = try lineToInputTensorDetailed(tmp, net, image);
+    const fwd = try forwardLine(tmp, net, image, info.tensor, opts.threads != 1);
+    const logits = fwd.logits;
+    const dec = try ctc.decode(allocator, logits.data, logits.shape.c, logits.shape.w, net.codec, .{
+        .beam_width = opts.beam_width,
+        .lexicon = opts.lexicon,
+        .lexicon_weight = opts.lexicon_weight,
+        .norm_form = opts.norm_form,
+    });
+    return .{ .dec = dec, .steps = logits.shape.w, .scaled_w = info.scaled_w, .pad_px = info.pad_px };
+}
+
+fn predictView(allocator: std.mem.Allocator, net: *const Network, view: LineView, opts: ReadOptions) !Prediction {
+    const full = try predictScale(allocator, net, view.image, opts);
+    errdefer full.dec.deinit(allocator);
+    const body = view.body_scale orelse return full;
+    if (full.dec.confidence >= 95) return full;
+    // Removing vertical padding increases the scaled width. A legal
+    // original input can already be at the image dimension limit.
+    const alt = predictScale(allocator, net, body, opts) catch |err| switch (err) {
+        error.InvalidDimensions => return full,
+        else => return err,
+    };
+    // Prefer the full margins when the model is similarly certain.
+    if (alt.dec.text.len != 0 and readingScore(alt.dec.confidence, alt.dec.entropy) >
+        readingScore(full.dec.confidence, full.dec.entropy) + 3)
+    {
+        full.dec.deinit(allocator);
+        return alt;
+    }
+    alt.dec.deinit(allocator);
+    return full;
 }
 
 fn recognizeHorizontal(
@@ -1265,17 +1351,9 @@ fn recognizeHorizontal(
             defer pass.deinit();
             const tmp = pass.allocator();
             const view = try recognitionView(tmp, net, view_img, bbox);
-            const info = try lineToInputTensorDetailed(tmp, net, view.image);
-            const fwd = try forwardLine(tmp, net, view.image, info.tensor, parallel_bidir);
-
-            const C = fwd.logits.shape.c;
-            const T = fwd.logits.shape.w;
-            const dec = try ctc.decode(allocator, fwd.logits.data, C, T, net.codec, .{
-                .beam_width = opts.beam_width,
-                .lexicon = opts.lexicon,
-                .lexicon_weight = opts.lexicon_weight,
-                .norm_form = opts.norm_form,
-            });
+            const info = try predictView(allocator, net, view, opts);
+            const T = info.steps;
+            const dec = info.dec;
             errdefer dec.deinit(allocator);
             var sc = candidateQualityScore(sa, dec, opts.lexicon, net.norm_mode);
 
@@ -2504,4 +2582,40 @@ test "solid margins determine paper polarity around dense bold type" {
     }
     @memset(image.rowMut(0), 0);
     try std.testing.expect(edgePaper(image, 0, 255) == null);
+}
+
+test "body scale removes only synthetic padding and keeps peripheral marks" {
+    const a = std.testing.allocator;
+    const codec = try @import("../model/codec.zig").Codec.initFromCorpus(a, &.{"a."}, .nfc);
+    var net = try Network.initFromVgsl(a, "[1,48,0,1 Cr3,3,1 Mp2,2 S1(1x0)1,3 O1c3]", codec, 1);
+    defer net.deinit(a);
+    net.norm_mode = .tesseract_signed;
+    var src = try Image.GrayImage.init(a, 100, 32);
+    defer src.deinit(a);
+    const box: seg_types.BBox = .{ .x = 71, .y = 19, .w = 200, .h = 64 };
+    for ([_]u8{ 0, 255 }) |ink| {
+        @memset(src.pixels, 255 - ink);
+        for (8..24) |y| {
+            for (0..10) |i| @memset(src.rowMut(@intCast(y))[i * 10 ..][0..3], ink);
+        }
+        // Sparse marks at the extremities change the full-line bounds.
+        src.rowMut(0)[1] = ink;
+        src.rowMut(31)[99] = ink;
+        const binary = try cropLine(a, &net, src, box);
+        defer binary.image.deinit(a);
+        try std.testing.expect(binary.body_scale == null);
+
+        src.rowMut(0)[1] = if (ink == 0) 32 else 223;
+        const view = try cropLine(a, &net, src, box);
+        defer view.image.deinit(a);
+        try std.testing.expectEqual(box, view.box);
+        try std.testing.expectEqual(44, view.image.height);
+        const body = view.body_scale.?;
+        try std.testing.expectEqual(src.width, body.width);
+        try std.testing.expectEqual(src.height, body.height);
+        try std.testing.expectEqualSlices(u8, src.pixels, body.pixels);
+        const prediction = try predictView(a, &net, view, .{ .threads = 1 });
+        defer prediction.dec.deinit(a);
+        try std.testing.expect(prediction.steps > 0);
+    }
 }
