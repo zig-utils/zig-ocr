@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.8.28 (2026-12-28)
+
+[Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.27...v0.8.28)
+
+- Measure column ink in a rectangular area of a grayscale image without allocating a crop.
+- Expose the same measurement for encoded pages through `projectInkBytes` and the C ABI.
+
 ## v0.8.27 (2026-12-28)
 
 [Compare changes](https://github.com/zig-utils/zig-ocr/compare/v0.8.26...v0.8.27)
