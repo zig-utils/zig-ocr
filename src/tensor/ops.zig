@@ -101,9 +101,9 @@ pub fn logSoftmaxChannel(x: Tensor, out: *Tensor) void {
             for (0..C) |c| {
                 sum_exp += @exp(x.data[base + c * HW + pos] - max_v);
             }
-            const lse = max_v + @log(sum_exp);
+            const log_sum = @log(sum_exp);
             for (0..C) |c| {
-                out.data[base + c * HW + pos] = x.data[base + c * HW + pos] - lse;
+                out.data[base + c * HW + pos] = (x.data[base + c * HW + pos] - max_v) - log_sum;
             }
         }
     }
@@ -1158,4 +1158,15 @@ test "Kraken strided convolution samples the same origin for even and odd dimens
     const even = Conv2dSpec{ .in_c = 1, .out_c = 1, .kh = 2, .kw = 4 };
     try std.testing.expectEqual(6, even.padding(7, 7).oh);
     try std.testing.expectEqual(6, even.padding(7, 7).ow);
+}
+
+test "channel log-softmax keeps the partition function at large frame offsets" {
+    const a = std.testing.allocator;
+    const input = try Tensor.init(a, .{ .c = 2, .w = 2 });
+    defer input.deinit(a);
+    @memcpy(input.data, &[_]f32{ 1e8, -1e8, 1e8, -1e8 });
+    var output = try Tensor.init(a, input.shape);
+    defer output.deinit(a);
+    logSoftmaxChannel(input, &output);
+    for (output.data) |v| try std.testing.expectApproxEqAbs(@as(f32, -std.math.ln2), v, 1e-6);
 }

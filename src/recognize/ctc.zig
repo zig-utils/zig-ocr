@@ -759,11 +759,11 @@ fn decodePrefixBeam(
                 exps[c] = e;
                 sum_e += e;
             }
-            const lse = max_v + @log(sum_e);
+            const log_sum = @log(sum_e);
             const inv_sum = 1.0 / sum_e;
             var frame_ent: f64 = 0.0;
             for (0..num_classes) |ci| {
-                const lp = dst_row[ci] - lse;
+                const lp = (dst_row[ci] - max_v) - log_sum;
                 dst_row[ci] = lp;
                 const p = exps[ci] * inv_sum;
                 if (p > 1e-8) frame_ent -= @as(f64, p) * @as(f64, lp);
@@ -1414,4 +1414,18 @@ test "beam dictionary scores visual suffixes and logical RTL words" {
     }, 4, .nfc, .kraken);
     defer multi.deinit(a);
     try std.testing.expectEqual(lex.bonus(a, "אבד", true), try scoreFinalWord(a, &lex, multi, &.{ 3, 1, 2 }));
+}
+
+test "beam confidence and entropy are invariant to large frame offsets" {
+    const a = std.testing.allocator;
+    const codec = try Codec.initFromCorpus(a, &.{"ab"}, .nfc);
+    defer codec.deinit(a);
+    for ([_]f32{ 0, 1e8, -1e8 }) |offset| {
+        const logits = [_]f32{ offset - 64, offset, offset };
+        const result = try decode(a, &logits, 3, 1, codec, .{ .beam_width = 3 });
+        defer result.deinit(a);
+        try std.testing.expectEqual(1, result.spans.len);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.5), result.spans[0].prob, 1e-6);
+        try std.testing.expectApproxEqAbs(@as(f32, std.math.ln2 / @log(3.0)), result.entropy, 1e-6);
+    }
 }

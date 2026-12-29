@@ -56,8 +56,8 @@ pub fn ctcLossAndGrad(
         }
         var sum_e: f32 = 0.0;
         for (0..num_classes) |c| sum_e += @exp(logits[c * seq_len + t] - max_v);
-        const lse = max_v + @log(sum_e);
-        for (0..num_classes) |c| log_p[t * num_classes + c] = logits[c * seq_len + t] - lse;
+        const log_sum = @log(sum_e);
+        for (0..num_classes) |c| log_p[t * num_classes + c] = (logits[c * seq_len + t] - max_v) - log_sum;
     }
 
     if (targets.len == 0) {
@@ -191,4 +191,12 @@ test "CTC blank-only, impossible alignment and nonfinite loss are distinct" {
     try std.testing.expectEqualSlices(f32, &.{ -0.5, -0.5, 0.5, 0.5 }, &g);
     try std.testing.expectError(error.ImpossibleAlignment, ctcLossAndGrad(a, &.{ 0, 0, 0, 0 }, 2, 2, &.{ 1, 1 }, &g));
     try std.testing.expectError(error.NonFiniteLoss, ctcLossAndGrad(a, &.{ 0, 0, 0, std.math.nan(f32) }, 2, 2, &.{1}, &g));
+}
+
+test "CTC loss and gradient are invariant to large frame offsets" {
+    var grad: [2]f32 = undefined;
+    const loss = try ctcLossAndGrad(std.testing.allocator, &.{ 1e8, 1e8 }, 2, 1, &.{1}, &grad);
+    try std.testing.expectApproxEqAbs(@as(f32, std.math.ln2), loss, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), grad[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, -0.5), grad[1], 1e-6);
 }
