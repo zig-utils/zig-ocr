@@ -2061,8 +2061,10 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
     const figures = @import("figures.zig");
     const mark = figures.measure(src, before.text);
     const sign = if (mark == null) figures.leadingSign(src, before.text) else null;
-    if (mark == null and sign == null) return original;
+    const detached = if (mark == null and sign == null) @import("Detached.zig").measure(src, before.text) else null;
+    if (mark == null and sign == null and detached == null) return original;
     const compact = if (mark) |m| m.compact else null;
+    const remap = sign != null or compact != null or detached != null;
     const pitch = mark != null and compact == null and mark.?.faint == null and mark.?.weak == null;
 
     // Wide ovals can resolve as capitals on a baseline model. On the
@@ -2079,6 +2081,8 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
     for (widths, 0..) |width, index| {
         const sample = (if (sign) |field|
             field.expand(tmp, src, index == 1)
+        else if (detached) |field|
+            field.sample(tmp, src, index == 1)
         else if (compact) |field|
             field.sample(tmp, src, index == 1)
         else if (pitch)
@@ -2089,7 +2093,7 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
             else => return err,
         };
         var bounds = box;
-        if (sign != null or compact != null) {
+        if (remap) {
             bounds.x = 0;
             bounds.w = sample.width;
         }
@@ -2099,10 +2103,12 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
         };
         const next = view.prediction.dec;
         const supported = if (sign != null)
-            view.mapping == null and figures.confirmsSign(net.codec, before, next)
+            figures.confirmsSign(net.codec, before, next)
+        else if (detached) |field|
+            field.confirms(net.codec, before, next)
         else
             figures.supports(net.codec, before, next, mark.?);
-        if (!supported or (compact != null and view.mapping != null)) {
+        if (!supported or (remap and view.mapping != null)) {
             next.deinit(a);
             return original;
         }
@@ -2121,9 +2127,14 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
                     return original;
                 }
             }
-            if (sign != null or compact != null) {
+            if (remap) {
                 errdefer next.deinit(a);
-                const boundaries = if (sign) |field| try field.boundaries(line, sample.width) else try compact.?.boundaries(line, sample.width);
+                const boundaries = if (sign) |field|
+                    try field.boundaries(line, sample.width)
+                else if (detached) |field|
+                    try field.boundaries(line, sample.width)
+                else
+                    try compact.?.boundaries(line, sample.width);
                 view.mapping = .{ .boundaries = boundaries, .box = box };
             }
             before.deinit(a);
