@@ -80,3 +80,26 @@ test "a half-coverage gap separates runs including a final edge pixel" {
         for (img.pixels) |*v| v.* = 255 - v.*;
     }
 }
+
+/// Map an inclusive CTC frame interval back through the model padding.
+/// The result is a half-open interval on the original column grid.
+pub const Columns = struct { start: u32, end: u32 };
+
+pub fn columns(width: u32, margin: u32, first: u32, last: u32, steps: usize, scaled: u32, pad: u32) ?Columns {
+    if (steps == 0 or scaled == 0 or last < first or last >= steps) return null;
+    const stride = (@as(u64, scaled) + 2 * @as(u64, pad)) * width;
+    const low = first * stride / steps;
+    const high = (@as(u64, last) + 1) * stride / steps;
+    const offset = @as(u64, pad) * width;
+    const start = (low -| offset) / scaled -| margin;
+    const end = @min(width, (high -| offset) / scaled + margin + 1);
+    if (start >= end) return null;
+    return .{ .start = @intCast(start), .end = @intCast(end) };
+}
+
+test "frame columns remove padding and clip the stroke margin" {
+    try std.testing.expectEqual(Columns{ .start = 5, .end = 10 }, columns(15, 1, 10, 11, 23, 60, 16).?);
+    try std.testing.expectEqual(Columns{ .start = 0, .end = 15 }, columns(15, 1, 4, 18, 23, 60, 16).?);
+    try std.testing.expect(columns(15, 1, 21, 22, 23, 60, 16) == null);
+    try std.testing.expect(columns(15, 1, 7, 6, 23, 60, 16) == null);
+}

@@ -10,20 +10,12 @@ pub const Views = struct {
     // A local change can shift a different CTC peak in the word.
     // Allow one stem width around the projected inclusive frame span.
     pub fn overlaps(self: Views, first: u32, last: u32, steps: usize, scaled: u32, pad: u32) bool {
-        if (steps == 0 or scaled == 0) return false;
-        const width = self.light.width;
-        const stride = (@as(u64, scaled) + 2 * @as(u64, pad)) * width;
         const margin = @max(1, self.light.height / 6);
-        const low = first * stride / steps;
-        const high = (@as(u64, last) + 1) * stride / steps;
-        const offset = @as(u64, pad) * width;
-        const start = (low -| offset) / scaled -| margin;
-        const end = @min(width, (high -| offset) / scaled + margin + 1);
-        if (start >= end) return false;
+        const span = @import("projection.zig").columns(self.light.width, margin, first, last, steps, scaled, pad) orelse return false;
         for (0..self.light.height) |y| {
             const a = self.light.row(@intCast(y));
             const b = self.medium.row(@intCast(y));
-            if (!std.mem.eql(u8, a[start..end], b[start..end])) return true;
+            if (!std.mem.eql(u8, a[span.start..span.end], b[span.start..span.end])) return true;
         }
         return false;
     }
