@@ -1765,3 +1765,47 @@ their crops.
 Kraken still missed 25,167 regions and Tesseract missed 19,936.
 These scans guided development, so the results measure progress
 on this corpus only.
+
+## Dotted stems and cap height in small print
+
+The fast Accelerate build at `e66d944` ran 5,106 focused readings and
+then processed all 54,234 regions on each engine. All 636 scans, the
+496,768 reference characters, crops, weights, line mode and beam
+width of one match `4cd4822`.
+
+| Model | Edits | New CER | Exact regions | Better / equal / worse pages |
+|---|---:|---:|---:|---:|
+| Kraken | 136,485 → 136,410 | 27.459% | 29,067 → 29,125 | 50 / 586 / 0 |
+| Tesseract | 129,053 → 129,049 | 25.978% | 34,298 → 34,302 | 4 / 632 / 0 |
+
+* When each letter occupies a separate run of columns, the reader
+  measures the ink below a possible dot across the full stroke.
+  Two contrast levels agreed on 59 Kraken changes from `l` to `i`,
+  including `Quallty` → `Quality`. A narrow crossbar can resemble a serif,
+  so stronger separation requires room for both the serif and stem.
+* A continuous upright can also be mistaken for a dotted letter.
+  Changing the paper above the line shifts the contrast scanline.
+  Tesseract recovered `Florida.` from `Fiorida.` on two distinct inputs.
+* A narrow first stem can merge with the next letter during pooling.
+  A surplus run and a shorter neighbor on the same baseline prompted
+  two wider readings. They recovered six initial letters, including the
+  `i` in `increase`, with the following codec mappings unchanged.
+* For short labels, a neighboring capital establishes the height and
+  baseline of a round letter. This changed 14 readings, including
+  `N0.` → `NO.` and `oF` → `OF`. Both vertical margins must yield the
+  same capital and preserve any punctuation.
+
+Of 80 changes, 79 reduced the edit count and 62 became exact.
+Kraken’s `classitled` → `classitied` tied against `classifIed`. No region
+gained edits. A single worker reproduced every changed reading and one
+historical control per engine. All 112 checked word boxes stayed inside
+their crops.
+
+Across the same regions, the saved Kraken 7.3 baseline readings had
+149,164 edits and Tesseract 5.5.4 PSM 13 had 148,843. The new build
+had fewer edits overall. It still had more edits on 45 pages against
+that Kraken baseline and seven pages against that Tesseract mode.
+
+Kraken still missed 25,109 regions and Tesseract missed 19,932.
+These scans guided development, so the results measure progress
+on this corpus only.
