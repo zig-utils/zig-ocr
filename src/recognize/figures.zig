@@ -8,7 +8,60 @@ const Codec = @import("../model/codec.zig").Codec;
 const projection = @import("projection.zig");
 const Bounds = projection.Bounds;
 
+// A decimal stop occupies very little of its advance. At small sizes
+// the paper beside it can look like a word break. Contract the middle
+// of each blank interval, retaining at least one separating column.
+const Cut = struct {
+    start: u32,
+    count: u32,
+
+    fn middle(left: u32, right: u32, limit: u32) Cut {
+        const count = @min(right - left - 1, limit);
+        return .{ .start = left + (right - left - count) / 2, .count = count };
+    }
+};
+
+pub const Compact = struct {
+    space: usize,
+    left: u32,
+    point: Bounds,
+    right: u32,
+    height: u32,
+
+    fn cuts(self: Compact, more: bool) [2]Cut {
+        const limit = if (more) (3 * self.height + 10) / 20 else (self.height + 5) / 10;
+        return .{ Cut.middle(self.left, self.point.start, limit), Cut.middle(self.point.end, self.right, limit) };
+    }
+
+    pub fn sample(self: Compact, a: std.mem.Allocator, src: GrayImage, more: bool) !GrayImage {
+        const left, const right = self.cuts(more);
+        const mid = right.start - left.count;
+        var dst = try GrayImage.init(a, src.width - left.count - right.count, src.height);
+        for (0..src.height) |y| {
+            const row = src.row(@intCast(y));
+            const out = dst.rowMut(@intCast(y));
+            @memcpy(out[0..left.start], row[0..left.start]);
+            @memcpy(out[left.start..mid], row[left.start + left.count .. right.start]);
+            @memcpy(out[mid..], row[right.start + right.count ..]);
+        }
+        return dst;
+    }
+
+    // Restore both cuts on the accepted (more compact) grid.
+    pub fn boundaries(self: Compact, a: std.mem.Allocator, size: u32) ![]const u32 {
+        const left, const right = self.cuts(true);
+        const map = try a.alloc(u32, size + 1);
+        for (map, 0..) |*x, i| {
+            x.* = @intCast(i);
+            if (x.* >= left.start) x.* += left.count;
+            if (x.* >= right.start) x.* += right.count;
+        }
+        return map;
+    }
+};
+
 pub const Mark = struct {
+    compact: ?Compact = null,
     index: usize,
     faint: ?Bounds = null,
     dark: bool = true,
@@ -39,7 +92,7 @@ pub const Mark = struct {
 // Require one detached dot between two similarly tall groups. The
 // groups can have touching digits, so measure their collective extents
 // rather than assuming a blank column between each pair of digits.
-fn aligned(src: GrayImage, digits: u32, mark: ?usize, faint: bool) ?Mark {
+fn aligned(src: GrayImage, digits: u32, mark: ?usize, faint: bool, space: ?usize) ?Mark {
     var runs = projection.Runs.init(src) orelse return null;
     var left: Bounds = .{};
     var dot: Bounds = .{};
@@ -66,8 +119,15 @@ fn aligned(src: GrayImage, digits: u32, mark: ?usize, faint: bool) ?Mark {
     const baseline = (left.bottom + right.bottom + 1) / 2;
     // When a descending mark runs into the crop edge we cannot see
     // where the tail ends, even if the visible overhang is one pixel.
-    if (dot.bottom == src.height and dot.bottom > baseline) return null;
-    if (dot.bottom > baseline + h / 16 or dot.bottom + h / 4 < baseline) return null;
+    if (space != null) {
+        // The point is already visible in the decode. Check its
+        // baseline and rule out a word-sized gap on either side.
+        if (4 * @abs(@as(i64, dot.bottom) - baseline) > h or
+            4 * @max(dot.start - left.end, right.start - dot.end) > 3 * h) return null;
+    } else {
+        if (dot.bottom == src.height and dot.bottom > baseline) return null;
+        if (dot.bottom > baseline + h / 16 or dot.bottom + h / 4 < baseline) return null;
+    }
     const l = dot.start - left.start;
     const r = right.end - dot.end;
     // For a missing peak, predict the division using the measured
@@ -80,6 +140,11 @@ fn aligned(src: GrayImage, digits: u32, mark: ?usize, faint: bool) ?Mark {
     const nright = digits - nleft;
     if (3 * l < h * nleft or 3 * r < h * nright or 2 * l > 3 * h * nleft or 2 * r > 3 * h * nright) return null;
     if (@max(l * nright, r * nleft) > 2 * @min(l * nright, r * nleft)) return null;
+    if (space) |i| {
+        const compact = Compact{ .space = i, .left = left.end, .point = dot, .right = right.start, .height = h };
+        if (std.meta.eql(compact.cuts(false), compact.cuts(true))) return null;
+        return .{ .index = nleft, .compact = compact };
+    }
     return .{ .index = nleft, .faint = if (faint) dot else null, .dark = runs.dark };
 }
 
@@ -87,23 +152,45 @@ pub fn measure(src: GrayImage, text: []const u8) ?Mark {
     if (text.len < 2 or text.len > src.width or src.height < 6) return null;
     var mark: ?usize = null;
     var letters = false;
+    var space: ?usize = null;
     for (text, 0..) |c, i| {
-        if (c == '.' or c == ',' or c == ' ') {
+        if (c == ' ' and i > 0 and i + 1 < text.len and (text[i - 1] == '.' or text[i + 1] == '.')) {
+            if (space != null) return null;
+            space = i;
+        } else if (c == '.' or c == ',' or c == ' ') {
             if (mark != null or i == 0 or i + 1 == text.len) return null;
             mark = i;
         } else if (std.ascii.isAlphabetic(c)) {
             letters = true;
         } else if (!std.ascii.isDigit(c)) return null;
     }
+    if (space) |i| {
+        if (letters or mark == null) return null;
+        const index = @min(mark.?, i);
+        if (index == 0 or index + 2 >= text.len) return null;
+        return aligned(src, @intCast(text.len - 2), index, false, i);
+    }
     const faint = if (mark) |i| text[i] == ' ' else true;
     if (faint and letters) return null;
     if (!faint and !letters and text[mark.?] == '.') return null;
-    return aligned(src, @intCast(text.len - @as(usize, @intFromBool(mark != null))), mark, faint);
+    return aligned(src, @intCast(text.len - @as(usize, @intFromBool(mark != null))), mark, faint, null);
 }
 
 // Only accept a complete, independently decoded field. Preserve every
 // existing digit and its full codec entry, including multi-ID tokens.
 pub fn supports(codec: Codec, original: ctc.DecodedSequence, candidate: ctc.DecodedSequence, mark: Mark) bool {
+    if (mark.compact) |field| {
+        if (candidate.confidence < 85 or original.spans.len != original.text.len or
+            candidate.spans.len + 1 != original.spans.len or candidate.spans.len != candidate.text.len or
+            !std.mem.eql(u8, original.spans[field.space].text(codec), " ")) return false;
+        for (candidate.spans, 0..) |after, i| {
+            const j = i + @as(usize, @intFromBool(i >= field.space));
+            const before = original.spans[j];
+            if (before.label != after.label or before.mapping != after.mapping or
+                original.text[j] != candidate.text[i] or !std.mem.eql(u8, after.text(codec), candidate.text[i..][0..1])) return false;
+        }
+        return true;
+    }
     const inserted = mark.faint != null and std.mem.indexOfScalar(u8, original.text, ' ') == null;
     if (candidate.confidence < 85 or original.spans.len != original.text.len or
         candidate.spans.len != candidate.text.len or candidate.text.len != original.text.len + @as(usize, @intFromBool(inserted))) return false;
@@ -395,4 +482,43 @@ test "a confirmed sign cannot change an existing multi-ID digit" {
     try std.testing.expect(confirmsSign(codec, before, after));
     right[1].mapping = 1;
     try std.testing.expect(!confirmsSign(codec, before, after));
+}
+
+test "contracting a decimal cell preserves ink and maps both sides to the source" {
+    const a = std.testing.allocator;
+    var img = try GrayImage.initFill(a, 56, 24, 240);
+    defer img.deinit(a);
+    for (2..22) |y| {
+        @memset(img.rowMut(@intCast(y))[2..13], 10);
+        @memset(img.rowMut(@intCast(y))[27..38], 10);
+        @memset(img.rowMut(@intCast(y))[41..52], 10);
+    }
+    for (19..22) |y| @memset(img.rowMut(@intCast(y))[18..21], 10);
+    for (0..2) |_| {
+        const cell = measure(img, "3. 83").?.compact.?;
+        try std.testing.expectEqual(@as(usize, 2), cell.space);
+        try std.testing.expectEqual(@as(usize, 1), measure(img, "3 .83").?.compact.?.space);
+        try std.testing.expect(measure(img, "3.  83") == null);
+        try std.testing.expect(measure(img, "3, 83") == null);
+        try std.testing.expect(measure(img, "B. 83") == null);
+        const short = try cell.sample(a, img, false);
+        defer short.deinit(a);
+        const shorter = try cell.sample(a, img, true);
+        defer shorter.deinit(a);
+        try std.testing.expectEqual(@as(u32, 52), short.width);
+        try std.testing.expectEqual(@as(u32, 50), shorter.width);
+        const map = try cell.boundaries(a, shorter.width);
+        defer a.free(map);
+        try std.testing.expectEqual(img.width, map[shorter.width]);
+        try std.testing.expectEqual(@as(u32, 18), map[15]);
+        try std.testing.expectEqual(@as(u32, 27), map[21]);
+        for (0..img.height) |y| {
+            for (shorter.row(@intCast(y)), map[0..shorter.width]) |v, x| {
+                try std.testing.expectEqual(img.row(@intCast(y))[x], v);
+            }
+        }
+        for (img.pixels) |*v| v.* = 255 - v.*;
+    }
+    for (19..22) |y| @memset(img.rowMut(@intCast(y))[18..21], 240);
+    try std.testing.expect(measure(img, "3. 83") == null);
 }

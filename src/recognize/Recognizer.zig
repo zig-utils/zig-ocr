@@ -2062,7 +2062,8 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
     const mark = figures.measure(src, before.text);
     const sign = if (mark == null) figures.leadingSign(src, before.text) else null;
     if (mark == null and sign == null) return original;
-    const pitch = mark != null and mark.?.faint == null;
+    const compact = if (mark) |m| m.compact else null;
+    const pitch = mark != null and compact == null and mark.?.faint == null;
 
     // Wide ovals can resolve as capitals on a baseline model. On the
     // signed input grid, a narrow dot can occupy too few horizontal
@@ -2078,6 +2079,8 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
     for (widths, 0..) |width, index| {
         const sample = (if (sign) |field|
             field.expand(tmp, src, index == 1)
+        else if (compact) |field|
+            field.sample(tmp, src, index == 1)
         else if (pitch)
             src.resizeLanczos3(tmp, width, src.height)
         else
@@ -2086,7 +2089,7 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
             else => return err,
         };
         var bounds = box;
-        if (sign != null) {
+        if (sign != null or compact != null) {
             bounds.x = 0;
             bounds.w = sample.width;
         }
@@ -2099,7 +2102,7 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
             view.mapping == null and figures.confirmsSign(net.codec, before, next)
         else
             figures.supports(net.codec, before, next, mark.?);
-        if (!supported) {
+        if (!supported or (compact != null and view.mapping != null)) {
             next.deinit(a);
             return original;
         }
@@ -2118,9 +2121,10 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
                     return original;
                 }
             }
-            if (sign) |field| {
+            if (sign != null or compact != null) {
                 errdefer next.deinit(a);
-                view.mapping = .{ .boundaries = try field.boundaries(line, sample.width), .box = box };
+                const boundaries = if (sign) |field| try field.boundaries(line, sample.width) else try compact.?.boundaries(line, sample.width);
+                view.mapping = .{ .boundaries = boundaries, .box = box };
             }
             before.deinit(a);
             return view;
