@@ -84,3 +84,29 @@ Tesseract's integer NetworkIO rounds the hidden output to multiples of
 1/127 before the next recurrent step. The floating-point path retains
 that extra precision. The compact path also rescales input and recurrent
 weights independently, whereas the file stores one scale per combined row.
+
+## Rejected inference changes
+
+The following experiments used the same native traces. They are diagnostics,
+not shipped engine options.
+
+| Experiment | Frame disagreements on first passes | UNLV character edits | UNLV word edits |
+| --- | ---: | ---: | ---: |
+| Default | 51 / 2707 | 220 | 162 |
+| Round convolution and recurrent outputs to signed bytes, clip cell | 32 / 2707 | 223 | 161 |
+| Also interpolate sigmoid and tanh on the native grid | 12 / 2707 | 225 | 163 |
+| Compact integer dot products, shared scale and native grid | 5 / 2707 | 225 | 163 |
+
+On **all** 48 passes including retries, the integer prototype had five
+disagreements in 3,295 frames and mean probability RMS 0.000186.
+The shipped compact path had 221 character and 159 word edits across
+the 20 [magazine zones](unlv.md). The prototype had three more character
+edits on the first page and one more on the second. Exact zones stayed at
+two. Gains on individual words were offset by new errors in spacing,
+punctuation and character recognition. Keep the existing path until the
+effect of input preparation and line crops is isolated.
+
+The layer experiment injects native pool outputs. The page experiment uses
+Zig's own crops, resampling, contrast and convolution boundary handling.
+The two experiments answer different questions. Neither uses ground truth
+during inference.

@@ -77,9 +77,10 @@ newline removed, and use the same block settings as above.
    English still trails native Tesseract by 35 characters and 45 words
    across the magazine zones. Compare crops and word boundaries before
    changing the recognizer.
-2. Measure signed activations inside Tesseract's integer LSTM. The Zig
-   importer expands packed weights into floating point. Verify the effect
-   of recurrent rounding on the same input before changing that path.
+2. Compare native and Zig input tensors on identical line images, isolating
+   crop geometry, resampling and convolution boundaries. The [integer
+   replay](tess_layers.md) improved frame agreement but increased character
+   edits on both pages, so the prototype was rejected.
 3. Profile modern-print on long columns. Its updated run still has 168 more
    character edits than the English model. Collect additional scripts and
    layouts before drawing broader accuracy conclusions.
