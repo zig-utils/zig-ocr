@@ -2216,6 +2216,22 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
     errdefer before.deinit(a);
     if (original.mapping != null or net.input_width != 0 or
         (net.norm_mode != .tesseract_signed and (net.seg_type != .baselines or net.one_channel_mode != 'L'))) return original;
+    if (@import("ShortSign.zig").measure(src, before.text)) |prefix| {
+        // Preserve the complete digit sequence. The original crop and
+        // the taller view each require agreement at two stroke widths.
+        const signed = net.norm_mode == .tesseract_signed;
+        const pitches = if (signed) [_]u32{ 6, 8 } else [_]u32{ 8, 6 };
+        var sign = prefix;
+        for (pitches) |pitch| {
+            for ([_]u32{ 0, (3 * prefix.rest.height() + 5) / 10 }) |margin| {
+                sign.short = .{ .pitch = pitch, .margin = margin };
+                if (try confirmGrids(a, tmp, line, net, src, box, opts, before, .{ .prefix = sign }, predictFields)) |recovered| {
+                    before.deinit(a);
+                    return recovered;
+                }
+            }
+        }
+    }
     const field: Field = if (@import("AmountPoint.zig").measure(src, before.text)) |point|
         .{ .amount = point }
     else if (@import("WeakPoint.zig").core(src, before.text)) |dot|
