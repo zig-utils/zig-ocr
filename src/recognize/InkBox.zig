@@ -21,6 +21,28 @@ pub fn ink(self: Core, x: u32, y: u32) u32 {
     return @abs(@as(i16, self.paper) - self.src.row(self.y + y)[self.x + x]);
 }
 
+// Check the opposite openings of the two curves. A vertical
+// currency stroke closes at least one of the central channels.
+pub fn doubleCurve(core: Core) bool {
+    const w = core.w;
+    const h = core.h;
+    for ([_]bool{ false, true }) |rotated| {
+        var open = false;
+        for (h / 5..h / 2) |row| {
+            const y: u32 = @intCast(if (rotated) h - 1 - row else row);
+            var edge: u32 = 0;
+            var center: u32 = 0;
+            for (0..w - (w + 1) / 3) |col| {
+                const v = core.ink(@intCast(if (rotated) w - 1 - col else col), y);
+                if (col < (w + 1) / 3) edge = @max(v, edge) else center = @max(v, center);
+            }
+            if (2 * edge > core.range and 2 * center < core.range) open = true;
+        }
+        if (!open) return false;
+    }
+    return true;
+}
+
 // A left-facing flag over a continuous shaft can resemble a
 // bracket at full line height. The cap must extend left of the
 // shaft. Check the relative overhang to reject a crossbar.

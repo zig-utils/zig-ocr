@@ -186,28 +186,6 @@ fn hooked(core: Core) bool {
     return foot >= 2;
 }
 
-// Check the opposite openings of the two curves. A vertical
-// currency stroke closes at least one of the central channels.
-fn doubleCurve(core: Core) bool {
-    const w = core.w;
-    const h = core.h;
-    for ([_]bool{ false, true }) |turn| {
-        var open = false;
-        for (h / 5..h / 2) |row| {
-            const y: u32 = @intCast(if (turn) h - 1 - row else row);
-            var edge: u32 = 0;
-            var center: u32 = 0;
-            for (0..w - (w + 1) / 3) |col| {
-                const v = core.ink(@intCast(if (turn) w - 1 - col else col), y);
-                if (col < (w + 1) / 3) edge = @max(v, edge) else center = @max(v, center);
-            }
-            if (2 * edge > core.range and 2 * center < core.range) open = true;
-        }
-        if (!open) return false;
-    }
-    return true;
-}
-
 fn openCenter(round: Core) bool {
     var center: u32 = 0;
     for (round.h / 3..round.h - round.h / 3) |y| {
@@ -276,7 +254,7 @@ pub fn measuredInitial(a: std.mem.Allocator, src: GrayImage, box: BBox, symbol: 
         std.ascii.toUpper(symbol)
     else if (std.ascii.isDigit(symbol) and hooked(b))
         'J'
-    else if (symbol == '$' and doubleCurve(b))
+    else if (symbol == '$' and b.doubleCurve())
         'S'
     else if (symbol == '0' and 4 * b.w >= 3 * b.h and bowl(b))
         'O'
@@ -299,7 +277,7 @@ pub const Initial = enum {
         const body = pair.body;
         if (body.w < 4 or 2 * body.w < body.h) return null;
         if (hooked(body)) return .hook;
-        if (doubleCurve(body)) return .curve;
+        if (body.doubleCurve()) return .curve;
         return null;
     }
 

@@ -10,14 +10,24 @@ const Code = @This();
 
 body: InkBox,
 
+// Decode the complete suffix. A symbol can occupy multiple UTF-8
+// bytes or multiple CTC labels, independently of the prefix.
+fn target(mark: []const u8) ?u8 {
+    if (std.mem.eql(u8, mark, "§")) return 'S';
+    if (mark.len != 1) return null;
+    return switch (mark[0]) {
+        '2', '7' => 'Z',
+        '5', '8', '$' => 'S',
+        else => null,
+    };
+}
+
 fn numericField(text: []const u8) bool {
-    if (text.len < 5 or text[text.len - 2] != ' ') return false;
-    switch (text[text.len - 1]) {
-        '2', '5', '7', '8' => {},
-        else => return false,
-    }
+    if (text.len < 5) return false;
+    const space = std.mem.lastIndexOfScalar(u8, text, ' ') orelse return false;
+    if (space < 3 or target(text[space + 1 ..]) == null) return false;
     const start: usize = @intFromBool(text[0] == '-' or text[0] == '+');
-    const field = text[start .. text.len - 2];
+    const field = text[start..space];
     var point = false;
     for (field, 0..) |v, i| {
         if (std.ascii.isDigit(v)) continue;
@@ -51,6 +61,9 @@ pub fn measure(src: GrayImage, text: []const u8) ?Code {
     const b = InkBox.fromRun(runs, last);
     if (b.h < 10 or 2 * b.h < src.height or 3 * b.w < b.h or b.w > b.h or
         2 * previous.height() < b.h or 2 * (last.start - previous.end) < b.h) return null;
+    // A real currency bar or a closed section sign interrupts
+    // the paired openings of an S.
+    if (!std.ascii.isDigit(text[text.len - 1]) and !b.doubleCurve()) return null;
     const breadth = @min(extent(b, 0), extent(b, b.h - b.h / 4));
     if (2 * breadth < b.w * b.range) return null;
     return .{ .body = b };
@@ -78,8 +91,10 @@ fn split(codec: Codec, dec: ctc.DecodedSequence) ?usize {
     const end = dec.spans.len - 1;
     const space = dec.spans[end - 1];
     const last = dec.spans[end];
+    const mark = last.text(codec);
+    if (target(mark) == null or !std.mem.endsWith(u8, dec.text, mark)) return null;
     if (space.end_t >= last.start_t or !std.mem.eql(u8, space.text(codec), " ") or
-        !std.mem.eql(u8, last.text(codec), dec.text[dec.text.len - 1 ..])) return null;
+        dec.text.len <= mark.len or dec.text[dec.text.len - mark.len - 1] != ' ') return null;
     return @as(usize, space.end_t) + 1;
 }
 
@@ -88,22 +103,22 @@ pub fn accepts(_: Code, codec: Codec, before: ctc.DecodedSequence, after: ctc.De
 }
 
 fn confirms(codec: Codec, before: ctc.DecodedSequence, after: ctc.DecodedSequence, cut: usize) bool {
-    if (before.spans.len < 3 or before.text.len == 0 or before.spans.len != after.spans.len or after.text.len != before.text.len) return false;
+    if (before.spans.len < 3 or before.text.len == 0 or before.spans.len != after.spans.len) return false;
     const end = after.spans.len - 1;
     const token = after.spans[end];
     if (token.start_t < cut or token.prob < 0.8) return false;
-    const index = before.text.len - 1;
+    const mark = before.spans[end].text(codec);
+    const letter = target(mark) orelse return false;
+    if (!std.mem.endsWith(u8, before.text, mark)) return false;
+    const index = before.text.len - mark.len;
+    if (after.text.len != index + 1 or after.text[index] != letter) return false;
     if (!std.mem.eql(u8, after.text[0..index], before.text[0..index]) or
         !std.mem.eql(u8, token.text(codec), after.text[index..])) return false;
     for (before.spans[0..end], after.spans[0..end]) |left, right| {
         if (left.label != right.label or left.mapping != right.mapping or
             left.start_t != right.start_t or left.end_t != right.end_t) return false;
     }
-    return switch (before.text[index]) {
-        '2', '7' => after.text[index] == 'Z',
-        '5', '8' => after.text[index] == 'S',
-        else => false,
-    };
+    return true;
 }
 
 test "separating a code needs a numeric field, a full gap and a broad base" {
@@ -144,6 +159,7 @@ test "segmented CTC retains the entire prefix mapping and the space boundary" {
         .{ .text = " ", .ids = &.{4} },
         .{ .text = "5", .ids = &.{ 5, 2 } },
         .{ .text = "S", .ids = &.{ 5, 3 } },
+        .{ .text = "§", .ids = &.{ 5, 4 } },
     }, 6, .nfc, .kraken);
     defer codec.deinit(a);
     var old = [_]ctc.CharSpan{
@@ -160,6 +176,16 @@ test "segmented CTC retains the entire prefix mapping and the space boundary" {
     const cut = split(codec, before).?;
     try std.testing.expectEqual(@as(usize, 5), cut);
     try std.testing.expect(confirms(codec, before, after, cut));
+    var section = "1.2 §".*;
+    var alternate = before;
+    alternate.text = &section;
+    try std.testing.expect(numericField(alternate.text));
+    try std.testing.expect(split(codec, alternate) == null);
+    old[2].mapping = 5;
+    try std.testing.expectEqual(cut, split(codec, alternate).?);
+    try std.testing.expect(confirms(codec, alternate, after, cut));
+    try std.testing.expect(!confirms(codec, before, after, cut));
+    old[2].mapping = 3;
     new[0].mapping = 1;
     try std.testing.expect(!confirms(codec, before, after, cut));
     new[0].mapping = 0;
