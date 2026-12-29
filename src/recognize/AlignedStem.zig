@@ -226,3 +226,73 @@ test "a stem change is bound to the measured index and every neighboring codec m
     new[1].mapping = 1;
     try std.testing.expect(!stem.confirms(codec, before, after));
 }
+
+// A narrow stem at the edge can be pooled with the first full letter.
+// Require a surplus run and a shorter neighbor sharing the baseline.
+// Changing pitch must leave the remainder of the reading intact.
+pub fn leading(src: GrayImage, text: []const u8) bool {
+    if (src.height < 7 or src.height > 24 or text.len == 0 or text.len >= src.width or
+        !std.ascii.isLower(text[0]) or text[0] == 'i') return false;
+    for (text) |c| if (!std.ascii.isPrint(c) or c == ' ') return false;
+    var runs = Runs.init(src) orelse return false;
+    const head = runs.next() orelse return false;
+    const next = runs.next() orelse return false;
+    const b = Core.fromRun(runs, head);
+    if (b.h < 6 or b.h > 18 or 2 * b.h < src.height or 3 * b.w > 2 * b.h or head.start >= b.h or
+        2 * (next.start - head.end) > b.h or next.end - next.start < 2 or
+        next.top <= head.top or 2 * (next.top - head.top) > b.h or
+        4 * @abs(@as(i64, head.bottom) - next.bottom) > b.h) return false;
+    var count: usize = 2;
+    while (count <= text.len) : (count += 1) _ = runs.next() orelse return false;
+
+    const top = @max(2, b.h / 4);
+    const middle = 2 * b.h / 5;
+    const foot = b.h - b.h / 6;
+    var stem: u32 = 0;
+    var axis: u32 = 0;
+    var dot: u32 = 0;
+    var center: u32 = 0;
+    for (0..b.w) |col| {
+        const x: u32 = @intCast(col);
+        var upper: u32 = 0;
+        var lower: u32 = 0;
+        for (0..top) |y| upper += b.ink(x, @intCast(y));
+        for (middle..foot) |y| lower += b.ink(x, @intCast(y));
+        if (upper > dot) {
+            dot = upper;
+            center = x;
+        }
+        if (lower > stem) {
+            stem = lower;
+            axis = x;
+        }
+    }
+    return 2 * stem >= b.range * (foot - middle) and 3 * dot >= b.range * top and
+        @abs(@as(i64, axis) - center) <= 1;
+}
+
+pub fn confirmsLeading(codec: Codec, before: ctc.DecodedSequence, after: ctc.DecodedSequence) bool {
+    if (after.confidence < 80 or before.spans.len != before.text.len or after.spans.len != before.spans.len + 1 or
+        after.spans[0].prob < 0.85 or !std.mem.eql(u8, after.spans[0].text(codec), "i")) return false;
+    for (before.spans, after.spans[1..], 0..) |old, new, i| {
+        if (old.label != new.label or old.mapping != new.mapping or
+            !std.mem.eql(u8, old.text(codec), before.text[i..][0..1])) return false;
+    }
+    return true;
+}
+
+test "a dropped initial needs surplus ink on a common baseline" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 16, 13, 245);
+    defer src.deinit(a);
+    for (2..11) |y| {
+        const row = src.rowMut(@intCast(y));
+        if (y != 4) @memset(row[1..3], 20);
+        if (y >= 5) @memset(row[6..13], 20);
+    }
+    try std.testing.expect(leading(src, "n"));
+    try std.testing.expect(!leading(src, "in"));
+    try std.testing.expect(!leading(src, "ln"));
+    @memset(src.rowMut(2)[6..13], 20);
+    try std.testing.expect(!leading(src, "n"));
+}
