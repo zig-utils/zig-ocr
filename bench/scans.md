@@ -2363,3 +2363,48 @@ that still differ from the reference.
 |---|---:|---:|---:|---:|
 | Kraken | 25,419 → 24,617 | 802 | 262 | 398 / 238 / 0 |
 | Tesseract | 20,175 → 19,669 | 506 | 47 | 257 / 379 / 0 |
+
+## Letter substitutions in printed words
+
+The fast Accelerate build at `df12056` ran 4,534 focused readings
+and then read all 54,234 regions per engine across 636 scans. The
+line models, beam width of one, source crops and 496,768 reference
+characters match `0986503`.
+
+| Model | Edits | New CER | Exact regions | Better / equal / worse pages |
+|---|---:|---:|---:|---:|
+| Kraken | 135,528 → 135,516 | 27.280% | 29,617 → 29,625 | 11 / 625 / 0 |
+| Tesseract | 128,742 → 128,740 | 25.916% | 34,565 → 34,567 | 2 / 634 / 0 |
+
+Tight normalization can erase the difference between a capital and
+a lowercase letter or hide a missing descender. The [letter classifier](../models/training/README.md#letters-in-printed-words)
+checks the source pixels at two thresholds. The word reader compares
+the proposed letter with neighboring stems and the baseline. It keeps
+the original token if the bottom edge cuts through the letter, as
+happened with the `j` in `Project`.
+
+Of 15 substitutions, 10 produced exact matches and 4 removed
+one error each from readings that still differed from the reference.
+Kraken read `Amount` in place of `Amouns`. The image shows `Amount`
+and the reference says `AMOUNT`, leaving the raw edit count unchanged.
+No region gained edits and no change affected capitalization alone.
+A single worker reproduced all changes and one historical control
+per engine. All 47 checked word boxes stayed inside their crops.
+
+The remaining mismatch counts were 24,609 for Kraken and 19,667 for Tesseract.
+Against saved Kraken 7.3 baseline and Tesseract 5.5.4 PSM 13 readings,
+the combined reader made 13,648 and 20,103 fewer edits overall. It still made
+more edits on 38 pages against Kraken and 7 against Tesseract.
+These scans guided development. The comparison measures progress
+on this corpus only.
+
+### Cumulative comparison through `df12056`
+
+All 54,234 region keys per engine matched the run at `14c2528`.
+No region gained edits. Partial improvements count only regions
+that still differ from the reference.
+
+| Model | Mismatches | Newly exact | Partially improved | Better / equal / worse pages |
+|---|---:|---:|---:|---:|
+| Kraken | 25,419 → 24,609 | 810 | 266 | 400 / 236 / 0 |
+| Tesseract | 20,175 → 19,667 | 508 | 47 | 257 / 379 / 0 |
