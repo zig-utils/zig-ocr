@@ -628,6 +628,80 @@ test "a leading slash is one straight stroke without the top bar of a seven" {
     try std.testing.expect(!leadingSlash(src, "71"));
 }
 
+// A single leading point has no digit on its left to establish pitch.
+// Measure the baseline and height from the following figures instead.
+// Require a complete mark, separated from the left crop boundary.
+pub const LeadingPoint = struct {
+    bounds: Bounds,
+    paper: u8,
+    height: u32,
+    skip: usize,
+};
+
+pub fn leadingPoint(src: GrayImage, text: []const u8) ?LeadingPoint {
+    if (src.height < 7 or src.height > @import("InkBox.zig").max_height or text.len == 0) return null;
+    if (!std.ascii.isDigit(text[0]) and std.mem.indexOfScalar(u8, "-~,", text[0]) == null) return null;
+    for (text[1..]) |c| if (!std.ascii.isDigit(c)) return null;
+    var runs = projection.Runs.init(src) orelse return null;
+    const rule = projection.bottomRule(src, runs.paper, runs.contrast());
+    if (rule != 0) {
+        var strip = src;
+        strip.height -= rule;
+        strip.pixels = strip.pixels[0 .. @as(usize, strip.height) * strip.width];
+        runs = projection.Runs.init(strip) orelse return null;
+    }
+    const dot = runs.next() orelse return null;
+    const w = dot.end - dot.start;
+    if (dot.start == 0 or w < 2 or dot.height() < 2 or w > 2 * dot.height() or dot.height() > 2 * w) return null;
+    const first = runs.next() orelse return null;
+    const h = first.height();
+    if (h < 7 or 2 * @max(w, dot.height()) > h or first.start - dot.end > h or
+        dot.top < first.top + h / 2 or dot.bottom + 1 < first.bottom or dot.bottom > first.bottom + 1) return null;
+    if (dot.bottom > first.bottom and (text[0] == ',' or dot.height() > w + 1)) return null;
+    var bounds = first;
+    bounds.add(dot);
+    var digits: usize = 1;
+    while (runs.next()) |run| {
+        if (4 * run.height() < 3 * h or 4 * h < 3 * run.height() or
+            run.start - bounds.end > h or @abs(@as(i32, @intCast(run.bottom)) - @as(i32, @intCast(first.bottom))) > @max(1, h / 5)) return null;
+        bounds.add(run);
+        digits += 1;
+    }
+    if (digits > text.len or text.len - digits > 1 or (digits == text.len and !std.ascii.isDigit(text[0]))) return null;
+    return .{ .bounds = bounds, .height = h, .paper = runs.paper, .skip = text.len - digits };
+}
+
+pub fn confirmsLeadingPoint(codec: Codec, before: ctc.DecodedSequence, after: ctc.DecodedSequence, skip: usize) bool {
+    if (skip > 1 or before.text.len <= skip or before.spans.len != before.text.len or after.confidence < 75) return false;
+    return confirmsPrefix(codec, before, after, skip, '.') and after.spans[0].prob >= 0.8;
+}
+
+test "a leading point needs a baseline, complete left edge and one run per digit" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 24, 14, 220);
+    defer src.deinit(a);
+    for (2..12) |y| {
+        @memset(src.rowMut(@intCast(y))[8..12], 30);
+        @memset(src.rowMut(@intCast(y))[15..20], 30);
+    }
+    for (9..12) |y| @memset(src.rowMut(@intCast(y))[2..5], 30);
+    @memset(src.rowMut(13), 30);
+    for (0..2) |_| {
+        const point = leadingPoint(src, "83").?;
+        try std.testing.expectEqual(@as(usize, 0), point.skip);
+        try std.testing.expectEqual(@as(u32, 12), point.bounds.bottom);
+        try std.testing.expectEqual(@as(usize, 1), leadingPoint(src, "-83").?.skip);
+        try std.testing.expect(leadingPoint(src, "8") == null);
+        try std.testing.expect(leadingPoint(src, "83x") == null);
+        for (src.pixels) |*v| v.* = 255 - v.*;
+    }
+    @memset(src.rowMut(10)[0..2], 30);
+    try std.testing.expect(leadingPoint(src, "83") == null);
+    @memset(src.rowMut(10)[0..2], 220);
+    src.set(3, 6, 30);
+    try std.testing.expect(leadingPoint(src, "83") == null);
+}
+
 pub fn confirmsSign(codec: Codec, original: ctc.DecodedSequence, candidate: ctc.DecodedSequence) bool {
     if (candidate.confidence < 80 or original.text.len == 0 or original.spans.len != original.text.len) return false;
     const skip: usize = @intFromBool(original.text[0] == '~');
@@ -700,12 +774,13 @@ test "a leading sign expands independently and maps each digit boundary back" {
     try std.testing.expect(leadingSign(src, "73") == null);
 }
 
-test "a confirmed sign cannot change an existing multi-ID digit" {
+test "a confirmed prefix cannot change an existing multi-ID digit" {
     const a = std.testing.allocator;
     const codec = try Codec.initFromMappings(a, &.{
         .{ .text = "3", .ids = &.{ 1, 2 } },
         .{ .text = "8", .ids = &.{ 1, 3 } },
         .{ .text = "-", .ids = &.{4} },
+        .{ .text = ".", .ids = &.{ 1, 4 } },
     }, 5, .nfc, .kraken);
     defer codec.deinit(a);
     const three = ctc.CharSpan{ .label = 1, .mapping = 0, .start_t = 0, .end_t = 1, .prob = 1 };
@@ -719,6 +794,19 @@ test "a confirmed sign cannot change an existing multi-ID digit" {
     try std.testing.expect(confirmsSign(codec, before, after));
     right[1].mapping = 1;
     try std.testing.expect(!confirmsSign(codec, before, after));
+    right[0].label = 1;
+    right[0].mapping = 3;
+    recovered[0] = '.';
+    try std.testing.expect(!confirmsLeadingPoint(codec, before, after, 0));
+    right[1] = three;
+    try std.testing.expect(confirmsLeadingPoint(codec, before, after, 0));
+    var misread = "-3".*;
+    var both = [_]ctc.CharSpan{ minus, three };
+    var prior = before;
+    prior.text = &misread;
+    prior.spans = &both;
+    try std.testing.expect(confirmsLeadingPoint(codec, prior, after, 1));
+    try std.testing.expect(!confirmsLeadingPoint(codec, prior, after, 0));
 }
 
 test "contracting a decimal cell preserves ink and maps both sides to the source" {

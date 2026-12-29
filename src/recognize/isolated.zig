@@ -24,7 +24,7 @@ pub const View = struct {
     box: BBox,
     margins: [2]u32 = .{ 2, 3 },
     paper: u8 = 255,
-    kind: union(enum) { oval, closed, stem, initial, stop, bar, capital: usize } = .oval,
+    kind: union(enum) { oval, closed, stem, initial, stop, bar, capital: usize, point: usize } = .oval,
     outline: ?Core = null,
 
     // Resample from the original pixels, never from the narrower grid.
@@ -50,6 +50,20 @@ pub const View = struct {
         return .{ .image = try ovalImage(a, core, width), .box = self.box };
     }
 };
+
+pub fn leadingPoint(a: std.mem.Allocator, src: GrayImage, box: BBox, text: []const u8) !?View {
+    const point = @import("figures.zig").leadingPoint(src, text) orelse return null;
+    const b = point.bounds;
+    const width = b.end - b.start;
+    const h = point.height;
+    return .{
+        .image = try src.crop(a, b.start, b.top, width, b.height()),
+        .box = project(src.width, b.start, width, box),
+        .margins = .{ (h + 5) / 10, @max((h + 5) / 10 + 1, (2 * h + 5) / 10) },
+        .paper = point.paper,
+        .kind = .{ .point = point.skip },
+    };
+}
 
 // A detached stop anchors the baseline of an isolated initial. A tall
 // crop can shrink the body to x-height or merge its strokes. Measure the

@@ -2169,6 +2169,12 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
             return result;
         }
     }
+    if (try @import("isolated.zig").leadingPoint(tmp, src, box, before.text)) |view| {
+        if (try confirmShape(a, tmp, line, net, view, before, opts)) |result| {
+            before.deinit(a);
+            return result;
+        }
+    }
     const field = try Field.measure(tmp, src, before.text, signed) orelse return original;
     defer if (field == .slashed) tmp.free(field.slashed.targets);
     var candidate = try confirmField(a, tmp, line, net, src, box, opts, before, field);
@@ -2304,7 +2310,7 @@ fn confirmShape(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allo
     var probe: ?ctc.CharSpan = null;
     var first_source: ?Image.GrayImage = null;
     for (view.margins) |margin| {
-        const side = if (view.kind == .capital) @max(1, view.image.height / 4) else margin;
+        const side = if (view.kind == .point) (view.image.height + 2) / 4 else if (view.kind == .capital) @max(1, view.image.height / 4) else margin;
         const sample = try view.image.pad(tmp, side, margin, side, margin, view.paper);
         const local = seg_types.BBox{ .x = 0, .y = 0, .w = sample.width, .h = sample.height };
         const reading = predictMarks(a, tmp, line, net, sample, local, opts) catch |err| switch (err) {
@@ -2314,7 +2320,9 @@ fn confirmShape(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allo
         var pred = reading.prediction;
         const after = pred.dec;
         const stop = view.kind == .stop;
-        const matches = if (view.kind == .capital)
+        const matches = if (view.kind == .point)
+            figures.confirmsLeadingPoint(net.codec, dec, after, view.kind.point)
+        else if (view.kind == .capital)
             @import("isolated.zig").confirmsCapital(view.kind.capital, net.codec, dec, after)
         else if (stop)
             @import("terminal.zig").confirms(net.codec, dec, after)

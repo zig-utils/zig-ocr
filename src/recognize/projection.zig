@@ -8,6 +8,22 @@ pub fn shade(paper: u8, dark: bool, depth: u32) u8 {
     return if (dark) paper - amount else paper + amount;
 }
 
+// A thin horizontal rule at the crop edge joins otherwise separate
+// runs. Leave thick bands alone since they may be part of the body.
+pub fn bottomRule(src: GrayImage, paper: u8, contrast: u32) u32 {
+    const limit = @min(src.height, @max(2, src.height / 6));
+    var rows: u32 = 0;
+    while (rows < src.height) : (rows += 1) {
+        var occupied: usize = 0;
+        for (src.row(src.height - 1 - rows)) |v| {
+            if (3 * @abs(@as(i16, paper) - v) >= contrast) occupied += 1;
+        }
+        if (4 * occupied < 3 * @as(usize, src.width)) break;
+        if (rows == limit) return 0;
+    }
+    return rows;
+}
+
 pub const Bounds = struct {
     start: u32 = std.math.maxInt(u32),
     end: u32 = 0,
