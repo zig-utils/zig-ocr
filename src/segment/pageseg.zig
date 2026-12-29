@@ -395,13 +395,15 @@ fn suppressFormRules(allocator: std.mem.Allocator, bin: *Image.GrayImage) !void 
     const max_h_thickness: u32 = 6;
     const max_v_thickness: u32 = 12;
 
-    const orig = try bin.clone(allocator);
-    defer orig.deinit(allocator);
+    // The Sauvola mask has only 0 and 255. Mark rule ink in place so
+    // both passes can measure thickness against the original foreground.
+    // Never mark white dropouts bridged while finding a run.
+    const marked = 1;
 
     // 1. Horizontal rules: contiguous dark runs >= min_h_run whose local vertical thickness <= max_h_thickness.
     for (0..h) |y_u| {
         const y: u32 = @intCast(y_u);
-        const orow = orig.row(y);
+        const orow = bin.row(y);
         const drow = bin.rowMut(y);
         var x: u32 = 0;
         while (x < w) {
@@ -424,10 +426,10 @@ fn suppressFormRules(allocator: std.mem.Allocator, bin: *Image.GrayImage) !void 
             if (end > start and (end - start) >= min_h_run) {
                 for (start..end) |cx| {
                     var up: u32 = 0;
-                    while (up <= max_h_thickness and y >= up and orig.at(@intCast(cx), y - up) == 0) up += 1;
+                    while (up <= max_h_thickness and y >= up and bin.at(@intCast(cx), y - up) != 255) up += 1;
                     var down: u32 = 1;
-                    while (down <= max_h_thickness and y + down < h and orig.at(@intCast(cx), y + down) == 0) down += 1;
-                    if (up + down - 1 <= max_h_thickness) drow[cx] = 255;
+                    while (down <= max_h_thickness and y + down < h and bin.at(@intCast(cx), y + down) != 255) down += 1;
+                    if (up > 0 and up + down - 1 <= max_h_thickness) drow[cx] = marked;
                 }
             }
         }
@@ -447,24 +449,24 @@ fn suppressFormRules(allocator: std.mem.Allocator, bin: *Image.GrayImage) !void 
     @memset(in_run, false);
 
     const eraseVerticalSpan = struct {
-        fn run(orig_im: Image.GrayImage, bin_im: *Image.GrayImage, x: u32, start_y: u32, end_y: u32, max_t: u32, width: u32) void {
+        fn run(bin_im: *Image.GrayImage, x: u32, start_y: u32, end_y: u32, max_t: u32, width: u32) void {
             for (start_y..end_y) |cy| {
                 const cyu: u32 = @intCast(cy);
-                const orow = orig_im.row(cyu);
+                const orow = bin_im.row(cyu);
                 var left: u32 = 0;
-                while (left <= max_t and x >= left and orow[x - left] == 0) left += 1;
+                while (left <= max_t and x >= left and orow[x - left] != 255) left += 1;
                 var right: u32 = 1;
-                while (right <= max_t and x + right < width and orow[x + right] == 0) right += 1;
-                if (left + right - 1 <= max_t) bin_im.set(x, cyu, 255);
+                while (right <= max_t and x + right < width and orow[x + right] != 255) right += 1;
+                if (left > 0 and left + right - 1 <= max_t) bin_im.set(x, cyu, marked);
             }
         }
     }.run;
 
     for (0..h) |y_u| {
         const y: u32 = @intCast(y_u);
-        const orow = orig.row(y);
+        const orow = bin.row(y);
         for (0..w) |x_u| {
-            const is_dark = orow[x_u] == 0;
+            const is_dark = orow[x_u] != 255;
             if (!in_run[x_u]) {
                 if (is_dark) {
                     in_run[x_u] = true;
@@ -478,7 +480,7 @@ fn suppressFormRules(allocator: std.mem.Allocator, bin: *Image.GrayImage) !void 
             } else {
                 const end_y = y - run_gap[x_u];
                 if (end_y > run_start[x_u] and (end_y - run_start[x_u]) >= min_v_run) {
-                    eraseVerticalSpan(orig, bin, @intCast(x_u), run_start[x_u], end_y, max_v_thickness, w);
+                    eraseVerticalSpan(bin, @intCast(x_u), run_start[x_u], end_y, max_v_thickness, w);
                 }
                 in_run[x_u] = false;
                 run_gap[x_u] = 0;
@@ -489,9 +491,13 @@ fn suppressFormRules(allocator: std.mem.Allocator, bin: *Image.GrayImage) !void 
         if (in_run[x_u]) {
             const end_y = h - run_gap[x_u];
             if (end_y > run_start[x_u] and (end_y - run_start[x_u]) >= min_v_run) {
-                eraseVerticalSpan(orig, bin, @intCast(x_u), run_start[x_u], end_y, max_v_thickness, w);
+                eraseVerticalSpan(bin, @intCast(x_u), run_start[x_u], end_y, max_v_thickness, w);
             }
         }
+    }
+
+    for (bin.pixels) |*pixel| {
+        if (pixel.* == marked) pixel.* = 255;
     }
 
     // 3. Also erase periodic tiny isolated dotted form baselines (`..........`) directly on `bin`
@@ -1570,4 +1576,21 @@ test "pageseg keeps large block lettering joined by straight stems" {
     const layout = try segment(a, page, .{ .mode = .block, .suppress_rules = false });
     defer layout.deinit(a);
     try std.testing.expectEqual(1, layout.lines.len);
+}
+
+test "form suppression preserves crossing strokes and skips gaps in a broken rule" {
+    const a = std.testing.allocator;
+    var mask = try Image.GrayImage.initFill(a, 160, 160, 255);
+    defer mask.deinit(a);
+    for (70..73) |y| @memset(mask.rowMut(@intCast(y))[5..155], 0);
+    for (5..155) |y| @memset(mask.rowMut(@intCast(y))[80..83], 0);
+    for (70..73) |y| mask.rowMut(@intCast(y))[130] = 255;
+    @memset(mask.rowMut(34)[80..83], 255);
+    try suppressFormRules(a, &mask);
+    for (0..160) |y| {
+        for (mask.row(@intCast(y)), 0..) |pixel, x| {
+            const crossing = y >= 70 and y < 73 and x >= 80 and x < 83;
+            try std.testing.expectEqual(@as(u8, if (crossing) 0 else 255), pixel);
+        }
+    }
 }
