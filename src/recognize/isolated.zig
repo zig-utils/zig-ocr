@@ -89,6 +89,8 @@ const Core = struct {
         }
         if (4 * difference > @as(u64, w) * h * r) return false;
 
+        var diagonal: u64 = 0;
+        const area = @as(u64, r) * (h / 2 - h / 4) * (w / 2 - w / 4);
         // Opposing sides must persist through the middle half of the
         // symbol. An open diagonal can otherwise look just as symmetric.
         for ([_]bool{ false, true }) |flip| {
@@ -125,10 +127,13 @@ const Core = struct {
                     stroke += if (flip) self.ink(x, h - 1 - y) else self.ink(w - 1 - x, y);
                 }
             }
-            const area = @as(u64, r) * (h / 2 - h / 4) * (w / 2 - w / 4);
-            if (3 * counter > area or 10 * stroke <= 10 * counter + area) return false;
+            // Subpixel displacement can weaken one end of the slash.
+            // Require positive contrast in each half and check the
+            // combined energy across both ends of the same stroke.
+            if (3 * counter > area or 20 * stroke <= 20 * counter + area) return false;
+            diagonal += stroke - counter;
         }
-        return true;
+        return 5 * diagonal > area;
     }
 };
 
@@ -148,6 +153,16 @@ pub const View = struct {
     margins: [2]u32 = .{ 2, 3 },
     paper: u8 = 255,
     kind: enum { oval, stem, initial, bar } = .oval,
+    outline: ?Core = null,
+
+    // Resample from the original pixels, never from the narrower grid.
+    // Otherwise the two openings may have already merged with the rim.
+    pub fn wider(self: View, a: std.mem.Allocator) !?View {
+        const core = self.outline orelse return null;
+        const width = (core.h + 1) / 2;
+        if (width <= self.image.width) return null;
+        return .{ .image = try ovalImage(a, core, width), .box = self.box };
+    }
 };
 
 // A detached stop anchors the baseline of an isolated initial. A tall
@@ -244,7 +259,11 @@ pub fn normalize(a: std.mem.Allocator, src: GrayImage, box: BBox, signed: bool) 
     const h = end -| top;
     const core = Core{ .src = src, .x = left, .y = top, .w = w, .h = h, .paper = paper, .range = range };
     if (signed and src.height <= 48 and h >= 8 and w >= 6 and w <= h and 2 * w >= h and core.balanced())
-        return try oval(a, core, box);
+        return .{
+            .image = try ovalImage(a, core, (2 * h + 2) / 5),
+            .box = project(src.width, left, w, box),
+            .outline = core,
+        };
     if (!core.flagged()) return null;
     // Restore the missing side bearings as well as the line height.
     // Both grids retain the original samples and vary only the paper.
@@ -257,7 +276,7 @@ pub fn normalize(a: std.mem.Allocator, src: GrayImage, box: BBox, signed: bool) 
     };
 }
 
-fn oval(a: std.mem.Allocator, core: Core, box: BBox) !View {
+fn ovalImage(a: std.mem.Allocator, core: Core, width: u32) !GrayImage {
     const w = core.w;
     const h = core.h;
     const balanced = try GrayImage.init(a, w, h);
@@ -267,9 +286,7 @@ fn oval(a: std.mem.Allocator, core: Core, box: BBox) !View {
         const y: u32 = @intCast(i / w);
         pixel.* = @intCast(255 - (core.ink(x, y) + core.ink(w - 1 - x, h - 1 - y)) / 2);
     }
-    // Sample a narrow pitch while retaining the original vertical
-    // resolution. Carry the measured ink bounds through to projection.
-    return .{ .image = try balanced.resizeLanczos3(a, (2 * h + 2) / 5, h), .box = project(core.src.width, core.x, core.w, box) };
+    return balanced.resizeLanczos3(a, width, h);
 }
 
 test "a diagonal needs two counters and a rim, in either polarity" {
@@ -295,6 +312,11 @@ test "a diagonal needs two counters and a rim, in either polarity" {
         try std.testing.expectEqual(@as(u32, 57), view.box.x);
         try std.testing.expectEqual(@as(u32, 24), view.box.w);
         try std.testing.expectEqual(@as(u32, 14), view.image.height);
+        const wide = (try view.wider(a)).?;
+        defer wide.image.deinit(a);
+        try std.testing.expectEqual(@as(u32, 7), wide.image.width);
+        try std.testing.expectEqual(view.box, wide.box);
+        try std.testing.expectEqual(view.image.height, wide.image.height);
         for (src.pixels) |*p| p.* = 255 - p.*;
     }
     for (3..15) |y| @memset(src.rowMut(@intCast(y))[4..14], 242);
@@ -368,4 +390,23 @@ test "a thin bar uses its advance but two parallel lines must stay separate" {
     @memset(src.rowMut(6)[2..10], 225);
     src.rowMut(4)[6] = 225;
     try std.testing.expect(try bar(a, src, box, false) == null);
+}
+
+test "a displaced diagonal needs evidence in both halves of the outline" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 12, 16, 240);
+    defer src.deinit(a);
+    for (0..16) |y| {
+        const row = src.rowMut(@intCast(y));
+        if (y == 0 or y == 15) @memset(row, 40);
+        row[0] = 40;
+        row[11] = 40;
+    }
+    const core = Core{ .src = src, .x = 0, .y = 0, .w = 12, .h = 16, .paper = 240, .range = 200 };
+    for (4..8) |y| src.rowMut(@intCast(y))[7] = 60;
+    try std.testing.expect(!core.balanced());
+    for (8..12) |y| src.rowMut(@intCast(y))[4] = 195;
+    try std.testing.expect(core.balanced());
+    for (4..8) |y| src.rowMut(@intCast(y))[7] = 195;
+    try std.testing.expect(!core.balanced());
 }

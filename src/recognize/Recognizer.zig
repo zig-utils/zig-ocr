@@ -2161,6 +2161,17 @@ fn predictIsolatedShape(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.
         break :blk try isolated.bar(tmp, src, box, signed) orelse return original;
     } else return original;
 
+    var candidate = try confirmShape(a, tmp, line, net, view, dec, opts);
+    if (candidate == null) {
+        if (try view.wider(tmp)) |wider| candidate = try confirmShape(a, tmp, line, net, wider, dec, opts);
+    }
+    const result = candidate orelse return original;
+    dec.deinit(a);
+    return result;
+}
+
+fn confirmShape(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, view: @import("isolated.zig").View, dec: ctc.DecodedSequence, opts: ReadOptions) !?LinePrediction {
+    const pair = view.kind == .initial;
     // Changing the paper margin also changes the contrast samples and
     // recurrent pitch. Require the same complete token on both grids.
     var probe: ?ctc.CharSpan = null;
@@ -2169,14 +2180,14 @@ fn predictIsolatedShape(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.
         const sample = try view.image.pad(tmp, margin, margin, margin, margin, view.paper);
         const local = seg_types.BBox{ .x = 0, .y = 0, .w = sample.width, .h = sample.height };
         const reading = predictMarks(a, tmp, line, net, sample, local, opts) catch |err| switch (err) {
-            error.ImageTooLarge, error.InvalidDimensions => return original,
+            error.ImageTooLarge, error.InvalidDimensions => return null,
             else => return err,
         };
         var pred = reading.prediction;
         const after = pred.dec;
         if (after.spans.len != @as(usize, if (pair) 2 else 1) or after.confidence < 60 or std.mem.eql(u8, after.text, dec.text)) {
             after.deinit(a);
-            return original;
+            return null;
         }
         const token = after.spans[0];
         const text = token.text(net.codec);
@@ -2189,46 +2200,45 @@ fn predictIsolatedShape(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.
                 dec.spans[1].label != after.spans[1].label or dec.spans[1].mapping != after.spans[1].mapping)
             {
                 after.deinit(a);
-                return original;
+                return null;
             }
-        } else if ((view.kind == .stem and (text.len != 1 or !std.ascii.isDigit(text[0]))) or
+        } else if (((view.kind == .stem or view.kind == .oval) and (text.len != 1 or !std.ascii.isDigit(text[0]))) or
             (view.kind == .bar and (after.confidence < 80 or !std.mem.eql(u8, text, "-"))))
         {
             after.deinit(a);
-            return original;
+            return null;
         }
         if (probe) |prior| {
             // Trimming excess paper can collapse both views to one grid.
             if (sameSource(first_source, pred.source)) {
                 after.deinit(a);
-                return original;
+                return null;
             }
             if (prior.label != token.label or prior.mapping != token.mapping) {
                 after.deinit(a);
-                return original;
+                return null;
             }
             // The input preparation may already have cropped
             // some paper. Only the remaining margins affect projection.
             const crop = reading.box;
             if (crop.w == 0 or crop.x > margin or 2 * crop.x + crop.w != sample.width or reading.mapping != null) {
                 after.deinit(a);
-                return original;
+                return null;
             }
             const pad = (pred.scaled_w * (margin - crop.x) + crop.w / 2) / crop.w;
             if (2 * pad >= pred.scaled_w) {
                 after.deinit(a);
-                return original;
+                return null;
             }
             pred.pad_px += pad;
             pred.scaled_w -= 2 * pad;
-            dec.deinit(a);
             return .{ .prediction = pred, .box = view.box };
         }
         probe = token;
         first_source = pred.source;
         after.deinit(a);
     }
-    return original;
+    return null;
 }
 
 fn predictTittle(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
