@@ -2120,9 +2120,11 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
     const before = original.prediction.dec;
     errdefer before.deinit(a);
     if (net.input_width != 0 or (!signed and (net.seg_type != .baselines or net.one_channel_mode != 'L'))) return original;
-    if (before.spans.len == 1 and !std.mem.eql(u8, before.text, "0")) {
-        if (try @import("isolated.zig").closedOval(tmp, src, box)) |oval| {
-            if (try confirmShape(a, tmp, line, net, oval, before, opts)) |result| {
+    if (before.spans.len == 1 and !std.mem.eql(u8, before.text, "0") and !std.mem.eql(u8, before.text, "1")) {
+        const isolated = @import("isolated.zig");
+        const view = try isolated.closedOval(tmp, src, box) orelse try isolated.serif(tmp, src, box);
+        if (view) |v| {
+            if (try confirmShape(a, tmp, line, net, v, before, opts)) |result| {
                 before.deinit(a);
                 return result;
             }

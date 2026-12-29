@@ -200,3 +200,51 @@ test "a central bridge alone cannot establish a full diagonal" {
     for (14..18) |y| @memset(src.rowMut(@intCast(y))[3..5], 5);
     try std.testing.expect(box.closedSlash());
 }
+
+// A base serif can occupy the bottom quarter of a short printed one.
+// Estimate the shaft from columns present in most middle rows, then
+// require a left flag above it and a foot extending to both sides.
+pub fn serifOne(self: Core) bool {
+    const h = self.h;
+    const w = self.w;
+    if (h < 12 or h > max_height or w < 4 or 4 * w > 3 * h) return false;
+    const start = 5 * h / 12;
+    const end = 3 * h / 4;
+    var stem: Extent = .{};
+    var support: u32 = 0;
+    for (0..w) |i| {
+        const x: u32 = @intCast(i);
+        var count: u32 = 0;
+        for (start..end) |y| {
+            if (3 * self.ink(x, @intCast(y)) >= self.range) count += 1;
+        }
+        if (2 * count >= end - start) stem.include(x);
+        support = @max(support, count);
+    }
+    if (support + 1 < end - start or stem.end == 0 or stem.start == 0 or stem.end == w) return false;
+    const width = stem.end - stem.start;
+    if (3 * width > h or 3 * @min(stem.start, w - stem.end) < @max(stem.start, w - stem.end)) return false;
+
+    var left: u32 = 0;
+    var right: u32 = 0;
+    var foot: u32 = 0;
+    for (0..h) |i| {
+        const y: u32 = @intCast(i);
+        if (y >= start and y < end) continue;
+        var count: u32 = 0;
+        var a: u32 = 0;
+        var b: u32 = 0;
+        for (0..w) |j| {
+            const x: u32 = @intCast(j);
+            if (3 * self.ink(x, y) < self.range) continue;
+            count += 1;
+            if (x < stem.start) a += 1;
+            if (x >= stem.end) b += 1;
+        }
+        if (y < start) {
+            left += a;
+            right += b;
+        } else if (a != 0 and b != 0) foot = @max(foot, count);
+    }
+    return left >= 2 and left > 2 * right and 4 * foot >= 3 * w and foot >= width + 2;
+}

@@ -402,3 +402,44 @@ test "axial averaging requires two continuous sides and keeps the original ink b
     img.set(17, 11, 5);
     try std.testing.expect(try closedOval(a, img, box) == null);
 }
+
+// The tip of the flag and the bottom serif determine the cap height.
+// Include a full side bearing when the foot fills the cropped width.
+pub fn serif(a: std.mem.Allocator, src: GrayImage, box: BBox) !?View {
+    if (src.height < 12 or src.height > max_height or src.width > 2 * src.height) return null;
+    var runs = Runs.init(src) orelse return null;
+    const run = runs.next() orelse return null;
+    if (runs.next() != null) return null;
+    const core = Core.fromRun(runs, run);
+    if (!core.serifOne()) return null;
+    return .{
+        .kind = .stem,
+        .image = try src.crop(a, core.x, core.y, core.w, core.h),
+        .box = project(src.width, core.x, core.w, box),
+        .paper = core.paper,
+        .margins = .{ (core.h + 1) / 2, (9 * core.h + 8) / 16 },
+    };
+}
+
+test "a centered shaft needs both a one-sided flag and a wide foot" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 16, 24, 235);
+    defer src.deinit(a);
+    const box = BBox{ .x = 0, .y = 0, .w = 16, .h = 24 };
+    for (2..22) |y| @memset(src.rowMut(@intCast(y))[7..9], 25);
+    @memset(src.rowMut(4)[3..9], 25);
+    @memset(src.rowMut(5)[3..9], 25);
+    try std.testing.expect(try serif(a, src, box) == null);
+    for (17..22) |y| @memset(src.rowMut(@intCast(y))[3..13], 25);
+    for (0..2) |_| {
+        const v = (try serif(a, src, box)).?;
+        defer v.image.deinit(a);
+        try std.testing.expectEqual(@as(u32, 3), v.box.x);
+        try std.testing.expectEqual(@as(u32, 10), v.box.w);
+        try std.testing.expectEqual([2]u32{ 10, 11 }, v.margins);
+        for (src.pixels) |*px| px.* = 255 - px.*;
+    }
+    @memset(src.rowMut(4)[9..13], 25);
+    @memset(src.rowMut(5)[9..13], 25);
+    try std.testing.expect(try serif(a, src, box) == null);
+}
