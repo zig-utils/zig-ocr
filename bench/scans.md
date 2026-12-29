@@ -2274,3 +2274,48 @@ The saved Kraken 7.3 baseline and Tesseract 5.5.4 PSM 13 results had
 overall and more edits on 39 pages against Kraken and 7 against
 Tesseract. These scans guided development, so the comparison measures
 progress on this corpus only.
+
+## Narrow punctuation in isolated crops
+
+The fast Accelerate build at `56ee80d` ran 11,421 focused readings
+before processing all 54,234 regions per engine across 636 scans.
+The inputs, 496,768 reference characters, line models, line mode and
+beam width of one match `d6f57e0`.
+
+| Model | Edits | New CER | Exact regions | Better / equal / worse pages |
+|---|---:|---:|---:|---:|
+| Kraken | 135,597 → 135,560 | 27.288% | 29,556 → 29,593 | 17 / 619 / 0 |
+| Tesseract | 128,809 → 128,797 | 25.927% | 34,506 → 34,518 | 11 / 625 / 0 |
+
+A tight square normalization can turn a narrow mark into a solid
+block. The [punctuation classifier](../models/training/README.md#narrow-punctuation)
+keeps paper along the shorter axis. Both crop thresholds must agree,
+and the original ink must support the predicted stroke layout.
+
+All 49 changes became exact, including 35 colons, 10 dashes and
+4 forward slashes. No region gained edits. A single worker
+reproduced all changes and one historical control per engine.
+All 81 checked word boxes stayed inside their crops.
+
+The remaining mismatch counts were 24,641 for Kraken and 19,716 for Tesseract.
+The saved Kraken 7.3 baseline and Tesseract 5.5.4 PSM 13 results had
+149,164 and 148,843 edits respectively. The combined reader had fewer edits
+overall and more edits on 39 pages against Kraken and 7 against
+Tesseract. These scans guided development, so the comparison measures
+progress on this corpus only.
+
+### Cumulative comparison through `56ee80d`
+
+With `14c2528` as the starting point, all 54,234 region keys matched
+per engine. No region or page gained edits. The table counts partial
+improvements only when a mismatch remained after the change.
+
+| Model | Mismatches | Newly exact | Partially improved | Better / equal / worse pages |
+|---|---:|---:|---:|---:|
+| Kraken | 25,419 → 24,641 | 778 | 254 | 392 / 244 / 0 |
+| Tesseract | 20,175 → 19,716 | 459 | 39 | 236 / 400 / 0 |
+
+Of the pages with more edits than the corresponding native engine,
+13 of 39 for Kraken and none of seven for Tesseract reached parity
+or better when comparing lowercase text. That diagnostic leaves all
+raw scores unchanged.
