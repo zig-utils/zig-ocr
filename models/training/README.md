@@ -405,3 +405,29 @@ accepted 5,761 and made seven mistakes. The line reader requires a score
 of at least 0.99 from both classifiers on both views. At least one
 classifier must also reach 0.999 on both views. It also checks the original character height,
 line-model alignment and neighboring tokens.
+
+### Periods and commas in numbers
+
+A tight box around a period or comma loses the position of the tail
+relative to the digits. This classifier measures the mark in a square
+centered on the baseline, with sides three quarters of the digit height.
+It uses the same 12 × 12 coverage grid as the other print classifiers.
+Training renders 72,000 synthetic samples. The baseline comes from the
+zero in the same font, at the same size and stroke width.
+
+```sh
+VECLIB_MAXIMUM_THREADS=1 python3.11 models/training/stops.py "$work/stops.f32"
+cmp "$work/stops.f32" src/recognize/stops.f32
+```
+
+The file stores a 144 × 64 kernel, 64 biases, a 64 × 3 kernel and three
+biases as little-endian float32 values. The outputs are rejection,
+period and comma. Its SHA-256 digest is
+`c77a9c30ca8c0c56591bfb79d75cd82dba9213d689b0578c88e0325c9de3f3a7`.
+
+Of 12,000 synthetic samples from held-out fonts, 11,369 contained a
+period or comma. Both views scored at least 0.999 for the same mark
+on 5,298 samples, all correct. At the reader's thresholds of 0.90 for
+a period and 0.99 for a comma, the classifier alone accepted 5,365
+periods with 80 errors and 5,371 commas with no errors. The reader
+also checks baseline agreement, descender depth and alignment.
