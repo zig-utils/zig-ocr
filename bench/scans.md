@@ -1928,3 +1928,45 @@ overall and more edits on 40 pages against Kraken and 7 against
 Tesseract. Kraken still missed 24,975 regions and Tesseract missed 19,894.
 These scans guided development, so the results measure progress
 on this corpus only.
+
+## Faint decimal points, slashed zeros and minus signs
+
+The fast Accelerate build at `54c7253` ran 7,551 focused readings
+and then all 54,234 regions per engine on 636 scans. It used the
+same crops, 496,768 reference characters, weights, line mode and
+beam width of one as `ca023c2`.
+
+| Model | Edits | New CER | Exact regions | Better / equal / worse pages |
+|---|---:|---:|---:|---:|
+| Kraken | 135,963 → 135,951 | 27.367% | 29,259 → 29,271 | 11 / 625 / 0 |
+| Tesseract | 128,991 → 128,958 | 25.959% | 34,340 → 34,373 | 26 / 610 / 0 |
+
+* A blurred rim can split a slashed zero into separate column runs.
+  Measuring the fainter outline while checking the rim, diagonal and
+  both openings on the original pixels recovered 16 zeros, including
+  `@.72` → `0.72`.
+* In a wide gap, the edges of adjacent digits can dominate the local
+  contrast estimate. Measuring the center separately and requiring
+  clear columns on both sides helped recover points such as the one
+  in `384` → `3.84`.
+* The detector now excludes an existing minus from the digit pitch
+  estimate and preserves its codec entry. Across signed and unsigned
+  fields, 18 missing points, 3 comma misreadings and 6 extra spaces
+  were corrected. Resampling the sign and digits together also
+  recovered 2 omitted minus signs, including `210` → `-210`.
+
+The first full run introduced a false point in `9084135`. The final
+build requires a clear column beyond the blurred edge of each digit.
+A second full run confirmed that this correction affected only that
+reading.
+
+All 45 changed readings became exact. No region gained edits.
+A single worker reproduced all changes and one historical control
+per engine. All 77 checked word boxes stayed within their crops.
+
+The saved Kraken 7.3 baseline and Tesseract 5.5.4 PSM 13 results
+had 149,164 and 148,843 edits respectively. The new build had fewer edits
+overall and more edits on 40 pages against Kraken and 7 against
+Tesseract. The remaining mismatch counts were 24,963 and 19,861.
+These scans guided development, so the comparison measures progress
+on this corpus only.
