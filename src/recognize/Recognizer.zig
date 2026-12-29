@@ -2059,7 +2059,10 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
     errdefer before.deinit(a);
     if (net.input_width != 0 or (!signed and (net.seg_type != .baselines or net.one_channel_mode != 'L'))) return original;
     const figures = @import("figures.zig");
-    const mark = figures.measure(src, before.text) orelse return original;
+    const mark = figures.measure(src, before.text);
+    const sign = if (mark == null) figures.leadingSign(src, before.text) else null;
+    if (mark == null and sign == null) return original;
+    const pitch = mark != null and mark.?.faint == null;
 
     // Wide ovals can resolve as capitals on a baseline model. On the
     // signed input grid, a narrow dot can occupy too few horizontal
@@ -2069,28 +2072,39 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
         [_]u32{ (7 * src.width + 3) / 6, (4 * src.width + 1) / 3 }
     else
         [_]u32{ (5 * src.width + 3) / 6, (3 * src.width + 2) / 4 };
-    if (mark.faint == null and (widths[0] == widths[1] or widths[0] == src.width)) return original;
+    if (pitch and (widths[0] == widths[1] or widths[0] == src.width)) return original;
     var probe: ?Prediction = null;
     defer if (probe) |first| first.dec.deinit(a);
     for (widths, 0..) |width, index| {
-        const sample = if (mark.faint != null)
-            try mark.spread(tmp, src, index == 1)
+        const sample = (if (sign) |field|
+            field.expand(tmp, src, index == 1)
+        else if (pitch)
+            src.resizeLanczos3(tmp, width, src.height)
         else
-            src.resizeLanczos3(tmp, width, src.height) catch |err| switch (err) {
-                error.InvalidDimensions, error.ImageTooLarge => return original,
-                else => return err,
-            };
-        const view = predictSparseInk(a, tmp, line, net, sample, box, opts) catch |err| switch (err) {
+            mark.?.spread(tmp, src, index == 1)) catch |err| switch (err) {
+            error.InvalidDimensions, error.ImageTooLarge => return original,
+            else => return err,
+        };
+        var bounds = box;
+        if (sign != null) {
+            bounds.x = 0;
+            bounds.w = sample.width;
+        }
+        var view = predictSparseInk(a, tmp, line, net, sample, bounds, opts) catch |err| switch (err) {
             error.InvalidDimensions, error.ImageTooLarge => return original,
             else => return err,
         };
         const next = view.prediction.dec;
-        if (!figures.supports(net.codec, before, next, mark)) {
+        const supported = if (sign != null)
+            view.mapping == null and figures.confirmsSign(net.codec, before, next)
+        else
+            figures.supports(net.codec, before, next, mark.?);
+        if (!supported) {
             next.deinit(a);
             return original;
         }
         if (probe) |first| {
-            const same_grid = if (mark.faint == null)
+            const same_grid = if (pitch)
                 first.scaled_w == view.prediction.scaled_w
             else
                 sameSource(first.source, view.prediction.source);
@@ -2103,6 +2117,10 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
                     next.deinit(a);
                     return original;
                 }
+            }
+            if (sign) |field| {
+                errdefer next.deinit(a);
+                view.mapping = .{ .boundaries = try field.boundaries(line, sample.width), .box = box };
             }
             before.deinit(a);
             return view;

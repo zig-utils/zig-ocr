@@ -241,3 +241,158 @@ test "recovering an omitted separator preserves multi-ID digits on both sides" {
     recovered[2] = '3';
     try std.testing.expect(!supports(codec, before, after, mark));
 }
+
+/// A narrow leading dash can share the first digit's recurrent steps.
+/// Resample only its advance, keeping all digit columns unchanged.
+pub const Sign = struct {
+    dash: Bounds,
+    digits: Bounds,
+
+    fn gap(self: Sign, wide: bool) u32 {
+        return @max(self.digits.start - self.dash.end, ((if (wide) @as(u32, 4) else 3) * self.digits.height() + 5) / 10);
+    }
+
+    fn width(self: Sign) u32 {
+        return @max(self.dash.end - self.dash.start, (3 * self.digits.height() + 2) / 5);
+    }
+
+    pub fn expand(self: Sign, a: std.mem.Allocator, src: GrayImage, wide: bool) !GrayImage {
+        const x = self.dash.start;
+        const end = self.digitStart(wide);
+        const size = end + src.width - self.digits.start;
+        const Image = @import("../image/Image.zig");
+        _ = try Image.validateDimensions(size, src.height);
+        const strip = try src.crop(a, x, 0, self.dash.end - x, src.height);
+        defer strip.deinit(a);
+        const mark = try strip.resizeLanczos3(a, self.width(), src.height);
+        defer mark.deinit(a);
+        var result = try GrayImage.init(a, size, src.height);
+        for (0..src.height) |row| {
+            const y: u32 = @intCast(row);
+            const dest = result.rowMut(y);
+            const source = src.row(y);
+            @memcpy(dest[0..x], source[0..x]);
+            @memcpy(dest[x..][0..mark.width], mark.row(y));
+            for (dest[x + mark.width .. end], 0..) |*px, i| {
+                px.* = source[self.dash.end + i * (self.digits.start - self.dash.end) / self.gap(wide)];
+            }
+            @memcpy(dest[end..], source[self.digits.start..]);
+        }
+        return result;
+    }
+
+    fn digitStart(self: Sign, wide: bool) u32 {
+        return self.dash.start + self.width() + self.gap(wide);
+    }
+
+    // The accepted reading uses the wider grid. Undo both the change
+    // of advance and the spacing before projecting the word to the page.
+    pub fn boundaries(self: Sign, a: std.mem.Allocator, size: u32) ![]const u32 {
+        const start = self.dash.start;
+        const end = start + self.width();
+        const digit = self.digitStart(true);
+        const map = try a.alloc(u32, size + 1);
+        for (map, 0..) |*v, i| {
+            const x: u32 = @intCast(i);
+            v.* = if (x <= start) x else if (x <= end)
+                start + ((x - start) * (self.dash.end - start) + self.width() / 2) / self.width()
+            else if (x < digit)
+                self.dash.end + ((x - end) * (self.digits.start - self.dash.end) + self.gap(true) / 2) / self.gap(true)
+            else
+                self.digits.start + x - digit;
+        }
+        return map;
+    }
+};
+
+pub fn leadingSign(src: GrayImage, text: []const u8) ?Sign {
+    if (text.len == 0 or text.len > src.width or src.height < 8) return null;
+    const number = if (text[0] == '~') text[1..] else text;
+    var separator = false;
+    for (number, 0..) |c, i| {
+        if (std.ascii.isDigit(c)) continue;
+        if ((c != '.' and c != ',') or separator or i == 0 or i + 1 == number.len) return null;
+        separator = true;
+    }
+    if (number.len == 0) return null;
+    var runs = projection.Runs.init(src) orelse return null;
+    const dash = runs.next() orelse return null;
+    const w = dash.end - dash.start;
+    // A clipped rule or a square dot cannot establish a sign.
+    if (dash.start == 0 or w < 3 or w < 2 * dash.height()) return null;
+    var digits = runs.next() orelse return null;
+    while (runs.next()) |run| digits.add(run);
+    const h = digits.height();
+    if (h < 8 or 5 * w < h or w > h or dash.top <= digits.top or dash.bottom >= digits.bottom) return null;
+    const center = dash.top + dash.bottom - 2 * digits.top;
+    if (2 * center < h or 4 * center > 7 * h) return null;
+    const field = Sign{ .dash = dash, .digits = digits };
+    if (field.gap(false) == field.gap(true)) return null;
+    return field;
+}
+
+pub fn confirmsSign(codec: Codec, original: ctc.DecodedSequence, candidate: ctc.DecodedSequence) bool {
+    if (candidate.confidence < 80 or original.text.len == 0 or original.spans.len != original.text.len) return false;
+    const skip: usize = @intFromBool(original.text[0] == '~');
+    if (candidate.spans.len != original.spans.len + 1 - skip or
+        candidate.text.len != candidate.spans.len or candidate.text[0] != '-' or
+        !std.mem.eql(u8, candidate.spans[0].text(codec), "-") or
+        !std.mem.eql(u8, original.text[skip..], candidate.text[1..])) return false;
+    for (original.spans[skip..], candidate.spans[1..]) |before, after| {
+        if (before.label != after.label or before.mapping != after.mapping) return false;
+    }
+    return true;
+}
+
+test "a leading sign expands independently and maps each digit boundary back" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 21, 16, 230);
+    defer src.deinit(a);
+    for (2..12) |y| {
+        @memset(src.rowMut(@intCast(y))[7..10], 30);
+        @memset(src.rowMut(@intCast(y))[15..18], 40);
+    }
+    @memset(src.rowMut(7)[1..5], 30);
+    for (0..2) |_| {
+        const sign = leadingSign(src, "73").?;
+        try std.testing.expect(leadingSign(src, "~7.3") != null);
+        try std.testing.expect(leadingSign(src, "-73") == null);
+        try std.testing.expect(leadingSign(src, "7B") == null);
+        const sample = try sign.expand(a, src, true);
+        defer sample.deinit(a);
+        const map = try sign.boundaries(a, sample.width);
+        defer a.free(map);
+        try std.testing.expectEqual(@as(u32, 25), sample.width);
+        try std.testing.expectEqual(@as(u32, 5), map[7]);
+        for (map[1..], 0..) |x, i| try std.testing.expect(x >= map[i]);
+        for (map[11..], 7..) |x, i| try std.testing.expectEqual(@as(u32, @intCast(i)), x);
+        for (0..src.height) |y| try std.testing.expectEqualSlices(u8, src.row(@intCast(y))[7..], sample.row(@intCast(y))[11..]);
+        for (src.pixels) |*v| v.* = 255 - v.*;
+    }
+    src.rowMut(7)[0] = 30;
+    try std.testing.expect(leadingSign(src, "73") == null);
+    @memset(src.rowMut(7)[0..5], 230);
+    @memset(src.rowMut(11)[1..5], 30);
+    try std.testing.expect(leadingSign(src, "73") == null);
+}
+
+test "a confirmed sign cannot change an existing multi-ID digit" {
+    const a = std.testing.allocator;
+    const codec = try Codec.initFromMappings(a, &.{
+        .{ .text = "3", .ids = &.{ 1, 2 } },
+        .{ .text = "8", .ids = &.{ 1, 3 } },
+        .{ .text = "-", .ids = &.{4} },
+    }, 5, .nfc, .kraken);
+    defer codec.deinit(a);
+    const three = ctc.CharSpan{ .label = 1, .mapping = 0, .start_t = 0, .end_t = 1, .prob = 1 };
+    const minus = ctc.CharSpan{ .label = 4, .mapping = 2, .start_t = 0, .end_t = 1, .prob = 1 };
+    var original = "3".*;
+    var recovered = "-3".*;
+    var left = [_]ctc.CharSpan{three};
+    var right = [_]ctc.CharSpan{ minus, three };
+    const before = ctc.DecodedSequence{ .text = &original, .spans = &left, .confidence = 90, .entropy = 0.01 };
+    const after = ctc.DecodedSequence{ .text = &recovered, .spans = &right, .confidence = 99, .entropy = 0.01 };
+    try std.testing.expect(confirmsSign(codec, before, after));
+    right[1].mapping = 1;
+    try std.testing.expect(!confirmsSign(codec, before, after));
+}
