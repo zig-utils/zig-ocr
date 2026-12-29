@@ -8,20 +8,49 @@ pub fn shade(paper: u8, dark: bool, depth: u32) u8 {
     return if (dark) paper - amount else paper + amount;
 }
 
+fn ruleRow(src: GrayImage, y: u32, paper: u8, contrast: u32) bool {
+    var count: u32 = 0;
+    for (src.row(y)) |v| count += @intFromBool(3 * @abs(@as(i16, paper) - v) >= contrast);
+    return 4 * count >= 3 * src.width;
+}
+
 // A thin horizontal rule at the crop edge joins otherwise separate
 // runs. Leave thick bands alone since they may be part of the body.
 pub fn bottomRule(src: GrayImage, paper: u8, contrast: u32) u32 {
     const limit = @min(src.height, @max(2, src.height / 6));
     var rows: u32 = 0;
     while (rows < src.height) : (rows += 1) {
-        var occupied: usize = 0;
-        for (src.row(src.height - 1 - rows)) |v| {
-            if (3 * @abs(@as(i16, paper) - v) >= contrast) occupied += 1;
-        }
-        if (4 * occupied < 3 * @as(usize, src.width)) break;
+        if (!ruleRow(src, src.height - 1 - rows, paper, contrast)) break;
         if (rows == limit) return 0;
     }
     return rows;
+}
+
+/// A form rule can have paper below it. Search the lower margin for
+/// a continuous band and keep the original pixels above its top edge.
+/// A second separated line or thick band is ambiguous.
+pub fn aboveRule(src: GrayImage) ?Runs {
+    const runs = Runs.init(src) orelse return null;
+    const limit = @min(src.height, @max(2, src.height / 5));
+    var bottom = src.height;
+    var rows: u32 = 0;
+    for (0..limit) |i| {
+        const y = src.height - 1 - @as(u32, @intCast(i));
+        if (!ruleRow(src, y, runs.paper, runs.contrast())) continue;
+        if (rows != 0 and bottom != y + 1) return runs;
+        bottom = y;
+        rows += 1;
+    }
+    if (rows == 0 or rows > @max(2, src.height / 6) or bottom == 0) return runs;
+    if (bottom == src.height - limit and ruleRow(src, bottom - 1, runs.paper, runs.contrast())) return runs;
+    // Only discard the rows below a rule when they are clear paper.
+    for (bottom + rows..src.height) |y| {
+        for (src.row(@intCast(y))) |v| if (runs.ink(v)) return runs;
+    }
+    var strip = src;
+    strip.height = bottom;
+    strip.pixels = strip.pixels[0 .. @as(usize, bottom) * src.width];
+    return Runs.init(strip);
 }
 
 pub const Bounds = struct {
@@ -165,4 +194,23 @@ test "frame columns remove padding and clip the stroke margin" {
     try std.testing.expectEqual(Columns{ .start = 0, .end = 15 }, columns(15, 1, 4, 18, 23, 60, 16).?);
     try std.testing.expect(columns(15, 1, 21, 22, 23, 60, 16) == null);
     try std.testing.expect(columns(15, 1, 7, 6, 23, 60, 16) == null);
+}
+
+test "form rules can end above paper but a thick base must survive" {
+    const a = std.testing.allocator;
+    var img = try GrayImage.initFill(a, 24, 20, 242);
+    defer img.deinit(a);
+    for (3..16) |y| @memset(img.rowMut(@intCast(y))[10..14], 20);
+    @memset(img.rowMut(17), 40);
+    @memset(img.rowMut(18), 40);
+    for (0..2) |_| {
+        var grid = aboveRule(img).?;
+        try std.testing.expectEqual(@as(u32, 17), grid.src.height);
+        try std.testing.expectEqual(@as(u32, 16), grid.next().?.bottom);
+        try std.testing.expect(grid.next() == null);
+        for (img.pixels) |*v| v.* = 255 - v.*;
+    }
+    @memset(img.rowMut(16), 40);
+    @memset(img.rowMut(15), 40);
+    try std.testing.expectEqual(img.height, aboveRule(img).?.src.height);
 }

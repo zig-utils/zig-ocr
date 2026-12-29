@@ -718,14 +718,7 @@ pub fn leadingPoint(src: GrayImage, text: []const u8) ?LeadingPoint {
     if (src.height < 7 or src.height > @import("InkBox.zig").max_height or text.len == 0) return null;
     if (!std.ascii.isDigit(text[0]) and std.mem.indexOfScalar(u8, "-~,", text[0]) == null) return null;
     for (text[1..]) |c| if (!std.ascii.isDigit(c)) return null;
-    var runs = projection.Runs.init(src) orelse return null;
-    const rule = projection.bottomRule(src, runs.paper, runs.contrast());
-    if (rule != 0) {
-        var strip = src;
-        strip.height -= rule;
-        strip.pixels = strip.pixels[0 .. @as(usize, strip.height) * strip.width];
-        runs = projection.Runs.init(strip) orelse return null;
-    }
+    var runs = projection.aboveRule(src) orelse return null;
     const dot = runs.next() orelse return null;
     const w = dot.end - dot.start;
     if (dot.start == 0 or w < 2 or dot.height() < 2 or w > 2 * dot.height() or dot.height() > 2 * w) return null;
