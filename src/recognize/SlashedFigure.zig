@@ -13,7 +13,7 @@ targets: []const Target,
 
 fn ambiguous(c: u8) bool {
     return switch (c) {
-        '6', '8', '9', '@', 'Q', 'o', 'O' => true,
+        '6', '8', '9', '@', 'Q', 'o', 'O', 'a' => true,
         else => false,
     };
 }
@@ -29,10 +29,18 @@ pub fn measure(a: std.mem.Allocator, src: GrayImage, text: []const u8) !?Slashed
     }
     if (!possible or count == 0) return null;
 
-    var runs = projection.Runs.init(src) orelse return null;
+    const grid = projection.Runs.init(src) orelse return null;
+    return try locate(a, grid, text, projection.Runs.nextOutline) orelse
+        try locate(a, grid, text, projection.Runs.nextFringe);
+}
+
+// Keep the run count and peak alignment on a single coverage grid.
+// Mixing contours could assign a faint split rim to a neighboring digit.
+fn locate(a: std.mem.Allocator, grid: projection.Runs, text: []const u8, comptime next: anytype) !?SlashedFigure {
+    var runs = grid;
     var n: usize = 0;
     var height: u32 = 0;
-    while (runs.nextOutline()) |run| {
+    while (next(&runs)) |run| {
         height = @max(height, run.height());
         n += 1;
     }
@@ -41,7 +49,7 @@ pub fn measure(a: std.mem.Allocator, src: GrayImage, text: []const u8) !?Slashed
     var targets: std.ArrayList(Target) = .empty;
     errdefer targets.deinit(a);
     var pos: usize = 0;
-    while (runs.nextOutline()) |run| : (pos += 1) {
+    while (next(&runs)) |run| : (pos += 1) {
         // If other digits touch or fragment, only the two ends can
         // still be assigned to a peak without relying on run count.
         const index = if (n == text.len or pos == 0) pos else if (pos + 1 == n) text.len - 1 else continue;
@@ -119,6 +127,32 @@ test "a slashed digit keeps its field width, point and adjacent ink" {
         } else try std.testing.expectEqualSlices(u8, expected, strong.pixels);
         for (src.pixels) |*px| px.* = 255 - px.*;
     }
+}
+
+test "a blurred column splits the outline without breaking the rim" {
+    const a = std.testing.allocator;
+    var img = try GrayImage.initFill(a, 32, 20, 245);
+    defer img.deinit(a);
+    for (0..16) |y| {
+        const row = img.rowMut(@intCast(y + 2));
+        if (y == 0 or y == 15) @memset(row[3..15], 5);
+        row[3] = 5;
+        row[14] = 5;
+        row[14 - y * 12 / 16] = 5;
+        if (row[5] == 5) row[5] = 175;
+        @memset(row[24..27], 5);
+    }
+    for (0..2) |_| {
+        const grid = projection.Runs.init(img).?;
+        try std.testing.expect(try locate(a, grid, "@1", projection.Runs.nextOutline) == null);
+        const field = (try measure(a, img, "@1")).?;
+        defer a.free(field.targets);
+        try std.testing.expectEqual(@as(usize, 1), field.targets.len);
+        try std.testing.expectEqual(@as(u32, 12), field.targets[0].box.w);
+        for (img.pixels) |*px| px.* = 255 - px.*;
+    }
+    img.set(14, 9, 245);
+    try std.testing.expect(try measure(a, img, "@1") == null);
 }
 
 test "slashed figures protect neighbors that share a codec prefix" {

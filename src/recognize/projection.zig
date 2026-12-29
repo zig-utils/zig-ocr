@@ -71,16 +71,22 @@ pub const Runs = struct {
     }
 
     pub fn next(self: *Runs) ?Bounds {
-        return self.scan(false);
+        return self.scan(2);
     }
 
     /// Include partially covered outline pixels at the same threshold
     /// used to find the tight bounding box of an isolated character.
     pub fn nextOutline(self: *Runs) ?Bounds {
-        return self.scan(true);
+        return self.scan(3);
     }
 
-    fn scan(self: *Runs, comptime outline: bool) ?Bounds {
+    /// A blurred rim can spread its coverage across several columns.
+    /// Its continuity still needs to be verified on the original pixels.
+    pub fn nextFringe(self: *Runs) ?Bounds {
+        return self.scan(4);
+    }
+
+    fn scan(self: *Runs, comptime denominator: u32) ?Bounds {
         var run: Bounds = .{};
         while (self.x < self.src.width) {
             const x = self.x;
@@ -88,8 +94,8 @@ pub const Runs = struct {
             var occupied = false;
             for (0..self.src.height) |y| {
                 const pixel = self.src.at(x, @intCast(y));
-                if (outline) {
-                    if (3 * @abs(@as(i16, self.paper) - pixel) < self.contrast()) continue;
+                if (denominator != 2) {
+                    if (denominator * @abs(@as(i16, self.paper) - pixel) < self.contrast()) continue;
                 } else if (!self.ink(pixel)) continue;
                 occupied = true;
                 run.start = @min(run.start, x);

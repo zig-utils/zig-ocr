@@ -262,15 +262,20 @@ pub fn normalize(a: std.mem.Allocator, src: GrayImage, box: BBox, signed: bool) 
     };
 }
 
+fn slashedCore(grid: Runs, comptime next: anytype) ?Core {
+    var runs = grid;
+    const run = next(&runs) orelse return null;
+    if (next(&runs) != null) return null;
+    const core = Core.fromRun(grid, run);
+    return if (core.closedSlash()) core else null;
+}
+
 // A diagonal joining the two rims can survive half-turn averaging.
 // Resolve the shared outline on a narrower grid, preserving its box.
 pub fn closedOval(a: std.mem.Allocator, src: GrayImage, box: BBox) !?View {
     if (src.height < 8 or src.height > max_height or src.width > 2 * src.height) return null;
-    var runs = Runs.init(src) orelse return null;
-    const run = runs.nextOutline() orelse return null;
-    if (runs.nextOutline() != null) return null;
-    const core = Core.fromRun(runs, run);
-    if (!core.closedSlash()) return null;
+    const grid = Runs.init(src) orelse return null;
+    const core = slashedCore(grid, Runs.nextOutline) orelse slashedCore(grid, Runs.nextFringe) orelse return null;
     const outline = try GrayImage.init(a, core.w, core.h);
     defer outline.deinit(a);
     for (outline.pixels, 0..) |*pixel, i| {
