@@ -2516,3 +2516,59 @@ that still differ from the reference.
 |---|---:|---:|---:|---:|
 | Kraken | 25,419 → 24,457 | 962 | 397 | 453 / 183 / 0 |
 | Tesseract | 20,175 → 19,649 | 526 | 60 | 270 / 366 / 0 |
+
+## Numeric punctuation and trimmed lines
+
+The fast Accelerate build at `451952f` ran 4,648 focused readings
+and then read all 54,234 regions per engine across 636 scans. The
+line models, beam width of one, source crops and 496,768 reference
+characters match `959002b`.
+
+| Model | Edits | New CER | Exact regions | Better / equal / worse pages |
+|---|---:|---:|---:|---:|
+| Kraken | 135,183 → 135,171 | 27.210% | 29,777 → 29,786 | 8 / 628 / 0 |
+| Tesseract | 128,700 → 128,625 | 25.892% | 34,585 → 34,629 | 58 / 578 / 0 |
+
+A tightly cropped period can look like the head of a comma. The
+[stop classifier](../models/training/README.md#periods-and-commas-in-numbers)
+uses the neighboring digits to keep the mark at its original height
+above or below the baseline. A point requires visible room below the
+baseline. A comma needs a descending tail. The reader can also recover
+a missed point from a separate ink run in unoccupied frames.
+
+Tesseract sometimes trims the horizontal margins before inference.
+Earlier builds skipped all glyph checks on such lines. The reader
+now checks the original pixels from the retained columns when the
+page box maps exactly to the scan. It skips ambiguous mappings.
+
+All 82 changed readings improved. 53 became exact, and 29 still
+had other errors. Changes included 19 inserted points and 26 substitutions
+between commas and periods. No region gained edits.
+
+A single worker reproduced all changes and one historical control
+per engine. All 139 checked word boxes stayed inside their crops.
+
+A separate check rendered 12 strings in six fonts, four sizes and
+both polarities. These included `1,23`, `1.23`, `4.500,00`, `4,500.00`
+and unsigned controls. Of 576 readings per engine, Kraken retained
+444 exact matches and Tesseract rose from 548 to 560. All 12 changes
+recovered the point in `.08`. These samples are excluded from the
+scan totals.
+
+The remaining mismatch counts were 24,448 for Kraken and 19,605 for Tesseract.
+Against saved Kraken 7.3 baseline and Tesseract 5.5.4 PSM 13 readings,
+the combined reader made 13,993 and 20,218 fewer edits overall. It still made
+more edits on 30 pages against Kraken and 7 against Tesseract.
+These scans guided development. The comparison measures progress
+on this corpus only.
+
+### Cumulative comparison through `451952f`
+
+All 54,234 region keys per engine matched the run at `14c2528`.
+No region gained edits. Partial improvements count only regions
+that still differ from the reference.
+
+| Model | Mismatches | Newly exact | Partially improved | Better / equal / worse pages |
+|---|---:|---:|---:|---:|
+| Kraken | 25,419 → 24,448 | 971 | 400 | 454 / 182 / 0 |
+| Tesseract | 20,175 → 19,605 | 570 | 85 | 290 / 346 / 0 |
