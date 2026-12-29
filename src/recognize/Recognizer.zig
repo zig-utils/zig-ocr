@@ -2298,13 +2298,20 @@ fn predictSmallGlyph(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem
     errdefer before.deinit(a);
     if (net.input_width != 0 or (net.norm_mode != .tesseract_signed and
         (net.norm_mode != .kraken_invert or net.seg_type != .baselines or net.one_channel_mode != 'L')) or
-        original.mapping != null or original.box.x != box.x or original.box.w != box.w or
-        std.mem.indexOfAny(u8, before.text, "qoc") == null) return original;
-    const glyph = SmallGlyph.init(src) orelse return original;
+        original.mapping != null or original.box.x != box.x or original.box.w != box.w) return original;
 
-    for ([_]Stroke{ .descender, .crossbar }) |stroke| {
-        for (before.spans) |span| {
-            if (!stroke.supported(glyph, grid, span, net)) continue;
+    const numeric = net.norm_mode == .tesseract_signed and leadingFigure(before.text);
+    if (!numeric and (src.height > 20 or std.mem.indexOfAny(u8, before.text, "qoc") == null)) return original;
+    const glyph = if (numeric) blk: {
+        const runs = @import("projection.zig").Runs.init(src) orelse return original;
+        if (!@import("isolated.zig").leadingFlag(runs)) return original;
+        break :blk SmallGlyph.fromRuns(runs);
+    } else SmallGlyph.init(src) orelse return original;
+
+    const checks: []const Stroke = if (numeric) &.{.flag} else &.{ .descender, .crossbar };
+    for (checks) |stroke| {
+        for (before.spans, 0..) |_, i| {
+            if (!stroke.supported(glyph, grid, i, net)) continue;
             if (try confirmStroke(a, tmp, line, net, glyph, box, opts, grid, stroke)) |result| {
                 before.deinit(a);
                 return result;
@@ -2316,19 +2323,32 @@ fn predictSmallGlyph(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem
     return original;
 }
 
+fn leadingFigure(text: []const u8) bool {
+    if (text.len == 0 or text[0] != '4') return false;
+    for (text[1..]) |c| {
+        if (!std.ascii.isDigit(c) and c != '.' and c != ',') return false;
+    }
+    return true;
+}
+
 const Stroke = enum {
+    flag,
     descender,
     crossbar,
 
-    fn supported(self: Stroke, glyph: SmallGlyph, grid: Prediction, span: ctc.CharSpan, net: *const Network) bool {
+    fn supported(self: Stroke, glyph: SmallGlyph, grid: Prediction, i: usize, net: *const Network) bool {
+        const span = grid.dec.spans[i];
         const text = span.text(net.codec);
         if (text.len != 1 or switch (self) {
+            .flag => text[0] != '4',
             .descender => text[0] != 'q',
             .crossbar => text[0] != 'o' and text[0] != 'c',
         }) return false;
         const src = glyph.src;
+        if (self == .flag) return i == 0;
         const cols = @import("projection.zig").columns(src.width, @max(1, src.height / 6), span.start_t, span.end_t, grid.steps, grid.scaled_w, grid.pad_px) orelse return false;
         return switch (self) {
+            .flag => unreachable,
             .descender => glyph.touchesBottom(cols),
             .crossbar => glyph.hasBar(cols),
         };
@@ -2344,6 +2364,9 @@ fn confirmStroke(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.All
     var source: ?Image.GrayImage = null;
     for ([_]u2{ 1, 2 }) |amount| {
         const view = switch (stroke) {
+            // Compress the pitch of the complete number. Keep the
+            // original field coordinates for word projection.
+            .flag => try glyph.src.resizeLanczos3(tmp, (glyph.src.width * @as(u32, if (amount == 1) 10 else 11) + 8) / 16, glyph.src.height),
             .descender => try glyph.src.pad(tmp, 0, 0, 0, amount, glyph.paper),
             .crossbar => try glyph.sharpen(tmp, amount),
         };
@@ -2357,9 +2380,13 @@ fn confirmStroke(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.All
             return null;
         };
         const token = after.spans[i];
-        const expected: []const u8 = if (stroke == .descender) "g" else "e";
+        const expected: []const u8 = switch (stroke) {
+            .flag => "1",
+            .descender => "g",
+            .crossbar => "e",
+        };
         if (token.prob < 0.9 or !std.mem.eql(u8, token.text(net.codec), expected) or
-            !stroke.supported(glyph, grid, before[i], net))
+            !stroke.supported(glyph, grid, i, net))
         {
             after.deinit(a);
             return null;

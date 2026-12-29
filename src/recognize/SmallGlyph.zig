@@ -10,8 +10,11 @@ range: i32,
 
 pub fn init(src: GrayImage) ?SmallGlyph {
     if (src.width < 5 or src.height < 7 or src.height > 20) return null;
-    const runs = projection.Runs.init(src) orelse return null;
-    return .{ .src = src, .paper = runs.paper, .range = @intCast(@abs(2 * @as(i32, runs.paper) - runs.mid)) };
+    return fromRuns(projection.Runs.init(src) orelse return null);
+}
+
+pub fn fromRuns(runs: projection.Runs) SmallGlyph {
+    return .{ .src = runs.src, .paper = runs.paper, .range = @intCast(@abs(2 * @as(i32, runs.paper) - runs.mid)) };
 }
 
 fn ink(self: SmallGlyph, x: u32, y: u32) i32 {

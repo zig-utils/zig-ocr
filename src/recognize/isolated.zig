@@ -455,3 +455,45 @@ test "an edge flag needs a straight foot and keeps its bearings at wider pitch" 
     @memset(img.rowMut(21)[6..9], 20);
     try std.testing.expect(try normalize(a, img, box, true) == null);
 }
+
+// A missing side bearing can spread the flag at the beginning of a
+// number across the same horizontal cells as a four's cross stroke.
+// Measure just the first connected column run, before any rescaling.
+pub fn leadingFlag(input: Runs) bool {
+    const src = input.src;
+    if (src.height > max_height) return false;
+    var runs = input;
+    const run = runs.next() orelse return false;
+    if (2 * run.height() < src.height) return false;
+    const core = Core{
+        .src = src,
+        .x = run.start,
+        .y = run.top,
+        .w = run.end - run.start,
+        .h = run.height(),
+        .paper = runs.paper,
+        .range = @abs(2 * @as(i32, runs.paper) - runs.mid),
+    };
+    return core.flagged();
+}
+
+test "a leading flag ends above the shaft and stays separate from the next digit" {
+    const a = std.testing.allocator;
+    var img = try GrayImage.initFill(a, 26, 22, 245);
+    defer img.deinit(a);
+    for (1..21) |y| {
+        @memset(img.rowMut(@intCast(y))[5..8], 15);
+        const row = img.rowMut(@intCast(y));
+        @memset(row[12..15], 15);
+        @memset(row[21..24], 15);
+        if (y == 1 or y == 20) @memset(row[15..21], 15);
+    }
+    @memset(img.rowMut(3)[1..6], 15);
+    @memset(img.rowMut(4)[1..6], 15);
+    for (0..2) |_| {
+        try std.testing.expect(leadingFlag(Runs.init(img).?));
+        for (img.pixels) |*px| px.* = 255 - px.*;
+    }
+    @memset(img.rowMut(13)[1..10], 15);
+    try std.testing.expect(!leadingFlag(Runs.init(img).?));
+}
