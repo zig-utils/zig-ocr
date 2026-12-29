@@ -10,6 +10,7 @@ const Code = @This();
 
 body: InkBox,
 paired: bool = false,
+headroom: bool = false,
 
 // Decode the complete suffix. A symbol can occupy multiple UTF-8
 // bytes or multiple CTC labels, independently of the prefix.
@@ -102,6 +103,17 @@ pub fn measure(src: GrayImage, text: []const u8) ?Code {
     return .{ .body = b };
 }
 
+// A tall, narrow character can fill the input height after the
+// amount is removed. Reduce its relative height without changing
+// the two measured pitches or the amount's recurrent frames.
+pub fn withHeadroom(self: Code) ?Code {
+    const b = self.body;
+    if (self.paired or 4 * b.w > 3 * b.h or !b.doubleCurve()) return null;
+    var result = self;
+    result.headroom = true;
+    return result;
+}
+
 pub fn sample(self: Code, a: std.mem.Allocator, wide: bool) !GrayImage {
     const b = self.body;
     const crop = try b.src.crop(a, b.x, b.y, b.w, b.h);
@@ -110,7 +122,9 @@ pub fn sample(self: Code, a: std.mem.Allocator, wide: bool) !GrayImage {
     const width = (b.h * pitch + 5) / 10;
     const scaled = try crop.resizeLanczos3(a, width, b.h);
     defer scaled.deinit(a);
-    return scaled.pad(a, b.h / 4, b.h / 8, b.h / 4, b.h / 8, b.paper);
+    const side = if (self.headroom) (b.h + 5) / 10 else b.h / 4;
+    const vertical = if (self.headroom) (3 * b.h + 5) / 10 else b.h / 8;
+    return scaled.pad(a, side, vertical, side, vertical, b.paper);
 }
 
 // The separator must be a complete codec entry before splitting its
@@ -279,4 +293,52 @@ test "a paired code keeps the amount frames and the neighboring capital mapping"
     new[2].mapping = 3;
     new[0].end_t += 1;
     try std.testing.expect(!confirms(codec, before, after, cut));
+}
+
+test "narrow curved codes can change scale without opening a real currency bar" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 42, 22, 240);
+    defer src.deinit(a);
+    for (2..20) |row| {
+        const line = src.rowMut(@intCast(row));
+        @memset(line[1..4], 20);
+        @memset(line[10..14], 20);
+        if (row < 11) @memset(line[26..28], 20) else @memset(line[34..36], 20);
+    }
+    src.set(6, 19, 20);
+    for ([_]u32{ 2, 10, 19 }) |y| @memset(src.rowMut(y)[26..36], 20);
+    for (0..2) |_| {
+        const field = measure(src, "1.2 §").?;
+        const variant = field.withHeadroom().?;
+        const view = try variant.sample(a, false);
+        defer view.deinit(a);
+        try std.testing.expectEqual(@as(u32, 28), view.height);
+        try std.testing.expectEqual(@as(u32, 18), view.width);
+        try std.testing.expectEqual(src.at(0, 0), view.at(0, 0));
+        for (src.pixels) |*px| px.* = 255 - px.*;
+    }
+    for (2..20) |y| src.set(31, @intCast(y), 20);
+    try std.testing.expect(measure(src, "1.2 $") == null);
+    try std.testing.expect(measure(src, "1.2 §") == null);
+    try std.testing.expect(measure(src, "1.2 8").?.withHeadroom() == null);
+}
+
+test "a paired code requires separate ink for a digit and two aligned letters" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 42, 22, 240);
+    defer src.deinit(a);
+    for (2..20) |row| {
+        const line = src.rowMut(@intCast(row));
+        @memset(line[2..6], 20);
+        if (row < 11) @memset(line[10..12], 20) else @memset(line[18..20], 20);
+    }
+    for ([_]u32{ 2, 10, 19 }) |y| @memset(src.rowMut(y)[10..20], 20);
+    try std.testing.expect(measure(src, "1.235R") == null);
+    for (6..20) |row| @memset(src.rowMut(@intCast(row))[22..31], 20);
+    try std.testing.expect(measure(src, "1.235R") == null);
+    for (2..6) |row| @memset(src.rowMut(@intCast(row))[22..31], 20);
+    const pair = measure(src, "1.235R").?;
+    try std.testing.expect(pair.paired);
+    try std.testing.expect(pair.withHeadroom() == null);
+    try std.testing.expectEqual(@as(u32, 21), pair.body.w);
 }

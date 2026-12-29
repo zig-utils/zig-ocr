@@ -2227,13 +2227,15 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
         }
     }
     if (DetachedCode.measure(src, before.text)) |code| {
-        const segmented = predictSegment(a, tmp, net, code, original, opts) catch |err| switch (err) {
-            error.ImageTooLarge, error.InvalidDimensions => null,
-            else => return err,
-        };
-        if (segmented) |result| {
-            before.deinit(a);
-            return result;
+        for ([_]?DetachedCode{ code, code.withHeadroom() }) |view| {
+            const segmented = predictSegment(a, tmp, net, view orelse break, original, opts) catch |err| switch (err) {
+                error.ImageTooLarge, error.InvalidDimensions => null,
+                else => return err,
+            };
+            if (segmented) |result| {
+                before.deinit(a);
+                return result;
+            }
         }
     }
     if (@import("NumericWord.zig").measure(src, net.codec, before)) |word| {
