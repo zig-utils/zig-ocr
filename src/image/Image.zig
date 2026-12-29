@@ -198,23 +198,45 @@ pub const GrayImage = struct {
     pub fn reduceAreaFrom(source: anytype, allocator: std.mem.Allocator, dst_w: u32, dst_h: u32) !GrayImage {
         if (dst_w > source.width or dst_h > source.height) return error.InvalidDimensions;
         var out = try GrayImage.init(allocator, dst_w, dst_h);
+        errdefer out.deinit(allocator);
         const area: u64 = @as(u64, source.width) * source.height;
-        for (0..dst_h) |dy| {
-            const top = dy * source.height;
-            const bottom = top + source.height;
-            for (out.rowMut(@intCast(dy)), 0..) |*sample, dx| {
-                const left = dx * source.width;
-                const right = left + source.width;
-                var sum: u64 = 0;
-                for (top / dst_h..(bottom - 1) / dst_h + 1) |sy| {
-                    const overlap_y = @min(bottom, (sy + 1) * dst_h) - @max(top, sy * dst_h);
-                    for (left / dst_w..(right - 1) / dst_w + 1) |sx| {
-                        const overlap_x = @min(right, (sx + 1) * dst_w) - @max(left, sx * dst_w);
-                        sum += @as(u64, source.at(@intCast(sx), @intCast(sy))) * overlap_x * overlap_y;
-                    }
+        // A source pixel can straddle at most two output bins on each axis.
+        // Carry its unused coverage forward, so even a warped source is
+        // sampled once per pixel. Round only after both axes are integrated.
+        const vertical = try allocator.alloc(u64, dst_w);
+        defer allocator.free(vertical);
+        @memset(vertical, 0);
+        var dy: u32 = 0;
+        var remaining_y: usize = source.height;
+        for (0..source.height) |sy| {
+            const overlap_y = @min(remaining_y, dst_h);
+            const carry_y = dst_h - overlap_y;
+            const dest = out.rowMut(dy);
+            var remaining_x: usize = source.width;
+            var dx: usize = 0;
+            var horizontal: u64 = 0;
+            for (0..source.width) |sx| {
+                const pixel: u64 = source.at(@intCast(sx), @intCast(sy));
+                if (remaining_x > dst_w) {
+                    horizontal += pixel * dst_w;
+                    remaining_x -= dst_w;
+                    continue;
                 }
-                sample.* = @intCast((sum + area / 2) / area);
+                horizontal += pixel * remaining_x;
+                vertical[dx] += horizontal * overlap_y;
+                if (remaining_y <= dst_h) {
+                    dest[dx] = @intCast((vertical[dx] + area / 2) / area);
+                    vertical[dx] = horizontal * carry_y;
+                }
+                const carry_x = dst_w - remaining_x;
+                horizontal = pixel * carry_x;
+                remaining_x = source.width - carry_x;
+                dx += 1;
             }
+            if (remaining_y <= dst_h) {
+                dy += 1;
+                remaining_y = source.height - carry_y;
+            } else remaining_y -= dst_h;
         }
         return out;
     }
@@ -520,4 +542,55 @@ test "row profiles cover an offset rectangle and split uneven widths without dro
     try std.testing.expectEqualSlices(u32, &.{ 190, 100, 200, 290 }, &result);
     try img.projectInkRows(1, 1, 3, 200, 1, result[0..2]);
     try std.testing.expectEqualSlices(u32, &.{ 290, 490 }, result[0..2]);
+}
+
+test "area reduction samples each source pixel once and matches exact subpixel coverage" {
+    const Source = struct {
+        width: u32,
+        height: u32,
+        reads: *usize,
+
+        pub fn at(self: @This(), x: u32, y: u32) u8 {
+            self.reads.* += 1;
+            return pixel(x, y);
+        }
+
+        fn pixel(x: u32, y: u32) u8 {
+            return @truncate(37 * x + 91 * y + 5 * x * y);
+        }
+    };
+    const a = std.testing.allocator;
+    var reads: usize = 0;
+    const source = Source{ .width = 13, .height = 9, .reads = &reads };
+    for (1..source.height + 1) |h| {
+        for (1..source.width + 1) |w| {
+            reads = 0;
+            const out = try GrayImage.reduceAreaFrom(source, a, @intCast(w), @intCast(h));
+            defer out.deinit(a);
+            try std.testing.expectEqual(source.width * source.height, reads);
+            // Reference grid: each source pixel occupies w by h subpixels.
+            for (out.pixels, 0..) |v, i| {
+                const x0 = i % w * source.width;
+                const y0 = i / w * source.height;
+                var total: u32 = 0;
+                for (y0..y0 + source.height) |sy| {
+                    for (x0..x0 + source.width) |sx| total += Source.pixel(@intCast(sx / w), @intCast(sy / h));
+                }
+                const area = source.width * source.height;
+                try std.testing.expectEqual((total + area / 2) / area, v);
+            }
+        }
+    }
+}
+
+test "area reduction releases the destination when row allocation fails" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(a: std.mem.Allocator) !void {
+            var pixels = [_]u8{ 0, 255 };
+            const src: GrayImage = .{ .width = 2, .height = 1, .pixels = &pixels };
+            const out = try src.reduceArea(a, 1, 1);
+            defer out.deinit(a);
+            try std.testing.expectEqual(@as(u8, 128), out.pixels[0]);
+        }
+    }.run, .{});
 }
