@@ -2060,6 +2060,7 @@ const AlignedStem = @import("AlignedStem.zig");
 const Field = union(enum) {
     slashed: @import("SlashedFigure.zig"),
     mark: figures.Mark,
+    point: figures.Mark,
     prefix: figures.Prefix,
     sign,
     slash,
@@ -2089,7 +2090,7 @@ const Field = union(enum) {
         return switch (self) {
             .slash, .sign, .initial, .leading_stem => .scaled,
             .slashed, .stem => .original,
-            .prefix, .detached => .mapped,
+            .prefix, .detached, .point => .mapped,
             .gap => |g| if (g.expansion == null) .scaled else .mapped,
             .mark => |m| if (m.compact != null) .mapped else if (m.widen or m.faint != null or m.weak != null) .original else .scaled,
         };
@@ -2100,6 +2101,7 @@ const Field = union(enum) {
             .slash, .sign, .initial, .leading_stem => src.resizeLanczos3(a, width, src.height),
             .prefix => |s| s.expand(a, src, second),
             inline .gap, .detached, .slashed, .stem => |f| f.sample(a, src, second),
+            .point => |m| m.strip.?.sample(a, src, second),
             .mark => |m| if (m.compact) |c|
                 c.sample(a, src, second)
             else if (self.grid() == .scaled)
@@ -2115,7 +2117,7 @@ const Field = union(enum) {
             .slash => figures.confirmsSlash(net.codec, before, after),
             .sign => figures.confirmsSign(net.codec, before, after),
             inline .prefix, .gap, .detached, .slashed, .initial, .stem => |f| f.confirms(net.codec, before, after),
-            .mark => |m| figures.supports(net.codec, before, after, m),
+            .mark, .point => |m| figures.supports(net.codec, before, after, m),
         };
     }
 
@@ -2123,6 +2125,7 @@ const Field = union(enum) {
         std.debug.assert(self.grid() == .mapped);
         return switch (self) {
             .slashed, .slash, .sign, .initial, .stem, .leading_stem => unreachable,
+            .point => |m| m.strip.?.boundaries(a, width),
             .mark => |m| m.compact.?.boundaries(a, width),
             inline .prefix, .gap, .detached => |f| f.boundaries(a, width),
         };
@@ -2318,6 +2321,9 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
             } else if (mark.cell != null) {
                 alternate.widen = true;
                 candidate = try confirmField(a, tmp, line, net, src, box, opts, before, .{ .mark = alternate });
+            }
+            if (candidate == null and mark.strip != null) {
+                candidate = try confirmField(a, tmp, line, net, src, box, opts, before, .{ .point = mark });
             }
         },
         else => return original,

@@ -120,6 +120,7 @@ pub const Mark = struct {
     faint: ?Bounds = null,
     weak: ?WeakPoint = null,
     cell: ?PointCell = null,
+    strip: ?@import("GlyphStrip.zig") = null,
     widen: bool = false,
     dark: bool = true,
 
@@ -224,10 +225,18 @@ fn aligned(grid: projection.Runs, digits: u32, mark: ?usize, faint: bool, space:
     const short = faint and 6 * @max(w, dot.height()) <= h;
     const narrow = compact_point and gap >= 3 and (short or w <= dot.height()) and
         PointCell.supported(runs, dot);
+    // A detached point can sit too close to a digit to spread into
+    // neighboring columns. Give just its ink a separate sampling grid,
+    // preserving the measured gap and the baseline on both sides.
+    const width = (h + 2) / 5;
+    const wider = (h + 2) / 4;
+    const isolated = faint and dot.bottom <= baseline and 3 * dot.height() <= h and
+        w < width and width < wider and PointCell.supported(runs, dot);
     const extra = if (short) @min(gap - 1, @max(2, (h + 5) / 10)) else 2;
     return .{
         .index = nleft,
         .faint = if (faint) dot else null,
+        .strip = if (isolated) .{ .glyph = dot, .widths = .{ width, wider } } else null,
         .cell = if (narrow) .{ .dot = dot, .extra = extra, .short = short } else null,
         .dark = runs.dark,
     };
@@ -1250,4 +1259,42 @@ test "wide decimal bearings contract without consuming the point or adjacent fig
         for (view.row(row), map[0..view.width]) |v, x| try std.testing.expectEqual(img.row(row)[x], v);
         try std.testing.expectEqual(std.mem.countScalar(u8, img.row(row), 10), std.mem.countScalar(u8, view.row(row), 10));
     }
+}
+
+test "an undersampled point can expand without consuming the last clear column" {
+    const a = std.testing.allocator;
+    var img = try GrayImage.initFill(a, 40, 24, 245);
+    defer img.deinit(a);
+    for (2..22) |y| {
+        for ([_]usize{ 2, 16, 28 }) |x| {
+            const row = img.rowMut(@intCast(y))[x..][0..10];
+            @memset(row, 15);
+            if (y >= 4 and y < 20) @memset(row[2..8], 245);
+        }
+    }
+    for (20..22) |y| @memset(img.rowMut(@intCast(y))[13..15], 15);
+    for (0..2) |_| {
+        const mark = measure(img, "000").?;
+        try std.testing.expect(mark.cell == null);
+        const strip = mark.strip.?;
+        try std.testing.expectEqual(@as(usize, 1), mark.index);
+        const thin = try strip.sample(a, img, false);
+        defer thin.deinit(a);
+        const wide = try strip.sample(a, img, true);
+        defer wide.deinit(a);
+        try std.testing.expect(wide.width > thin.width);
+        const map = try strip.boundaries(a, wide.width);
+        defer a.free(map);
+        try std.testing.expectEqual(img.width, map[wide.width]);
+        try std.testing.expectEqual(@as(u32, 15), map[18]);
+        for (map[0..wide.width], map[1..]) |x, y| try std.testing.expect(y == x or y == x + 1);
+        for (0..img.height) |i| {
+            const y: u32 = @intCast(i);
+            try std.testing.expectEqualSlices(u8, img.row(y)[0..13], wide.row(y)[0..13]);
+            try std.testing.expectEqualSlices(u8, img.row(y)[15..], wide.row(y)[18..]);
+        }
+        for (img.pixels) |*v| v.* = 255 - v.*;
+    }
+    for (20..22) |y| @memset(img.rowMut(@intCast(y))[13..15], 245);
+    try std.testing.expect(measure(img, "000") == null);
 }
