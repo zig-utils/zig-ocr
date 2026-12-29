@@ -2155,3 +2155,40 @@ The saved Kraken 7.3 baseline and Tesseract 5.5.4 PSM 13 results had
 and more edits on 39 pages against Kraken and 7 against Tesseract.
 These scans guided development, so the comparison measures progress
 on this corpus only.
+
+## Decimal points on tightly cropped and faint receipts
+
+The fast Accelerate build at `050e48c` ran 5,669 focused readings
+before processing all 54,234 regions per engine across 636 scans.
+The inputs, 496,768 reference characters, weights, line mode and beam
+width of one match `8e554dd`.
+
+| Model | Edits | New CER | Exact regions | Better / equal / worse pages |
+|---|---:|---:|---:|---:|
+| Kraken | 135,755 → 135,747 | 27.326% | 29,399 → 29,406 | 6 / 630 / 0 |
+| Tesseract | 128,853 → 128,823 | 25.932% | 34,462 → 34,492 | 22 / 614 / 0 |
+
+* A compact mark near the baseline can occupy too few columns to
+  distinguish it from a comma. The reader checks the mark for a tail,
+  then resamples its columns at two widths. If the readings disagree
+  or fail validation, it checks both widths again with extra paper
+  above and below the field. The model must preserve the digits, sign
+  and any trailing code. All 23 corrected comma readings became
+  exact, including `-0,02` → `-0.02` and `9,14SR` → `9.14SR`.
+* Faint ink between digits can be weaker than the blurred edges of
+  those digits. Measuring and enhancing only the connected core of
+  the mark recovered 13 points read as spaces and 2 omitted points.
+  Kraken recovered the point in `85 80` but still read `85.80` for
+  `26.20`. Tesseract read the same crop correctly.
+
+All 38 changes were on receipts. Of these, 37 became exact and
+1 improved partially. No region gained edits. A single worker
+reproduced all changes and one historical control per engine.
+All 73 checked word boxes stayed within their crops.
+
+The remaining mismatch counts were 24,828 for Kraken and 19,742 for Tesseract.
+The saved Kraken 7.3 baseline and Tesseract 5.5.4 PSM 13 results had
+149,164 and 148,843 edits respectively. This build had fewer edits overall
+and more edits on 39 pages against Kraken and 7 against Tesseract.
+These scans guided development, so the comparison measures progress
+on this corpus only.
