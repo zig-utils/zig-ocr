@@ -322,3 +322,36 @@ The file layout is the same, with 64 hidden units and four outputs
 Training uses 40,000 synthetic examples. Of 10,000 held-out crops,
 3,877 depicted one of these marks. The classifier accepted 2,719 and
 made three errors before the stroke and line-model checks.
+
+### Isolated digits and numeric fields
+
+Two classifiers share the aspect-preserving grid used for narrow marks.
+The first learns digits among letters, punctuation and pairs on 80,000
+synthetic examples. The second learns digits in numeric fields on 72,000
+examples. Its negatives include punctuation and joined pairs. Some
+positive examples have a clipped stroke to simulate faint edges between
+neighboring digits.
+
+```sh
+for recipe in digits field; do
+    VECLIB_MAXIMUM_THREADS=1 python3.11 models/training/symbols.py "--$recipe" "$work/$recipe.f32"
+    cmp "$work/$recipe.f32" "src/recognize/$recipe.f32"
+done
+```
+
+Each file stores a 144 × 128 input kernel, 128 hidden biases, a 128 × 11
+output kernel and 11 output biases in the same float32 layout. Output
+zero means rejection, followed by the digits in ascending order.
+
+| Weights | SHA-256 |
+| --- | --- |
+| `digits.f32` | `aae21fb8200b6fdd6a07a20df7f35f50af3c4983c6935e950e182180b059f1f5` |
+| `field.f32` | `5e038db2c17b76827e10c93e00a1e97a65166cfc204dd431d5cd802fad6c2601` |
+
+Each trainer checks 12,000 synthetic crops rendered with held-out fonts.
+At a minimum softmax score of 0.999 on both views, the first classifier
+accepted 3,657 crops with no errors and the second accepted 7,479 with
+five errors on its own validation set. Requiring both classifiers to
+agree at 0.99 on the first set accepted 3,934 crops with one error.
+These scores measure the classifiers before line alignment and codec
+checks. They do not estimate accuracy on real documents.

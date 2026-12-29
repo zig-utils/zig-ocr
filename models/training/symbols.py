@@ -29,6 +29,10 @@ PRINT = Recipe("&#%$*+@?", ALNUM + ":;!()[]{}=<>/\\^~-.,|", 128,
                (0.095, 0.33), (0.68, 1.3), 2048, 64000, 4096, 8000)
 MARKS = Recipe(":/-", ALNUM + ";!()[]{}=<>\\^~.,|%#$&*@?", 64,
                (0.115, 0.42), (0.8, 1.24), 3482, 40000, 1773, 10000)
+DIGITS = Recipe(string.digits, string.ascii_letters + string.punctuation, 128,
+                (0.105, 0.42), (0.76, 1.24), 5172, 80000, 3563, 12000)
+FIELD = Recipe(string.digits, string.punctuation, 128,
+               (0.1, 0.48), (0.73, 1.25), 9127, 72000, 3177, 12000)
 TRAIN = FACES + ("Arial Italic", "Courier New Bold", "Georgia Bold",
                  "Times New Roman Italic", "Arial Narrow Bold", "Tahoma")
 VALIDATE = ("Microsoft Sans Serif", "Andale Mono", "Trebuchet MS Bold", "Verdana Italic")
@@ -63,7 +67,23 @@ def render(rng, faces, text, recipe):
         x = rng.choice((0, image.width - 1))
         y = rng.choice((0, image.height - 1))
         ImageDraw.Draw(image).line((x, y, x, rng.randrange(image.height)), fill=255, width=2)
-    return np.asarray(image, dtype=np.int32)
+    ink = np.array(image, dtype=np.int32)
+    # A digit extracted from a number may lose the end of a stroke
+    # to a faint edge or the gap separating it from its neighbor.
+    if recipe == FIELD and rng.random() < 0.2 and len(text) == 1 and text.isdigit():
+        y, x = np.nonzero(ink >= 100)
+        if len(y):
+            extent = min(1 + (max(y) - min(y)) // 8, 4)
+            side = rng.randrange(4)
+            if side == 0:
+                ink[:min(y)+extent, :] = 0
+            elif side == 1:
+                ink[max(y)-extent+1:, :] = 0
+            elif side == 2:
+                ink[:, :min(x)+extent] = 0
+            else:
+                ink[:, max(x)-extent+1:] = 0
+    return ink
 
 
 @lru_cache(None)
@@ -82,7 +102,7 @@ def features(ink, threshold, recipe):
     y, x = np.nonzero(ink * 100 >= threshold * peak)
     crop = ink[y.min():y.max()+1, x.min():x.max()+1]
     h, w = crop.shape
-    if recipe == MARKS:
+    if recipe != PRINT:
         if max(w, h) < 4:
             return None
         if max(w, h) > 2 * min(w, h):
@@ -100,10 +120,10 @@ def dataset(recipe, seed, count, faces, *, paired=False):
     rng = random.Random(seed)
     x, y = [], []
     while len(x) < count:
-        positive = rng.random() < 0.4
+        positive = rng.random() < (0.75 if recipe == FIELD else 0.4)
         if positive:
             text = rng.choice(recipe.symbols)
-        elif rng.random() < 0.25:
+        elif rng.random() < (0.5 if recipe == FIELD else 0.25):
             text = ''.join(rng.choices(recipe.other + recipe.symbols, k=2))
         else:
             text = rng.choice(recipe.other)
@@ -169,9 +189,14 @@ def validate(params, x, y):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--marks", action="store_true", help="train narrow punctuation")
+    group = parser.add_mutually_exclusive_group()
+    for option, recipe, help_text in (
+            ("--marks", MARKS, "train narrow punctuation"),
+            ("--digits", DIGITS, "train digits against letter and punctuation negatives"),
+            ("--field", FIELD, "train digits in segmented numeric fields")):
+        group.add_argument(option, dest="recipe", action="store_const", const=recipe, help=help_text)
     args = parser.parse_args()
-    recipe = MARKS if args.marks else PRINT
+    recipe = args.recipe or PRINT
     weights = train(recipe, *dataset(recipe, recipe.seed, recipe.count, TRAIN))
     validate(weights, *dataset(recipe, recipe.validation_seed, recipe.validation_count,
                                VALIDATE, paired=True))
