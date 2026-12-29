@@ -1888,3 +1888,43 @@ overall and more edits on 45 pages against Kraken and 7 against
 Tesseract. Kraken still missed 25,035 regions and Tesseract missed 19,912.
 These scans guided development, so the results measure progress
 on this corpus only.
+
+## Numeric fields in mixed text
+
+The fast Accelerate build at `8f5c3a7` ran 5,857 focused readings,
+then processed all 54,234 regions per engine across 636 scans.
+The crops, 496,768 reference characters, model weights, line mode
+and beam width of one match `eb7dda6`.
+
+| Model | Edits | New CER | Exact regions | Better / equal / worse pages |
+|---|---:|---:|---:|---:|
+| Kraken | 136,334 → 135,963 | 27.370% | 29,199 → 29,259 | 142 / 494 / 0 |
+| Tesseract | 129,029 → 128,991 | 25.966% | 34,322 → 34,340 | 27 / 609 / 0 |
+
+Surrounding letters can lead the model to read zeros and ones as
+`O` and `I`. The recognizer uses gaps between
+words or the alignment of occupied columns with decoded characters
+to locate a numeric field. It reads the field at two horizontal scales.
+For standalone amounts it keeps the original margins. For mixed text
+it joins the new model scores to the surrounding frames and decodes
+the complete line again.
+
+Both passes must predict the same digits and preserve surrounding
+codec entries and their timing. Kraken recovered `O.OO` → `0.00` and
+kept the initial `I` in `SR I00100000006- Pork`. Tesseract recovered
+`TRN: CROO02815` → `TRN: CR0002815`.
+
+Of 219 changed readings, 216 reduced the edit count and 78 became
+exact. No region gained edits. Three postal codes were visible beyond
+the ends of the supplied references, so reading them correctly left
+the scores unchanged. A single worker reproduced every change and
+one historical control per engine. All 804 checked word boxes stayed
+inside their crops. All 772 boxes in the changed readings retained
+their original coordinates.
+
+The saved Kraken 7.3 baseline and Tesseract 5.5.4 PSM 13 readings
+had 149,164 and 148,843 edits respectively. The new build had fewer edits
+overall and more edits on 40 pages against Kraken and 7 against
+Tesseract. Kraken still missed 24,975 regions and Tesseract missed 19,894.
+These scans guided development, so the results measure progress
+on this corpus only.
