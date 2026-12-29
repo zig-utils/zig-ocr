@@ -402,6 +402,6 @@ The SHA-256 digest is
 On 16,000 held-out synthetic examples, 7,194 contained target symbols.
 At the trainer's two-view minimum score of 0.999, the joint classifier
 accepted 5,761 and made seven mistakes. The line reader requires a score
-of at least 0.99 from this classifier and 0.999 from the corresponding
-specialist on both views. It also checks the original character height,
+of at least 0.99 from both classifiers on both views. At least one
+classifier must also reach 0.999 on both views. It also checks the original character height,
 line-model alignment and neighboring tokens.

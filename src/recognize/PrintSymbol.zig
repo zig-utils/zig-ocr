@@ -17,6 +17,7 @@ const input = side * side;
 const Print = Classifier("&#%$*+@?", 128, @embedFile("symbols.f32"));
 const Marks = Classifier(":/-", 64, @embedFile("marks.f32"));
 const Digits = Classifier("0123456789", 128, @embedFile("digits.f32"));
+const Inline = Classifier("&#%$*+@?:/-", 160, @embedFile("inline.f32"));
 const Letters = Classifier("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ", 192, @embedFile("letters.f32"));
 const Field = Classifier("0123456789", 128, @embedFile("field.f32"));
 
@@ -336,12 +337,39 @@ test "narrow symbols retain their ink layout after removing crop margins" {
 
 /// Keep the polarity of the parent line. Tight crops of heavy print
 /// can have more ink than paper even when the full line does not.
-pub fn readGlyph(src: GrayImage, dark: bool, comptime model: enum { digit, numeric, letter }, minimum: f32) ?Symbol {
+fn withPolarity(src: GrayImage, dark: bool) ?projection.Runs {
     var runs = projection.Runs.init(src) orelse return null;
     if (runs.dark != dark) {
         runs.dark = dark;
         runs.paper = @intCast(runs.mid - runs.paper);
     }
+    return runs;
+}
+
+/// Verify a candidate with a classifier trained jointly on compact
+/// symbols and narrow marks, including Greek and Latin negatives.
+pub fn embedded(src: GrayImage, dark: bool) ?Symbol {
+    const runs = withPolarity(src, dark) orelse return null;
+    const outer = bounds(runs, 35) orelse return null;
+    const inner = bounds(runs, 55) orelse return null;
+    const check = agree(Inline, runs, outer, inner, 0.99) orelse return null;
+    const specific = switch (check.byte) {
+        ':', '/', '-' => blk: {
+            const center = bounds(runs, 50) orelse return null;
+            if (!supports(check.byte, runs, center)) return null;
+            break :blk agree(Marks, runs, outer, inner, 0.99) orelse return null;
+        },
+        else => blk: {
+            if (!compact(outer) or !compact(inner)) return null;
+            break :blk agree(Print, runs, outer, inner, 0.99) orelse return null;
+        },
+    };
+    if (specific.byte != check.byte or @max(specific.prob, check.prob) < 0.999) return null;
+    return if (specific.prob < check.prob) specific else check;
+}
+
+pub fn readGlyph(src: GrayImage, dark: bool, comptime model: enum { digit, numeric, letter }, minimum: f32) ?Symbol {
+    const runs = withPolarity(src, dark) orelse return null;
     const outer = bounds(runs, 35) orelse return null;
     const inner = bounds(runs, 55) orelse return null;
     return agree(switch (model) {
