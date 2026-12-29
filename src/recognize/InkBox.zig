@@ -96,10 +96,15 @@ fn checkSlash(self: Core, comptime closed: bool) bool {
         }
     }
     const total = @as(u64, w) * h * r;
-    if (if (closed) 10 * difference > 3 * total else 4 * difference > total) return false;
+    const symmetry_limit: u32 = if (closed) 6 else 5;
+    if (20 * difference > symmetry_limit * total) return false;
 
     var diagonal: u64 = 0;
-    const area = @as(u64, r) * (h / 2 - h / 4) * (w / 2 - w / 4);
+    // The waist of an eight or the bowl of a nine can fill the middle
+    // rows. Before reflecting the outline, require both ends of the
+    // slash to extend beyond this band into opposite quarters.
+    const stop = if (closed) h / 2 - h / 12 else h / 2;
+    const area = @as(u64, r) * (stop - h / 4) * (w / 2 - w / 4);
     // Opposing sides must persist through the middle half of the
     // symbol. An open diagonal can otherwise look just as symmetric.
     for ([_]bool{ false, true }) |flip| {
@@ -114,7 +119,8 @@ fn checkSlash(self: Core, comptime closed: bool) bool {
             side += peak;
         }
         const side_area = r * (h - 2 * (h / 4));
-        if (if (closed) 5 * side < 2 * side_area else 2 * side < side_area) return false;
+        const side_limit: u32 = if (closed) 4 else 5;
+        if (10 * side < side_limit * side_area) return false;
         var rim: u64 = 0;
         for (w / 3..w - w / 3) |i| {
             var peak: u32 = 0;
@@ -130,7 +136,7 @@ fn checkSlash(self: Core, comptime closed: bool) bool {
         // the slash. A half turn must reproduce that distribution.
         var counter: u64 = 0;
         var stroke: u64 = 0;
-        for (h / 4..h / 2) |i| {
+        for (h / 4..stop) |i| {
             const y: u32 = @intCast(i);
             for (w / 4..w / 2) |j| {
                 const x: u32 = @intCast(j);
@@ -172,3 +178,25 @@ const Extent = struct {
         self.end = @max(self.end, x + 1);
     }
 };
+
+test "a central bridge alone cannot establish a full diagonal" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 12, 24, 245);
+    defer src.deinit(a);
+    for (0..24) |y| {
+        const row = src.rowMut(@intCast(y));
+        if (y == 0 or y == 23) @memset(row, 5);
+        row[0] = 5;
+        row[11] = 5;
+    }
+    const box = Core{ .src = src, .x = 0, .y = 0, .w = 12, .h = 24, .paper = 245, .range = 240 };
+    for (10..12) |y| {
+        @memset(src.rowMut(@intCast(y))[5..9], 5);
+        @memset(src.rowMut(@intCast(23 - y))[3..7], 5);
+    }
+    try std.testing.expect(!box.closedSlash());
+    for (6..10) |y| @memset(src.rowMut(@intCast(y))[7..9], 5);
+    try std.testing.expect(!box.closedSlash());
+    for (14..18) |y| @memset(src.rowMut(@intCast(y))[3..5], 5);
+    try std.testing.expect(box.closedSlash());
+}

@@ -2054,9 +2054,10 @@ fn predictContrast(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Net
 
 const figures = @import("figures.zig");
 
-// These measurements are mutually exclusive. Keep the choice throughout
-// both inferences so the accepted view uses its own inverse projection.
+// Resolve spacing and punctuation before individual figures. Keep the
+// selected geometry for both inferences and the inverse projection.
 const Field = union(enum) {
+    slashed: @import("SlashedFigure.zig"),
     mark: figures.Mark,
     sign: figures.Sign,
     detached: @import("Detached.zig"),
@@ -2067,6 +2068,7 @@ const Field = union(enum) {
         if (figures.leadingSign(src, text)) |s| return .{ .sign = s };
         if (@import("Detached.zig").measure(src, text)) |d| return .{ .detached = d };
         if (@import("WordGap.zig").measure(src, text)) |g| return .{ .gap = g };
+        if (@import("SlashedFigure.zig").measure(src, text)) |d| return .{ .slashed = d };
         return null;
     }
 
@@ -2074,6 +2076,7 @@ const Field = union(enum) {
 
     fn grid(self: Field) Grid {
         return switch (self) {
+            .slashed => .original,
             .sign, .detached => .mapped,
             .gap => |g| if (g.expansion == null) .scaled else .mapped,
             .mark => |m| if (m.compact != null) .mapped else if (m.faint != null or m.weak != null) .original else .scaled,
@@ -2083,7 +2086,7 @@ const Field = union(enum) {
     fn sample(self: Field, a: std.mem.Allocator, src: Image.GrayImage, second: bool, width: u32) !Image.GrayImage {
         return switch (self) {
             .sign => |s| s.expand(a, src, second),
-            inline .gap, .detached => |f| f.sample(a, src, second),
+            inline .gap, .detached, .slashed => |f| f.sample(a, src, second),
             .mark => |m| if (m.compact) |c|
                 c.sample(a, src, second)
             else if (self.grid() == .scaled)
@@ -2096,7 +2099,7 @@ const Field = union(enum) {
     fn supports(self: Field, net: *const Network, before: ctc.DecodedSequence, after: ctc.DecodedSequence) bool {
         return switch (self) {
             .sign => figures.confirmsSign(net.codec, before, after),
-            inline .gap, .detached => |f| f.confirms(net.codec, before, after),
+            inline .gap, .detached, .slashed => |f| f.confirms(net.codec, before, after),
             .mark => |m| figures.supports(net.codec, before, after, m),
         };
     }
@@ -2104,6 +2107,7 @@ const Field = union(enum) {
     fn boundaries(self: Field, a: std.mem.Allocator, width: u32) ![]const u32 {
         std.debug.assert(self.grid() == .mapped);
         return switch (self) {
+            .slashed => unreachable,
             .mark => |m| m.compact.?.boundaries(a, width),
             inline .sign, .gap, .detached => |f| f.boundaries(a, width),
         };
