@@ -2186,7 +2186,7 @@ fn sameSource(left: ?Image.GrayImage, right: ?Image.GrayImage) bool {
 }
 
 fn predictIsolatedShape(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
-    const original = try predictTittle(a, tmp, line, net, src, box, opts);
+    const original = try predictDescender(a, tmp, line, net, src, box, opts);
     const dec = original.prediction.dec;
     errdefer dec.deinit(a);
     const signed = net.norm_mode == .tesseract_signed;
@@ -2287,6 +2287,57 @@ fn confirmShape(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allo
         after.deinit(a);
     }
     return null;
+}
+
+const SmallGlyph = @import("SmallGlyph.zig");
+
+fn predictDescender(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
+    const original = try predictTittle(a, tmp, line, net, src, box, opts);
+    const grid = original.prediction;
+    const before = grid.dec;
+    errdefer before.deinit(a);
+    if (net.input_width != 0 or (net.norm_mode != .tesseract_signed and
+        (net.norm_mode != .kraken_invert or net.seg_type != .baselines or net.one_channel_mode != 'L')) or
+        original.mapping != null or original.box.x != box.x or original.box.w != box.w or
+        std.mem.indexOfScalar(u8, before.text, 'q') == null) return original;
+    const glyph = SmallGlyph.init(src) orelse return original;
+
+    for (before.spans, 0..) |span, i| {
+        if (!std.mem.eql(u8, span.text(net.codec), "q")) continue;
+        const cols = @import("projection.zig").columns(src.width, @max(1, src.height / 6), span.start_t, span.end_t, grid.steps, grid.scaled_w, grid.pad_px) orelse continue;
+        if (!glyph.touchesBottom(cols)) continue;
+
+        // Restore the paper boundary before scaling. The two sampling
+        // grids must independently resolve the same hook on the same token.
+        var probe: ?ctc.CharSpan = null;
+        var source: ?Image.GrayImage = null;
+        for ([_]u32{ 1, 2 }) |rows| {
+            const view = try src.pad(tmp, 0, 0, 0, rows, glyph.paper);
+            const result = predictBodies(a, tmp, line, net, view, box, opts) catch |err| switch (err) {
+                error.InvalidDimensions, error.ImageTooLarge => return original,
+                else => return err,
+            };
+            const after = result.prediction.dec;
+            if (substitutionIndex(before.spans, after.spans) != i or after.spans[i].prob < 0.9 or
+                !std.mem.eql(u8, after.spans[i].text(net.codec), "g"))
+            {
+                after.deinit(a);
+                return original;
+            }
+            const token = after.spans[i];
+            if (probe) |first| {
+                if (first.label == token.label and first.mapping == token.mapping and !sameSource(source, result.prediction.source)) {
+                    before.deinit(a);
+                    return result;
+                }
+            }
+            probe = token;
+            source = result.prediction.source;
+            after.deinit(a);
+        }
+        break;
+    }
+    return original;
 }
 
 fn predictTittle(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
