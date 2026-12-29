@@ -1544,3 +1544,37 @@ engine. All 182 checked word boxes stayed within their source crops.
 
 Kraken still missed 25,329 regions and Tesseract missed 20,097. These scans
 guided development, so the results apply to this corpus only.
+
+## Word breaks in small print and quantity fields
+
+The fast Accelerate build at `ffd0e1e` ran 2,208 focused readings.
+Then both engines read all 54,234 regions from 636 scans in line mode
+with beam width one. The crops, models and 496,768 reference characters
+match `e0e2720`. After an interruption, the Kraken run resumed from
+17,400 saved readings. Ten checks around the two restart points
+reproduced the text, confidence and entropy exactly.
+
+| Model | Edits | New CER | Exact regions | Better / equal / worse pages |
+|---|---:|---:|---:|---:|
+| Kraken | 136,679 → 136,606 | 27.499% | 28,905 → 28,957 | 50 / 586 / 0 |
+| Tesseract | 129,234 → 129,192 | 26.007% | 34,137 → 34,165 | 21 / 615 / 0 |
+
+* In small print, enlarging the scan can turn the spaces around narrow
+  letters into false word breaks. When the largest gap resembles other
+  letter gaps, the reader checks two narrower pitches. Kraken joined
+  64 readings, including `inspect ion` → `inspection`.
+* In quantities such as `2 PCS`, a wide gap can disappear between
+  digits and letters. The reader measures the digit runs, checks the
+  height and alignment of the following letter, and expands the gap
+  on two grids. The original boundaries map the new word boxes back
+  to the scan. Kraken recovered 10 spaces and Tesseract recovered 42.
+
+Both readings must agree on every codec entry. All 116 changes affected
+a single space. Of these, 115 reduced the edit count and 80 became exact.
+Kraken changed `Attomey s` to `Attomeys`. Both readings have the same
+edit distance from `Attorney's`. No region gained edits. Historical lines
+stayed unchanged. One worker reproduced every change and one historical
+control per engine. All 219 checked word boxes stayed within their crops.
+
+Kraken still missed 25,277 regions and Tesseract missed 20,069. These scans guided
+development, so the results measure progress on this corpus only.
