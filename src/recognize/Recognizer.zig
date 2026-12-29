@@ -2186,7 +2186,7 @@ fn sameSource(left: ?Image.GrayImage, right: ?Image.GrayImage) bool {
 }
 
 fn predictIsolatedShape(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
-    const original = try predictDescender(a, tmp, line, net, src, box, opts);
+    const original = try predictSmallGlyph(a, tmp, line, net, src, box, opts);
     const dec = original.prediction.dec;
     errdefer dec.deinit(a);
     const signed = net.norm_mode == .tesseract_signed;
@@ -2291,7 +2291,7 @@ fn confirmShape(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allo
 
 const SmallGlyph = @import("SmallGlyph.zig");
 
-fn predictDescender(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
+fn predictSmallGlyph(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
     const original = try predictTittle(a, tmp, line, net, src, box, opts);
     const grid = original.prediction;
     const before = grid.dec;
@@ -2299,45 +2299,80 @@ fn predictDescender(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.
     if (net.input_width != 0 or (net.norm_mode != .tesseract_signed and
         (net.norm_mode != .kraken_invert or net.seg_type != .baselines or net.one_channel_mode != 'L')) or
         original.mapping != null or original.box.x != box.x or original.box.w != box.w or
-        std.mem.indexOfScalar(u8, before.text, 'q') == null) return original;
+        std.mem.indexOfAny(u8, before.text, "qoc") == null) return original;
     const glyph = SmallGlyph.init(src) orelse return original;
 
-    for (before.spans, 0..) |span, i| {
-        if (!std.mem.eql(u8, span.text(net.codec), "q")) continue;
-        const cols = @import("projection.zig").columns(src.width, @max(1, src.height / 6), span.start_t, span.end_t, grid.steps, grid.scaled_w, grid.pad_px) orelse continue;
-        if (!glyph.touchesBottom(cols)) continue;
-
-        // Restore the paper boundary before scaling. The two sampling
-        // grids must independently resolve the same hook on the same token.
-        var probe: ?ctc.CharSpan = null;
-        var source: ?Image.GrayImage = null;
-        for ([_]u32{ 1, 2 }) |rows| {
-            const view = try src.pad(tmp, 0, 0, 0, rows, glyph.paper);
-            const result = predictBodies(a, tmp, line, net, view, box, opts) catch |err| switch (err) {
-                error.InvalidDimensions, error.ImageTooLarge => return original,
-                else => return err,
-            };
-            const after = result.prediction.dec;
-            if (substitutionIndex(before.spans, after.spans) != i or after.spans[i].prob < 0.9 or
-                !std.mem.eql(u8, after.spans[i].text(net.codec), "g"))
-            {
-                after.deinit(a);
-                return original;
+    for ([_]Stroke{ .descender, .crossbar }) |stroke| {
+        for (before.spans) |span| {
+            if (!stroke.supported(glyph, grid, span, net)) continue;
+            if (try confirmStroke(a, tmp, line, net, glyph, box, opts, grid, stroke)) |result| {
+                before.deinit(a);
+                return result;
             }
-            const token = after.spans[i];
-            if (probe) |first| {
-                if (first.label == token.label and first.mapping == token.mapping and !sameSource(source, result.prediction.source)) {
-                    before.deinit(a);
-                    return result;
-                }
-            }
-            probe = token;
-            source = result.prediction.source;
-            after.deinit(a);
+            // Each view covers the whole strip, including later peaks.
+            break;
         }
-        break;
     }
     return original;
+}
+
+const Stroke = enum {
+    descender,
+    crossbar,
+
+    fn supported(self: Stroke, glyph: SmallGlyph, grid: Prediction, span: ctc.CharSpan, net: *const Network) bool {
+        const text = span.text(net.codec);
+        if (text.len != 1 or switch (self) {
+            .descender => text[0] != 'q',
+            .crossbar => text[0] != 'o' and text[0] != 'c',
+        }) return false;
+        const src = glyph.src;
+        const cols = @import("projection.zig").columns(src.width, @max(1, src.height / 6), span.start_t, span.end_t, grid.steps, grid.scaled_w, grid.pad_px) orelse return false;
+        return switch (self) {
+            .descender => glyph.touchesBottom(cols),
+            .crossbar => glyph.hasBar(cols),
+        };
+    }
+};
+
+// Verify the changed token itself. A stronger stroke can also displace
+// an unrelated peak elsewhere in the recurrent window.
+fn confirmStroke(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, glyph: SmallGlyph, box: seg_types.BBox, opts: ReadOptions, grid: Prediction, stroke: Stroke) !?LinePrediction {
+    const before = grid.dec.spans;
+    var probe: ?ctc.CharSpan = null;
+    var index: usize = 0;
+    var source: ?Image.GrayImage = null;
+    for ([_]u2{ 1, 2 }) |amount| {
+        const view = switch (stroke) {
+            .descender => try glyph.src.pad(tmp, 0, 0, 0, amount, glyph.paper),
+            .crossbar => try glyph.sharpen(tmp, amount),
+        };
+        const result = predictBodies(a, tmp, line, net, view, box, opts) catch |err| switch (err) {
+            error.InvalidDimensions, error.ImageTooLarge => return null,
+            else => return err,
+        };
+        const after = result.prediction.dec;
+        const i = substitutionIndex(before, after.spans) orelse {
+            after.deinit(a);
+            return null;
+        };
+        const token = after.spans[i];
+        const expected: []const u8 = if (stroke == .descender) "g" else "e";
+        if (token.prob < 0.9 or !std.mem.eql(u8, token.text(net.codec), expected) or
+            !stroke.supported(glyph, grid, before[i], net))
+        {
+            after.deinit(a);
+            return null;
+        }
+        if (probe) |first| {
+            if (index == i and first.label == token.label and first.mapping == token.mapping and !sameSource(source, result.prediction.source)) return result;
+        }
+        probe = token;
+        index = i;
+        source = result.prediction.source;
+        after.deinit(a);
+    }
+    return null;
 }
 
 fn predictTittle(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
