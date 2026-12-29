@@ -61,12 +61,51 @@ pub const Compact = struct {
     }
 };
 
+const PointCell = struct {
+    dot: Bounds,
+    extra: u32,
+    short: bool,
+
+    // A lone speck can be dust. Require partial coverage beside a
+    // single dark pixel before treating it as an undersampled mark.
+    fn supported(runs: projection.Runs, dot: Bounds) bool {
+        if (dot.height() > 1 or dot.end - dot.start > 1) return true;
+        const bottom = @min(dot.bottom + 1, runs.src.height);
+        for (dot.top - 1..bottom) |y| {
+            for (dot.start - 1..dot.end + 1) |x| {
+                if (y == dot.top and x == dot.start) continue;
+                const v = runs.src.at(@intCast(x), @intCast(y));
+                if (3 * @abs(@as(i16, runs.paper) - v) >= runs.contrast()) return true;
+            }
+        }
+        return false;
+    }
+
+    fn sample(self: PointCell, a: std.mem.Allocator, src: GrayImage, full: bool) !GrayImage {
+        const b = self.dot;
+        const extra = if (full) self.extra else self.extra - 1;
+        // A dot shorter than the surrounding strokes loses coverage
+        // vertically too. Keep the lower edge fixed at its measured row.
+        const top = if (self.short) b.top - extra else b.top;
+        const patch = try src.crop(a, b.start, b.top, b.end - b.start, b.height());
+        defer patch.deinit(a);
+        const wide = try patch.resizeLanczos3(a, patch.width + 2 * extra, b.bottom - top);
+        defer wide.deinit(a);
+        var result = try src.clone(a);
+        for (0..wide.height) |i| {
+            const y: u32 = @intCast(i);
+            @memcpy(result.rowMut(top + y)[b.start - extra .. b.end + extra], wide.row(y));
+        }
+        return result;
+    }
+};
+
 pub const Mark = struct {
     compact: ?Compact = null,
     index: usize,
     faint: ?Bounds = null,
     weak: ?WeakPoint = null,
-    cell: ?Bounds = null,
+    cell: ?PointCell = null,
     widen: bool = false,
     dark: bool = true,
 
@@ -75,24 +114,7 @@ pub const Mark = struct {
     // measured blank columns and never below the original baseline.
     pub fn spread(self: Mark, a: std.mem.Allocator, src: GrayImage, full: bool) !GrayImage {
         if (self.weak) |point| return point.enhance(a, src, full);
-        if (self.widen) {
-            // The dot can be narrower than a single pooling cell.
-            // Resample only its measured ink into the clear space
-            // on either side. Keep the baseline and digits fixed.
-            const b = self.cell.?;
-            const w = b.end - b.start;
-            const extra: u32 = if (full) 2 else 1;
-            const patch = try src.crop(a, b.start, b.top, w, b.height());
-            defer patch.deinit(a);
-            const wide = try patch.resizeLanczos3(a, w + 2 * extra, b.height());
-            defer wide.deinit(a);
-            var result = try src.clone(a);
-            for (0..wide.height) |i| {
-                const y: u32 = @intCast(i);
-                @memcpy(result.rowMut(b.top + y)[b.start - extra .. b.end + extra], wide.row(y));
-            }
-            return result;
-        }
+        if (self.widen) return self.cell.?.sample(a, src, full);
         const dot = self.faint.?;
         var dst = try src.clone(a);
         for (dot.top..dot.bottom) |y| {
@@ -174,12 +196,17 @@ fn aligned(src: GrayImage, digits: u32, mark: ?usize, faint: bool, space: ?usize
         if (std.meta.eql(compact.cuts(false), compact.cuts(true))) return null;
         return .{ .index = nleft, .compact = compact };
     }
-    const clear = @min(dot.start - left.end, right.start - dot.end) >= 3;
-    const narrow = compact_point and clear and w <= dot.height();
+    // Leave one clear column on each side. A mark that is small
+    // along both axes needs coverage proportional to the digit height.
+    const gap = @min(dot.start - left.end, right.start - dot.end);
+    const short = faint and 6 * @max(w, dot.height()) <= h;
+    const narrow = compact_point and gap >= 3 and (short or w <= dot.height()) and
+        PointCell.supported(runs, dot);
+    const extra = if (short) @min(gap - 1, @max(2, (h + 5) / 10)) else 2;
     return .{
         .index = nleft,
         .faint = if (faint) dot else null,
-        .cell = if (narrow) dot else null,
+        .cell = if (narrow) .{ .dot = dot, .extra = extra, .short = short } else null,
         .dark = runs.dark,
     };
 }
@@ -777,4 +804,27 @@ test "a high resolution decimal point can span several pixels on both axes" {
     src.set(25, 33, 35);
     try std.testing.expect(measure(src, "0,0").?.cell == null);
     try std.testing.expect(measure(src, "00") == null);
+}
+
+test "one pixel of dust is not evidence for enlarging a decimal cell" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 44, 28, 235);
+    defer src.deinit(a);
+    for (3..23) |y| {
+        @memset(src.rowMut(@intCast(y))[4..13], 35);
+        @memset(src.rowMut(@intCast(y))[30..39], 35);
+    }
+    src.set(21, 22, 35);
+    try std.testing.expect(measure(src, "00").?.cell == null);
+    src.set(20, 22, 150);
+    for (0..2) |_| {
+        const cell = measure(src, "00").?.cell.?;
+        try std.testing.expect(cell.short);
+        const sample = try cell.sample(a, src, true);
+        defer sample.deinit(a);
+        try std.testing.expectEqual(src.at(21, 22), sample.at(21, 20));
+        try std.testing.expectEqualSlices(u8, src.row(23), sample.row(23));
+        try std.testing.expectEqualSlices(u8, src.row(19), sample.row(19));
+        for (src.pixels) |*v| v.* = 255 - v.*;
+    }
 }
