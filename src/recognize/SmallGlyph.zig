@@ -25,7 +25,23 @@ fn ink(self: SmallGlyph, x: u32, y: u32) i32 {
 // A descender reaching the image boundary lacks a paper sample below
 // its hook. Reject horizontal rules and isolated speckles at the edge.
 pub fn touchesBottom(self: SmallGlyph, cols: projection.Columns) bool {
-    const y = self.src.height - 1;
+    return self.touchesRow(cols, self.src.height - 1);
+}
+
+// A rule can occupy the last rows of the crop, hiding the end of a
+// descender. Look for a supported stroke above it, below the body of
+// the line. Never treat the rule itself as evidence of a tail.
+pub fn hasTail(self: SmallGlyph, cols: projection.Columns) bool {
+    const rule = projection.bottomRule(self.src, self.paper, @intCast(self.range));
+    const y = self.src.height - 1 - rule;
+    var occupied: usize = 0;
+    for (self.src.row(y)) |v| {
+        if (3 * @abs(@as(i16, self.paper) - v) >= self.range) occupied += 1;
+    }
+    return 3 * occupied <= self.src.width and self.touchesRow(cols, y);
+}
+
+fn touchesRow(self: SmallGlyph, cols: projection.Columns, y: u32) bool {
     var x = cols.start;
     while (x < cols.end) : (x += 1) {
         if (3 * self.ink(x, y) < self.range or
@@ -55,6 +71,28 @@ test "a supported descender touches only its own span in either polarity" {
     }
     @memset(img.pixels[84..], 20);
     try std.testing.expect(!init(img).?.touchesBottom(cols));
+}
+
+test "only a localized tail above a thin rule supports a descender" {
+    const a = std.testing.allocator;
+    var img = try GrayImage.initFill(a, 18, 12, 230);
+    defer img.deinit(a);
+    const cols = projection.Columns{ .start = 4, .end = 8 };
+    img.set(6, 8, 20);
+    img.set(5, 9, 20);
+    @memset(img.rowMut(10), 20);
+    @memset(img.rowMut(11), 20);
+    for (0..2) |_| {
+        const glyph = init(img).?;
+        try std.testing.expect(!glyph.touchesBottom(cols));
+        try std.testing.expect(glyph.hasTail(cols));
+        try std.testing.expect(!glyph.hasTail(.{ .start = 9, .end = 16 }));
+        for (img.pixels) |*v| v.* = 255 - v.*;
+    }
+    img.set(5, 9, 230);
+    try std.testing.expect(!init(img).?.hasTail(cols));
+    @memset(img.rowMut(9), 20);
+    try std.testing.expect(!init(img).?.hasTail(cols));
 }
 
 fn across(self: SmallGlyph, x: u32, y: u32) i32 {
