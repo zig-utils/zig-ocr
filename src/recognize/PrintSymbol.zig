@@ -385,6 +385,17 @@ fn withPolarity(src: GrayImage, dark: bool) ?projection.Runs {
 /// Verify a candidate with a classifier trained jointly on compact
 /// symbols and narrow marks, including Greek and Latin negatives.
 pub fn embedded(src: GrayImage, dark: bool) ?Symbol {
+    return agreement(src, dark, false);
+}
+
+// An adjacent matching glyph supplies independent evidence for the
+// repeat. Both models still have to agree on both views of each mark.
+pub fn star(src: GrayImage, dark: bool, repeated: bool) ?Symbol {
+    const symbol = agreement(src, dark, repeated) orelse return null;
+    return if (symbol.byte == '*') symbol else null;
+}
+
+fn agreement(src: GrayImage, dark: bool, repeated: bool) ?Symbol {
     const runs = withPolarity(src, dark) orelse return null;
     const outer = bounds(runs, 35) orelse return null;
     const inner = bounds(runs, 55) orelse return null;
@@ -400,7 +411,7 @@ pub fn embedded(src: GrayImage, dark: bool) ?Symbol {
             break :blk agree(Print, runs, outer, inner, 0.99) orelse return null;
         },
     };
-    if (specific.byte != check.byte or @max(specific.prob, check.prob) < 0.999) return null;
+    if (specific.byte != check.byte or (!repeated and @max(specific.prob, check.prob) < 0.999)) return null;
     return if (specific.prob < check.prob) specific else check;
 }
 
