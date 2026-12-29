@@ -2163,6 +2163,12 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
             return result;
         }
     }
+    if (try @import("isolated.zig").capitals(tmp, src, box, before.text)) |view| {
+        if (try confirmShape(a, tmp, line, net, view, before, opts)) |result| {
+            before.deinit(a);
+            return result;
+        }
+    }
     const field = try Field.measure(tmp, src, before.text, signed) orelse return original;
     defer if (field == .slashed) tmp.free(field.slashed.targets);
     var candidate = try confirmField(a, tmp, line, net, src, box, opts, before, field);
@@ -2298,7 +2304,8 @@ fn confirmShape(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allo
     var probe: ?ctc.CharSpan = null;
     var first_source: ?Image.GrayImage = null;
     for (view.margins) |margin| {
-        const sample = try view.image.pad(tmp, margin, margin, margin, margin, view.paper);
+        const side = if (view.kind == .capital) @max(1, view.image.height / 4) else margin;
+        const sample = try view.image.pad(tmp, side, margin, side, margin, view.paper);
         const local = seg_types.BBox{ .x = 0, .y = 0, .w = sample.width, .h = sample.height };
         const reading = predictMarks(a, tmp, line, net, sample, local, opts) catch |err| switch (err) {
             error.ImageTooLarge, error.InvalidDimensions => return null,
@@ -2307,7 +2314,9 @@ fn confirmShape(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allo
         var pred = reading.prediction;
         const after = pred.dec;
         const stop = view.kind == .stop;
-        const matches = if (stop)
+        const matches = if (view.kind == .capital)
+            @import("isolated.zig").confirmsCapital(view.kind.capital, net.codec, dec, after)
+        else if (stop)
             @import("terminal.zig").confirms(net.codec, dec, after)
         else
             after.spans.len == @as(usize, if (pair) 2 else 1);
@@ -2315,7 +2324,7 @@ fn confirmShape(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allo
             after.deinit(a);
             return null;
         }
-        const token = after.spans[if (stop) after.spans.len - 1 else 0];
+        const token = after.spans[if (view.kind == .capital) view.kind.capital else if (stop) after.spans.len - 1 else 0];
         const text = token.text(net.codec);
         // Preserve the complete stop mapping on both passes. Changing
         // the measured cap height must not rewrite an existing letter.
@@ -2349,11 +2358,11 @@ fn confirmShape(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allo
             // The input preparation may already have cropped
             // some paper. Only the remaining margins affect projection.
             const crop = reading.box;
-            if (crop.w == 0 or crop.x > margin or 2 * crop.x + crop.w != sample.width or reading.mapping != null) {
+            if (crop.w == 0 or crop.x > side or 2 * crop.x + crop.w != sample.width or reading.mapping != null) {
                 after.deinit(a);
                 return null;
             }
-            const pad = (pred.scaled_w * (margin - crop.x) + crop.w / 2) / crop.w;
+            const pad = (pred.scaled_w * (side - crop.x) + crop.w / 2) / crop.w;
             if (2 * pad >= pred.scaled_w) {
                 after.deinit(a);
                 return null;

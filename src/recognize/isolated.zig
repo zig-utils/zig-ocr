@@ -24,7 +24,7 @@ pub const View = struct {
     box: BBox,
     margins: [2]u32 = .{ 2, 3 },
     paper: u8 = 255,
-    kind: enum { oval, closed, stem, initial, stop, bar } = .oval,
+    kind: union(enum) { oval, closed, stem, initial, stop, bar, capital: usize } = .oval,
     outline: ?Core = null,
 
     // Resample from the original pixels, never from the narrower grid.
@@ -635,4 +635,101 @@ test "initial resampling retains the entire detached period mapping" {
     try std.testing.expect(!Initial.curve.confirms(codec, before, after));
     next[1].mapping = 3;
     try std.testing.expect(!Initial.hook.confirms(codec, before, after));
+}
+
+// A round letter has no stem of its own to establish cap height.
+// In a short pair, use a neighboring capital with a broad upper
+// stroke and check the shared baseline before normalizing margins.
+pub fn capitals(a: std.mem.Allocator, src: GrayImage, box: BBox, text: []const u8) !?View {
+    if (src.height < 6 or src.height > 24 or src.width > 5 * src.height or
+        (text.len != 2 and !(text.len == 3 and (text[2] == '.' or text[2] == ':')))) return null;
+    const index: usize = if (std.ascii.isUpper(text[0])) 1 else 0;
+    if (!std.ascii.isUpper(text[1 - index]) or (text[index] != 'o' and text[index] != '0')) return null;
+    var runs = Runs.init(src) orelse return null;
+    const pair = [_]@import("projection.zig").Bounds{ runs.next() orelse return null, runs.next() orelse return null };
+    const round = Core.fromRun(runs, pair[index]);
+    const cap = Core.fromRun(runs, pair[1 - index]);
+    if (round.h < 6 or cap.h < 5 or 5 * round.w < 3 * round.h or 4 * round.w > 5 * round.h or
+        cap.w < 3 or 2 * cap.w > 3 * cap.h or @abs(@as(i64, cap.y) - round.y) > 1 or
+        @abs(@as(i64, cap.y + cap.h) - (round.y + round.h)) > 1) return null;
+    // A short numeral pair can look like an abbreviation. A thin
+    // companion or a narrow zero cannot establish capital lettering.
+    if (text[index] == '0' and (4 * round.w < 3 * round.h or 2 * cap.w < cap.h or round.y != cap.y)) return null;
+    var left = cap.w;
+    var right: u32 = 0;
+    for (0..@max(2, cap.h / 4)) |y| {
+        for (0..cap.w) |x| {
+            if (2 * cap.ink(@intCast(x), @intCast(y)) <= cap.range) continue;
+            left = @min(left, @as(u32, @intCast(x)));
+            right = @max(right, @as(u32, @intCast(x + 1)));
+        }
+    }
+    if (3 * (right -| left) < 2 * cap.w) return null;
+    var center: u32 = 0;
+    for (round.h / 3..round.h - round.h / 3) |y| {
+        for (round.w / 3..round.w - round.w / 3) |x| center += round.ink(@intCast(x), @intCast(y));
+    }
+    if (3 * center >= round.range * (round.w - 2 * (round.w / 3)) * (round.h - 2 * (round.h / 3))) return null;
+    var bounds = pair[0];
+    bounds.add(pair[1]);
+    if (text.len == 3) {
+        const mark = runs.next() orelse return null;
+        if (2 * (mark.end - mark.start) > bounds.height() or mark.top + 1 < bounds.top or mark.bottom > bounds.bottom + 1) return null;
+        bounds.add(mark);
+    }
+    if (runs.next() != null) return null;
+    const width = bounds.end - bounds.start;
+    return .{
+        .kind = .{ .capital = index },
+        .image = try src.crop(a, bounds.start, bounds.top, width, bounds.height()),
+        .box = project(src.width, bounds.start, width, box),
+        .margins = .{ 0, (bounds.height() + 5) / 10 },
+        .paper = runs.paper,
+    };
+}
+
+pub fn confirmsCapital(index: usize, codec: @import("../model/codec.zig").Codec, before: @import("ctc.zig").DecodedSequence, after: @import("ctc.zig").DecodedSequence) bool {
+    if (before.spans.len != before.text.len or index >= before.spans.len or after.spans.len != before.spans.len or after.confidence < 80) return false;
+    for (before.spans, after.spans, 0..) |old, new, i| {
+        if (!std.mem.eql(u8, old.text(codec), before.text[i..][0..1])) return false;
+        if (i == index) {
+            if (new.prob < 0.85 or !std.mem.eql(u8, new.text(codec), "O")) return false;
+        } else if (old.label != new.label or old.mapping != new.mapping) return false;
+    }
+    return true;
+}
+
+test "round capitals share a cap line with a broad companion" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 24, 14, 240);
+    defer src.deinit(a);
+    for (2..12) |y| {
+        const row = src.rowMut(@intCast(y));
+        @memset(row[5..7], 20);
+        row[13] = 20;
+        row[20] = 20;
+    }
+    @memset(src.rowMut(2)[2..10], 20);
+    @memset(src.rowMut(2)[13..21], 20);
+    @memset(src.rowMut(11)[13..21], 20);
+    const box = BBox{ .x = 10, .y = 5, .w = 48, .h = 28 };
+    for (0..2) |_| {
+        const view = (try capitals(a, src, box, "To")).?;
+        defer view.image.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), view.kind.capital);
+        try std.testing.expectEqual(@as(u32, 14), view.box.x);
+        try std.testing.expectEqual(@as(u32, 38), view.box.w);
+        try std.testing.expect(try capitals(a, src, box, "10") == null);
+        try std.testing.expect(try capitals(a, src, box, "To.") == null);
+        for (src.pixels) |*v| v.* = 255 - v.*;
+    }
+    @memset(src.rowMut(2)[13..21], 240);
+    @memset(src.rowMut(3)[13..21], 240);
+    @memset(src.rowMut(4)[13..21], 20);
+    try std.testing.expect(try capitals(a, src, box, "To") == null);
+    @memset(src.rowMut(2)[13..21], 20);
+    @memset(src.rowMut(2)[2..10], 240);
+    @memset(src.rowMut(2)[5..7], 20);
+    @memset(src.rowMut(11)[2..10], 20);
+    try std.testing.expect(try capitals(a, src, box, "L0") == null);
 }
