@@ -2242,3 +2242,35 @@ still contribute 11,988 edits per engine. For example, region 14 on
 `X51005675103` shows `Cashier` and region 22 on `X51006414592` shows
 `Amount`. The references read `CASHIER` and `AMOUNT`. Agreement between
 the readers alone cannot establish which case appears in a crop.
+
+## Isolated printed symbols
+
+The fast Accelerate build at `8d20e9c` ran 8,528 focused readings
+before processing all 54,234 regions per engine across 636 scans.
+The crops, 496,768 reference characters, line models, line mode and
+beam width of one match `6151b37`. This build adds a shared
+[symbol classifier](../models/training/README.md#isolated-print-symbols)
+trained on synthetic scans. It measures the ink in the original crop
+when the line model has only one uncertain character.
+
+| Model | Edits | New CER | Exact regions | Better / equal / worse pages |
+|---|---:|---:|---:|---:|
+| Kraken | 135,730 → 135,597 | 27.296% | 29,423 → 29,556 | 84 / 552 / 0 |
+| Tesseract | 128,819 → 128,809 | 25.929% | 34,496 → 34,506 | 9 / 627 / 0 |
+
+Of 145 changed readings, 143 became exact. The largest groups were
+74 ampersands, 28 number signs, 16 asterisks and 15 percent signs.
+Two crops had empty references. Kraken changed `α` to `&` and `*`
+respectively, with one insertion still counted in each crop. No
+region gained edits. Among the 42 uppercase `S` references, Kraken still
+read 13 as `$` and Tesseract read two as `$`. Neither added new
+errors of this kind.
+A single worker reproduced every change and one historical control
+per engine. All 177 checked word boxes stayed within their crops.
+
+The remaining mismatch counts were 24,678 for Kraken and 19,728 for Tesseract.
+The saved Kraken 7.3 baseline and Tesseract 5.5.4 PSM 13 results had
+149,164 and 148,843 edits respectively. The combined reader had fewer edits
+overall and more edits on 39 pages against Kraken and 7 against
+Tesseract. These scans guided development, so the comparison measures
+progress on this corpus only.
