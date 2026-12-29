@@ -5,23 +5,8 @@ const GrayImage = @import("../image/Image.zig").GrayImage;
 const ctc = @import("ctc.zig");
 const Codec = @import("../model/codec.zig").Codec;
 
-const Bounds = struct {
-    start: u32 = std.math.maxInt(u32),
-    end: u32 = 0,
-    top: u32 = std.math.maxInt(u32),
-    bottom: u32 = 0,
-
-    fn add(self: *Bounds, other: Bounds) void {
-        self.start = @min(self.start, other.start);
-        self.end = @max(self.end, other.end);
-        self.top = @min(self.top, other.top);
-        self.bottom = @max(self.bottom, other.bottom);
-    }
-
-    fn height(self: Bounds) u32 {
-        return self.bottom -| self.top;
-    }
-};
+const projection = @import("projection.zig");
+const Bounds = projection.Bounds;
 
 pub const Mark = struct {
     index: usize,
@@ -55,34 +40,11 @@ pub const Mark = struct {
 // groups can have touching digits, so measure their collective extents
 // rather than assuming a blank column between each pair of digits.
 fn aligned(src: GrayImage, digits: u32, mark: ?usize, faint: bool) ?Mark {
-    const lo, const hi = std.mem.minMax(u8, src.pixels);
-    if (hi - lo < 48) return null;
-    var sum: u64 = 0;
-    for (src.pixels) |v| sum += v;
-    const mid = @as(u16, hi) + lo;
-    const dark = sum * 2 > @as(u64, mid) * src.pixels.len;
+    var runs = projection.Runs.init(src) orelse return null;
     var left: Bounds = .{};
     var dot: Bounds = .{};
     var right: Bounds = .{};
-    var run: Bounds = .{};
-    for (0..src.width + 1) |i| {
-        const x: u32 = @intCast(i);
-        var col: Bounds = .{};
-        if (x < src.width) {
-            for (0..src.height) |y| {
-                const v = 2 * @as(u16, src.row(@intCast(y))[x]);
-                if (if (dark) v >= mid else v <= mid) continue;
-                col.start = x;
-                col.end = x + 1;
-                col.top = @min(col.top, @as(u32, @intCast(y)));
-                col.bottom = @intCast(y + 1);
-            }
-        }
-        if (col.end != 0) {
-            run.add(col);
-            continue;
-        }
-        if (run.end == 0) continue;
+    while (runs.next()) |run| {
         if (left.end != 0 and 2 * run.height() <= left.height() and
             2 * run.top >= left.top + left.bottom)
         {
@@ -93,7 +55,6 @@ fn aligned(src: GrayImage, digits: u32, mark: ?usize, faint: bool) ?Mark {
         } else {
             right.add(run);
         }
-        run = .{};
     }
     if (dot.end == 0 or right.end == 0) return null;
     const h = @max(left.height(), right.height());
@@ -119,7 +80,7 @@ fn aligned(src: GrayImage, digits: u32, mark: ?usize, faint: bool) ?Mark {
     const nright = digits - nleft;
     if (3 * l < h * nleft or 3 * r < h * nright or 2 * l > 3 * h * nleft or 2 * r > 3 * h * nright) return null;
     if (@max(l * nright, r * nleft) > 2 * @min(l * nright, r * nleft)) return null;
-    return .{ .index = nleft, .faint = if (faint) dot else null, .dark = dark };
+    return .{ .index = nleft, .faint = if (faint) dot else null, .dark = runs.dark };
 }
 
 pub fn measure(src: GrayImage, text: []const u8) ?Mark {
