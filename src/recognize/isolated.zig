@@ -31,7 +31,7 @@ const Core = struct {
 
     // A left-facing flag over a continuous shaft can resemble a
     // bracket at full line height. The cap must extend left of the
-    // shaft but not right, ruling out a horizontal top bar.
+    // shaft. Check the relative overhang to reject a crossbar.
     fn flagged(self: Core) bool {
         const h = self.h;
         if (h < 12 or self.w < 2 or 4 * self.w > 3 * h) return false;
@@ -56,7 +56,7 @@ const Core = struct {
             zone.include(stroke.end - 1);
         }
         const width = shaft.end - shaft.start;
-        if (3 * width > h or head.start >= shaft.start or head.end > shaft.end or head.end + 1 < shaft.end) return false;
+        if (3 * width > h or head.start >= shaft.start or head.end > shaft.end + 1 or head.end + 1 < shaft.end) return false;
         if (base.start >= shaft.end or base.end + 1 < shaft.end) return false;
         // Allow one weak sample, but require a shared column through
         // the shaft. A curved side can otherwise look equally narrow.
@@ -70,7 +70,14 @@ const Core = struct {
                 flag += 1;
             }
         }
-        return flag >= 2 and peak < width;
+        if (flag < 2) return false;
+        if (head.end <= shaft.end and peak < width) return true;
+        // Rounding can add one column on the right of a slanted
+        // flag or put its widest row at the crop edge. In either
+        // case require a straight foot, excluding curved brackets.
+        if (base.start < shaft.start or base.end < shaft.end) return false;
+        if (head.end > shaft.end) return width >= 3 and shaft.start - head.start >= 2 and peak < width;
+        return peak == width and 4 * self.w <= h;
     }
 
     // Check the rim and both counters before using half-turn symmetry
@@ -158,6 +165,20 @@ pub const View = struct {
     // Resample from the original pixels, never from the narrower grid.
     // Otherwise the two openings may have already merged with the rim.
     pub fn wider(self: View, a: std.mem.Allocator) !?View {
+        if (self.kind == .stem) {
+            // A narrow flag may share one pooled cell with the shaft.
+            // Separate their samples while retaining the source box.
+            const h = self.image.height;
+            if (2 * self.image.width > h) return null;
+            const width = (7 * self.image.width + 2) / 5;
+            return .{
+                .kind = .stem,
+                .image = try self.image.resizeLanczos3(a, width, h),
+                .box = self.box,
+                .paper = self.paper,
+                .margins = .{ (h + 2) / 4, (5 * h + 8) / 16 },
+            };
+        }
         const core = self.outline orelse return null;
         const width = (core.h + 1) / 2;
         if (width <= self.image.width) return null;
@@ -409,4 +430,28 @@ test "a displaced diagonal needs evidence in both halves of the outline" {
     try std.testing.expect(core.balanced());
     for (4..8) |y| src.rowMut(@intCast(y))[7] = 195;
     try std.testing.expect(!core.balanced());
+}
+
+test "an edge flag needs a straight foot and keeps its bearings at wider pitch" {
+    const a = std.testing.allocator;
+    var img = try GrayImage.initFill(a, 16, 24, 235);
+    defer img.deinit(a);
+    const box = BBox{ .x = 5, .y = 7, .w = 32, .h = 48 };
+    for (2..22) |y| @memset(img.rowMut(@intCast(y))[8..10], 20);
+    @memset(img.rowMut(2)[6..8], 20);
+    @memset(img.rowMut(3)[6..8], 20);
+    for (0..2) |_| {
+        const stem = (try normalize(a, img, box, true)).?;
+        defer stem.image.deinit(a);
+        const wide = (try stem.wider(a)).?;
+        defer wide.image.deinit(a);
+        try std.testing.expect(wide.kind == .stem);
+        try std.testing.expectEqual(stem.box, wide.box);
+        try std.testing.expectEqual(stem.paper, wide.paper);
+        try std.testing.expectEqual(@as(u32, 6), wide.image.width);
+        try std.testing.expectEqual([2]u32{ 5, 6 }, wide.margins);
+        for (img.pixels) |*v| v.* = 255 - v.*;
+    }
+    @memset(img.rowMut(21)[6..9], 20);
+    try std.testing.expect(try normalize(a, img, box, true) == null);
 }

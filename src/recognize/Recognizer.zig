@@ -2172,6 +2172,8 @@ fn predictIsolatedShape(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.
         break :blk try isolated.bar(tmp, src, box, signed) orelse return original;
     } else return original;
 
+    // A flag above a single continuous shaft supports only a one.
+    if (view.kind == .stem and std.mem.eql(u8, dec.text, "1")) return original;
     var candidate = try confirmShape(a, tmp, line, net, view, dec, opts);
     if (candidate == null) {
         if (try view.wider(tmp)) |wider| candidate = try confirmShape(a, tmp, line, net, wider, dec, opts);
@@ -2213,7 +2215,8 @@ fn confirmShape(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allo
                 after.deinit(a);
                 return null;
             }
-        } else if (((view.kind == .stem or view.kind == .oval) and (text.len != 1 or !std.ascii.isDigit(text[0]))) or
+        } else if ((view.kind == .stem and !std.mem.eql(u8, text, "1")) or
+            (view.kind == .oval and (text.len != 1 or !std.ascii.isDigit(text[0]))) or
             (view.kind == .bar and (after.confidence < 80 or !std.mem.eql(u8, text, "-"))))
         {
             after.deinit(a);
