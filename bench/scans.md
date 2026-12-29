@@ -1970,3 +1970,38 @@ overall and more edits on 40 pages against Kraken and 7 against
 Tesseract. The remaining mismatch counts were 24,963 and 19,861.
 These scans guided development, so the comparison measures progress
 on this corpus only.
+
+## Word boundaries in fixed-pitch text and numeric fields
+
+The fast Accelerate build at `0f6a53c` ran 13,403 focused readings,
+then read all 54,234 regions per engine across 636 scans. The crops,
+496,768 reference characters, weights, line mode and beam width of
+one match `3a259ff`.
+
+| Model | Edits | New CER | Exact regions | Better / equal / worse pages |
+|---|---:|---:|---:|---:|
+| Kraken | 135,951 → 135,863 | 27.349% | 29,271 → 29,320 | 66 / 570 / 0 |
+| Tesseract | 128,958 → 128,910 | 25.950% | 34,373 → 34,417 | 21 / 615 / 0 |
+
+* Narrow letters can leave a wide gap even when their centers are
+  evenly spaced. Checking the pitch and resampling tight lowercase
+  joins removed 54 false word breaks, including `Suppl ier` → `Supplier`.
+* Measuring decimal spacing separately from a letter prefix lets
+  the model retain the prefix and any real space after it. Resampling
+  wide decimal cells removed 65 extra spaces in amounts such as
+  `RM 110. 00` → `RM 110.00`.
+* When two dots follow a gap at least twice as wide as the preceding
+  gaps, widening that gap for inference can recover a word boundary.
+  This restored 17 spaces, including `TOTAL:` → `TOTAL :`.
+
+Each change required two complete readings to agree. Of 136 improved
+readings, 93 became exact. No region gained edits. A single worker
+reproduced all changes and one historical control per engine.
+All 209 checked word boxes stayed within their crops.
+
+The remaining mismatch counts were 24,914 for Kraken and 19,817 for Tesseract.
+The saved Kraken 7.3 baseline and Tesseract 5.5.4 PSM 13 results had
+149,164 and 148,843 edits respectively. This build had fewer edits overall
+and more edits on 39 pages against Kraken and 7 against Tesseract.
+These scans guided development, so the comparison measures progress
+on this corpus only.
