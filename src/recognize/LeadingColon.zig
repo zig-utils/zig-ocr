@@ -70,14 +70,9 @@ pub fn accepts(_: Colon, codec: Codec, before: ctc.DecodedSequence, after: ctc.D
 // The local tensor has independent padding. Anchor the recovered span
 // to the measured dots on the original frame grid before the space.
 pub fn project(self: Colon, mark: *ctc.CharSpan, window: FrameRange, steps: usize, scaled: u32, pad: u32) bool {
-    const width: u64 = self.src.width;
-    const stride = width * (scaled + 2 * @as(u64, pad));
-    if (scaled == 0 or window.end == 0) return false;
-    const start = ((width * pad + @as(u64, self.dots.start) * scaled) * steps) / stride;
-    if (start >= window.end) return false;
-    const end = ((width * pad + @as(u64, self.dots.end) * scaled) * steps - 1) / stride;
-    mark.start_t = @intCast(start);
-    mark.end_t = @intCast(@min(end, window.end - 1));
+    const span = projection.frames(self.src.width, self.dots, steps, scaled, pad, window.end) orelse return false;
+    mark.start_t = @intCast(span.start);
+    mark.end_t = @intCast(span.end - 1);
     return true;
 }
 

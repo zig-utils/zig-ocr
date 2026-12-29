@@ -177,6 +177,27 @@ test "a trimmed scan maps model frames to the original stroke columns" {
     try std.testing.expect(crop.project(16, 1, 4, 18, 23, 60, 16) == null);
 }
 
+/// Map occupied columns to all intersecting frames in the padded
+/// input. The following token owns the frame at stop and any after it.
+pub fn frames(width: u32, ink: Bounds, steps: usize, scaled: u32, pad: u32, stop: usize) ?@import("FrameRange.zig") {
+    if (ink.start >= ink.end or ink.end > width or scaled == 0 or stop == 0 or stop > steps) return null;
+    const stride = @as(u64, width) * (scaled + 2 * @as(u64, pad));
+    const offset = @as(u64, width) * pad;
+    const start = ((offset + @as(u64, ink.start) * scaled) * steps) / stride;
+    if (start >= stop) return null;
+    const last = ((offset + @as(u64, ink.end) * scaled) * steps - 1) / stride;
+    return .{ .start = @intCast(start), .end = @intCast(@min(last + 1, stop)) };
+}
+
+test "leading ink never takes frames from the next token" {
+    const sign = Bounds{ .start = 2, .end = 6 };
+    const range = frames(20, sign, 15, 40, 10, 5).?;
+    try std.testing.expectEqual(@as(usize, 3), range.start);
+    try std.testing.expectEqual(@as(usize, 5), range.end);
+    try std.testing.expect(frames(20, sign, 15, 40, 10, 3) == null);
+    try std.testing.expect(frames(20, .{}, 15, 40, 10, 9) == null);
+}
+
 pub fn columns(width: u32, margin: u32, first: u32, last: u32, steps: usize, scaled: u32, pad: u32) ?Columns {
     if (steps == 0 or scaled == 0 or last < first or last >= steps) return null;
     const stride = (@as(u64, scaled) + 2 * @as(u64, pad)) * width;
