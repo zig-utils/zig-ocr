@@ -9,14 +9,52 @@ const Codec = @import("../model/codec.zig").Codec;
 const WordGap = @This();
 
 index: usize,
-cut: u32,
-extra: [2]u32,
+expansion: ?struct { cut: u32, extra: [2]u32 } = null,
+
+// In very small type the whitespace around narrow glyphs rounds to
+// whole columns. Enlarging the line for inference can turn those
+// columns into a word break. Only retry when no gap stands out.
+fn smallPrint(src: GrayImage, text: []const u8) ?WordGap {
+    if (src.height > 20 or text.len < 4) return null;
+    const at = std.mem.indexOfScalar(u8, text, ' ') orelse return null;
+    if (at == 0 or at + 1 == text.len) return null;
+    for (text, 0..) |c, i| {
+        if (i != at and !std.ascii.isAlphabetic(c)) return null;
+    }
+    // A second capitalized word carries independent evidence of a break.
+    if (std.ascii.isUpper(text[at + 1]) and at + 2 < text.len and std.ascii.isLower(text[at + 2])) return null;
+
+    var runs = projection.Runs.init(src) orelse return null;
+    var body = runs.next() orelse return null;
+    var largest: u32 = 0;
+    var second: u32 = 0;
+    var total: u32 = 0;
+    var count: u32 = 0;
+    while (runs.next()) |run| {
+        const gap = run.start - body.end;
+        second = @max(second, @min(largest, gap));
+        largest = @max(largest, gap);
+        total += gap;
+        count += 1;
+        body.add(run);
+    }
+    // Compare the widest interval with the runner-up, mean paper
+    // width, line height and average letter advance. The one-column
+    // tolerance accounts for the quantization on the source grid.
+    const width = body.end - body.start;
+    if (count < 2 or body.height() < 5 or largest > second + 1 or
+        largest * count >= 2 * total or 2 * largest > body.height() or
+        3 * largest * (text.len - 1) > 2 * width) return null;
+    if ((18 * src.width + 10) / 20 == (17 * src.width + 10) / 20) return null;
+    return .{ .index = at };
+}
 
 // A quantity and a short unit can share a single recurrent context.
 // Require the break to follow the measured digit runs. A fragmented
 // digit or a subscript cannot establish a gap between full-size glyphs.
 pub fn measure(src: GrayImage, text: []const u8) ?WordGap {
-    if (text.len < 2 or text.len > src.width or !std.ascii.isDigit(text[0])) return null;
+    if (text.len < 2 or text.len > src.width) return null;
+    if (!std.ascii.isDigit(text[0])) return smallPrint(src, text);
     var n: usize = 1;
     while (n < text.len and std.ascii.isDigit(text[n])) n += 1;
     if (n == text.len or !std.ascii.isAlphabetic(text[n])) return null;
@@ -47,21 +85,27 @@ pub fn measure(src: GrayImage, text: []const u8) ?WordGap {
         4 * @abs(@as(i64, digits.bottom) - letter.bottom) > h) return null;
     return .{
         .index = n,
-        .cut = digits.end + gap / 2,
-        .extra = .{ (h + 1) / 2, (4 * h + 2) / 5 },
+        .expansion = .{
+            .cut = digits.end + gap / 2,
+            .extra = .{ (h + 1) / 2, (4 * h + 2) / 5 },
+        },
     };
 }
 
 pub fn sample(self: WordGap, a: std.mem.Allocator, src: GrayImage, second: bool) !GrayImage {
-    const extra = self.extra[@intFromBool(second)];
+    const expansion = self.expansion orelse {
+        const scale: u32 = if (second) 17 else 18;
+        return src.resizeLanczos3(a, (scale * src.width + 10) / 20, src.height);
+    };
+    const extra = expansion.extra[@intFromBool(second)];
     var out = try GrayImage.init(a, src.width + extra, src.height);
     for (0..src.height) |row| {
         const y: u32 = @intCast(row);
         const input = src.row(y);
         const dst = out.rowMut(y);
-        @memcpy(dst[0..self.cut], input[0..self.cut]);
-        @memset(dst[self.cut..][0..extra], input[self.cut]);
-        @memcpy(dst[self.cut + extra ..], input[self.cut..]);
+        @memcpy(dst[0..expansion.cut], input[0..expansion.cut]);
+        @memset(dst[expansion.cut..][0..extra], input[expansion.cut]);
+        @memcpy(dst[expansion.cut + extra ..], input[expansion.cut..]);
     }
     return out;
 }
@@ -69,16 +113,21 @@ pub fn sample(self: WordGap, a: std.mem.Allocator, src: GrayImage, second: bool)
 // Map each inserted column to its source boundary. Only the second
 // sample survives the two independent readings.
 pub fn boundaries(self: WordGap, a: std.mem.Allocator, size: u32) ![]const u32 {
+    const expansion = self.expansion.?;
     const map = try a.alloc(u32, size + 1);
     for (map, 0..) |*v, i| {
         const x: u32 = @intCast(i);
-        v.* = x - @min(x -| self.cut, self.extra[1]);
+        v.* = x - @min(x -| expansion.cut, expansion.extra[1]);
     }
     return map;
 }
 
 pub fn confirms(self: WordGap, codec: Codec, before: ctc.DecodedSequence, after: ctc.DecodedSequence) bool {
-    return after.confidence >= 85 and sameInk(codec, before, after, self.index);
+    if (after.confidence < 85) return false;
+    return if (self.expansion == null)
+        sameInk(codec, after, before, self.index)
+    else
+        sameInk(codec, before, after, self.index);
 }
 
 fn sameInk(codec: Codec, joined: ctc.DecodedSequence, split: ctc.DecodedSequence, at: usize) bool {
@@ -147,4 +196,29 @@ test "a word break cannot change a multi-ID character" {
     try std.testing.expect(sameInk(codec, before, after, 1));
     right[2].mapping = 0;
     try std.testing.expect(!sameInk(codec, before, after, 1));
+}
+
+test "a repeated small gap permits a pitch check but an isolated wide gap does not" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 34, 14, 230);
+    defer src.deinit(a);
+    for (2..12) |y| {
+        for ([_]usize{ 1, 7, 14, 20, 27 }) |x| @memset(src.rowMut(@intCast(y))[x..][0..4], 20);
+    }
+    for (0..2) |_| {
+        const gap = measure(src, "ab cde").?;
+        try std.testing.expectEqual(@as(usize, 2), gap.index);
+        try std.testing.expect(gap.expansion == null);
+        const first = try gap.sample(a, src, false);
+        defer first.deinit(a);
+        const second = try gap.sample(a, src, true);
+        defer second.deinit(a);
+        try std.testing.expect(first.width > second.width and first.width < src.width);
+        try std.testing.expect(measure(src, "ab Cde") == null);
+        try std.testing.expect(measure(src, "ab c d") == null);
+        try std.testing.expect(measure(src, "ab cd.") == null);
+        for (src.pixels) |*v| v.* = 255 - v.*;
+    }
+    for (2..12) |y| @memset(src.rowMut(@intCast(y))[14..18], 230);
+    try std.testing.expect(measure(src, "ab cd") == null);
 }

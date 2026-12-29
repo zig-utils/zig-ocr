@@ -2068,7 +2068,8 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
         null;
     if (mark == null and sign == null and detached == null and gap == null) return original;
     const compact = if (mark) |m| m.compact else null;
-    const remap = sign != null or compact != null or detached != null or gap != null;
+    const compact_pitch = if (gap) |g| g.expansion == null else false;
+    const remap = sign != null or compact != null or detached != null or (gap != null and !compact_pitch);
     const pitch = mark != null and compact == null and mark.?.faint == null and mark.?.weak == null;
 
     // Wide ovals can resolve as capitals on a baseline model. On the
@@ -2116,12 +2117,12 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
             field.confirms(net.codec, before, next)
         else
             figures.supports(net.codec, before, next, mark.?);
-        if (!supported or (remap and view.mapping != null)) {
+        if (!supported or ((remap or compact_pitch) and view.mapping != null)) {
             next.deinit(a);
             return original;
         }
         if (probe) |first| {
-            const same_grid = if (pitch)
+            const same_grid = if (pitch or compact_pitch)
                 first.scaled_w == view.prediction.scaled_w
             else
                 sameSource(first.source, view.prediction.source);
