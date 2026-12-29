@@ -2062,10 +2062,11 @@ const Field = union(enum) {
     prefix: figures.Prefix,
     slash,
     initial: @import("isolated.zig").Initial,
+    stem: @import("AlignedStem.zig"),
     detached: @import("Detached.zig"),
     gap: @import("WordGap.zig"),
 
-    fn measure(a: std.mem.Allocator, src: Image.GrayImage, text: []const u8) !?Field {
+    fn measure(a: std.mem.Allocator, src: Image.GrayImage, text: []const u8, signed: bool) !?Field {
         if (figures.measure(src, text)) |m| return .{ .mark = m };
         if (figures.leadingSlash(src, text)) return .slash;
         if (figures.leadingSign(src, text)) |s| return .{ .prefix = s };
@@ -2074,6 +2075,7 @@ const Field = union(enum) {
         if (@import("WordGap.zig").measure(src, text)) |g| return .{ .gap = g };
         if (try @import("SlashedFigure.zig").measure(a, src, text)) |d| return .{ .slashed = d };
         if (@import("isolated.zig").Initial.measure(src, text)) |i| return .{ .initial = i };
+        if (@import("AlignedStem.zig").measure(src, text, signed)) |s| return .{ .stem = s };
         return null;
     }
 
@@ -2082,7 +2084,7 @@ const Field = union(enum) {
     fn grid(self: Field) Grid {
         return switch (self) {
             .slash, .initial => .scaled,
-            .slashed => .original,
+            .slashed, .stem => .original,
             .prefix, .detached => .mapped,
             .gap => |g| if (g.expansion == null) .scaled else .mapped,
             .mark => |m| if (m.compact != null) .mapped else if (m.widen or m.faint != null or m.weak != null) .original else .scaled,
@@ -2093,7 +2095,7 @@ const Field = union(enum) {
         return switch (self) {
             .slash, .initial => src.resizeLanczos3(a, width, src.height),
             .prefix => |s| s.expand(a, src, second),
-            inline .gap, .detached, .slashed => |f| f.sample(a, src, second),
+            inline .gap, .detached, .slashed, .stem => |f| f.sample(a, src, second),
             .mark => |m| if (m.compact) |c|
                 c.sample(a, src, second)
             else if (self.grid() == .scaled)
@@ -2106,7 +2108,7 @@ const Field = union(enum) {
     fn supports(self: Field, net: *const Network, before: ctc.DecodedSequence, after: ctc.DecodedSequence) bool {
         return switch (self) {
             .slash => figures.confirmsSlash(net.codec, before, after),
-            inline .prefix, .gap, .detached, .slashed, .initial => |f| f.confirms(net.codec, before, after),
+            inline .prefix, .gap, .detached, .slashed, .initial, .stem => |f| f.confirms(net.codec, before, after),
             .mark => |m| figures.supports(net.codec, before, after, m),
         };
     }
@@ -2114,7 +2116,7 @@ const Field = union(enum) {
     fn boundaries(self: Field, a: std.mem.Allocator, width: u32) ![]const u32 {
         std.debug.assert(self.grid() == .mapped);
         return switch (self) {
-            .slashed, .slash, .initial => unreachable,
+            .slashed, .slash, .initial, .stem => unreachable,
             .mark => |m| m.compact.?.boundaries(a, width),
             inline .prefix, .gap, .detached => |f| f.boundaries(a, width),
         };
@@ -2157,7 +2159,7 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
             return result;
         }
     }
-    const field = try Field.measure(tmp, src, before.text) orelse return original;
+    const field = try Field.measure(tmp, src, before.text, signed) orelse return original;
     defer if (field == .slashed) tmp.free(field.slashed.targets);
     var candidate = try confirmField(a, tmp, line, net, src, box, opts, before, field);
     if (candidate == null) {
