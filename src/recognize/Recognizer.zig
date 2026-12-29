@@ -2061,6 +2061,7 @@ const Field = union(enum) {
     slashed: @import("SlashedFigure.zig"),
     mark: figures.Mark,
     prefix: figures.Prefix,
+    sign,
     slash,
     initial: @import("isolated.zig").Initial,
     stem: AlignedStem,
@@ -2071,7 +2072,7 @@ const Field = union(enum) {
     fn measure(a: std.mem.Allocator, src: Image.GrayImage, text: []const u8, signed: bool) !?Field {
         if (figures.measure(src, text)) |m| return .{ .mark = m };
         if (figures.leadingSlash(src, text)) return .slash;
-        if (figures.leadingSign(src, text)) |s| return .{ .prefix = s };
+        if (figures.leadingSign(src, text)) |s| return if (s.canVaryGap()) .{ .prefix = s } else .sign;
         if (figures.leadingDigit(src, text)) |digit| return .{ .prefix = digit };
         if (@import("Detached.zig").measure(src, text)) |d| return .{ .detached = d };
         if (@import("WordGap.zig").measure(src, text)) |g| return .{ .gap = g };
@@ -2086,7 +2087,7 @@ const Field = union(enum) {
 
     fn grid(self: Field) Grid {
         return switch (self) {
-            .slash, .initial, .leading_stem => .scaled,
+            .slash, .sign, .initial, .leading_stem => .scaled,
             .slashed, .stem => .original,
             .prefix, .detached => .mapped,
             .gap => |g| if (g.expansion == null) .scaled else .mapped,
@@ -2096,7 +2097,7 @@ const Field = union(enum) {
 
     fn sample(self: Field, a: std.mem.Allocator, src: Image.GrayImage, second: bool, width: u32) !Image.GrayImage {
         return switch (self) {
-            .slash, .initial, .leading_stem => src.resizeLanczos3(a, width, src.height),
+            .slash, .sign, .initial, .leading_stem => src.resizeLanczos3(a, width, src.height),
             .prefix => |s| s.expand(a, src, second),
             inline .gap, .detached, .slashed, .stem => |f| f.sample(a, src, second),
             .mark => |m| if (m.compact) |c|
@@ -2112,6 +2113,7 @@ const Field = union(enum) {
         return switch (self) {
             .leading_stem => AlignedStem.confirmsLeading(net.codec, before, after),
             .slash => figures.confirmsSlash(net.codec, before, after),
+            .sign => figures.confirmsSign(net.codec, before, after),
             inline .prefix, .gap, .detached, .slashed, .initial, .stem => |f| f.confirms(net.codec, before, after),
             .mark => |m| figures.supports(net.codec, before, after, m),
         };
@@ -2120,7 +2122,7 @@ const Field = union(enum) {
     fn boundaries(self: Field, a: std.mem.Allocator, width: u32) ![]const u32 {
         std.debug.assert(self.grid() == .mapped);
         return switch (self) {
-            .slashed, .slash, .initial, .stem, .leading_stem => unreachable,
+            .slashed, .slash, .sign, .initial, .stem, .leading_stem => unreachable,
             .mark => |m| m.compact.?.boundaries(a, width),
             inline .prefix, .gap, .detached => |f| f.boundaries(a, width),
         };
@@ -2262,19 +2264,25 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
     const field = try Field.measure(tmp, src, before.text, signed) orelse return original;
     defer if (field == .slashed) tmp.free(field.slashed.targets);
     var candidate = try confirmField(a, tmp, line, net, src, box, opts, before, field);
-    if (candidate == null) {
-        const alternate: Field = switch (field) {
-            .prefix => |sign| .{ .prefix = sign.spaced() orelse return original },
-            .mark => |mark| blk: {
-                if (mark.cell == null) return original;
-                var cell = mark;
-                cell.widen = true;
-                break :blk .{ .mark = cell };
-            },
-            else => return original,
-        };
-        candidate = try confirmField(a, tmp, line, net, src, box, opts, before, alternate);
-    }
+    if (candidate == null) switch (field) {
+        .prefix => |prefix| {
+            if (prefix.spaced()) |spaced| {
+                candidate = try confirmField(a, tmp, line, net, src, box, opts, before, .{ .prefix = spaced });
+            }
+            // Expanding only the sign changes its advance relative to
+            // the digits. A uniform pitch preserves that relationship.
+            if (candidate == null and prefix.kind == .sign) {
+                candidate = try confirmField(a, tmp, line, net, src, box, opts, before, .sign);
+            }
+        },
+        .mark => |mark| {
+            if (mark.cell == null) return original;
+            var cell = mark;
+            cell.widen = true;
+            candidate = try confirmField(a, tmp, line, net, src, box, opts, before, .{ .mark = cell });
+        },
+        else => return original,
+    };
     const result = candidate orelse return original;
     before.deinit(a);
     return result;
@@ -2290,7 +2298,7 @@ fn confirmField(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allo
     // the original source coordinates for projection in both cases.
     const widths = if (field == .initial)
         field.initial.widths(src.width)
-    else if (field == .leading_stem)
+    else if (field == .leading_stem or field == .sign)
         [_]u32{ (11 * src.width + 5) / 10, (6 * src.width + 2) / 5 }
     else if (field == .slash)
         [_]u32{ (3 * src.width + 2) / 5, (7 * src.width + 5) / 10 }

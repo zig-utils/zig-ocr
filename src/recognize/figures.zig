@@ -458,6 +458,10 @@ pub const Prefix = struct {
         return result;
     }
 
+    pub fn canVaryGap(self: Prefix) bool {
+        return self.gap(false) != self.gap(true);
+    }
+
     fn gap(self: Prefix, wide: bool) u32 {
         if (self.kind != .sign) return self.rest.start - self.glyph.end;
         return @max(self.rest.start - self.glyph.end, ((if (wide) @as(u32, 4) else 3) * self.rest.height() + 5) / 10);
@@ -569,9 +573,7 @@ pub fn leadingSign(src: GrayImage, text: []const u8) ?Prefix {
         separator = true;
     }
     if (number.len == 0) return null;
-    const field = signBounds(src) orelse return null;
-    if (field.gap(false) == field.gap(true)) return null;
-    return field;
+    return signBounds(src);
 }
 
 fn signBounds(src: GrayImage) ?Prefix {
@@ -764,6 +766,7 @@ test "a leading sign expands independently and maps each digit boundary back" {
     @memset(src.rowMut(7)[1..5], 30);
     for (0..2) |_| {
         const sign = leadingSign(src, "73").?;
+        try std.testing.expect(sign.canVaryGap());
         try std.testing.expect(leadingSign(src, "~7.3") != null);
         try std.testing.expect(leadingSign(src, "-73") == null);
         try std.testing.expect(leadingSign(src, "7B") == null);
@@ -793,6 +796,9 @@ test "a leading sign expands independently and maps each digit boundary back" {
         }
         for (src.pixels) |*v| v.* = 255 - v.*;
     }
+    for (2..12) |y| @memset(src.rowMut(@intCast(y))[7..9], 230);
+    try std.testing.expect(!leadingSign(src, "73").?.canVaryGap());
+    for (2..12) |y| @memset(src.rowMut(@intCast(y))[7..9], 30);
     src.rowMut(7)[0] = 30;
     try std.testing.expect(leadingSign(src, "73") == null);
     @memset(src.rowMut(7)[0..5], 230);
