@@ -1848,3 +1848,43 @@ overall and more edits on 45 pages against Kraken and 7 against
 Tesseract. Kraken still missed 25,092 regions and Tesseract missed 19,916.
 These scans guided development, so the results measure progress
 on this corpus only.
+
+## Detached receipt codes and capital letters in small print
+
+The fast Accelerate build at `b136bb0` ran 11,653 focused readings,
+then processed all 54,234 regions per engine across 636 scans.
+The crops, 496,768 reference characters, model weights, line mode
+and beam width of one match `c59d171`.
+
+| Model | Edits | New CER | Exact regions | Better / equal / worse pages |
+|---|---:|---:|---:|---:|
+| Kraken | 136,393 → 136,334 | 27.444% | 29,142 → 29,199 | 29 / 607 / 0 |
+| Tesseract | 129,033 → 129,029 | 25.974% | 34,318 → 34,322 | 3 / 633 / 0 |
+
+* Recurrent context from an amount can bias a separate letter toward
+  a digit. With a wide gap and a single tall character, the reader
+  runs the isolated character at two widths. It joins each class’s
+  scores to the original frames through the space and decodes the
+  whole line again. Both passes must agree on the letter and preserve
+  the complete prefix mappings and frame boundaries. The 49 changes
+  included `10.90 2` → `10.90 Z` and `13.78 8` → `13.78 S`.
+* Small capitals can lose a narrow opening or an overhanging arm during
+  pooling. The reader checks the source stroke against the decoded
+  columns and requires agreement at two wider pitches. It recovered
+  11 readings of `F` and 3 of `T`, including `SELP-` → `SELF-`.
+
+All 63 changes reduced the edit count and 61 became exact. Two Kraken
+readings still differed by one character. The model read `Fcbruary`
+for `February` and `0.90 Z` for `9.90 Z`. No region gained edits.
+
+A single worker reproduced every change and one historical control
+per engine. All 144 checked word boxes stayed inside their crops.
+For all 49 detached codes, the amount, its confidence and both word
+boxes matched the previous build.
+
+The saved Kraken 7.3 baseline and Tesseract 5.5.4 PSM 13 readings
+had 149,164 and 148,843 edits respectively. The new build had fewer edits
+overall and more edits on 45 pages against Kraken and 7 against
+Tesseract. Kraken still missed 25,035 regions and Tesseract missed 19,912.
+These scans guided development, so the results measure progress
+on this corpus only.
