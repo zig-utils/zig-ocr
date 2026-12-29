@@ -1,22 +1,38 @@
 """Train an isolated print symbol classifier using synthetic scans only."""
+import argparse
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 import random
 import string
-import argparse
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
 from scans import FACES, FONTS
 
 
-SYMBOLS = "&#%$*+@?"
-OTHER = string.ascii_letters + string.digits + ":;!()[]{}=<>/\\^~-.,|"
+@dataclass(frozen=True)
+class Recipe:
+    symbols: str
+    other: str
+    hidden: int
+    size: tuple
+    stretch: tuple
+    seed: int
+    count: int
+    validation_seed: int
+    validation_count: int
+
+
+ALNUM = string.ascii_letters + string.digits
+PRINT = Recipe("&#%$*+@?", ALNUM + ":;!()[]{}=<>/\\^~-.,|", 128,
+               (0.095, 0.33), (0.68, 1.3), 2048, 64000, 4096, 8000)
+MARKS = Recipe(":/-", ALNUM + ";!()[]{}=<>\\^~.,|%#$&*@?", 64,
+               (0.115, 0.42), (0.8, 1.24), 3482, 40000, 1773, 10000)
 TRAIN = FACES + ("Arial Italic", "Courier New Bold", "Georgia Bold",
                  "Times New Roman Italic", "Arial Narrow Bold", "Tahoma")
 VALIDATE = ("Microsoft Sans Serif", "Andale Mono", "Trebuchet MS Bold", "Verdana Italic")
 SIDE = 12
-HIDDEN = 128
 
 
 @lru_cache(None)
@@ -24,7 +40,7 @@ def font(face):
     return ImageFont.truetype(str(FONTS / (face + ".ttf")), 80)
 
 
-def render(rng, faces, text):
+def render(rng, faces, text, recipe):
     face = font(rng.choice(faces))
     left, top, right, bottom = face.getbbox(text)
     image = Image.new("L", (right - left + 20, bottom - top + 20))
@@ -32,8 +48,8 @@ def render(rng, faces, text):
     ImageDraw.Draw(image).text((10 - left, 10 - top), text, font=face, fill=255, stroke_width=width)
     if rng.random() < 0.5:
         image = image.rotate(rng.uniform(-5, 5), Image.Resampling.BILINEAR)
-    k = rng.uniform(0.095, 0.33)
-    dims = (round(image.width * k * rng.uniform(0.68, 1.3)), round(image.height * k))
+    k = rng.uniform(*recipe.size)
+    dims = (round(image.width * k * rng.uniform(*recipe.stretch)), round(image.height * k))
     scale = rng.choice((1, 2, 3))
     image = image.resize(tuple(v * scale for v in dims), Image.Resampling.LANCZOS)
     if rng.random() < 0.8:
@@ -43,7 +59,7 @@ def render(rng, faces, text):
     if rng.random() < 0.4:
         image = image.filter(ImageFilter.GaussianBlur(rng.uniform(0.3, 0.75)))
     # Include fragments of adjacent strokes on negative examples.
-    if (len(text) != 1 or text not in SYMBOLS) and rng.random() < 0.20:
+    if (len(text) != 1 or text not in recipe.symbols) and rng.random() < 0.20:
         x = rng.choice((0, image.width - 1))
         y = rng.choice((0, image.height - 1))
         ImageDraw.Draw(image).line((x, y, x, rng.randrange(image.height)), fill=255, width=2)
@@ -58,7 +74,7 @@ def coverage(size):
     return np.maximum(0, np.minimum(source + SIDE, cells + size) - np.maximum(source, cells))
 
 
-def features(ink, threshold):
+def features(ink, threshold, recipe):
     ink = ink - ink.min()
     peak = ink.max()
     if peak < 48:
@@ -66,29 +82,37 @@ def features(ink, threshold):
     y, x = np.nonzero(ink * 100 >= threshold * peak)
     crop = ink[y.min():y.max()+1, x.min():x.max()+1]
     h, w = crop.shape
-    if min(w, h) < 4 or max(w, h) > 2 * min(w, h):
+    if recipe == MARKS:
+        if max(w, h) < 4:
+            return None
+        if max(w, h) > 2 * min(w, h):
+            # Keep short strokes narrow even after removing the margins.
+            margins = (max(0, (w+1)//2 - h), max(0, (h+1)//2 - w))
+            crop = np.pad(crop, [(m//2, m-m//2) for m in margins])
+            h, w = crop.shape
+    elif min(w, h) < 4 or max(w, h) > 2 * min(w, h):
         return None
     grid = coverage(h) @ crop @ coverage(w).T
     return (grid / (peak * w * h)).astype(np.float32).ravel()
 
 
-def dataset(seed, count, faces, *, paired=False):
+def dataset(recipe, seed, count, faces, *, paired=False):
     rng = random.Random(seed)
     x, y = [], []
     while len(x) < count:
         positive = rng.random() < 0.4
         if positive:
-            text = rng.choice(SYMBOLS)
+            text = rng.choice(recipe.symbols)
         elif rng.random() < 0.25:
-            text = ''.join(rng.choices(OTHER + SYMBOLS, k=2))
+            text = ''.join(rng.choices(recipe.other + recipe.symbols, k=2))
         else:
-            text = rng.choice(OTHER)
-        ink = render(rng, faces, text)
+            text = rng.choice(recipe.other)
+        ink = render(rng, faces, text, recipe)
         thresholds = (35, 55) if paired else (rng.randint(30, 60),)
-        views = [features(ink, t) for t in thresholds]
+        views = [features(ink, t, recipe) for t in thresholds]
         if all(view is not None for view in views):
             x.append(views if paired else views[0])
-            y.append(SYMBOLS.index(text) + 1 if positive else 0)
+            y.append(recipe.symbols.index(text) + 1 if positive else 0)
     return np.array(x), np.array(y)
 
 
@@ -97,13 +121,13 @@ def probabilities(logits):
     return p / p.sum(axis=-1, keepdims=True)
 
 
-def train(x, y):
+def train(recipe, x, y):
     rng = np.random.default_rng(9037)
     def matrix(n, m):
         return (rng.normal(size=(n, m)) * (2 / n)**0.5).astype(np.float32)
-    classes = len(SYMBOLS) + 1
-    w, b = matrix(x.shape[1], HIDDEN), np.zeros(HIDDEN, np.float32)
-    v, c = matrix(HIDDEN, classes), np.zeros(classes, np.float32)
+    classes = len(recipe.symbols) + 1
+    w, b = matrix(x.shape[1], recipe.hidden), np.zeros(recipe.hidden, np.float32)
+    v, c = matrix(recipe.hidden, classes), np.zeros(classes, np.float32)
     params = (w, b, v, c)
     mean = [np.zeros_like(p) for p in params]
     var = [np.zeros_like(p) for p in params]
@@ -145,9 +169,12 @@ def validate(params, x, y):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--marks", action="store_true", help="train narrow punctuation")
     args = parser.parse_args()
-    weights = train(*dataset(2048, 64000, TRAIN))
-    validate(weights, *dataset(4096, 8000, VALIDATE, paired=True))
+    recipe = MARKS if args.marks else PRINT
+    weights = train(recipe, *dataset(recipe, recipe.seed, recipe.count, TRAIN))
+    validate(weights, *dataset(recipe, recipe.validation_seed, recipe.validation_count,
+                               VALIDATE, paired=True))
     with args.output.open("wb") as out:
         for param in weights:
             out.write(param.astype("<f4").tobytes())

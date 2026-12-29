@@ -299,3 +299,26 @@ On 8,000 validation crops with measurable ink at both thresholds,
 This measures the classifier on its own. The line reader also requires
 a single aligned character below 99 confidence and a supported codec
 entry. It keeps the line model's prediction in all other cases.
+
+### Narrow punctuation
+
+A second set of weights handles isolated colons, forward slashes and
+horizontal dashes. Stretching a one-pixel dash to fill a square would
+turn it into a solid block. The grid therefore includes enough paper
+to keep the longer axis at most twice the length of the shorter one.
+At half contrast the reader also checks for two bands of ink in a colon,
+a stroke on every row of a slash, or an unbroken row across a dash.
+
+Run the same trainer with the punctuation recipe to reproduce the file.
+
+```sh
+VECLIB_MAXIMUM_THREADS=1 python3.11 models/training/symbols.py --marks "$work/marks.f32"
+cmp "$work/marks.f32" src/recognize/marks.f32
+```
+
+The file layout is the same, with 64 hidden units and four outputs
+(rejection, `:`, `/`, `-`). The file has SHA-256
+`8e8abbd36e0b0e7eb9880370a8bbaa89d94bdeb641535b05398bf1d9294cd7e3`.
+Training uses 40,000 synthetic examples. Of 10,000 held-out crops,
+3,877 depicted one of these marks. The classifier accepted 2,719 and
+made three errors before the stroke and line-model checks.
