@@ -2319,3 +2319,47 @@ Of the pages with more edits than the corresponding native engine,
 13 of 39 for Kraken and none of seven for Tesseract reached parity
 or better when comparing lowercase text. That diagnostic leaves all
 raw scores unchanged.
+
+## Isolated digits and numeric fields
+
+The fast Accelerate build at `c3d767b` ran 13,254 focused readings
+and then read all 54,234 regions per engine across 636 scans. The
+line models, beam width of one, source crops and 496,768 reference
+characters match `5ae166a`.
+
+| Model | Edits | New CER | Exact regions | Better / equal / worse pages |
+|---|---:|---:|---:|---:|
+| Kraken | 135,560 → 135,528 | 27.282% | 29,593 → 29,617 | 26 / 610 / 0 |
+| Tesseract | 128,797 → 128,742 | 25.916% | 34,518 → 34,565 | 42 / 594 / 0 |
+
+An isolated digit lacks the neighboring strokes a line model uses to
+infer scale and baseline. In longer numbers a faint stroke can cause
+a substitution even when the line model locates the glyph correctly.
+The [digit classifiers](../models/training/README.md#isolated-digits-and-numeric-fields)
+read ink from the original image. In a numeric field, each token must
+align with a separate group of occupied columns. A sign or decimal
+separator keeps its original label and position.
+
+The reader changed 19 isolated digits and one token in each of
+68 longer readings. Of these 87 changes, 71 matched the reference
+exactly and 16 still contained other errors. No region gained edits.
+A single worker reproduced all changes and one historical control
+per engine. All 119 checked word boxes stayed inside their crops.
+
+The remaining mismatch counts were 24,617 for Kraken and 19,669 for Tesseract.
+Against saved Kraken 7.3 baseline and Tesseract 5.5.4 PSM 13 readings,
+the combined reader made 13,636 and 20,101 fewer edits overall. It still made
+more edits on 38 pages against Kraken and 7 against Tesseract.
+These scans guided development. The comparison measures progress
+on this corpus only.
+
+### Cumulative comparison through `c3d767b`
+
+All 54,234 region keys per engine matched the run at `14c2528`.
+No region gained edits. Partial improvements count only regions
+that still differ from the reference.
+
+| Model | Mismatches | Newly exact | Partially improved | Better / equal / worse pages |
+|---|---:|---:|---:|---:|
+| Kraken | 25,419 → 24,617 | 802 | 262 | 398 / 238 / 0 |
+| Tesseract | 20,175 → 19,669 | 506 | 47 | 257 / 379 / 0 |
