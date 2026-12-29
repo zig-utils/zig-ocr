@@ -290,7 +290,8 @@ fn deserializeTessNetwork(allocator: std.mem.Allocator, fp: *TFile, info: *TessI
     } else if (std.mem.eql(u8, type_name, "Maxpool")) {
         const xs = try fp.readI32();
         const ys = try fp.readI32();
-        try info.layers.append(allocator, .{ .maxpool = .{
+        try info.layers.ensureUnusedCapacity(allocator, 1);
+        info.layers.appendAssumeCapacity(.{ .maxpool = .{
             .name = try std.fmt.allocPrint(allocator, "Mp_{d}", .{info.layers.items.len}),
             .kh = @intCast(@max(1, ys)),
             .kw = @intCast(@max(1, xs)),
@@ -300,7 +301,8 @@ fn deserializeTessNetwork(allocator: std.mem.Allocator, fp: *TFile, info: *TessI
     } else if (std.mem.eql(u8, type_name, "Reconfig")) {
         _ = try fp.readI32();
         _ = try fp.readI32();
-        try info.layers.append(allocator, .{ .reshape = .{
+        try info.layers.ensureUnusedCapacity(allocator, 1);
+        info.layers.appendAssumeCapacity(.{ .reshape = .{
             .name = try std.fmt.allocPrint(allocator, "S_{d}", .{info.layers.items.len}),
             .collapse_height_to_channels = true,
         } });
@@ -358,8 +360,9 @@ fn deserializeTessNetwork(allocator: std.mem.Allocator, fp: *TFile, info: *TessI
         const is_2d = (network_flags & 0x01) != 0; // NF_IS_2D (unused in standard 1D tessdata)
         const na = try fp.readI32();
         _ = na;
-        const hid: usize = @intCast(@max(1, no));
-        const in_dim: usize = @intCast(@max(1, ni));
+        if (no <= 0 or ni <= 0) return error.InvalidModel;
+        const hid: usize = @intCast(no);
+        const in_dim: usize = @intCast(ni);
 
         const num_gates: usize = if (is_2d) 5 else 4;
         // Tesseract 1D LSTM stores 4 separate WeightMatrix objects in order:
@@ -369,7 +372,10 @@ fn deserializeTessNetwork(allocator: std.mem.Allocator, fp: *TFile, info: *TessI
         defer for (&gates) |*g| if (g.*) |m| m.deinit(allocator);
         for (0..num_gates) |gi| {
             gates[gi] = try deserializeWeightMatrix(allocator, fp, is_training_ckpt);
-            if (info.int_input == null) info.int_input = gates[gi].?.int_mode;
+            // Validate against the payload before trusting header sizes for allocation.
+            const mat = gates[gi].?;
+            if (mat.rows != hid or mat.cols != in_dim + hid + 1) return error.InvalidModel;
+            if (info.int_input == null) info.int_input = mat.int_mode;
         }
 
         var lw = try rnn.LstmWeights.init(allocator, in_dim, hid);
@@ -380,7 +386,6 @@ fn deserializeTessNetwork(allocator: std.mem.Allocator, fp: *TFile, info: *TessI
         const src_for_dst = [4]usize{ 1, 2, 0, 3 };
         for (0..4) |dst_g| {
             const mat = gates[src_for_dst[dst_g]].?;
-            if (mat.rows != hid or mat.cols != in_dim + hid + 1) return error.InvalidModel;
             for (0..hid) |h| {
                 const dr = dst_g * hid + h;
                 @memcpy(lw.w_ih[dr * in_dim .. (dr + 1) * in_dim], mat.data[h * mat.cols .. h * mat.cols + in_dim]);
@@ -389,7 +394,8 @@ fn deserializeTessNetwork(allocator: std.mem.Allocator, fp: *TFile, info: *TessI
             }
         }
 
-        try info.layers.append(allocator, .{ .lstm = .{
+        try info.layers.ensureUnusedCapacity(allocator, 1);
+        info.layers.appendAssumeCapacity(.{ .lstm = .{
             .name = try std.fmt.allocPrint(allocator, "L_{d}", .{info.layers.items.len}),
             .dir = .forward,
             .axis = .x,
@@ -410,14 +416,16 @@ fn deserializeTessNetwork(allocator: std.mem.Allocator, fp: *TFile, info: *TessI
         if (info.int_input == null) info.int_input = mat.int_mode;
         defer mat.deinit(allocator);
         const out_c: usize = mat.rows;
-        const in_c: usize = if (mat.cols > 0) mat.cols - 1 else 1;
+        if (mat.cols < 2) return error.InvalidModel;
+        const in_c = mat.cols - 1;
 
         if (info.pending_conv_kh > 0 and info.pending_conv_kw > 0) {
             const kh = info.pending_conv_kh;
             const kw = info.pending_conv_kw;
             info.pending_conv_kh = 0;
             info.pending_conv_kw = 0;
-            const conv_in_c = @max(1, in_c / (kh * kw));
+            if (in_c % (kh * kw) != 0) return error.InvalidModel;
+            const conv_in_c = in_c / (kh * kw);
             const act: ops.Activation = if (std.mem.eql(u8, type_name, "Tanh"))
                 .tanh
             else if (std.mem.eql(u8, type_name, "Relu"))
@@ -428,7 +436,9 @@ fn deserializeTessNetwork(allocator: std.mem.Allocator, fp: *TFile, info: *TessI
                 .linear;
 
             const weight = try allocator.alloc(f32, out_c * in_c);
+            errdefer allocator.free(weight);
             const bias = try allocator.alloc(f32, out_c);
+            errdefer allocator.free(bias);
             // Remap Tesseract Convolve patch order (dx outer, dy middle, ic inner) -> NCHW [oc, ic, dy, dx]
             for (0..out_c) |oc| {
                 bias[oc] = mat.data[oc * mat.cols + in_c];
@@ -442,7 +452,8 @@ fn deserializeTessNetwork(allocator: std.mem.Allocator, fp: *TFile, info: *TessI
                     }
                 }
             }
-            try info.layers.append(allocator, .{ .conv2d = .{
+            try info.layers.ensureUnusedCapacity(allocator, 1);
+            info.layers.appendAssumeCapacity(.{ .conv2d = .{
                 .name = try std.fmt.allocPrint(allocator, "C_{d}", .{info.layers.items.len}),
                 .spec = .{ .in_c = conv_in_c, .out_c = out_c, .kh = kh, .kw = kw, .act = act },
                 .transposed = false,
@@ -453,9 +464,12 @@ fn deserializeTessNetwork(allocator: std.mem.Allocator, fp: *TFile, info: *TessI
             } });
         } else {
             const weight = try allocator.alloc(f32, out_c * in_c);
+            errdefer allocator.free(weight);
             const bias = try allocator.alloc(f32, out_c);
+            errdefer allocator.free(bias);
             try splitWeightAndBias(mat, weight, bias);
-            try info.layers.append(allocator, .{ .linear = .{
+            try info.layers.ensureUnusedCapacity(allocator, 1);
+            info.layers.appendAssumeCapacity(.{ .linear = .{
                 .name = try std.fmt.allocPrint(allocator, "O1c_{d}", .{info.layers.items.len}),
                 .in_c = in_c,
                 .out_c = out_c,
@@ -752,4 +766,46 @@ test "truncated matrices and scale vectors fail before allocation" {
     try std.testing.expectError(error.InvalidModel, deserializeWeightMatrix(a, &fp, false));
     fp = .{ .buf = "\x81" ++ shape ++ "\x00\x01\x01\x00\x00\x00" };
     try std.testing.expectError(error.InvalidModel, deserializeWeightMatrix(a, &fp, false));
+}
+
+const TestLayer = struct {
+    const zero = "\x00\x00\x00\x00";
+    const one = "\x01\x00\x00\x00";
+    const header = "\x00\x00" ++ zero ++ one ++ one ++ zero ++ zero;
+    // One LSTM unit, one input, one recurrent weight and one bias per gate.
+    const gate = "\x00" ++ one ++ "\x03\x00\x00\x00" ++ zero ++ zero ++ zero ++ zero;
+    const lstm = "\x0e" ++ header ++ zero ++ gate ++ gate ++ gate ++ gate;
+    const head = "\x16" ++ header ++ "\x00" ++ one ++ "\x02\x00\x00\x00" ++ zero ++ zero ++ zero;
+};
+
+test "Tesseract validates recurrent and convolution dimensions before allocating output weights" {
+    var storage: [1024]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&storage);
+    const a = fba.allocator();
+    var info: TessInfo = .{};
+    defer info.deinit(a);
+    var blob = TestLayer.lstm.*;
+    std.mem.writeInt(i32, blob[11..15], 1024, .little);
+    var fp = TFile{ .buf = &blob };
+    try std.testing.expectError(error.InvalidModel, deserializeTessNetwork(a, &fp, &info));
+    info.pending_conv_kh = 3;
+    info.pending_conv_kw = 3;
+    fp = .{ .buf = TestLayer.head };
+    try std.testing.expectError(error.InvalidModel, deserializeTessNetwork(a, &fp, &info));
+}
+
+test "Tesseract layer import releases partial weight and name allocations" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(a: std.mem.Allocator) !void {
+            var info: TessInfo = .{};
+            defer info.deinit(a);
+            var fp = TFile{ .buf = TestLayer.lstm ++ TestLayer.head ++ TestLayer.head };
+            try deserializeTessNetwork(a, &fp, &info);
+            info.pending_conv_kh = 1;
+            info.pending_conv_kw = 1;
+            try deserializeTessNetwork(a, &fp, &info);
+            try deserializeTessNetwork(a, &fp, &info);
+            try std.testing.expectEqual(fp.buf.len, fp.pos);
+        }
+    }.run, .{});
 }
