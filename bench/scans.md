@@ -1732,3 +1732,36 @@ per engine. All 78 checked word boxes stayed within their crops.
 Kraken still missed 25,175 regions and Tesseract missed 19,953.
 These scans guided development, so the results measure progress
 on this corpus only.
+
+## Narrow numeral strokes and initials beside periods
+
+The fast Accelerate build at `e78f70a` ran 8,516 focused readings before
+both engines read all 54,234 regions on 636 scans. The models, crops,
+line mode, beam width of one and 496,768 reference characters match
+`b54bad1`.
+
+| Model | Edits | New CER | Exact regions | Better / equal / worse pages |
+|---|---:|---:|---:|---:|
+| Kraken | 136,493 → 136,485 | 27.475% | 29,059 → 29,067 | 6 / 630 / 0 |
+| Tesseract | 129,071 → 129,053 | 25.979% | 34,281 → 34,298 | 15 / 621 / 0 |
+
+* A blurred flag can merge with the upright of a one. The reader checks
+  for a persistent vertical stroke and looks for faint crossbars before
+  testing two margins. This recovered 16 isolated ones.
+* Resampling just the leading digit improved five fields, including
+  `4999` → `1999` and `§.20` → `5.20`. A five needs a flat cap and a
+  visible opening beside it. The reader consumes the full UTF-8 prefix
+  and preserves the following pixels, labels and codec mappings.
+* A detached period anchors the baseline of an initial. Kraken recovered
+  five initials including `3.` → `J.` and `$.` → `S.`. Two widths must
+  produce the same letter and keep the original period mapping.
+
+All 26 changed readings reduced edit distance and 25 became exact.
+Tesseract improved `Ix` to `1x` but the reference uses `1X`. No region
+gained edits. A single worker reproduced the changed readings and one
+historical control per engine. All 58 checked word boxes stayed within
+their crops.
+
+Kraken still missed 25,167 regions and Tesseract missed 19,936.
+These scans guided development, so the results measure progress
+on this corpus only.
