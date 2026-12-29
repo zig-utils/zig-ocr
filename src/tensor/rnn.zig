@@ -39,13 +39,19 @@ pub const LstmWeights = struct {
     w_hh_q8: ?QuantInt8Matrix = null,
 
     pub fn init(allocator: std.mem.Allocator, input_size: usize, hidden_size: usize) !LstmWeights {
-        const g4 = 4 * hidden_size;
+        const g4 = std.math.mul(usize, 4, hidden_size) catch return error.OutOfMemory;
+        const ih = try allocator.alloc(f32, std.math.mul(usize, g4, input_size) catch return error.OutOfMemory);
+        errdefer allocator.free(ih);
+        const hh = try allocator.alloc(f32, std.math.mul(usize, g4, hidden_size) catch return error.OutOfMemory);
+        errdefer allocator.free(hh);
+        const bias = try allocator.alloc(f32, g4);
+        errdefer allocator.free(bias);
         return .{
             .input_size = input_size,
             .hidden_size = hidden_size,
-            .w_ih = try allocator.alloc(f32, g4 * input_size),
-            .w_hh = try allocator.alloc(f32, g4 * hidden_size),
-            .b_ih = try allocator.alloc(f32, g4),
+            .w_ih = ih,
+            .w_hh = hh,
+            .b_ih = bias,
             .b_hh = try allocator.alloc(f32, g4),
         };
     }
@@ -154,18 +160,25 @@ pub fn lstm1dForward(
 
     var cache: ?LstmStepCache = null;
     if (need_cache) {
+        const saved_x = try allocator.dupe(f32, x_seq);
+        errdefer allocator.free(saved_x);
+        const hidden = try allocator.alloc(f32, total_steps * H);
+        errdefer allocator.free(hidden);
+        const cell = try allocator.alloc(f32, total_steps * H);
+        errdefer allocator.free(cell);
         cache = .{
             .seq_len = seq_len,
             .batch_seqs = b_seq,
             .input_size = I,
             .hidden_size = H,
-            .x_seq = try allocator.dupe(f32, x_seq),
-            .h_all = try allocator.alloc(f32, total_steps * H),
-            .c_all = try allocator.alloc(f32, total_steps * H),
+            .x_seq = saved_x,
+            .h_all = hidden,
+            .c_all = cell,
             .gates = try allocator.alloc(f32, total_steps * g4),
         };
     }
 
+    errdefer if (cache) |saved| saved.deinit(allocator);
     const use_q8_hh = !need_cache and w.w_hh_q8 != null;
     const Vec = gemm.Vec;
     const VL = gemm.VecLen;
@@ -795,4 +808,17 @@ test "BiLSTM analytical BPTT matches finite differences" {
         }
         try std.testing.expectApproxEqAbs((lp - lm) / (2.0 * eps), dfw.w_hh[wi], 3e-3);
     }
+}
+
+test "LSTM releases partial weights and activation caches on allocation failure" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(a: std.mem.Allocator) !void {
+            var w = try LstmWeights.init(a, 1, 3);
+            defer w.deinit(a);
+            w.zero();
+            const out = try lstm1dForward(a, &.{ 1, 2 }, 1, 2, w, false, true);
+            defer a.free(out.h_out);
+            defer out.cache.?.deinit(a);
+        }
+    }.run, .{});
 }
