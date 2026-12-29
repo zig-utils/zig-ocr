@@ -2737,3 +2737,69 @@ that still differ from the reference.
 |---|---:|---:|---:|---:|
 | Kraken | 25,419 → 24,363 | 1,056 | 482 | 465 / 171 / 0 |
 | Tesseract | 20,175 → 19,591 | 584 | 94 | 297 / 339 / 0 |
+
+## Quantities and prefixed amounts
+
+The fast Accelerate build at `2e7c9ac` ran 6,691 focused readings
+and then read all 54,234 regions per engine across 636 scans. The
+line models, beam width of one, source crops and 496,768 reference
+characters match `80d149c`.
+
+| Model | Edits | New CER | Exact regions | Better / equal / worse pages |
+|---|---:|---:|---:|---:|
+| Kraken | 134,940 → 134,905 | 27.157% | 29,871 → 29,876 | 13 / 623 / 0 |
+| Tesseract | 128,583 → 128,569 | 25.881% | 34,643 → 34,653 | 14 / 622 / 0 |
+
+The line model can read a quantity as a letter and keep reading
+letters after a prefix. The reader aligns the quantity, operator
+and numeric field separately on the original frame grid. It checks
+the vertical position of the decimal mark and the digit heights.
+The numeric classifier must also confirm an existing digit.
+
+For a decimal with an ambiguous character, the reader resets the
+recurrent context at the start of the amount. Both margin settings
+must give the same digits and preserve the separator and all known
+digits for that reading to count as evidence. Each revision needs
+agreement from the numeric classifier. For an uncertain peak the
+digit classifier can supply independent confirmation. The operator,
+prefix, spaces and already decoded digits stay unchanged.
+
+A capital just before a period may belong to an abbreviation.
+For a possible single whole digit after a letter prefix, the reader
+checks a matching printed digit in the fraction. The width, height
+and ink at the center distinguish an open counter from a slashed
+zero. A matching copy of the original letter inside the prefix
+leaves the boundary ambiguous and prevents a correction.
+
+Of 40 changes, 15 became exact and 25 improved partially.
+No region gained edits.
+
+A single worker reproduced all changes and one historical control
+per engine. All 116 checked word boxes stayed inside their crops.
+
+An early test changed four Tesseract readings of `ISO.01` to use
+a zero in the abbreviation. Two italic readings of `BOO.01` exposed
+a second ambiguity. The final check rendered 50 strings,
+including `ISO.01`, `IIX 345`, `1 × 34` and `RM0.00`, in six fonts,
+four sizes and both polarities. Across 2,400 examples per model,
+exact readings rose from 1051 to 1136 for Kraken and from
+1778 to 1862 for Tesseract. No example gained edits. These examples
+are excluded from the scan totals.
+
+The remaining mismatch counts were 24,358 for Kraken and 19,581 for Tesseract.
+Against saved Kraken 7.3 baseline and Tesseract 5.5.4 PSM 13 readings,
+the combined reader made 14,259 and 20,274 fewer edits overall. It still made
+more edits on 28 pages against Kraken and 7 against Tesseract.
+These scans guided development. The comparison measures progress
+on this corpus only.
+
+### Cumulative comparison through `2e7c9ac`
+
+All 54,234 region keys per engine matched the run at `14c2528`.
+No region gained edits. Partial improvements count only regions
+that still differ from the reference.
+
+| Model | Mismatches | Newly exact | Partially improved | Better / equal / worse pages |
+|---|---:|---:|---:|---:|
+| Kraken | 25,419 → 24,358 | 1,061 | 501 | 466 / 170 / 0 |
+| Tesseract | 20,175 → 19,581 | 594 | 98 | 301 / 335 / 0 |
