@@ -5,13 +5,14 @@ const projection = @import("projection.zig");
 const Bounds = projection.Bounds;
 const WeakPoint = @This();
 
+index: usize,
 area: Bounds,
 paper: u8,
 range: u32,
 floor: u32,
 peak: u32,
 
-pub fn find(src: GrayImage, space: usize, length: usize) ?WeakPoint {
+pub fn find(src: GrayImage, space: ?usize, length: usize) ?WeakPoint {
     const grid = projection.Runs.init(src) orelse return null;
     var runs = grid;
     var field: Bounds = .{};
@@ -20,7 +21,9 @@ pub fn find(src: GrayImage, space: usize, length: usize) ?WeakPoint {
 
     // The digits can touch. Locate the widest gap within a digit
     // advance of the decoded space without counting components.
-    const center = field.start + @as(u64, field.end - field.start) * (2 * space + 1) / (2 * length);
+    // Without a space, search the whole field, then estimate the
+    // position independently from the advances on either side.
+    const center = field.start + @as(u64, field.end - field.start) * (2 * (space orelse 0) + 1) / (2 * length);
     runs = grid;
     var left = runs.next().?;
     var right: Bounds = .{};
@@ -29,7 +32,8 @@ pub fn find(src: GrayImage, space: usize, length: usize) ?WeakPoint {
     while (runs.next()) |run| {
         const gap = run.start - prefix.end;
         const mid = prefix.end + gap / 2;
-        if (gap >= 5 and gap > width and 3 * (@max(mid, center) - @min(mid, center)) <= 2 * field.height()) {
+        const nearby = space == null or 3 * (@max(mid, center) - @min(mid, center)) <= 2 * field.height();
+        if (gap >= 5 and gap > width and nearby) {
             left = prefix;
             right = run;
             width = gap;
@@ -41,6 +45,16 @@ pub fn find(src: GrayImage, space: usize, length: usize) ?WeakPoint {
     if (h < 6 or width > h or 4 * @abs(@as(i64, left.top) - right.top) > h or
         4 * @abs(@as(i64, left.bottom) - right.bottom) > h) return null;
 
+    const index = space orelse blk: {
+        const l = left.end - left.start;
+        const r = right.end - right.start;
+        const n = (length * l + (l + r) / 2) / (l + r);
+        if (n == 0 or n >= length) return null;
+        // A single narrow digit can have a smaller ink extent. Reject
+        // boundaries that would require incompatible pitches, though.
+        if (@max(l * (length - n), r * n) > 2 * @min(l * (length - n), r * n)) return null;
+        break :blk n;
+    };
     const base = (left.bottom + right.bottom + 1) / 2;
     const area = Bounds{
         .start = left.end + 1,
@@ -78,7 +92,7 @@ pub fn find(src: GrayImage, space: usize, length: usize) ?WeakPoint {
     }
     if (samples < 3 or dot.height() < 2 or dot.end - dot.start < 2 or
         2 * @max(dot.height(), dot.end - dot.start) > h or dot.bottom + h / 4 < base) return null;
-    return .{ .area = area, .paper = grid.paper, .range = range, .floor = floor, .peak = peak };
+    return .{ .index = index, .area = area, .paper = grid.paper, .range = range, .floor = floor, .peak = peak };
 }
 
 fn ink(paper: u8, v: u8) u32 {

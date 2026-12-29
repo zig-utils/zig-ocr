@@ -177,9 +177,9 @@ pub fn measure(src: GrayImage, text: []const u8) ?Mark {
     if (faint and letters) return null;
     if (!faint and !letters and text[mark.?] == '.') return null;
     if (aligned(src, @intCast(text.len - @as(usize, @intFromBool(mark != null))), mark, faint, null)) |field| return field;
-    if (!faint or mark == null) return null;
-    const weak = WeakPoint.find(src, mark.?, text.len) orelse return null;
-    return .{ .index = mark.?, .weak = weak };
+    if (!faint) return null;
+    const weak = WeakPoint.find(src, mark, text.len) orelse return null;
+    return .{ .index = weak.index, .weak = weak };
 }
 
 // Only accept a complete, independently decoded field. Preserve every
@@ -197,7 +197,8 @@ pub fn supports(codec: Codec, original: ctc.DecodedSequence, candidate: ctc.Deco
         }
         return true;
     }
-    const inserted = mark.faint != null and std.mem.indexOfScalar(u8, original.text, ' ') == null;
+    const inserted = (mark.faint != null or mark.weak != null) and
+        std.mem.indexOfScalar(u8, original.text, ' ') == null;
     if (candidate.confidence < 85 or original.spans.len != original.text.len or
         candidate.spans.len != candidate.text.len or candidate.text.len != original.text.len + @as(usize, @intFromBool(inserted))) return false;
     for (candidate.spans, 0..) |after, i| {
@@ -561,4 +562,40 @@ test "local contrast isolates a weak point between digits in either polarity" {
         try std.testing.expectEqualSlices(u8, img.row(20)[0..17], high.row(20)[0..17]);
         for (img.pixels) |*v| v.* = 255 - v.*;
     }
+}
+
+test "a weak point between digits needs no decoded space" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 50, 26, 230);
+    defer src.deinit(a);
+    for (2..22) |y| {
+        for ([_]usize{ 2, 26, 38 }) |x| @memset(src.rowMut(@intCast(y))[x..][0..10], 30);
+    }
+    try std.testing.expect(measure(src, "388") == null);
+    for (20..22) |y| @memset(src.rowMut(@intCast(y))[18..20], 196);
+    const codec = try Codec.initFromMappings(a, &.{
+        .{ .text = "3", .ids = &.{ 1, 2 } },
+        .{ .text = "8", .ids = &.{ 1, 3 } },
+        .{ .text = ".", .ids = &.{4} },
+    }, 5, .nfc, .kraken);
+    defer codec.deinit(a);
+    const three = ctc.CharSpan{ .label = 1, .mapping = 0, .start_t = 0, .end_t = 1, .prob = 1 };
+    var eight = three;
+    eight.mapping = 1;
+    const point = ctc.CharSpan{ .label = 4, .mapping = 2, .start_t = 2, .end_t = 2, .prob = 1 };
+    var original = "388".*;
+    var recovered = "3.88".*;
+    var left = [_]ctc.CharSpan{ three, eight, eight };
+    var right = [_]ctc.CharSpan{ three, point, eight, eight };
+    const before = ctc.DecodedSequence{ .text = &original, .spans = &left, .confidence = 90, .entropy = 0.01 };
+    const after = ctc.DecodedSequence{ .text = &recovered, .spans = &right, .confidence = 99, .entropy = 0.01 };
+    for (0..2) |_| {
+        const mark = measure(src, before.text).?;
+        try std.testing.expect(mark.weak != null and mark.index == 1);
+        try std.testing.expect(supports(codec, before, after, mark));
+        for (src.pixels) |*v| v.* = 255 - v.*;
+    }
+    std.mem.swap(ctc.CharSpan, &right[1], &right[2]);
+    std.mem.swap(u8, &recovered[1], &recovered[2]);
+    try std.testing.expect(!supports(codec, before, after, measure(src, before.text).?));
 }
