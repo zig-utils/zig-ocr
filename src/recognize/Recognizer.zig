@@ -2276,6 +2276,18 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
             return result;
         }
     }
+    if (before.spans.len == 2 and std.mem.eql(u8, before.spans[1].text(net.codec), ".")) {
+        const body = before.spans[0].text(net.codec);
+        if (body.len == 1) {
+            if (try @import("isolated.zig").measuredInitial(tmp, src, box, body[0])) |view| {
+                const pitch: u32 = if (signed or view.kind.initial == 'J') 8 else 14;
+                if (try confirmShape(a, tmp, line, net, try view.letterPitch(tmp, pitch), before, opts)) |result| {
+                    before.deinit(a);
+                    return result;
+                }
+            }
+        }
+    }
     if (try @import("isolated.zig").capitals(tmp, src, box, before.text)) |view| {
         if (try confirmShape(a, tmp, line, net, view, before, opts)) |result| {
             before.deinit(a);
@@ -2501,6 +2513,7 @@ fn confirmShape(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allo
         if (pair) {
             const body = dec.spans[0].text(net.codec)[0];
             if (text.len != 1 or !std.ascii.isUpper(text[0]) or
+                (view.kind.initial != null and (view.kind.initial.? != text[0] or after.confidence < 70)) or
                 (std.ascii.isAlphabetic(body) and std.ascii.toUpper(body) != text[0]) or
                 dec.spans[1].label != after.spans[1].label or dec.spans[1].mapping != after.spans[1].mapping)
             {

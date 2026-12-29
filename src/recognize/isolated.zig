@@ -24,8 +24,19 @@ pub const View = struct {
     box: BBox,
     margins: [2]u32 = .{ 2, 3 },
     paper: u8 = 255,
-    kind: union(enum) { oval, closed, stem, initial, stop, bar, capital: usize, point: struct { skip: usize, equal_margins: bool = false } } = .oval,
+    kind: union(enum) { oval, closed, stem, initial: ?u8, stop, bar, capital: usize, point: struct { skip: usize, equal_margins: bool = false } } = .oval,
     outline: ?Core = null,
+
+    // Resample the entire ink group on one horizontal grid. Both
+    // margins scale with the measured line height, independent of the
+    // source crop's paper. Keep the original box for span projection.
+    pub fn letterPitch(self: View, a: std.mem.Allocator, tenths: u32) !View {
+        const h = self.image.height;
+        var result = self;
+        result.image = try self.image.resizeLanczos3(a, (tenths * self.image.width + 5) / 10, h);
+        result.margins = .{ (h + 5) / 10, (3 * h + 5) / 10 };
+        return result;
+    }
 
     // A leading point has no previous digit to anchor the horizontal
     // margin. Compare equal paper on all four sides while keeping the
@@ -95,15 +106,18 @@ pub fn leadingPoint(a: std.mem.Allocator, src: GrayImage, box: BBox, text: []con
 // complete pair, keeping the original separation and antialiasing.
 const Pair = struct { body: Core, end: u32, height: u32 };
 
-fn initialPair(src: GrayImage) ?Pair {
+fn initialPair(src: GrayImage, measured: bool) ?Pair {
     if (src.height < 8 or src.height > max_height or src.width > 3 * src.height) return null;
     var runs = Runs.init(src) orelse return null;
     const body = runs.next() orelse return null;
     const dot = runs.next() orelse return null;
     const h = body.height();
     const w = body.end - body.start;
-    if (runs.next() != null or h < 8 or w > h or w < 3 or dot.start - body.end > h or
-        3 * dot.height() > h or 2 * (dot.end - dot.start) > h or
+    // With an independent body measurement, allow wide capitals and
+    // round the maximum stop height out to the next source pixel.
+    const valid_size = if (measured) h >= 7 and 2 * w <= 3 * h and dot.height() <= (h + 2) / 3 else h >= 8 and w <= h and 3 * dot.height() <= h;
+    if (runs.next() != null or !valid_size or w < 3 or dot.start - body.end > h or
+        2 * (dot.end - dot.start) > h or
         4 * @abs(@as(i64, body.bottom) - dot.bottom) > h) return null;
 
     // A single upright through the middle has too little evidence to
@@ -122,7 +136,11 @@ fn initialPair(src: GrayImage) ?Pair {
 }
 
 pub fn initial(a: std.mem.Allocator, src: GrayImage, box: BBox) !?View {
-    const pair = initialPair(src) orelse return null;
+    const pair = initialPair(src, false) orelse return null;
+    return try pairView(a, src, box, pair);
+}
+
+fn pairView(a: std.mem.Allocator, src: GrayImage, box: BBox, pair: Pair) !View {
     const body = pair.body;
     const width = pair.end - body.x;
     return .{
@@ -130,7 +148,7 @@ pub fn initial(a: std.mem.Allocator, src: GrayImage, box: BBox) !?View {
         .box = project(src.width, body.x, width, box),
         .paper = body.paper,
         .margins = .{ 0, (body.h + 4) / 8 },
-        .kind = .initial,
+        .kind = .{ .initial = null },
     };
 }
 
@@ -184,13 +202,67 @@ fn doubleCurve(core: Core) bool {
     return true;
 }
 
+fn openCenter(round: Core) bool {
+    var center: u32 = 0;
+    for (round.h / 3..round.h - round.h / 3) |y| {
+        for (round.w / 3..round.w - round.w / 3) |x| center += round.ink(@intCast(x), @intCast(y));
+    }
+    return 3 * center < round.range * (round.w - 2 * (round.w / 3)) * (round.h - 2 * (round.h / 3));
+}
+
+// A G opens above a right-hand spur. A six joins its bowl back
+// to the left stem instead. Look for paper between stem and spur.
+fn rightSpur(b: Core) bool {
+    if (3 * b.w < 2 * b.h) return false;
+    var opening = false;
+    for (b.h / 4..2 * b.h / 3) |row| {
+        const y: u32 = @intCast(row);
+        var left: u32 = 0;
+        var right: u32 = 0;
+        for (0..b.w / 3) |col| {
+            const x: u32 = @intCast(col);
+            left = @max(left, b.ink(x, y));
+            right = @max(right, b.ink(b.w - 1 - x, y));
+        }
+        if (2 * left <= b.range) continue;
+        if (2 * right <= b.range) {
+            opening = true;
+        } else if (opening and 2 * b.ink(b.w / 3, y) < b.range and 2 * b.ink((b.w + 1) / 2, y) > b.range) return true;
+    }
+    return false;
+}
+
+// Normalize pitch after removing paper, so a large side bearing
+// cannot set the sample spacing for the hook or the open channels.
+pub fn measuredInitial(a: std.mem.Allocator, src: GrayImage, box: BBox, symbol: u8) !?View {
+    if (std.ascii.isUpper(symbol)) return null;
+    const pair = initialPair(src, true) orelse return null;
+    const b = pair.body;
+    if (b.w < 4 or 2 * b.w < b.h) return null;
+    const target: u8 = if (std.ascii.isLower(symbol))
+        std.ascii.toUpper(symbol)
+    else if (std.ascii.isDigit(symbol) and hooked(b))
+        'J'
+    else if (symbol == '$' and doubleCurve(b))
+        'S'
+    else if (symbol == '0' and 4 * b.w >= 3 * b.h and openCenter(b))
+        'O'
+    else if (symbol == '6' and rightSpur(b))
+        'G'
+    else
+        return null;
+    var view = try pairView(a, src, box, pair);
+    view.kind.initial = target;
+    return view;
+}
+
 pub const Initial = enum {
     hook,
     curve,
 
     pub fn measure(src: GrayImage, text: []const u8) ?Initial {
         if (text.len != 2 or text[1] != '.' or std.ascii.isAlphabetic(text[0])) return null;
-        const pair = initialPair(src) orelse return null;
+        const pair = initialPair(src, false) orelse return null;
         const body = pair.body;
         if (body.w < 4 or 2 * body.w < body.h) return null;
         if (hooked(body)) return .hook;
@@ -655,8 +727,18 @@ test "initial pitch needs an uninterrupted hook or two open curves beside a stop
         @memset(src.rowMut(@intCast(y))[1..3], 10);
     }
     try std.testing.expect(Initial.measure(src, "$.") == .curve);
+    const box = BBox{ .x = 0, .y = 0, .w = 14, .h = 12 };
+    const curve = (try measuredInitial(a, src, box, '$')).?;
+    defer curve.image.deinit(a);
+    try std.testing.expectEqual(@as(?u8, 'S'), curve.kind.initial);
+    const pitched = try curve.letterPitch(a, 14);
+    defer pitched.image.deinit(a);
+    try std.testing.expectEqual(curve.box, pitched.box);
+    try std.testing.expectEqual(@as(u32, 15), pitched.image.width);
+    try std.testing.expect(try measuredInitial(a, src, box, '2') == null);
     for (0..12) |y| src.set(4, @intCast(y), 10);
     try std.testing.expect(Initial.measure(src, "$.") == null);
+    try std.testing.expect(try measuredInitial(a, src, box, '$') == null);
 }
 
 test "initial resampling retains the entire detached period mapping" {
@@ -709,11 +791,7 @@ pub fn capitals(a: std.mem.Allocator, src: GrayImage, box: BBox, text: []const u
         }
     }
     if (3 * (right -| left) < 2 * cap.w) return null;
-    var center: u32 = 0;
-    for (round.h / 3..round.h - round.h / 3) |y| {
-        for (round.w / 3..round.w - round.w / 3) |x| center += round.ink(@intCast(x), @intCast(y));
-    }
-    if (3 * center >= round.range * (round.w - 2 * (round.w / 3)) * (round.h - 2 * (round.h / 3))) return null;
+    if (!openCenter(round)) return null;
     var bounds = pair[0];
     bounds.add(pair[1]);
     if (text.len == 3) {
@@ -803,4 +881,22 @@ test "point context and digit pitch preserve the original field extent" {
         try std.testing.expectEqual(context.box, sample.box);
         try std.testing.expectEqual(context.kind.point, sample.kind.point);
     }
+}
+
+test "an initial spur needs paper between the stem and the right crossbar" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 16, 12, 240);
+    defer src.deinit(a);
+    for (1..11) |y| @memset(src.rowMut(@intCast(y))[1..3], 20);
+    for (6..11) |y| @memset(src.rowMut(@intCast(y))[8..10], 20);
+    @memset(src.rowMut(1)[2..9], 20);
+    @memset(src.rowMut(6)[6..10], 20);
+    @memset(src.rowMut(10)[2..9], 20);
+    @memset(src.rowMut(10)[12..14], 20);
+    const box = BBox{ .x = 0, .y = 0, .w = 16, .h = 12 };
+    const view = (try measuredInitial(a, src, box, '6')).?;
+    defer view.image.deinit(a);
+    try std.testing.expectEqual(@as(?u8, 'G'), view.kind.initial);
+    @memset(src.rowMut(6)[3..6], 20);
+    try std.testing.expect(try measuredInitial(a, src, box, '6') == null);
 }
