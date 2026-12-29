@@ -1656,3 +1656,37 @@ checked word boxes stayed within their crops.
 Kraken still missed 25,244 regions and Tesseract missed 19,999.
 These scans guided development, so the results measure progress
 on this corpus only.
+
+## Periods on forms and dots touching stems
+
+The fast Accelerate build at `26089a4` ran 4,720 focused readings and
+rechecked 151 earlier Kraken changes. Both engines then read all
+54,234 regions on 636 scans with the same models, crops, line mode
+and beam width of one as `7f1785c`. The references contain 496,768
+characters per engine.
+
+| Model | Edits | New CER | Exact regions | Better / equal / worse pages |
+|---|---:|---:|---:|---:|
+| Kraken | 136,566 → 136,517 | 27.481% | 28,990 → 29,035 | 31 / 605 / 0 |
+| Tesseract | 129,119 → 129,092 | 25.986% | 34,235 → 34,262 | 24 / 612 / 0 |
+
+* A form rule can join a period to an initial or short abbreviation.
+  After separating the rule, the reader checks for a detached mark
+  near the baseline. Two margins must preserve every letter and agree
+  on the period. This recovered 28 missing periods and corrected 24
+  commas, including Kraken’s `Dr` → `Dr.` and Tesseract’s `P,` → `P.`.
+* A dot touching the top of a small crop may occupy just one row.
+  Kraken now checks for a brief widening of the stem below a fading
+  dot, including when the serif extends beyond the central columns.
+  Two contrast levels confirmed 24 readings of `i` at the affected
+  position, including `Dlscontinue` → `Discontinue`.
+
+All 76 changes were on forms. They removed 76 edits and made 72
+readings exact. For example, Kraken corrected the punctuation in
+`Ho,` but still read the first letter of `No.` as `H`. No region gained
+edits. One worker reproduced all changes and one historical control
+per engine. All 109 checked word boxes stayed within their crops.
+
+Kraken still missed 25,199 regions and Tesseract missed 19,972.
+These scans guided development, so the results measure progress
+on this corpus only.
