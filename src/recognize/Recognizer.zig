@@ -2866,7 +2866,8 @@ fn predictTittle(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.All
     // confirmed change into the next pass and preserve its codec entry.
     const tittle = @import("tittle.zig");
     var input = src;
-    for ([_]tittle.Stem{ .flared, .straight, .offset, .narrow }) |kind| {
+    for ([_]tittle.Stem{ .flared, .straight, .offset, .narrow, .blurred }) |kind| {
+        if (kind == .blurred and std.mem.indexOfAny(u8, best.prediction.dec.text, "lI") == null) continue;
         if ((kind == .offset or kind == .narrow) and std.mem.indexOfScalar(u8, best.prediction.dec.text, 'l') == null) continue;
         const views = try tittle.measure(tmp, input, kind) orelse continue;
         const before = best.prediction.dec;
@@ -2876,6 +2877,14 @@ fn predictTittle(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.All
         input = views.medium;
     }
     return best;
+}
+
+fn alignedTittle(views: @import("tittle.zig").Views, grid: Prediction, i: usize) bool {
+    return views.aligned(grid.dec.spans, i, .{
+        .steps = grid.steps,
+        .scaled = grid.scaled_w,
+        .pad = grid.pad_px,
+    });
 }
 
 fn confirmTittle(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, views: @import("tittle.zig").Views, box: seg_types.BBox, opts: ReadOptions, before: ctc.DecodedSequence, kind: @import("tittle.zig").Stem) !?LinePrediction {
@@ -2891,7 +2900,11 @@ fn confirmTittle(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.All
     const previous = before.spans[i].text(net.codec);
     if (std.mem.eql(u8, previous, "i") or std.mem.eql(u8, previous, "j")) return null;
     const glyph = probe.spans[i].text(net.codec);
-    if (kind == .offset or kind == .narrow) {
+    if (kind == .blurred) {
+        if ((!std.mem.eql(u8, previous, "l") and !std.mem.eql(u8, previous, "I")) or
+            !std.mem.eql(u8, glyph, "i") or
+            !alignedTittle(views, first.prediction, i)) return null;
+    } else if (kind == .offset or kind == .narrow) {
         const grid = first.prediction;
         const span = probe.spans[i];
         if (!std.mem.eql(u8, previous, "l") or !std.mem.eql(u8, glyph, "i") or
@@ -2905,7 +2918,8 @@ fn confirmTittle(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.All
     const after = second.prediction.dec;
     if (substitutionIndex(before.spans, after.spans) == i and
         after.spans[i].label == probe.spans[i].label and after.spans[i].mapping == probe.spans[i].mapping and
-        @min(after.spans[i].prob, probe.spans[i].prob) >= 0.9)
+        @min(after.spans[i].prob, probe.spans[i].prob) >= 0.9 and
+        (kind != .blurred or alignedTittle(views, second.prediction, i)))
     {
         return second;
     }
