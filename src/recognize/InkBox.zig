@@ -1,6 +1,7 @@
 //! Contrast and shape measurements in a tight box on the source grid.
 const std = @import("std");
 const GrayImage = @import("../image/Image.zig").GrayImage;
+const projection = @import("projection.zig");
 const Core = @This();
 
 src: GrayImage,
@@ -10,6 +11,10 @@ w: u32,
 h: u32,
 paper: u8,
 range: u32,
+
+pub fn fromRun(runs: projection.Runs, run: projection.Bounds) Core {
+    return .{ .src = runs.src, .x = run.start, .y = run.top, .w = run.end - run.start, .h = run.height(), .paper = runs.paper, .range = runs.contrast() };
+}
 
 pub fn ink(self: Core, x: u32, y: u32) u32 {
     return @abs(@as(i16, self.paper) - self.src.row(self.y + y)[self.x + x]);
@@ -69,6 +74,16 @@ pub fn flagged(self: Core) bool {
 // Check the rim and both counters before using half-turn symmetry
 // to resolve a slash merging with the outline of an oval.
 pub fn balanced(self: Core) bool {
+    return self.checkSlash(false);
+}
+
+/// Reflection needs a closed outline. On an open six or nine the
+/// reflection would fill a gap and change the shape of the numeral.
+pub fn closedSlash(self: Core) bool {
+    return self.h >= 8 and self.w >= 6 and self.w <= self.h and 2 * self.w >= self.h and self.checkSlash(true);
+}
+
+fn checkSlash(self: Core, comptime closed: bool) bool {
     const w = self.w;
     const h = self.h;
     const r = self.range;
@@ -80,7 +95,8 @@ pub fn balanced(self: Core) bool {
             difference += @abs(@as(i64, self.ink(x, y)) - self.ink(w - 1 - x, h - 1 - y));
         }
     }
-    if (4 * difference > @as(u64, w) * h * r) return false;
+    const total = @as(u64, w) * h * r;
+    if (if (closed) 10 * difference > 3 * total else 4 * difference > total) return false;
 
     var diagonal: u64 = 0;
     const area = @as(u64, r) * (h / 2 - h / 4) * (w / 2 - w / 4);
@@ -94,9 +110,11 @@ pub fn balanced(self: Core) bool {
                 const x: u32 = @intCast(j);
                 peak = @max(peak, self.ink(if (flip) w - 1 - x else x, @intCast(i)));
             }
+            if (closed and 6 * peak < r) return false;
             side += peak;
         }
-        if (side * 2 < r * (h - 2 * (h / 4))) return false;
+        const side_area = r * (h - 2 * (h / 4));
+        if (if (closed) 5 * side < 2 * side_area else 2 * side < side_area) return false;
         var rim: u64 = 0;
         for (w / 3..w - w / 3) |i| {
             var peak: u32 = 0;
@@ -106,7 +124,7 @@ pub fn balanced(self: Core) bool {
             }
             rim += peak;
         }
-        if (rim * 4 < r * (w - 2 * (w / 3))) return false;
+        if (rim * @as(u32, if (closed) 5 else 4) < r * (w - 2 * (w / 3))) return false;
 
         // In the upper half, the open counter is to the left of
         // the slash. A half turn must reproduce that distribution.
@@ -123,10 +141,26 @@ pub fn balanced(self: Core) bool {
         // Subpixel displacement can weaken one end of the slash.
         // Require positive contrast in each half and check the
         // combined energy across both ends of the same stroke.
-        if (3 * counter > area or 20 * stroke <= 20 * counter + area) return false;
+        if (closed) {
+            if (5 * counter > 2 * area or stroke <= counter) return false;
+        } else if (3 * counter > area or 20 * stroke <= 20 * counter + area) return false;
         diagonal += stroke - counter;
     }
-    return 5 * diagonal > area;
+    return if (closed) 20 * diagonal > 3 * area else 5 * diagonal > area;
+}
+
+fn turn(self: Core, x: u32, y: u32) u32 {
+    return (self.ink(x, y) + self.ink(self.w - 1 - x, self.h - 1 - y)) / 2;
+}
+
+/// A slanted stroke contributes more ink on one side than the other.
+/// Weight the coverage shared by the two sides of the rim more heavily.
+/// Use the source for all four samples, including in the second view.
+pub fn axial(self: Core, x: u32, y: u32, strong: bool) u32 {
+    const l = self.turn(x, y);
+    const r = self.turn(self.w - 1 - x, y);
+    const shared = @min(l, r);
+    return if (strong) shared else (3 * shared + @max(l, r)) / 4;
 }
 
 pub const max_height = 96;

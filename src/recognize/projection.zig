@@ -44,14 +44,31 @@ pub const Runs = struct {
         return if (self.dark) v < self.mid else v > self.mid;
     }
 
+    pub fn contrast(self: Runs) u32 {
+        return @abs(2 * @as(i32, self.paper) - self.mid);
+    }
+
     pub fn next(self: *Runs) ?Bounds {
+        return self.scan(false);
+    }
+
+    /// Include partially covered outline pixels at the same threshold
+    /// used to find the tight bounding box of an isolated character.
+    pub fn nextOutline(self: *Runs) ?Bounds {
+        return self.scan(true);
+    }
+
+    fn scan(self: *Runs, comptime outline: bool) ?Bounds {
         var run: Bounds = .{};
         while (self.x < self.src.width) {
             const x = self.x;
             self.x += 1;
             var occupied = false;
             for (0..self.src.height) |y| {
-                if (!self.ink(self.src.row(@intCast(y))[x])) continue;
+                const pixel = self.src.at(x, @intCast(y));
+                if (outline) {
+                    if (3 * @abs(@as(i16, self.paper) - pixel) < self.contrast()) continue;
+                } else if (!self.ink(pixel)) continue;
                 occupied = true;
                 run.start = @min(run.start, x);
                 run.end = x + 1;

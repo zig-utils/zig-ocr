@@ -14,7 +14,7 @@ pub fn init(src: GrayImage) ?SmallGlyph {
 }
 
 pub fn fromRuns(runs: projection.Runs) SmallGlyph {
-    return .{ .src = runs.src, .paper = runs.paper, .range = @intCast(@abs(2 * @as(i32, runs.paper) - runs.mid)) };
+    return .{ .src = runs.src, .paper = runs.paper, .range = @intCast(runs.contrast()) };
 }
 
 fn ink(self: SmallGlyph, x: u32, y: u32) i32 {

@@ -24,7 +24,7 @@ pub const View = struct {
     box: BBox,
     margins: [2]u32 = .{ 2, 3 },
     paper: u8 = 255,
-    kind: enum { oval, stem, initial, bar } = .oval,
+    kind: enum { oval, closed, stem, initial, bar } = .oval,
     outline: ?Core = null,
 
     // Resample from the original pixels, never from the narrower grid.
@@ -159,6 +159,27 @@ pub fn normalize(a: std.mem.Allocator, src: GrayImage, box: BBox, signed: bool) 
         .paper = paper,
         .margins = .{ (3 * h + 4) / 8, (h + 1) / 2 },
         .kind = .stem,
+    };
+}
+
+// A diagonal joining the two rims can survive half-turn averaging.
+// Resolve the shared outline on a narrower grid, preserving its box.
+pub fn closedOval(a: std.mem.Allocator, src: GrayImage, box: BBox) !?View {
+    if (src.height < 8 or src.height > max_height or src.width > 2 * src.height) return null;
+    var runs = Runs.init(src) orelse return null;
+    const run = runs.nextOutline() orelse return null;
+    if (runs.nextOutline() != null) return null;
+    const core = Core.fromRun(runs, run);
+    if (!core.closedSlash()) return null;
+    const outline = try GrayImage.init(a, core.w, core.h);
+    defer outline.deinit(a);
+    for (outline.pixels, 0..) |*pixel, i| {
+        pixel.* = @intCast(255 - core.axial(@intCast(i % core.w), @intCast(i / core.w), false));
+    }
+    return .{
+        .kind = .closed,
+        .image = try outline.resizeLanczos3(a, (core.h + 1) / 2, core.h),
+        .box = project(src.width, core.x, core.w, box),
     };
 }
 
@@ -330,16 +351,7 @@ pub fn leadingFlag(input: Runs) bool {
     var runs = input;
     const run = runs.next() orelse return false;
     if (2 * run.height() < src.height) return false;
-    const core = Core{
-        .src = src,
-        .x = run.start,
-        .y = run.top,
-        .w = run.end - run.start,
-        .h = run.height(),
-        .paper = runs.paper,
-        .range = @abs(2 * @as(i32, runs.paper) - runs.mid),
-    };
-    return core.flagged();
+    return Core.fromRun(runs, run).flagged();
 }
 
 test "a leading flag ends above the shaft and stays separate from the next digit" {
@@ -361,4 +373,32 @@ test "a leading flag ends above the shaft and stays separate from the next digit
     }
     @memset(img.rowMut(13)[1..10], 15);
     try std.testing.expect(!leadingFlag(Runs.init(img).?));
+}
+
+test "axial averaging requires two continuous sides and keeps the original ink box" {
+    const a = std.testing.allocator;
+    var img = try GrayImage.initFill(a, 18, 20, 245);
+    defer img.deinit(a);
+    const box = BBox{ .x = 11, .y = 19, .w = 36, .h = 40 };
+    for (0..16) |y| {
+        const row = img.rowMut(@intCast(y + 2))[3..15];
+        if (y == 0 or y == 15) @memset(row, 5);
+        row[0] = 5;
+        row[11] = 5;
+    }
+    try std.testing.expect(try closedOval(a, img, box) == null);
+    for (0..16) |y| img.rowMut(@intCast(y + 2))[14 - y * 12 / 16] = 5;
+    for (0..2) |_| {
+        const v = (try closedOval(a, img, box)).?;
+        defer v.image.deinit(a);
+        try std.testing.expectEqual(@as(u32, 17), v.box.x);
+        try std.testing.expectEqual(@as(u32, 24), v.box.w);
+        try std.testing.expectEqual(@as(u32, 8), v.image.width);
+        for (img.pixels) |*px| px.* = 255 - px.*;
+    }
+    img.set(14, 9, 245);
+    try std.testing.expect(try closedOval(a, img, box) == null);
+    img.set(14, 9, 5);
+    img.set(17, 11, 5);
+    try std.testing.expect(try closedOval(a, img, box) == null);
 }

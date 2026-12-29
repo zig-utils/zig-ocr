@@ -2116,6 +2116,14 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
     const before = original.prediction.dec;
     errdefer before.deinit(a);
     if (net.input_width != 0 or (!signed and (net.seg_type != .baselines or net.one_channel_mode != 'L'))) return original;
+    if (before.spans.len == 1 and !std.mem.eql(u8, before.text, "0")) {
+        if (try @import("isolated.zig").closedOval(tmp, src, box)) |oval| {
+            if (try confirmShape(a, tmp, line, net, oval, before, opts)) |result| {
+                before.deinit(a);
+                return result;
+            }
+        }
+    }
     const field = Field.measure(src, before.text) orelse return original;
     const grid = field.grid();
 
@@ -2250,6 +2258,7 @@ fn confirmShape(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allo
                 return null;
             }
         } else if ((view.kind == .stem and !std.mem.eql(u8, text, "1")) or
+            (view.kind == .closed and !std.mem.eql(u8, text, "0")) or
             (view.kind == .oval and (text.len != 1 or !std.ascii.isDigit(text[0]))) or
             (view.kind == .bar and (after.confidence < 80 or !std.mem.eql(u8, text, "-"))))
         {
