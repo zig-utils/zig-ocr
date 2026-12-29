@@ -73,7 +73,8 @@ def score(pairs):
         word_edits += Levenshtein.distance(truth.split(), text.split())
         exact += truth == text
     return dict(zones=len(pairs), exact=exact, chars=chars, edits=edits,
-                words=words, word_edits=word_edits, cer=edits / chars, wer=word_edits / words)
+                words=words, word_edits=word_edits, cer=edits / chars if chars else None,
+                wer=word_edits / words if words else None)
 
 
 def main():

@@ -1,0 +1,90 @@
+# Historical line recognition on OCR-D pages
+
+This small evaluation uses the [OCR-D text and structure collection](https://github.com/OCR-D/gt_structure_text/tree/379f597a8dada882e6c2e4f509dbf9fdf2ebffa1)
+from the Deutsches Textarchiv (CC BY-SA 4.0). It is separate from the
+[636 scans](scans.md) and the [UNLV magazine zones](unlv.md). The selection
+is the middle JPEG by filename (zero-based index `count // 2`) in every
+volume with JPEG scans. Selection preceded inference. Both engines see the
+same crops. No transcription is used to select a line, crop, language or model.
+
+## Reproduce
+
+Use Python 3.11 with Pillow, rapidfuzz and tesserocr. The German Fraktur
+fast model used here has SHA-256
+`b1cf0bbacbe65bb07ba6bcfc944733202ba1ea30c84f37824312d73fa5918bc8`.
+
+```sh
+data=$(mktemp -d)
+base=https://raw.githubusercontent.com/OCR-D/gt_structure_text/379f597a8dada882e6c2e4f509dbf9fdf2ebffa1/data
+for page in clauren_mimil_1815_0041 gerstner_mechaniktafeln01_1831_0019 \
+            herder_geschichte03_1787_0007 hilbert_zahlkoerper_1897_0380 \
+            laube_europa0202_1837_0105 ruempler_gartenbau_1882_1011 \
+            vischer_aesthetikregister_1858_0081; do
+  for ext in jpg xml; do
+    curl -fsSL "$base/${page%_*}/GT-PAGE/$page.$ext" -o "$data/$page.$ext" || exit 1
+  done
+done
+curl -fsSL https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/deu_latf.traineddata \
+  -o "$data/deu_latf.traineddata"
+zig build -j1 -Doptimize=small
+python3 bench/ocrd.py "$data" --model "$data/deu_latf.traineddata"
+OMP_THREAD_LIMIT=1 python3 bench/ocrd.py "$data" --engine tesseract --model "$data/deu_latf.traineddata"
+```
+
+Use every PAGE TextLine polygon, including headings and page numbers.
+Keep its inclusive pixel bounds, filling pixels outside the polygon with
+white. Three of seven XML files have no TextLine elements. The report lists
+those files explicitly. Region-level text is outside this line evaluation.
+
+The JSON uses the same scoring function as UNLV, with one line per zone.
+Keep Unicode code points, capitalization, punctuation, spaces and historical
+spellings intact. Count edits within each line, then divide total edits by
+total reference length. WER uses whitespace splitting. Native Tesseract uses
+SINGLE_LINE with its normal decoder. Zig uses raw line output and beam width
+one. Both use one worker. Timings include model loading. Zig peak memory
+measures its CLI process, while native peak memory includes the Python process
+and image preparation. These measurements should not be compared directly.
+
+## Initial held-out results
+
+The 65 lines contain 2,238 characters and 365 words. Native runs used
+Tesseract 5.5.4. For the second native run, replace `--engine tesseract`
+with `--engine tesseract-raw` to use RAW_LINE. The latter skips parts of
+page analysis, which can help when a tightly cropped line is already given.
+
+| Engine | Character edits | CER | Word edits | WER | Exact lines |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Zig | 233 | 10.41% | 117 | 32.05% | 18 |
+| Tesseract SINGLE_LINE | 400 | 17.87% | 151 | 41.37% | 16 |
+| Tesseract RAW_LINE | 292 | 13.05% | 137 | 37.53% | 16 |
+
+| Scan | Lines | Zig edits | SINGLE_LINE edits | RAW_LINE edits |
+| --- | ---: | ---: | ---: | ---: |
+| Clauren 0041 | 23 | 80 | 207 | 102 |
+| Gerstner 0019 | 2 | 13 | 21 | 21 |
+| Herder 0007 | 14 | 120 | 141 | 138 |
+| Laube 0105 | 26 | 20 | 31 | 31 |
+
+The per-page counts were unchanged by the traineddata parser and allocation
+fixes. These are baseline results on a small set of known polygons.
+They do not establish a page segmentation advantage or independence from
+the original model's training data.
+
+The largest source of character errors is the Herder page, responsible
+for 120 of 233 edits. Native Tesseract had **two fewer word edits** on
+that page. Investigate word boundaries and compare the polygon crops to
+the underlying page before tuning recognition. Keep private-use characters,
+long s and historical spellings in the references.
+
+A separate resampling experiment applied a 5×5 unsharp mask after near-native
+bilinear scaling, following Leptonica's grayscale scaling. Six English
+fixture inputs became identical to the captured native tensors. On these
+German pages the change gave 233 character edits, 121 word edits and
+19 exact lines. On the English UNLV pages it increased edits from 220 to
+225 and word edits from 162 to 163. The change was rejected.
+
+Comparing the ground truth to the imported model's codec after scoring,
+14 character occurrences on 12 lines have no matching code point in the
+alphabet. None are on the Herder page. All remain in the evaluation.
+Rates with a zero reference denominator are reported as JSON null, with
+insertion counts retained in the totals.
