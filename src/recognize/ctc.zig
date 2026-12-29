@@ -571,6 +571,36 @@ inline fn logAddExp(a: f32, b: f32) f32 {
     return m + @log(@exp(a - m) + @exp(b - m));
 }
 
+// Write log probabilities in place and probabilities to a second row.
+// A large codebook can contain thousands of probabilities below a single
+// float32 ulp at the winning class. Keep their mass in both sums.
+fn normalizeFrame(row: []f32, probs: []f32, max_v: f32) f64 {
+    const VL = gemm.VecLen;
+    const Vec = gemm.Vec;
+    const mv: Vec = @splat(max_v);
+    var sums: @Vector(VL, f64) = @splat(0);
+    var i: usize = 0;
+    while (i + VL <= row.len) : (i += VL) {
+        const e = gemm.fastExpVec(@as(Vec, row[i..][0..VL].*) - mv);
+        probs[i..][0..VL].* = e;
+        sums += @floatCast(e);
+    }
+    var sum = @reduce(.Add, sums);
+    while (i < row.len) : (i += 1) {
+        probs[i] = @exp(row[i] - max_v);
+        sum += probs[i];
+    }
+    const log_sum: f32 = @floatCast(@log(sum));
+    const inv_sum: f32 = @floatCast(1.0 / sum);
+    var entropy: f64 = 0;
+    for (row, probs) |*lp, *p| {
+        lp.* = (lp.* - max_v) - log_sum;
+        p.* *= inv_sum;
+        if (p.* > 0) entropy -= @as(f64, p.*) * lp.*;
+    }
+    return entropy;
+}
+
 /// Decode raw logits `[C, T]` (channel-major: `logits[c * T + t]`) into text,
 /// character spans, calibrated confidence (0..100), and normalized entropy.
 pub fn decode(
@@ -612,8 +642,6 @@ pub fn decode(
         var ids: std.ArrayList(u32) = .empty;
         defer ids.deinit(allocator);
 
-        const Vec = gemm.Vec;
-        const VL = gemm.VecLen;
         var prev_lbl: u32 = 0;
         var span_start: u32 = 0;
         var span_max_p: f32 = 0.0;
@@ -630,33 +658,8 @@ pub fn decode(
                 max_v = @max(max_v, v);
                 if (v > scaled[best_c] and (codec.book == null or codec.book.?.used[c])) best_c = @intCast(c);
             }
-            const mv: Vec = @splat(max_v);
-            var sum_v: Vec = @splat(0.0);
-            var c: usize = 0;
-            while (c + VL <= num_classes) : (c += VL) {
-                const e = gemm.fastExpVec(@as(Vec, scaled[c..][0..VL].*) - mv);
-                exps[c..][0..VL].* = e;
-                sum_v += e;
-            }
-            var sum_e: f32 = @reduce(.Add, sum_v);
-            while (c < num_classes) : (c += 1) {
-                const e = @exp(scaled[c] - max_v);
-                exps[c] = e;
-                sum_e += e;
-            }
-            const inv_sum = 1.0 / sum_e;
-            const log_sum = @log(sum_e);
-            var frame_ent: f64 = 0.0;
-            for (0..num_classes) |ci| {
-                const p = exps[ci] * inv_sum;
-                if (p > 1e-8) {
-                    const lp = (scaled[ci] - max_v) - log_sum;
-                    frame_ent -= @as(f64, p) * @as(f64, lp);
-                }
-            }
-            ent_sum += frame_ent / @as(f64, max_ent);
-
-            const best_p = exps[best_c] * inv_sum;
+            ent_sum += normalizeFrame(scaled, exps, max_v) / max_ent;
+            const best_p = exps[best_c];
             if (best_c == prev_lbl) {
                 if (best_c != 0 and best_p > span_max_p) span_max_p = best_p;
             } else {
@@ -733,43 +736,14 @@ fn decodePrefixBeam(
     defer if (exp_heap) |eh| allocator.free(eh);
     const exps = if (exp_heap) |eh| eh else exp_stack[0..num_classes];
 
-    const Vec = gemm.Vec;
-    const VL = gemm.VecLen;
     var ent_sum: f64 = 0.0;
     for (0..seq_len) |t| {
-        {
-            const dst_row = row;
-            var max_v: f32 = -std.math.inf(f32);
-            for (0..num_classes) |c| {
-                const v = logits[c * seq_len + t] * inv_temp;
-                dst_row[c] = v;
-                if (v > max_v) max_v = v;
-            }
-            const mv: Vec = @splat(max_v);
-            var sum_v: Vec = @splat(0.0);
-            var c: usize = 0;
-            while (c + VL <= num_classes) : (c += VL) {
-                const e = gemm.fastExpVec(@as(Vec, dst_row[c..][0..VL].*) - mv);
-                exps[c..][0..VL].* = e;
-                sum_v += e;
-            }
-            var sum_e: f32 = @reduce(.Add, sum_v);
-            while (c < num_classes) : (c += 1) {
-                const e = @exp(dst_row[c] - max_v);
-                exps[c] = e;
-                sum_e += e;
-            }
-            const log_sum = @log(sum_e);
-            const inv_sum = 1.0 / sum_e;
-            var frame_ent: f64 = 0.0;
-            for (0..num_classes) |ci| {
-                const lp = (dst_row[ci] - max_v) - log_sum;
-                dst_row[ci] = lp;
-                const p = exps[ci] * inv_sum;
-                if (p > 1e-8) frame_ent -= @as(f64, p) * @as(f64, lp);
-            }
-            ent_sum += frame_ent / @as(f64, max_ent);
+        var max_v: f32 = -std.math.inf(f32);
+        for (row, 0..) |*value, c| {
+            value.* = logits[c * seq_len + t] * inv_temp;
+            max_v = @max(max_v, value.*);
         }
+        ent_sum += normalizeFrame(row, exps, max_v) / max_ent;
         const t_u32: u32 = @intCast(t);
 
         // Even mostly blank frames can change the winning collapsed path.
@@ -794,7 +768,7 @@ fn decodePrefixBeam(
                 const same = try sa.dupe(CharSpan, beam.spans);
                 const last = &same[same.len - 1];
                 last.end_t = t_u32;
-                last.prob = @max(last.prob, @exp(row[last_id]));
+                last.prob = @max(last.prob, exps[last_id]);
                 try mergeBeam(sa, &index, &next_beams, beam.ids, same, -std.math.inf(f32), beam.p_non_blank + row[last_id], beam.lm_score, beam.states);
             }
             // Rank *legal* extensions per prefix. An invalid class must not
@@ -805,7 +779,7 @@ fn decodePrefixBeam(
                 if (source == -std.math.inf(f32)) continue;
                 const states = if (book) |b| try b.advance(sa, beam.states, cand.c) else beam.states;
                 const ext = try appendId(sa, beam.ids, cand.c);
-                const ext_sp = try appendSpan(sa, beam.spans, .{ .label = cand.c, .start_t = t_u32, .end_t = t_u32, .prob = @exp(cand.lp) });
+                const ext_sp = try appendSpan(sa, beam.spans, .{ .label = cand.c, .start_t = t_u32, .end_t = t_u32, .prob = exps[cand.c] });
                 var lm = beam.lm_score;
                 if (opts.lexicon) |lex| {
                     if (book) |b| {
@@ -1427,5 +1401,30 @@ test "beam confidence and entropy are invariant to large frame offsets" {
         try std.testing.expectEqual(1, result.spans.len);
         try std.testing.expectApproxEqAbs(@as(f32, 0.5), result.spans[0].prob, 1e-6);
         try std.testing.expectApproxEqAbs(@as(f32, std.math.ln2 / @log(3.0)), result.entropy, 1e-6);
+    }
+}
+
+test "CTC entropy retains the combined contribution of wide softmax tails" {
+    const a = std.testing.allocator;
+    const classes = 8193;
+    const labels = try a.alloc([]u8, classes);
+    defer a.free(labels);
+    @memset(labels, @constCast("x"));
+    labels[0] = @constCast("");
+    const codec = Codec{ .labels = labels };
+    const row = try a.alloc(f32, classes);
+    defer a.free(row);
+    for ([_]f32{ 19, 35 }) |gap| {
+        @memset(row, -gap);
+        row[1] = 0;
+        const tail = (classes - 1) * @exp(-@as(f64, gap));
+        const partition = 1 + tail;
+        const entropy = (@log(partition) + gap * tail / partition) / @log(@as(f64, classes));
+        for ([_]u32{ 1, 2 }) |width| {
+            const decoded = try decode(a, row, classes, 1, codec, .{ .beam_width = width });
+            defer decoded.deinit(a);
+            try std.testing.expectApproxEqAbs(@as(f32, @floatCast(1 / partition)), decoded.spans[0].prob, 2e-7);
+            try std.testing.expectApproxEqRel(@as(f32, @floatCast(entropy)), decoded.entropy, 0.001);
+        }
     }
 }

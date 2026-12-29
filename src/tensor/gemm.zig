@@ -1596,7 +1596,8 @@ pub fn matmulInt8NT(
     }
 }
 
-/// SIMD exponential, with input clamped to [-20, 20] for gate activations.
+/// SIMD exponential for gate activations and max-shifted softmax.
+/// The smallest constructed power is 2^-126. Underflow rounds to zero.
 pub inline fn fastExpVec(x: Vec) Vec {
     return reducedExp(x, false);
 }
@@ -1605,7 +1606,9 @@ pub inline fn fastExpVec(x: Vec) Vec {
 // tanh need not subtract two almost equal numbers around the origin.
 inline fn reducedExp(x: Vec, comptime minus_one: bool) Vec {
     const IVec = @Vector(VecLen, i32);
-    const lo: Vec = @splat(-20.0);
+    // -88 reduces to exponent -127, whose biased exponent is zero.
+    // A higher floor would inject probability into every distant class.
+    const lo: Vec = @splat(-88.0);
     const hi: Vec = @splat(20.0);
     const xc = @min(hi, @max(lo, x));
 
