@@ -1394,3 +1394,44 @@ Those counts include shared misses. After Unicode decomposition, 161
 Kraken and 2,301 Tesseract references contain at least one character
 absent from the corresponding model's output alphabet. For the English
 Tesseract model, 2,101 of those regions are on historical pages.
+
+## Isolated initials, leading signs and thin dashes
+
+The fast Accelerate build at `729d45b` used the same models, crops, line
+mode and beam width of one as `046b7c7`. We checked 2,148 focused
+readings first, then ran each model on all 54,234 regions from 636 scans
+with 496,768 reference characters.
+
+| Model | Edits | New CER | Exact regions | Better / equal / worse pages |
+|---|---:|---:|---:|---:|
+| Kraken | 136,890 → 136,816 | 27.541% | 28,715 → 28,787 | 47 / 589 / 0 |
+| Tesseract | 129,438 → 129,408 | 26.050% | 33,935 → 33,965 | 24 / 612 / 0 |
+
+* Excess paper around an isolated initial can shrink the letter on the
+  input grid. A detached full stop anchors the baseline. The tight crop
+  and a second crop with a small margin must decode the same capital and
+  preserve the stop's codec mapping. A central stem alone gives too
+  little evidence to distinguish `1.` from `I.`. Kraken recovered 53
+  initials and Tesseract recovered 13.
+* A narrow leading sign can merge with the first digit during sampling.
+  The reader checks for a complete horizontal stroke above the baseline,
+  then resamples its width and the gap at two spacings. Both readings
+  must agree on the sign and preserve all following digits and separators.
+  The inverse column map restores word coordinates. This recovered 17
+  signs with Kraken and one with Tesseract.
+* An isolated dash gives no direct measurement of line height. Estimating
+  it from the stroke width and checking two margins recovered four
+  dashes with Kraken and 16 with Tesseract. Separated parallel strokes
+  fail the single-stroke check.
+
+All 104 changes reduced the edit count. Of these, 102 became exact.
+On two receipts Kraken recovered the sign but still differed from the
+reference. It read `-3.08` against `-3.98` and `-0.01` against `-0.1`.
+The latter crop visibly contains `-0.01`. Both differences count in the
+raw scores. No historical line changed. A single worker reproduced all
+changes and one historical control per model. All 136 checked word
+boxes stayed inside their source crops.
+
+Kraken still missed 25,447 regions and Tesseract missed 20,269. We used these
+scans to investigate the errors, so this comparison measures changes
+on the same corpus.
