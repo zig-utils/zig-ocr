@@ -2005,3 +2005,38 @@ The saved Kraken 7.3 baseline and Tesseract 5.5.4 PSM 13 results had
 and more edits on 39 pages against Kraken and 7 against Tesseract.
 These scans guided development, so the comparison measures progress
 on this corpus only.
+
+## Detached leading colons and narrow decimal points
+
+The fast Accelerate build at `0275652` ran 7,558 focused readings,
+then read 54,234 regions per engine across all 636 scans. The crops,
+weights, 496,768 reference characters, line mode and beam width of
+one match `ffbff26`.
+
+| Model | Edits | New CER | Exact regions | Better / equal / worse pages |
+|---|---:|---:|---:|---:|
+| Kraken | 135,863 → 135,841 | 27.345% | 29,320 → 29,329 | 14 / 622 / 0 |
+| Tesseract | 128,910 → 128,897 | 25.947% | 34,417 → 34,428 | 10 / 626 / 0 |
+
+* The recognizer sometimes emitted a leading space while missing the
+  colon before it. When two short bands of ink precede a word gap,
+  the model now resamples the dots at two widths and decodes the
+  local scores together with the original scores from the space onward.
+  This recovered 21 colons, including the one before `1223`. Each
+  recovered box overlapped the measured dots and stayed clear of the
+  following word. The existing tokens kept their timing and codec entries.
+* A small decimal point can have only one clear column between it
+  and the adjacent digit. Resampling the point independently preserves
+  that separation and all neighboring digit pixels. Two agreeing
+  readings recovered 14 points, including `636` → `6.36`.
+
+Of 35 improved readings, 20 became exact. No region gained edits.
+A single worker reproduced every change and one historical control
+per engine. All 95 checked word boxes stayed within their crops.
+
+The remaining mismatch counts were 24,905 for Kraken and 19,806 for Tesseract.
+The saved Kraken 7.3 baseline and Tesseract 5.5.4 PSM 13 results had
+149,164 and 148,843 edits respectively. This build had fewer edits overall
+and more edits on 39 pages against Kraken and 7 against Tesseract.
+These scans guided development, so the comparison measures progress
+on this corpus only.
