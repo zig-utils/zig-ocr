@@ -24,7 +24,7 @@ pub const View = struct {
     box: BBox,
     margins: [2]u32 = .{ 2, 3 },
     paper: u8 = 255,
-    kind: union(enum) { oval, closed, stem, initial: ?u8, stop, bar, capital: Capital, point: struct { skip: usize, equal_margins: bool = false } } = .oval,
+    kind: union(enum) { oval, closed, stem, initial: ?u8, leading: u8, stop, bar, capital: Capital, point: struct { skip: usize, equal_margins: bool = false } } = .oval,
     outline: ?Core = null,
 
     // Resample the entire ink group on one horizontal grid. Both
@@ -764,6 +764,52 @@ test "initial resampling retains the entire detached period mapping" {
     try std.testing.expect(!Initial.hook.confirms(codec, before, after));
 }
 
+// A tittle can touch the shaft after downsampling. Require a dip
+// in row weight between the dot and the neighboring x-height.
+fn dottedStem(b: Core, height: u32) bool {
+    if (b.h < height + 2 or b.h > 2 * height or 3 * b.w > 2 * b.h) return false;
+    var peak: u32 = 0;
+    var valley: u32 = std.math.maxInt(u32);
+    for (0..b.h - height + 2) |y| {
+        var weight: u32 = 0;
+        for (0..b.w) |x| weight += b.ink(@intCast(x), @intCast(y));
+        if (y < b.h - height) peak = @max(peak, weight);
+        if (y > 0 and y <= b.h - height and weight < valley and weight < peak) valley = weight;
+        if (y >= b.h - height and 4 * @as(u64, valley) < 3 * @as(u64, @min(peak, weight))) return true;
+    }
+    return false;
+}
+
+// A single decoded letter can cover two advances. Re-establish
+// the common baseline before sampling the entire pair together.
+pub fn leadingLetter(a: std.mem.Allocator, src: GrayImage, box: BBox) !?View {
+    if (src.height < 6 or src.height > max_height or src.width > 4 * src.height) return null;
+    var runs = Runs.init(src) orelse return null;
+    var first = runs.next() orelse return null;
+    const second = runs.next() orelse return null;
+    if (runs.next() != null or second.height() < 6 or second.end - second.start < 3 or
+        @abs(@as(i64, first.bottom) - second.bottom) > 1 or
+        2 * (second.start - first.end) > second.height()) return null;
+    const b = Core.fromRun(runs, first);
+    if (b.w < 3 or b.h < 5 or 2 * b.h < second.height()) return null;
+    const letter: u8 = if (dottedStem(b, second.height()))
+        'i'
+    else if (b.h <= second.height() + 1 and 3 * b.w >= 2 * b.h and 4 * b.w <= 5 * b.h and openCenter(b))
+        'o'
+    else
+        return null;
+    first.add(second);
+    const w = first.end - first.start;
+    const h = first.height();
+    return .{
+        .kind = .{ .leading = letter },
+        .image = try src.crop(a, first.start, first.top, w, h),
+        .box = project(src.width, first.start, w, box),
+        .margins = .{ (h + 5) / 10, (3 * h + 5) / 10 },
+        .paper = runs.paper,
+    };
+}
+
 const Capital = struct {
     index: usize,
     companion: ?u8 = null,
@@ -975,4 +1021,34 @@ test "both letters in a remeasured pair must match their full codec entries" {
     try std.testing.expect(!confirmsCapital(.{ .index = 1 }, codec, before, after));
     next[0].mapping = 4;
     try std.testing.expect(!confirmsCapital(pair, codec, before, after));
+}
+
+test "an omitted leading letter needs a separate bowl or tittle on the shared baseline" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 18, 14, 240);
+    defer src.deinit(a);
+    const box = BBox{ .x = 2, .y = 0, .w = 36, .h = 28 };
+    for (4..12) |y| {
+        const row = src.rowMut(@intCast(y));
+        row[2] = 10;
+        row[7] = 10;
+        @memset(row[10..15], 10);
+    }
+    @memset(src.rowMut(4)[2..8], 10);
+    @memset(src.rowMut(11)[2..8], 10);
+    const bowl = (try leadingLetter(a, src, box)).?;
+    defer bowl.image.deinit(a);
+    try std.testing.expectEqual(@as(u8, 'o'), bowl.kind.leading);
+    try std.testing.expectEqual(@as(u32, 6), bowl.box.x);
+    try std.testing.expectEqual(@as(u32, 26), bowl.box.w);
+    for (1..12) |y| {
+        const row = src.rowMut(@intCast(y));
+        @memset(row[2..8], 240);
+        @memset(row[3..6], 10);
+    }
+    try std.testing.expect(try leadingLetter(a, src, box) == null);
+    @memset(src.rowMut(3)[3..6], 240);
+    const dotted = (try leadingLetter(a, src, box)).?;
+    defer dotted.image.deinit(a);
+    try std.testing.expectEqual(@as(u8, 'i'), dotted.kind.leading);
 }

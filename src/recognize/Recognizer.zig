@@ -2276,6 +2276,15 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
             return result;
         }
     }
+    if (before.spans.len == 1 and before.text.len == 1 and std.ascii.isLower(before.text[0])) {
+        if (try @import("isolated.zig").leadingLetter(tmp, src, box)) |view| {
+            const pair = if (view.kind.leading == 'i') try view.letterPitch(tmp, 12) else view;
+            if (try confirmShape(a, tmp, line, net, pair, before, opts)) |result| {
+                before.deinit(a);
+                return result;
+            }
+        }
+    }
     if (before.spans.len == 2 and std.mem.eql(u8, before.spans[1].text(net.codec), ".")) {
         const body = before.spans[0].text(net.codec);
         if (body.len == 1) {
@@ -2501,6 +2510,10 @@ fn confirmShape(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allo
         const stop = view.kind == .stop;
         const matches = if (view.kind == .point)
             figures.confirmsLeadingPoint(net.codec, dec, after, view.kind.point.skip)
+        else if (view.kind == .leading)
+            after.spans.len == 2 and after.confidence >= 80 and
+                after.spans[1].mapping == dec.spans[0].mapping and after.spans[1].label == dec.spans[0].label and
+                std.mem.eql(u8, after.spans[0].text(net.codec), &.{view.kind.leading})
         else if (view.kind == .capital)
             @import("isolated.zig").confirmsCapital(view.kind.capital, net.codec, dec, after)
         else if (stop)
