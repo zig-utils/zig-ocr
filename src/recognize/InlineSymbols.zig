@@ -42,7 +42,10 @@ fn plausible(text: []const u8, i: usize, proposed: u8, height: u32, body: u32) b
     if (height * 2 < body) return false;
     return switch (proposed) {
         '/' => edge and number,
-        '$' => number,
+        // Currency attaches to the outside of an amount. A stroke
+        // crossing a digit in a longer number is not a currency prefix.
+        '$' => (std.ascii.isDigit(right) and std.mem.indexOfScalar(u8, " (:=+-", left) != null) or
+            (std.ascii.isDigit(left) and std.mem.indexOfScalar(u8, " )", right) != null),
         '%' => std.ascii.isDigit(left) or (right == ' ' and std.ascii.isAlphabetic(left)),
         '+' => !(std.ascii.isAlphabetic(left) and std.ascii.isAlphabetic(right)),
         '?' => std.ascii.isAlphabetic(left) and right == ' ',
@@ -63,6 +66,19 @@ fn positioned(mark: u8, ink: projection.Bounds, body: projection.Bounds, width: 
             4 * (ink.top - body.top) >= h and 2 * (ink.bottom + ink.top - 2 * body.top) <= 3 * h,
         else => true,
     };
+}
+
+// A form rule through a character can add what looks like a vertical
+// stem. If the stroke continues to both edges there is no visible end
+// from which to establish that it belongs to the glyph.
+fn throughStroke(runs: projection.Runs, ink: projection.Bounds) bool {
+    if (ink.top != 0 or ink.bottom != runs.src.height) return false;
+    for (ink.start..ink.end) |x| {
+        for (0..runs.src.height) |y| {
+            if (!runs.ink(runs.src.row(@intCast(y))[x])) break;
+        } else return true;
+    }
+    return false;
 }
 
 pub fn recognize(a: std.mem.Allocator, tmp: std.mem.Allocator, src: GrayImage, codec: Codec, line: ctc.DecodedSequence, grid: Field.Grid) !?ctc.DecodedSequence {
@@ -95,7 +111,7 @@ pub fn recognize(a: std.mem.Allocator, tmp: std.mem.Allocator, src: GrayImage, c
     var changed = false;
     for (glyphs[0..count], 0..) |g, k| {
         const token = line.spans[g.index];
-        if (token.prob >= 0.99 or @max(g.ink.height(), g.ink.end - g.ink.start) < 4) continue;
+        if (token.prob >= 0.99 or @max(g.ink.height(), g.ink.end - g.ink.start) < 4 or throughStroke(runs, g.ink)) continue;
         const left = if (k == 0) 0 else (glyphs[k - 1].ink.end + g.ink.start) / 2;
         const right = if (k + 1 == count) src.width else (g.ink.end + glyphs[k + 1].ink.start + 1) / 2;
         const crop = try src.crop(tmp, left, 0, right - left, src.height);
@@ -174,6 +190,9 @@ test "symbol context keeps decimal points, letter strokes and existing separator
     try std.testing.expect(!plausible("NAME:", 3, ':', 6, 9));
     try std.testing.expect(plausible("R8D", 1, '&', 12, 13));
     try std.testing.expect(plausible("481", 0, '$', 13, 13));
+    try std.testing.expect(plausible("Fee:58.20", 4, '$', 12, 14));
+    try std.testing.expect(!plausible("7856", 2, '$', 14, 14));
+    try std.testing.expect(!plausible("785/6", 2, '$', 14, 14));
 }
 
 test "narrow marks need intact side margins and a dash near the body center" {
@@ -184,4 +203,21 @@ test "narrow marks need intact side margins and a dash near the body center" {
     try std.testing.expect(positioned(':', .{ .start = 1, .end = 4, .top = 7, .bottom = 22 }, body, 43));
     try std.testing.expect(!positioned(':', .{ .start = 0, .end = 2, .top = 7, .bottom = 22 }, body, 43));
     try std.testing.expect(!positioned(':', .{ .start = 41, .end = 43, .top = 7, .bottom = 22 }, body, 43));
+}
+
+test "an unbroken vertical rule across a glyph has no observed endpoints" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 14, 18, 230);
+    defer src.deinit(a);
+    for (0..18) |y| src.set(6, @intCast(y), 20);
+    for ([_]u32{ 2, 8, 15 }) |y| @memset(src.rowMut(y)[3..11], 20);
+    for (0..2) |_| {
+        var runs = projection.Runs.init(src).?;
+        const ink = runs.next().?;
+        try std.testing.expect(throughStroke(runs, ink));
+        src.set(6, 12, runs.paper);
+        try std.testing.expect(!throughStroke(runs, ink));
+        src.set(6, 12, src.row(11)[6]);
+        for (src.pixels) |*px| px.* = 255 - px.*;
+    }
 }
