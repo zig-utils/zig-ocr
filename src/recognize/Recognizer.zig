@@ -2105,7 +2105,8 @@ const Field = union(enum) {
             .slash, .sign, .initial, .leading_stem => src.resizeLanczos3(a, width, src.height),
             .prefix => |s| s.expand(a, src, second),
             inline .gap, .detached, .slashed, .stem, .dash => |f| f.sample(a, src, second),
-            inline .percent, .amount => |p| p.strip.sample(a, src, second),
+            .percent => |p| p.strip.sample(a, src, second),
+            .amount => |p| p.sample(a, src, second),
             .point => |m| m.strip.?.sample(a, src, second),
             .mark => |m| if (m.compact) |c|
                 c.sample(a, src, second)
@@ -2223,7 +2224,15 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
         return original;
     // A suffix can itself need a recurrent restart. Use the same
     // field reader on both grids so the complete reading is checked.
-    const result = try confirmGrids(a, tmp, line, net, src, box, opts, before, field, predictFields) orelse return original;
+    var candidate = try confirmGrids(a, tmp, line, net, src, box, opts, before, field, predictFields);
+    // Tight crops can put the baseline against the edge of the input
+    // grid. Recheck both pitches with paper above and below the field.
+    if (candidate == null and field == .amount) {
+        var point = field.amount;
+        point.include_margin = true;
+        candidate = try confirmGrids(a, tmp, line, net, src, box, opts, before, .{ .amount = point }, predictFields);
+    }
+    const result = candidate orelse return original;
     before.deinit(a);
     return result;
 }

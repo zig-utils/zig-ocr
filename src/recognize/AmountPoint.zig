@@ -10,6 +10,16 @@ const Point = @This();
 
 index: usize,
 strip: @import("GlyphStrip.zig"),
+paper: u8,
+margin: u32,
+include_margin: bool = false,
+
+pub fn sample(self: Point, a: std.mem.Allocator, src: GrayImage, second: bool) !GrayImage {
+    const expanded = try self.strip.sample(a, src, second);
+    if (!self.include_margin) return expanded;
+    defer expanded.deinit(a);
+    return expanded.pad(a, 0, self.margin, 0, self.margin, self.paper);
+}
 
 fn separator(text: []const u8) ?usize {
     if (text.len < 4) return null;
@@ -80,7 +90,12 @@ pub fn measure(src: GrayImage, text: []const u8) ?Point {
         !compact(runs, dot)) return null;
     const first = @max(w + 1, (h + 2) / 4);
     const second = @max(first + 1, (3 * h + 5) / 10);
-    return .{ .index = index, .strip = .{ .glyph = dot, .widths = .{ first, second } } };
+    return .{
+        .index = index,
+        .strip = .{ .glyph = dot, .widths = .{ first, second } },
+        .paper = runs.paper,
+        .margin = (3 * h + 5) / 10,
+    };
 }
 
 pub fn confirms(self: Point, codec: Codec, before: ctc.DecodedSequence, after: ctc.DecodedSequence) bool {
@@ -132,6 +147,31 @@ test "a two-place amount requires baseline support and excludes thousands and co
     try std.testing.expect(measure(src, "1,23") == null);
 }
 
+test "vertical context preserves the original digit columns and the suffix projection" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 30, 20, 14);
+    defer src.deinit(a);
+    for (0..20) |y| {
+        const row = src.rowMut(@intCast(y));
+        @memset(row[2..6], 240);
+        @memset(row[16..26], 240);
+        if (y >= 16) @memset(row[10..13], 240);
+    }
+    var point = measure(src, "1,23").?;
+    point.include_margin = true;
+    const view = try point.sample(a, src, true);
+    defer view.deinit(a);
+    try std.testing.expectEqual(@as(u32, 32), view.height);
+    try std.testing.expectEqual(@as(u32, 33), view.width);
+    try std.testing.expectEqual(@as(u8, 14), view.row(0)[2]);
+    try std.testing.expectEqualSlices(u8, src.row(0)[0..10], view.row(6)[0..10]);
+    try std.testing.expectEqualSlices(u8, src.row(19)[13..], view.row(25)[16..]);
+    const map = try point.strip.boundaries(a, view.width);
+    defer a.free(map);
+    try std.testing.expectEqual(@as(u32, 16), map[19]);
+    try std.testing.expectEqual(src.width, map[view.width]);
+}
+
 test "a separator can change without splitting a digit or replacing the suffix codec entry" {
     const a = std.testing.allocator;
     const codec = try Codec.initFromMappings(a, &.{
@@ -156,7 +196,7 @@ test "a separator can change without splitting a digit or replacing the suffix c
     var y = "12.34SR".*;
     const before = ctc.DecodedSequence{ .text = &x, .spans = &prior, .confidence = 95, .entropy = 0.03 };
     const after = ctc.DecodedSequence{ .text = &y, .spans = &next, .confidence = 90, .entropy = 0.05 };
-    const point = Point{ .index = 2, .strip = .{ .glyph = .{}, .widths = .{ 5, 6 } } };
+    const point = Point{ .index = 2, .strip = .{ .glyph = .{}, .widths = .{ 5, 6 } }, .paper = 255, .margin = 6 };
     try std.testing.expect(point.confirms(codec, before, after));
     next[3].mapping = 5;
     try std.testing.expect(!point.confirms(codec, before, after));
