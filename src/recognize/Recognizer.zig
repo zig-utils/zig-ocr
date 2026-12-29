@@ -2059,6 +2059,7 @@ const AlignedStem = @import("AlignedStem.zig");
 // selected geometry for both inferences and the inverse projection.
 const Field = union(enum) {
     slashed: @import("SlashedFigure.zig"),
+    amount: @import("AmountPoint.zig"),
     mark: figures.Mark,
     point: figures.Mark,
     percent: @import("Percent.zig"),
@@ -2093,7 +2094,7 @@ const Field = union(enum) {
         return switch (self) {
             .slash, .sign, .initial, .leading_stem => .scaled,
             .slashed, .stem => .original,
-            .prefix, .detached, .point, .percent, .dash => .mapped,
+            .prefix, .detached, .point, .percent, .dash, .amount => .mapped,
             .gap => |g| if (g.expansion == null) .scaled else .mapped,
             .mark => |m| if (m.compact != null) .mapped else if (m.widen or m.faint != null or m.weak != null) .original else .scaled,
         };
@@ -2104,7 +2105,7 @@ const Field = union(enum) {
             .slash, .sign, .initial, .leading_stem => src.resizeLanczos3(a, width, src.height),
             .prefix => |s| s.expand(a, src, second),
             inline .gap, .detached, .slashed, .stem, .dash => |f| f.sample(a, src, second),
-            .percent => |p| p.strip.sample(a, src, second),
+            inline .percent, .amount => |p| p.strip.sample(a, src, second),
             .point => |m| m.strip.?.sample(a, src, second),
             .mark => |m| if (m.compact) |c|
                 c.sample(a, src, second)
@@ -2120,7 +2121,7 @@ const Field = union(enum) {
             .leading_stem => AlignedStem.confirmsLeading(net.codec, before, after),
             .slash => figures.confirmsSlash(net.codec, before, after),
             .sign, .dash => figures.confirmsSign(net.codec, before, after),
-            inline .prefix, .gap, .detached, .slashed, .initial, .stem, .percent => |f| f.confirms(net.codec, before, after),
+            inline .prefix, .gap, .detached, .slashed, .initial, .stem, .percent, .amount => |f| f.confirms(net.codec, before, after),
             .mark, .point => |m| figures.supports(net.codec, before, after, m),
         };
     }
@@ -2129,7 +2130,7 @@ const Field = union(enum) {
         std.debug.assert(self.grid() == .mapped);
         return switch (self) {
             .slashed, .slash, .sign, .initial, .stem, .leading_stem => unreachable,
-            .percent => |p| p.strip.boundaries(a, width),
+            inline .percent, .amount => |p| p.strip.boundaries(a, width),
             .point => |m| m.strip.?.boundaries(a, width),
             .mark => |m| m.compact.?.boundaries(a, width),
             inline .prefix, .gap, .detached, .dash => |f| f.boundaries(a, width),
@@ -2209,6 +2210,20 @@ fn predictSegment(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Netw
 }
 
 fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
+    const original = try predictFields(a, tmp, line, net, src, box, opts);
+    const before = original.prediction.dec;
+    errdefer before.deinit(a);
+    if (original.mapping != null or net.input_width != 0 or
+        (net.norm_mode != .tesseract_signed and (net.seg_type != .baselines or net.one_channel_mode != 'L'))) return original;
+    const point = @import("AmountPoint.zig").measure(src, before.text) orelse return original;
+    // A suffix can itself need a recurrent restart. Use the same
+    // field reader on both grids so the complete reading is checked.
+    const result = try confirmGrids(a, tmp, line, net, src, box, opts, before, .{ .amount = point }, predictFields) orelse return original;
+    before.deinit(a);
+    return result;
+}
+
+fn predictFields(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
     const signed = net.norm_mode == .tesseract_signed;
     const original = try predictIsolatedShape(a, tmp, line, net, src, box, opts);
     const before = original.prediction.dec;
@@ -2380,6 +2395,10 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
 }
 
 fn confirmField(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions, before: ctc.DecodedSequence, field: Field) !?LinePrediction {
+    return confirmGrids(a, tmp, line, net, src, box, opts, before, field, predictSparseInk);
+}
+
+fn confirmGrids(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions, before: ctc.DecodedSequence, field: Field, comptime predict: anytype) !?LinePrediction {
     const signed = net.norm_mode == .tesseract_signed;
     const grid = field.grid();
 
@@ -2410,7 +2429,7 @@ fn confirmField(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allo
             bounds.x = 0;
             bounds.w = sample.width;
         }
-        var view = predictSparseInk(a, tmp, line, net, sample, bounds, opts) catch |err| switch (err) {
+        var view = predict(a, tmp, line, net, sample, bounds, opts) catch |err| switch (err) {
             error.InvalidDimensions, error.ImageTooLarge => return null,
             else => return err,
         };
