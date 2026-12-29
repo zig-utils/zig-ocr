@@ -425,12 +425,85 @@ pub fn leadingSign(src: GrayImage, text: []const u8) ?Sign {
     return field;
 }
 
+// A slash before a short number can occupy the advance of a seven.
+// Check the actual ink path before varying the horizontal pitch.
+// A seven or Z has a broad bar, even if its diagonal has the same slope.
+pub fn leadingSlash(src: GrayImage, text: []const u8) bool {
+    if (text.len < 2 or text.len > src.width or (text[0] != '7' and text[0] != 'Z')) return false;
+    for (text[1..]) |c| if (!std.ascii.isDigit(c)) return false;
+    var runs = projection.Runs.init(src) orelse return false;
+    const stroke = runs.next() orelse return false;
+    const w = stroke.end - stroke.start;
+    const h = stroke.height();
+    if (h < 7 or w < 4 or w > h) return false;
+    var digits = runs.next() orelse return false;
+    while (runs.next()) |run| digits.add(run);
+    if (h < digits.height() or h > 2 * digits.height() or
+        stroke.top > digits.top + 1 or stroke.bottom + 1 < digits.bottom) return false;
+
+    // Track centers in half-pixels and allow one pixel of raster error.
+    const first = strokeCenter(runs, stroke, stroke.top) orelse return false;
+    const last = strokeCenter(runs, stroke, stroke.bottom - 1) orelse return false;
+    if (first < last + w or 3 * (first - last) < 2 * h) return false;
+    for (1..h - 1) |i| {
+        const y: u32 = @intCast(i);
+        const c = strokeCenter(runs, stroke, stroke.top + y) orelse return false;
+        const expected = @as(i64, first) * (h - 1 - y) + @as(i64, last) * y;
+        if (@abs(@as(i64, c) * (h - 1) - expected) > 2 * (h - 1)) return false;
+    }
+    return true;
+}
+
+fn strokeCenter(runs: projection.Runs, stroke: Bounds, y: u32) ?u32 {
+    const row = runs.src.row(y);
+    var start = stroke.start;
+    while (start < stroke.end and !runs.ink(row[start])) start += 1;
+    if (start == stroke.end) return null;
+    var end = start + 1;
+    while (end < stroke.end and runs.ink(row[end])) end += 1;
+    if (2 * (end - start) > stroke.end - stroke.start) return null;
+    for (row[end..stroke.end]) |v| if (runs.ink(v)) return null;
+    return start + end - 1;
+}
+
+test "a leading slash is one straight stroke without the top bar of a seven" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 18, 14, 225);
+    defer src.deinit(a);
+    for (0..12) |y| {
+        const row = src.rowMut(@intCast(y + 1));
+        const x = 7 - y / 2;
+        @memset(row[x..][0..2], 25);
+        @memset(row[13..15], 25);
+    }
+    for (0..2) |_| {
+        try std.testing.expect(leadingSlash(src, "71"));
+        try std.testing.expect(!leadingSlash(src, "7A"));
+        for (src.pixels) |*v| v.* = 255 - v.*;
+    }
+    src.set(7, 7, 25);
+    try std.testing.expect(!leadingSlash(src, "71"));
+    src.set(7, 7, 225);
+    @memset(src.rowMut(1)[2..9], 25);
+    try std.testing.expect(!leadingSlash(src, "71"));
+}
+
 pub fn confirmsSign(codec: Codec, original: ctc.DecodedSequence, candidate: ctc.DecodedSequence) bool {
     if (candidate.confidence < 80 or original.text.len == 0 or original.spans.len != original.text.len) return false;
     const skip: usize = @intFromBool(original.text[0] == '~');
+    return confirmsPrefix(codec, original, candidate, skip, '-');
+}
+
+pub fn confirmsSlash(codec: Codec, original: ctc.DecodedSequence, candidate: ctc.DecodedSequence) bool {
+    if (original.text.len < 2 or original.spans.len != original.text.len or candidate.confidence < 80 or
+        !std.mem.eql(u8, original.spans[0].text(codec), original.text[0..1])) return false;
+    return confirmsPrefix(codec, original, candidate, 1, '/');
+}
+
+fn confirmsPrefix(codec: Codec, original: ctc.DecodedSequence, candidate: ctc.DecodedSequence, skip: usize, prefix: u8) bool {
     if (candidate.spans.len != original.spans.len + 1 - skip or
-        candidate.text.len != candidate.spans.len or candidate.text[0] != '-' or
-        !std.mem.eql(u8, candidate.spans[0].text(codec), "-") or
+        candidate.text.len != candidate.spans.len or candidate.text[0] != prefix or
+        !std.mem.eql(u8, candidate.spans[0].text(codec), &.{prefix}) or
         !std.mem.eql(u8, original.text[skip..], candidate.text[1..])) return false;
     for (original.spans[skip..], candidate.spans[1..]) |before, after| {
         if (before.label != after.label or before.mapping != after.mapping) return false;

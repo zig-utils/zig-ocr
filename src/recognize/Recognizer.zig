@@ -2060,11 +2060,13 @@ const Field = union(enum) {
     slashed: @import("SlashedFigure.zig"),
     mark: figures.Mark,
     sign: figures.Sign,
+    slash,
     detached: @import("Detached.zig"),
     gap: @import("WordGap.zig"),
 
     fn measure(a: std.mem.Allocator, src: Image.GrayImage, text: []const u8) !?Field {
         if (figures.measure(src, text)) |m| return .{ .mark = m };
+        if (figures.leadingSlash(src, text)) return .slash;
         if (figures.leadingSign(src, text)) |s| return .{ .sign = s };
         if (@import("Detached.zig").measure(src, text)) |d| return .{ .detached = d };
         if (@import("WordGap.zig").measure(src, text)) |g| return .{ .gap = g };
@@ -2076,6 +2078,7 @@ const Field = union(enum) {
 
     fn grid(self: Field) Grid {
         return switch (self) {
+            .slash => .scaled,
             .slashed => .original,
             .sign, .detached => .mapped,
             .gap => |g| if (g.expansion == null) .scaled else .mapped,
@@ -2085,6 +2088,7 @@ const Field = union(enum) {
 
     fn sample(self: Field, a: std.mem.Allocator, src: Image.GrayImage, second: bool, width: u32) !Image.GrayImage {
         return switch (self) {
+            .slash => src.resizeLanczos3(a, width, src.height),
             .sign => |s| s.expand(a, src, second),
             inline .gap, .detached, .slashed => |f| f.sample(a, src, second),
             .mark => |m| if (m.compact) |c|
@@ -2098,6 +2102,7 @@ const Field = union(enum) {
 
     fn supports(self: Field, net: *const Network, before: ctc.DecodedSequence, after: ctc.DecodedSequence) bool {
         return switch (self) {
+            .slash => figures.confirmsSlash(net.codec, before, after),
             .sign => figures.confirmsSign(net.codec, before, after),
             inline .gap, .detached, .slashed => |f| f.confirms(net.codec, before, after),
             .mark => |m| figures.supports(net.codec, before, after, m),
@@ -2107,7 +2112,7 @@ const Field = union(enum) {
     fn boundaries(self: Field, a: std.mem.Allocator, width: u32) ![]const u32 {
         std.debug.assert(self.grid() == .mapped);
         return switch (self) {
-            .slashed => unreachable,
+            .slashed, .slash => unreachable,
             .mark => |m| m.compact.?.boundaries(a, width),
             inline .sign, .gap, .detached => |f| f.boundaries(a, width),
         };
@@ -2144,11 +2149,13 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
     // signed input grid, a narrow dot can occupy too few horizontal
     // samples to separate it from a comma. Check two pitches, keeping
     // the original source coordinates for projection in both cases.
-    const widths = if (signed)
+    const widths = if (field == .slash)
+        [_]u32{ (3 * src.width + 2) / 5, (7 * src.width + 5) / 10 }
+    else if (signed)
         [_]u32{ (7 * src.width + 3) / 6, (4 * src.width + 1) / 3 }
     else
         [_]u32{ (5 * src.width + 3) / 6, (3 * src.width + 2) / 4 };
-    if (field == .mark and grid == .scaled and (widths[0] == widths[1] or widths[0] == src.width)) return original;
+    if (grid == .scaled and (widths[0] == widths[1] or widths[0] == src.width)) return original;
     var probe: ?Prediction = null;
     defer if (probe) |first| first.dec.deinit(a);
     for (widths, 0..) |width, index| {
