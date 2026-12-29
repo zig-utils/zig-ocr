@@ -2215,10 +2215,15 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
     errdefer before.deinit(a);
     if (original.mapping != null or net.input_width != 0 or
         (net.norm_mode != .tesseract_signed and (net.seg_type != .baselines or net.one_channel_mode != 'L'))) return original;
-    const point = @import("AmountPoint.zig").measure(src, before.text) orelse return original;
+    const field: Field = if (@import("AmountPoint.zig").measure(src, before.text)) |point|
+        .{ .amount = point }
+    else if (@import("WeakPoint.zig").core(src, before.text)) |dot|
+        .{ .mark = .{ .index = dot.index, .weak = dot } }
+    else
+        return original;
     // A suffix can itself need a recurrent restart. Use the same
     // field reader on both grids so the complete reading is checked.
-    const result = try confirmGrids(a, tmp, line, net, src, box, opts, before, .{ .amount = point }, predictFields) orelse return original;
+    const result = try confirmGrids(a, tmp, line, net, src, box, opts, before, field, predictFields) orelse return original;
     before.deinit(a);
     return result;
 }

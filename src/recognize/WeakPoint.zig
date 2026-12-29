@@ -13,6 +13,29 @@ floor: u32,
 peak: u32,
 
 pub fn findIn(grid: projection.Runs, space: ?usize, length: usize) ?WeakPoint {
+    return find(grid, space, length, false);
+}
+
+// Recheck only the core of a faint stop between figures. A tiny
+// component can share its bounding row with the scanner fringe.
+pub fn core(src: GrayImage, text: []const u8) ?WeakPoint {
+    if (text.len < 3 or src.height < 8 or src.height > 128 or text.len > src.width) return null;
+    const sign: usize = @intFromBool(text[0] == '-');
+    const field = text[sign..];
+    var space: ?usize = null;
+    for (field, 0..) |v, i| {
+        if (std.ascii.isDigit(v)) continue;
+        if (v != ' ' or i == 0 or i + 3 != field.len) return null;
+        space = i;
+    }
+    var grid = projection.Runs.init(src) orelse return null;
+    if (sign != 0) _ = grid.next() orelse return null;
+    var point = find(grid, space, field.len, true) orelse return null;
+    point.index += sign;
+    return point;
+}
+
+fn find(grid: projection.Runs, space: ?usize, length: usize, isolate: bool) ?WeakPoint {
     const src = grid.src;
     var runs = grid;
     var field: Bounds = .{};
@@ -62,17 +85,22 @@ pub fn findIn(grid: projection.Runs, space: ?usize, length: usize) ?WeakPoint {
         .top = base - h / 3,
         .bottom = @min(src.height, base + @max(1, h / 12)),
     };
-    if (measure(grid, gap, 1, base, h, index)) |point| return point;
+    if (isolate) {
+        const digits = length - @as(usize, @intFromBool(space != null));
+        if (index + 2 != digits or width < 6 or 4 * width < h) return null;
+        return measure(grid, gap, @max(2, width / 4), base, h, index, true);
+    }
+    if (measure(grid, gap, 1, base, h, index, false)) |point| return point;
 
     // In a wide gap, blurred edges of the adjacent figures can set
     // both the noise floor and the peak. Sample the central half
     // separately, retaining a guard column outside each edge.
     const inset = width / 4;
     if (inset <= 1) return null;
-    return measure(grid, gap, inset, base, h, index);
+    return measure(grid, gap, inset, base, h, index, false);
 }
 
-fn measure(grid: projection.Runs, gap: Bounds, inset: u32, base: u32, h: u32, index: usize) ?WeakPoint {
+fn measure(grid: projection.Runs, gap: Bounds, inset: u32, base: u32, h: u32, index: usize, isolate: bool) ?WeakPoint {
     const src = grid.src;
     var area = gap;
     area.start += inset;
@@ -97,15 +125,29 @@ fn measure(grid: projection.Runs, gap: Bounds, inset: u32, base: u32, h: u32, in
     // the gap as well so a descending comma cannot be clipped to a dot.
     var dot: Bounds = .{};
     var samples: usize = 0;
+    var adjacent = false;
     for (area.top..src.height) |y| {
         for (area.start..area.end) |x| {
             if (2 * ink(grid.paper, src.row(@intCast(y))[x]) < peak + floor) continue;
             if (y >= area.bottom or y == area.top) return null;
             dot.add(.{ .start = @intCast(x), .end = @intCast(x + 1), .top = @intCast(y), .bottom = @intCast(y + 1) });
+            if (isolate and !adjacent) {
+                const row = src.row(@intCast(y));
+                const above = src.row(@intCast(y - 1));
+                adjacent = (x > area.start and 2 * ink(grid.paper, row[x - 1]) >= peak + floor) or
+                    (y > area.top and 2 * ink(grid.paper, above[x]) >= peak + floor);
+            }
             samples += 1;
         }
     }
-    if (samples < 3 or dot.height() < 2 or dot.end - dot.start < 2 or
+    if (isolate) {
+        // A clipped or undersampled dot can occupy only one row or
+        // column. Require neighboring ink at the same contrast,
+        // dense support and a stronger separation from local noise.
+        if (!adjacent or 8 * (peak - floor) < range or peak + 2 * floor < 3 * noise or
+            2 * samples < (dot.end - dot.start) * dot.height() or
+            3 * @max(dot.height(), dot.end - dot.start) > h or dot.bottom + h / 5 < base) return null;
+    } else if (samples < 3 or dot.height() < 2 or dot.end - dot.start < 2 or
         2 * @max(dot.height(), dot.end - dot.start) > h or dot.bottom + h / 4 < base) return null;
     // The first column outside a digit can still be its antialiased
     // edge. Require a separate guard between that fringe and the dot,
@@ -116,7 +158,7 @@ fn measure(grid: projection.Runs, gap: Bounds, inset: u32, base: u32, h: u32, in
         if (dot.start == area.start and 2 * ink(grid.paper, row[area.start - 1]) >= peak + floor) return null;
         if (dot.end == area.end and 2 * ink(grid.paper, row[area.end]) >= peak + floor) return null;
     }
-    return .{ .index = index, .area = area, .paper = grid.paper, .range = range, .floor = floor, .peak = peak };
+    return .{ .index = index, .area = if (isolate) dot else area, .paper = grid.paper, .range = range, .floor = floor, .peak = peak };
 }
 
 fn ink(paper: u8, v: u8) u32 {
@@ -195,4 +237,35 @@ test "a faint patch one column from a digit is not a detached point" {
         src.set(15, @intCast(y), 205);
     }
     try std.testing.expect(findIn(projection.Runs.init(src).?, null, 2) != null);
+}
+
+test "a faint decimal core needs contiguous ink above the measured paper floor" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 46, 30, 240);
+    defer src.deinit(a);
+    for (2..22) |row| {
+        const line = src.rowMut(@intCast(row));
+        @memset(line[1..11], 20);
+        @memset(line[21..31], 20);
+        @memset(line[34..44], 20);
+    }
+    try std.testing.expect(core(src, "1 23") == null);
+    src.set(15, 20, 190);
+    try std.testing.expect(core(src, "1 23") == null);
+    src.set(16, 20, 200);
+    src.set(17, 20, 230);
+    for (0..2) |_| {
+        const dot = core(src, "123").?;
+        try std.testing.expectEqual(@as(usize, 1), dot.index);
+        try std.testing.expect(core(src, "1 23") != null);
+        try std.testing.expect(core(src, "12 3") == null);
+        const img = try dot.enhance(a, src, false);
+        defer img.deinit(a);
+        try std.testing.expectEqual(src.at(17, 20), img.at(17, 20));
+        try std.testing.expect(img.at(15, 20) != src.at(15, 20));
+        for (src.pixels) |*v| v.* = 255 - v.*;
+    }
+    src.set(16, 20, 240);
+    src.set(17, 20, 190);
+    try std.testing.expect(core(src, "123") == null);
 }
