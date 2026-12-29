@@ -20,6 +20,15 @@ cells: [limit]Cell = undefined,
 len: usize,
 mixed: bool = false,
 
+/// Every source glyph must map to exactly one Unicode scalar. A
+/// multi-ID codec entry can still resolve to a single scalar.
+pub fn singleToken(token: ctc.CharSpan, codec: Codec, remaining: []const u8) ?[]const u8 {
+    const text = token.text(codec);
+    if (text.len == 0 or (std.unicode.utf8ByteSequenceLength(text[0]) catch return null) != text.len or
+        !std.mem.startsWith(u8, remaining, text)) return null;
+    return text;
+}
+
 fn parse(codec: Codec, line: ctc.DecodedSequence) ?Field {
     if (line.spans.len < 2 or line.spans.len > limit) return null;
     var result = Field{ .len = line.spans.len };
@@ -32,9 +41,7 @@ fn parse(codec: Codec, line: ctc.DecodedSequence) ?Field {
     var digits: usize = 0;
     var separator = false;
     for (line.spans, 0..) |span, i| {
-        const text = span.text(codec);
-        if (text.len == 0 or (std.unicode.utf8ByteSequenceLength(text[0]) catch return null) != text.len or
-            !std.mem.startsWith(u8, line.text[offset..], text)) return null;
+        const text = singleToken(span, codec, line.text[offset..]) orelse return null;
         const kind: Kind = if (word) blk: {
             if (std.ascii.isWhitespace(text[0])) return null;
             break :blk .letter;
@@ -67,6 +74,11 @@ pub const Grid = struct {
     steps: usize,
     scaled: u32,
     pad: u32,
+
+    pub fn overlaps(grid: Grid, token: ctc.CharSpan, width: u32, margin: u32, glyph: projection.Bounds) bool {
+        const peak = projection.columns(width, margin, token.start_t, token.end_t, grid.steps, grid.scaled, grid.pad) orelse return false;
+        return peak.end > glyph.start and peak.start < glyph.end;
+    }
 };
 
 fn aligned(self: *Field, runs: projection.Runs, spans: []const ctc.CharSpan, grid: Grid) bool {
@@ -93,8 +105,7 @@ fn aligned(self: *Field, runs: projection.Runs, spans: []const ctc.CharSpan, gri
     } else if (3 * shortest < 2 * h or widest > h) return false;
     for (cells, spans) |cell, token| {
         const glyph = cell.ink;
-        const peak = projection.columns(runs.src.width, h / 4, token.start_t, token.end_t, grid.steps, grid.scaled, grid.pad) orelse return false;
-        if (peak.end <= glyph.start or peak.start >= glyph.end) return false;
+        if (!grid.overlaps(token, runs.src.width, h / 4, glyph)) return false;
         switch (cell.kind) {
             .sign => if (2 * glyph.height() > h or glyph.top < body.top or glyph.bottom > body.bottom) return false,
             .separator => if (2 * glyph.height() > h or 2 * glyph.top < body.top + body.bottom) return false,
@@ -218,15 +229,28 @@ pub fn recognize(a: std.mem.Allocator, tmp: std.mem.Allocator, src: GrayImage, c
     const i = change.index;
     const old = line.spans[i];
     const token = change.symbol.span(codec, old) orelse return null;
-    const start = field.cells[i].offset;
-    const end = start + old.text(codec).len;
-    const spans = try a.dupe(ctc.CharSpan, line.spans);
+    var tokens: [limit]ctc.CharSpan = undefined;
+    const revised = tokens[0..field.len];
+    @memcpy(revised, line.spans);
+    revised[i] = token;
+    return try assemble(a, codec, revised, line.entropy);
+}
+
+/// Rebuild text from the verified token sequence. UTF-8 byte lengths
+/// can change independently of the number of frames or labels per token.
+pub fn assemble(a: std.mem.Allocator, codec: Codec, tokens: []const ctc.CharSpan, entropy: f32) !ctc.DecodedSequence {
+    const spans = try a.dupe(ctc.CharSpan, tokens);
     errdefer a.free(spans);
-    spans[i] = token;
-    const text = try std.mem.concat(a, u8, &.{ line.text[0..start], token.text(codec), line.text[end..] });
-    // Entropy describes the original CTC frames. Only the selected
-    // token and its contribution to mean confidence have changed.
-    return .{ .spans = spans, .text = text, .confidence = ctc.computeConfidence(spans), .entropy = line.entropy };
+    var length: usize = 0;
+    for (tokens) |token| length += token.text(codec).len;
+    const text = try a.alloc(u8, length);
+    var offset: usize = 0;
+    for (tokens) |token| {
+        const bytes = token.text(codec);
+        @memcpy(text[offset..][0..bytes.len], bytes);
+        offset += bytes.len;
+    }
+    return .{ .spans = spans, .text = text, .confidence = ctc.computeConfidence(spans), .entropy = entropy };
 }
 
 test "a signed decimal preserves neighboring frames, multibyte offsets and multi-ID digits" {
