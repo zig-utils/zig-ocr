@@ -1507,3 +1507,40 @@ inside their source crops.
 
 Kraken still missed 25,368 regions and Tesseract missed 20,165. These scans guided
 development, so the results measure progress on this corpus only.
+
+## Narrow receipt glyphs and omitted decimal points
+
+The fast Accelerate build at `60dbed0` ran 7,421 focused readings,
+then both engines read all 54,234 regions on 636 scans. The models,
+crops, line mode, beam width of one and 496,768 reference characters
+match `bdf729f`.
+
+| Model | Edits | New CER | Exact regions | Better / equal / worse pages |
+|---|---:|---:|---:|---:|
+| Kraken | 136,718 → 136,679 | 27.514% | 28,866 → 28,905 | 23 / 613 / 0 |
+| Tesseract | 129,303 → 129,234 | 26.015% | 34,069 → 34,137 | 45 / 591 / 0 |
+
+* A narrow letter separated from an amount by a wide gap can look like
+  another digit. The reader resamples that glyph at two widths based on
+  its height. It accepts a capital only if both readings agree on the
+  full line and preserve every preceding codec entry. The original
+  coordinates are restored for word boxes. This helped 24 Kraken and
+  18 Tesseract readings.
+* A faint point sometimes leaves no space in the decoded digits. The
+  reader checks local contrast in the widest gap and estimates its
+  position from the widths of both digit groups. Two readings must
+  restore the same point without changing any digit. Kraken recovered
+  10 points and Tesseract recovered 32.
+* A narrow flag on a standalone `1` can merge with its shaft during
+  pooling. A wider grid separates the strokes. The shape check also
+  tests the foot for curvature when the flag meets the crop edge.
+  Kraken recovered 5 ones and Tesseract recovered 19.
+
+All 108 changes reduced the edit count on receipts. Of these, 107
+became exact. Tesseract read `19,90 S` in place of `19,90 $`, still
+different from `19.80 S`. No form or historical reading changed.
+A single worker reproduced all changes and one historical control per
+engine. All 182 checked word boxes stayed within their source crops.
+
+Kraken still missed 25,329 regions and Tesseract missed 20,097. These scans
+guided development, so the results apply to this corpus only.
