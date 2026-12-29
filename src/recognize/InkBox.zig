@@ -100,7 +100,7 @@ fn checkSlash(self: Core, comptime closed: bool) bool {
     if (20 * difference > symmetry_limit * total) return false;
 
     var diagonal: u64 = 0;
-    var openings: u64 = 0;
+    var darker_opening: u64 = 0;
     // The waist of an eight or the bowl of a nine can fill the middle
     // rows. Before reflecting the outline, require both ends of the
     // slash to extend beyond this band into opposite quarters.
@@ -135,6 +135,7 @@ fn checkSlash(self: Core, comptime closed: bool) bool {
 
         // In the upper half, the open counter is to the left of
         // the slash. A half turn must reproduce that distribution.
+        var opening: u64 = 0;
         var counter: u64 = 0;
         var stroke: u64 = 0;
         for (h / 4..h / 2) |i| {
@@ -142,7 +143,7 @@ fn checkSlash(self: Core, comptime closed: bool) bool {
             for (w / 4..w / 2) |j| {
                 const x: u32 = @intCast(j);
                 const depth = if (flip) self.ink(w - 1 - x, h - 1 - y) else self.ink(x, y);
-                openings += depth;
+                opening += depth;
                 if (y >= stop) continue;
                 counter += depth;
                 stroke += if (flip) self.ink(x, h - 1 - y) else self.ink(w - 1 - x, y);
@@ -154,6 +155,7 @@ fn checkSlash(self: Core, comptime closed: bool) bool {
         if (closed) {
             if (5 * counter > 2 * area or stroke <= counter) return false;
         } else if (3 * counter > area or 20 * stroke <= 20 * counter + area) return false;
+        darker_opening = @max(darker_opening, opening);
         diagonal += stroke - counter;
     }
     if (!closed) return 5 * diagonal > area;
@@ -161,7 +163,8 @@ fn checkSlash(self: Core, comptime closed: bool) bool {
 
     // A six can have dark shoulders on opposite sides of the box but
     // no connecting stroke through the center. The crossing must be
-    // darker than the two openings, measured on the unmodified image.
+    // darker than each opening separately. An almost empty upper
+    // counter in a nine can hide a filled lower one in the average.
     const x0 = w / 2 - @max(1, w / 8);
     const y0 = h / 2 - @max(1, h / 12);
     var crossing: u64 = 0;
@@ -169,8 +172,8 @@ fn checkSlash(self: Core, comptime closed: bool) bool {
         for (x0..w - x0) |x| crossing += self.ink(@intCast(x), @intCast(y));
     }
     const center_area = (w - 2 * x0) * (h - 2 * y0);
-    const opening_area = 2 * (w / 2 - w / 4) * (h / 2 - h / 4);
-    return crossing * opening_area > openings * center_area;
+    const opening_area = (w / 2 - w / 4) * (h / 2 - h / 4);
+    return crossing * opening_area > darker_opening * center_area;
 }
 
 fn turn(self: Core, x: u32, y: u32) u32 {
@@ -217,6 +220,10 @@ test "a central bridge alone cannot establish a full diagonal" {
     try std.testing.expect(!box.closedSlash());
     for (14..18) |y| @memset(src.rowMut(@intCast(y))[3..5], 5);
     try std.testing.expect(box.closedSlash());
+    for (10..14) |y| @memset(src.rowMut(@intCast(y))[5..7], 185);
+    try std.testing.expect(box.closedSlash());
+    for (14..18) |y| @memset(src.rowMut(@intCast(y))[6..9], 155);
+    try std.testing.expect(!box.closedSlash());
     for (10..14) |y| @memset(src.rowMut(@intCast(y))[5..7], 245);
     try std.testing.expect(!box.closedSlash());
 }
