@@ -2062,9 +2062,13 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
     const mark = figures.measure(src, before.text);
     const sign = if (mark == null) figures.leadingSign(src, before.text) else null;
     const detached = if (mark == null and sign == null) @import("Detached.zig").measure(src, before.text) else null;
-    if (mark == null and sign == null and detached == null) return original;
+    const gap = if (mark == null and sign == null and detached == null)
+        @import("WordGap.zig").measure(src, before.text)
+    else
+        null;
+    if (mark == null and sign == null and detached == null and gap == null) return original;
     const compact = if (mark) |m| m.compact else null;
-    const remap = sign != null or compact != null or detached != null;
+    const remap = sign != null or compact != null or detached != null or gap != null;
     const pitch = mark != null and compact == null and mark.?.faint == null and mark.?.weak == null;
 
     // Wide ovals can resolve as capitals on a baseline model. On the
@@ -2082,6 +2086,8 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
         const sample = (if (sign) |field|
             field.expand(tmp, src, index == 1)
         else if (detached) |field|
+            field.sample(tmp, src, index == 1)
+        else if (gap) |field|
             field.sample(tmp, src, index == 1)
         else if (compact) |field|
             field.sample(tmp, src, index == 1)
@@ -2105,6 +2111,8 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
         const supported = if (sign != null)
             figures.confirmsSign(net.codec, before, next)
         else if (detached) |field|
+            field.confirms(net.codec, before, next)
+        else if (gap) |field|
             field.confirms(net.codec, before, next)
         else
             figures.supports(net.codec, before, next, mark.?);
@@ -2132,6 +2140,8 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
                 const boundaries = if (sign) |field|
                     try field.boundaries(line, sample.width)
                 else if (detached) |field|
+                    try field.boundaries(line, sample.width)
+                else if (gap) |field|
                     try field.boundaries(line, sample.width)
                 else
                     try compact.?.boundaries(line, sample.width);
