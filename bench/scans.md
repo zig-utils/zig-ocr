@@ -2408,3 +2408,58 @@ that still differ from the reference.
 |---|---:|---:|---:|---:|
 | Kraken | 25,419 → 24,609 | 810 | 266 | 400 / 236 / 0 |
 | Tesseract | 20,175 → 19,667 | 508 | 47 | 257 / 379 / 0 |
+
+## Symbols within printed lines
+
+The fast Accelerate build at `7878cea` ran 5,361 focused readings
+and then read all 54,234 regions per engine across 636 scans. The
+line models, beam width of one, source crops and 496,768 reference
+characters match `0c667fd`.
+
+| Model | Edits | New CER | Exact regions | Better / equal / worse pages |
+|---|---:|---:|---:|---:|
+| Kraken | 135,516 → 135,197 | 27.215% | 29,625 → 29,765 | 133 / 503 / 0 |
+| Tesseract | 128,740 → 128,703 | 25.908% | 34,567 → 34,582 | 25 / 611 / 0 |
+
+Line models sometimes read a printed symbol as a letter or digit.
+The [symbol classifiers](../models/training/README.md#symbols-embedded-in-a-line)
+check the original pixels on either side of each gap between glyphs.
+Both classifiers must agree on two views. The reader checks the source
+height and position as well. A rule below the baseline can resemble
+a dash once cropped, and the edge of a bracket can resemble a colon.
+
+The reader changed 301 readings. Of those, 155 matched exactly, 143
+improved partially and 3 kept the same edit count after a change to
+a leading slash. No region gained edits. The 31 readings with multiple
+substitutions include a run of five stars read as `KKAKK` by Tesseract.
+The 359 individual substitutions include 141 asterisks, 46 number signs,
+47 at signs and 39 ampersands.
+
+The first full run exposed a form rule crossing a digit in a sideways
+identifier. It made the `5` in `8805/7519` resemble a dollar sign.
+The reader now checks for a stroke that spans the crop and requires
+currency at an amount boundary. The revised build preserved the
+original reading. The extra slash remains an error.
+
+The focused set includes sideways identifiers. The final full run
+found 0 changes outside that set.
+A single worker reproduced all changes and one historical control
+per engine. All 766 checked word boxes stayed inside their crops.
+
+The remaining mismatch counts were 24,469 for Kraken and 19,652 for Tesseract.
+Against saved Kraken 7.3 baseline and Tesseract 5.5.4 PSM 13 readings,
+the combined reader made 13,967 and 20,140 fewer edits overall. It still made
+more edits on 30 pages against Kraken and 7 against Tesseract.
+These scans guided development. The comparison measures progress
+on this corpus only.
+
+### Cumulative comparison through `7878cea`
+
+All 54,234 region keys per engine matched the run at `14c2528`.
+No region gained edits. Partial improvements count only regions
+that still differ from the reference.
+
+| Model | Mismatches | Newly exact | Partially improved | Better / equal / worse pages |
+|---|---:|---:|---:|---:|
+| Kraken | 25,419 → 24,469 | 950 | 395 | 453 / 183 / 0 |
+| Tesseract | 20,175 → 19,652 | 523 | 60 | 270 / 366 / 0 |
