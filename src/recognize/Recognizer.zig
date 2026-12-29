@@ -2216,11 +2216,15 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
     errdefer before.deinit(a);
     if (result.mapping != null or result.box.x != box.x or result.box.w != box.w or net.input_width != 0 or
         (net.norm_mode != .tesseract_signed and (net.seg_type != .baselines or net.one_channel_mode != 'L'))) return result;
-    if (try @import("GlyphField.zig").recognize(a, tmp, src, net.codec, before, .{
+    const field = @import("GlyphField.zig");
+    const grid = field.Grid{
         .steps = result.prediction.steps,
         .scaled = result.prediction.scaled_w,
         .pad = result.prediction.pad_px,
-    })) |revised| {
+    };
+    const replacement = try field.recognize(a, tmp, src, net.codec, before, grid) orelse
+        try @import("InlineSymbols.zig").recognize(a, tmp, src, net.codec, before, grid);
+    if (replacement) |revised| {
         before.deinit(a);
         result.prediction.dec = revised;
     }

@@ -247,6 +247,14 @@ agree with the line model. The reader checks the proposed letter
 against neighboring stems and descenders. It keeps the line reading
 when the letter touches the bottom edge or only its case differs.
 
+For [symbols inside text](models/training/README.md#symbols-embedded-in-a-line),
+the reader checks each non-space token against its own ink cluster.
+A symbol specialist and a second classifier must agree at two crop
+thresholds. The original stroke size, vertical position and nearby
+characters help distinguish a dash from an underline and a time
+separator from a decimal point. Each accepted symbol keeps its
+original frame range, including when several symbols occur together.
+
 On forms, a solid border sometimes touches bold letters. Both engines
 can compare a reading with the border removed, keeping stem ends that
 continue through two neighboring rows. These extra passes can increase
