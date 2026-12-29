@@ -12,10 +12,10 @@ STOPS = Recipe(".,", ":;-_+=/*'|!0123456789", 64, (0.12, 0.78), (0.68, 1.35),
                7141, 72000, 7241, 12000, positive_fraction=0.72)
 
 
-def render(rng, faces):
+def render(rng, faces, recipe=STOPS):
     face = font(rng.choice(faces))
-    positive = rng.random() < STOPS.positive_fraction
-    text = rng.choice(STOPS.symbols if positive else STOPS.other)
+    positive = rng.random() < recipe.positive_fraction
+    text = rng.choice(recipe.symbols if positive else recipe.other)
     stroke = rng.choice((0, 0, 1, 2))
     # Align the punctuation with the same face's printed figures before
     # sampling. Randomize the grid phase relative to the baseline.
@@ -24,8 +24,8 @@ def render(rng, faces):
     image = Image.new("L", (96, 128))
     ImageDraw.Draw(image).text((48, baseline), text, font=face, fill=255,
                                anchor="ms", stroke_width=stroke)
-    scale = rng.uniform(*STOPS.size)
-    dims = (round(image.width * scale * rng.uniform(*STOPS.stretch)),
+    scale = rng.uniform(*recipe.size)
+    dims = (round(image.width * scale * rng.uniform(*recipe.stretch)),
             round(image.height * scale))
     oversample = rng.choice((1, 2, 3))
     image = image.resize(tuple(v * oversample for v in dims), Image.Resampling.LANCZOS)
@@ -37,7 +37,7 @@ def render(rng, faces):
         image = image.filter(ImageFilter.GaussianBlur(rng.uniform(0.2, 0.85)))
     base = round((baseline + bottom + stroke) * dims[1] / 128)
     height = base - round((baseline + top - stroke) * dims[1] / 128)
-    return np.asarray(image, dtype=np.int32), base, height, STOPS.symbols.find(text) + 1
+    return np.asarray(image, dtype=np.int32), base, height, recipe.symbols.find(text) + 1
 
 
 def features(ink, base, height, threshold):
