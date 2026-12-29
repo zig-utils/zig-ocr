@@ -2216,6 +2216,12 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
     errdefer before.deinit(a);
     if (original.mapping != null or net.input_width != 0 or
         (net.norm_mode != .tesseract_signed and (net.seg_type != .baselines or net.one_channel_mode != 'L'))) return original;
+    if (try @import("PrintSymbol.zig").recognize(a, src, net.codec, before)) |symbol| {
+        var result = original;
+        result.prediction.dec = symbol;
+        before.deinit(a);
+        return result;
+    }
     if (@import("ShortSign.zig").measure(src, before.text)) |prefix| {
         // Preserve the complete digit sequence. The original crop and
         // the taller view each require agreement at two stroke widths.

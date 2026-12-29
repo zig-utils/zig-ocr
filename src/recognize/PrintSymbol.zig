@@ -1,0 +1,234 @@
+//! An isolated character has no neighboring text to establish a baseline.
+//! Classify its ink directly, with a rejection class for other glyphs.
+//! See models/training/symbols.py for the scan generator and weight layout.
+const std = @import("std");
+const projection = @import("projection.zig");
+const GrayImage = @import("../image/Image.zig").GrayImage;
+const Codec = @import("../model/codec.zig").Codec;
+const ctc = @import("ctc.zig");
+const Symbol = @This();
+
+byte: u8,
+prob: f32,
+entropy: f32,
+
+const symbols = "&#%$*+@?";
+const classes = 1 + symbols.len;
+const side = 12;
+const hidden = 128;
+const input = side * side;
+const weights = @embedFile("symbols.f32");
+
+comptime {
+    if (weights.len != 4 * ((input + 1) * hidden + (hidden + 1) * classes))
+        @compileError("Invalid print symbol weights");
+}
+
+fn weight(i: usize) f32 {
+    return @bitCast(std.mem.readInt(u32, weights[4 * i ..][0..4], .little));
+}
+
+fn classify(grid: *const [input]f32) ?Symbol {
+    const bias = input * hidden;
+    const output = bias + hidden;
+    var layer: [hidden]f32 = undefined;
+    for (&layer, 0..) |*h, j| h.* = weight(bias + j);
+    for (grid, 0..) |v, i| {
+        if (v == 0) continue;
+        for (&layer, 0..) |*h, j| h.* += v * weight(i * hidden + j);
+    }
+    var scores: [classes]f32 = undefined;
+    for (&scores, 0..) |*s, j| s.* = weight(output + hidden * classes + j);
+    for (layer, 0..) |h, i| {
+        if (h <= 0) continue;
+        for (&scores, 0..) |*s, j| s.* += h * weight(output + i * classes + j);
+    }
+    const best = std.mem.indexOfMax(f32, &scores);
+    if (best == 0) return null;
+    const peak = scores[best];
+    var sum: f32 = 0;
+    for (&scores) |*s| {
+        s.* = @exp(s.* - peak);
+        sum += s.*;
+    }
+    if (1 / sum < 0.999) return null;
+    var entropy: f32 = 0;
+    for (scores) |s| {
+        const p = s / sum;
+        if (p > 0) entropy -= p * @log(p);
+    }
+    return .{ .byte = symbols[best - 1], .prob = 1 / sum, .entropy = entropy / @log(@as(f32, classes)) };
+}
+
+fn ink(runs: projection.Runs, x: u32, y: u32) u32 {
+    return @abs(@as(i16, runs.paper) - runs.src.row(y)[x]);
+}
+
+fn bounds(runs: projection.Runs, percent: u32) ?projection.Bounds {
+    var box: projection.Bounds = .{};
+    const cutoff = runs.contrast() * percent;
+    for (0..runs.src.height) |j| {
+        const y: u32 = @intCast(j);
+        for (0..runs.src.width) |i| {
+            const x: u32 = @intCast(i);
+            if (100 * ink(runs, x, y) >= cutoff)
+                box.add(.{ .start = x, .end = x + 1, .top = y, .bottom = y + 1 });
+        }
+    }
+    if (box.end == 0) return null;
+    const w = box.end - box.start;
+    const h = box.height();
+    if (@min(w, h) < 4 or @max(w, h) > 2 * @min(w, h)) return null;
+    return box;
+}
+
+// Integrate the original pixels over a 12 by 12 grid. In these units a
+// source pixel spans 'side' and a destination cell spans w or h. Keeping
+// fractional coverage preserves narrow strokes in both scale directions.
+fn sample(runs: projection.Runs, box: projection.Bounds) [input]f32 {
+    const w = box.end - box.start;
+    const h = box.height();
+    var sums: [input]u32 = @splat(0);
+    for (0..h) |j| {
+        const y: u32 = @intCast(j);
+        const top = y * side;
+        for (0..w) |i| {
+            const x: u32 = @intCast(i);
+            const depth = ink(runs, box.start + x, box.top + y);
+            if (depth == 0) continue;
+            const left = x * side;
+            for (top / h..(top + side - 1) / h + 1) |row| {
+                const dy = @min(top + side, (row + 1) * h) - @max(top, row * h);
+                for (left / w..(left + side - 1) / w + 1) |col| {
+                    const dx = @min(left + side, (col + 1) * w) - @max(left, col * w);
+                    sums[row * side + col] += @intCast(depth * dx * dy);
+                }
+            }
+        }
+    }
+    const norm: f32 = @floatFromInt(w * h * runs.contrast());
+    var grid: [input]f32 = undefined;
+    for (&grid, sums) |*v, s| v.* = @as(f32, @floatFromInt(s)) / norm;
+    return grid;
+}
+
+fn predict(src: GrayImage) ?Symbol {
+    if (src.height < 6 or src.height > 96 or src.width < 4 or src.width > 2 * src.height) return null;
+    const runs = projection.Runs.init(src) orelse return null;
+    const outer = bounds(runs, 35) orelse return null;
+    const inner = bounds(runs, 55) orelse return null;
+    const full = classify(&sample(runs, outer)) orelse return null;
+    if (std.meta.eql(outer, inner)) return full;
+    const core = classify(&sample(runs, inner)) orelse return null;
+    if (full.byte != core.byte) return null;
+    return if (full.prob < core.prob) full else core;
+}
+
+fn span(self: Symbol, codec: Codec, anchor: ctc.CharSpan) ?ctc.CharSpan {
+    var result = anchor;
+    result.prob = self.prob;
+    if (codec.book) |book| {
+        const entry = book.match(&.{self.byte}) orelse return null;
+        const token = book.entries[entry.index];
+        if (!std.mem.eql(u8, token.text, &.{self.byte})) return null;
+        result.mapping = entry.index;
+        result.label = token.ids[0];
+    } else {
+        const label = for (codec.labels, 0..) |s, i| {
+            if (i != 0 and std.mem.eql(u8, s, &.{self.byte})) break i;
+        } else return null;
+        result.mapping = null;
+        result.label = @intCast(label);
+    }
+    return result;
+}
+
+// Use the line model's alignment only for a single, uncertain glyph.
+// A ligature, word, or unsupported class must stay with the line model.
+pub fn recognize(a: std.mem.Allocator, src: GrayImage, codec: Codec, line: ctc.DecodedSequence) !?ctc.DecodedSequence {
+    if (line.spans.len != 1 or line.text.len == 0 or line.confidence >= 99 or
+        (std.unicode.utf8ByteSequenceLength(line.text[0]) catch return null) != line.text.len or
+        !std.mem.eql(u8, line.text, line.spans[0].text(codec))) return null;
+    const symbol = predict(src) orelse return null;
+    if (std.mem.eql(u8, line.text, &.{symbol.byte})) return null;
+    const token = symbol.span(codec, line.spans[0]) orelse return null;
+    const spans = try a.dupe(ctc.CharSpan, &.{token});
+    errdefer a.free(spans);
+    return .{
+        .text = try a.dupe(u8, token.text(codec)),
+        .spans = spans,
+        .confidence = @intFromFloat(@round(100 * symbol.prob)),
+        .entropy = symbol.entropy,
+    };
+}
+
+test "fractional ink coverage conserves mass across grid boundaries" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 17, 9, 235);
+    defer src.deinit(a);
+    src.set(8, 4, 15);
+    src.set(0, 0, 125);
+    const grid = sample(projection.Runs.init(src).?, .{ .start = 0, .end = 17, .top = 0, .bottom = 9 });
+    var total: f32 = 0;
+    for (grid) |v| total += v;
+    try std.testing.expectApproxEqAbs(@as(f32, 1.5 * input / (17.0 * 9.0)), total, 0.00001);
+}
+
+test "symbol inference rejects empty paper and preserves polarity and margins" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 18, 20, 230);
+    defer src.deinit(a);
+    try std.testing.expect(predict(src) == null);
+    for (4..16) |i| {
+        const row = src.rowMut(@intCast(i));
+        @memset(row[8..10], 30);
+        if (i == 9 or i == 10) @memset(row[3..15], 30);
+    }
+    for (0..2) |_| {
+        const plus = predict(src).?;
+        try std.testing.expectEqual(@as(u8, '+'), plus.byte);
+        try std.testing.expect(plus.prob >= 0.999 and plus.prob <= 1);
+        try std.testing.expect(plus.entropy >= 0 and plus.entropy <= 1);
+        for (src.pixels) |*v| v.* = 255 - v.*;
+    }
+    for (4..16) |i| @memset(src.rowMut(@intCast(i))[3..15], 30);
+    try std.testing.expect(predict(src) == null);
+}
+
+test "a symbol keeps the line alignment and resolves the complete model token" {
+    const a = std.testing.allocator;
+    const codec = try Codec.initFromMappings(a, &.{
+        .{ .text = "8", .ids = &.{1} },
+        .{ .text = "#", .ids = &.{ 2, 3 } },
+        .{ .text = "88", .ids = &.{ 2, 4 } },
+    }, 5, .nfc, .kraken);
+    defer codec.deinit(a);
+    var src = try GrayImage.initFill(a, 18, 20, 230);
+    defer src.deinit(a);
+    for (0..12) |i| {
+        const row = src.rowMut(@intCast(i + 4));
+        @memset(row[6..8], 30);
+        @memset(row[10..12], 30);
+        if (i == 3 or i == 4 or i == 7 or i == 8) @memset(row[3..15], 30);
+    }
+    var bytes = "88".*;
+    var tokens = [_]ctc.CharSpan{.{ .label = 1, .mapping = 0, .start_t = 4, .end_t = 6, .prob = 0.6 }};
+    var before = ctc.DecodedSequence{ .text = bytes[0..1], .spans = &tokens, .confidence = 60, .entropy = 0.04 };
+    const after = (try recognize(a, src, codec, before)).?;
+    defer after.deinit(a);
+    try std.testing.expectEqualStrings("#", after.text);
+    try std.testing.expectEqualSlices(u32, &.{ 2, 3 }, after.spans[0].ids(codec));
+    try std.testing.expectEqual(tokens[0].start_t, after.spans[0].start_t);
+    try std.testing.expectEqual(tokens[0].end_t, after.spans[0].end_t);
+    try std.testing.expectEqualStrings("8", before.text);
+    const digits = try Codec.initFromAlphabet(a, &.{"8"}, .nfc);
+    defer digits.deinit(a);
+    tokens[0].mapping = null;
+    try std.testing.expect(try recognize(a, src, digits, before) == null);
+    before.confidence = 100;
+    try std.testing.expect(try recognize(a, src, codec, before) == null);
+    before.confidence = 60;
+    tokens[0].mapping = 2;
+    before.text = &bytes;
+    try std.testing.expect(try recognize(a, src, codec, before) == null);
+}
