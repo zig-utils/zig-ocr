@@ -2149,10 +2149,13 @@ fn predictIsolatedShape(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.
         const body = dec.spans[0].text(net.codec);
         if (body.len != 1 or std.ascii.isUpper(body[0])) return original;
         break :blk try isolated.initial(tmp, src, box) orelse return original;
-    } else if (dec.spans.len == 1)
-        try isolated.normalize(tmp, src, box, signed) orelse return original
-    else
-        return original;
+    } else if (dec.spans.len <= 1) blk: {
+        if (dec.spans.len == 1) {
+            if (try isolated.normalize(tmp, src, box, signed)) |shape| break :blk shape;
+            if (std.mem.eql(u8, dec.text, "-")) return original;
+        }
+        break :blk try isolated.bar(tmp, src, box, signed) orelse return original;
+    } else return original;
 
     // Changing the paper margin also changes the contrast samples and
     // recurrent pitch. Require the same complete token on both grids.
@@ -2167,7 +2170,7 @@ fn predictIsolatedShape(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.
         };
         var pred = reading.prediction;
         const after = pred.dec;
-        if (after.spans.len != dec.spans.len or after.confidence < 60 or std.mem.eql(u8, after.text, dec.text)) {
+        if (after.spans.len != @as(usize, if (pair) 2 else 1) or after.confidence < 60 or std.mem.eql(u8, after.text, dec.text)) {
             after.deinit(a);
             return original;
         }
@@ -2184,7 +2187,9 @@ fn predictIsolatedShape(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.
                 after.deinit(a);
                 return original;
             }
-        } else if (view.stem and (text.len != 1 or !std.ascii.isDigit(text[0]))) {
+        } else if ((view.kind == .stem and (text.len != 1 or !std.ascii.isDigit(text[0]))) or
+            (view.kind == .bar and (after.confidence < 80 or !std.mem.eql(u8, text, "-"))))
+        {
             after.deinit(a);
             return original;
         }

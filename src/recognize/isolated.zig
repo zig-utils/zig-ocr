@@ -147,7 +147,7 @@ pub const View = struct {
     box: BBox,
     margins: [2]u32 = .{ 2, 3 },
     paper: u8 = 255,
-    stem: bool = false,
+    kind: enum { oval, stem, initial, bar } = .oval,
 };
 
 // A detached stop anchors the baseline of an isolated initial. A tall
@@ -183,6 +183,39 @@ pub fn initial(a: std.mem.Allocator, src: GrayImage, box: BBox) !?View {
         .box = project(src.width, body.start, width, box),
         .paper = runs.paper,
         .margins = .{ 0, (h + 4) / 8 },
+        .kind = .initial,
+    };
+}
+
+// A dash has no ascender or descender. Scaling to its thickness
+// alone can turn it into a block. Use its advance to estimate the
+// missing line height, requiring a single continuous stroke.
+pub fn bar(a: std.mem.Allocator, src: GrayImage, box: BBox, signed: bool) !?View {
+    if (src.height > max_height or src.width > max_height or src.width < 3) return null;
+    var runs = Runs.init(src) orelse return null;
+    const strip = runs.next() orelse return null;
+    const w = strip.end - strip.start;
+    const h = strip.height();
+    if (w < 3 or w < 2 * h or h > 3 or runs.next() != null) return null;
+    var peak: u32 = 0;
+    var area: u32 = 0;
+    for (strip.top..strip.bottom) |y| {
+        var count: u32 = 0;
+        for (src.row(@intCast(y))[strip.start..strip.end]) |px| count += @intFromBool(runs.ink(px));
+        if (count == 0) return null;
+        peak = @max(peak, count);
+        area += count;
+    }
+    if (peak != w or area * 2 <= w * h) return null;
+    const outer = (3 * w + 2) / 4;
+    const margins = if (signed) [2]u32{ outer, w } else [2]u32{ (w + 1) / 2, outer };
+    if (margins[0] == margins[1]) return null;
+    return .{
+        .image = try src.crop(a, strip.start, strip.top, w, h),
+        .box = project(src.width, strip.start, w, box),
+        .paper = runs.paper,
+        .margins = margins,
+        .kind = .bar,
     };
 }
 
@@ -220,7 +253,7 @@ pub fn normalize(a: std.mem.Allocator, src: GrayImage, box: BBox, signed: bool) 
         .box = project(core.src.width, core.x, core.w, box),
         .paper = paper,
         .margins = .{ (3 * h + 4) / 8, (h + 1) / 2 },
-        .stem = true,
+        .kind = .stem,
     };
 }
 
@@ -279,7 +312,7 @@ test "a left flag needs a continuous shaft and preserves its page interval" {
     for (0..2) |_| {
         const view = (try normalize(a, img, box, false)).?;
         defer view.image.deinit(a);
-        try std.testing.expect(view.stem);
+        try std.testing.expect(view.kind == .stem);
         try std.testing.expectEqual(@as(u32, 31), view.box.x);
         try std.testing.expectEqual(@as(u32, 10), view.box.w);
         try std.testing.expectEqual([2]u32{ 6, 8 }, view.margins);
@@ -314,4 +347,25 @@ test "a low stop anchors the initial but a central stem or raised mark does not"
     img.rowMut(11)[12] = 235;
     img.rowMut(5)[12] = 10;
     try std.testing.expect(try initial(a, img, box) == null);
+}
+
+test "a thin bar uses its advance but two parallel lines must stay separate" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 12, 9, 225);
+    defer src.deinit(a);
+    const box = BBox{ .x = 12, .y = 5, .w = 24, .h = 9 };
+    @memset(src.rowMut(4)[2..10], 10);
+    for ([_]bool{ false, true }) |signed| {
+        const view = (try bar(a, src, box, signed)).?;
+        defer view.image.deinit(a);
+        try std.testing.expectEqual(@as(u32, 16), view.box.x);
+        try std.testing.expectEqual(@as(u32, 16), view.box.w);
+        try std.testing.expect(view.margins[1] > view.margins[0]);
+        for (src.pixels) |*v| v.* = 255 - v.*;
+    }
+    @memset(src.rowMut(6)[2..10], 10);
+    try std.testing.expect(try bar(a, src, box, true) == null);
+    @memset(src.rowMut(6)[2..10], 225);
+    src.rowMut(4)[6] = 225;
+    try std.testing.expect(try bar(a, src, box, false) == null);
 }
