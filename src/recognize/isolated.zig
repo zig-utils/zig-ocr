@@ -24,7 +24,7 @@ pub const View = struct {
     box: BBox,
     margins: [2]u32 = .{ 2, 3 },
     paper: u8 = 255,
-    kind: enum { oval, closed, stem, initial, bar } = .oval,
+    kind: enum { oval, closed, stem, initial, stop, bar } = .oval,
     outline: ?Core = null,
 
     // Resample from the original pixels, never from the narrower grid.
@@ -442,4 +442,15 @@ test "a centered shaft needs both a one-sided flag and a wide foot" {
     @memset(src.rowMut(4)[9..13], 25);
     @memset(src.rowMut(5)[9..13], 25);
     try std.testing.expect(try serif(a, src, box) == null);
+}
+
+pub fn stop(a: std.mem.Allocator, src: GrayImage, box: BBox, text: []const u8) !?View {
+    const mark = @import("terminal.zig").measure(src, text) orelse return null;
+    const w = mark.right - mark.left;
+    return .{
+        .image = try src.crop(a, mark.left, mark.top, w, mark.bottom - mark.top),
+        .box = project(src.width, mark.left, w, box),
+        .paper = mark.paper,
+        .kind = .stop,
+    };
 }

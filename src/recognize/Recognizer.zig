@@ -2130,6 +2130,12 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
             }
         }
     }
+    if (try @import("isolated.zig").stop(tmp, src, box, before.text)) |view| {
+        if (try confirmShape(a, tmp, line, net, view, before, opts)) |result| {
+            before.deinit(a);
+            return result;
+        }
+    }
     const field = try Field.measure(tmp, src, before.text) orelse return original;
     defer if (field == .slashed) tmp.free(field.slashed.targets);
     const grid = field.grid();
@@ -2247,11 +2253,16 @@ fn confirmShape(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allo
         };
         var pred = reading.prediction;
         const after = pred.dec;
-        if (after.spans.len != @as(usize, if (pair) 2 else 1) or after.confidence < 60 or std.mem.eql(u8, after.text, dec.text)) {
+        const stop = view.kind == .stop;
+        const matches = if (stop)
+            @import("terminal.zig").confirms(net.codec, dec, after)
+        else
+            after.spans.len == @as(usize, if (pair) 2 else 1);
+        if (!matches or after.confidence < 60 or std.mem.eql(u8, after.text, dec.text)) {
             after.deinit(a);
             return null;
         }
-        const token = after.spans[0];
+        const token = after.spans[if (stop) after.spans.len - 1 else 0];
         const text = token.text(net.codec);
         // Preserve the complete stop mapping on both passes. Changing
         // the measured cap height must not rewrite an existing letter.
