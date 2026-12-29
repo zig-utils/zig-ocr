@@ -508,6 +508,14 @@ pub const Prefix = struct {
         return result;
     }
 
+    // The paper after a minus may already be a full digit bearing.
+    // Vary just the stroke's advance and leave all of that paper intact.
+    pub fn signStrip(self: Prefix) @import("GlyphStrip.zig") {
+        std.debug.assert(self.kind == .sign);
+        const h = self.rest.height();
+        return .{ .glyph = self.glyph, .widths = .{ h, (6 * h + 2) / 5 } };
+    }
+
     pub fn canVaryGap(self: Prefix) bool {
         return self.gap(false) != self.gap(true);
     }
@@ -628,11 +636,21 @@ pub fn leadingSign(src: GrayImage, text: []const u8) ?Prefix {
 
 fn signBounds(src: GrayImage) ?Prefix {
     var runs = projection.Runs.init(src) orelse return null;
-    const dash = runs.next() orelse return null;
+    var dash = runs.next() orelse return null;
+    var digits = runs.next() orelse return null;
+    // A broken horizontal stroke can have several ink runs. Require
+    // overlapping rows and a break no wider than either fragment.
+    while (digits.start - dash.end <= @min(dash.end - dash.start, digits.end - digits.start) and
+        @max(dash.top, digits.top) < @min(dash.bottom, digits.bottom) and
+        @abs(@as(i64, dash.top) - digits.top) <= @max(1, dash.height() / 2) and
+        @abs(@as(i64, dash.bottom) - digits.bottom) <= @max(1, dash.height() / 2))
+    {
+        dash.add(digits);
+        digits = runs.next() orelse return null;
+    }
     const w = dash.end - dash.start;
     // A clipped rule or a square dot cannot establish a sign.
     if (dash.start == 0 or w < 3 or w < 2 * dash.height()) return null;
-    var digits = runs.next() orelse return null;
     while (runs.next()) |run| digits.add(run);
     const h = digits.height();
     if (h < 8 or 5 * w < h or w > h or dash.top <= digits.top or dash.bottom >= digits.bottom) return null;
@@ -1290,4 +1308,36 @@ test "an undersampled point can expand without consuming the last clear column" 
     }
     for (20..22) |y| @memset(img.rowMut(@intCast(y))[13..15], 245);
     try std.testing.expect(measure(img, "000") == null);
+}
+
+test "two aligned runs share the minus advance without losing the digit bearing" {
+    const a = std.testing.allocator;
+    var img = try GrayImage.initFill(a, 45, 26, 235);
+    defer img.deinit(a);
+    for (3..23) |y| {
+        @memset(img.rowMut(@intCast(y))[22..28], 20);
+        @memset(img.rowMut(@intCast(y))[32..39], 20);
+    }
+    for (12..15) |y| {
+        @memset(img.rowMut(@intCast(y))[3..7], 20);
+        @memset(img.rowMut(@intCast(y))[9..14], 20);
+    }
+    for (0..2) |_| {
+        const sign = leadingSign(img, "~23").?;
+        try std.testing.expectEqual(@as(u32, 14), sign.glyph.end);
+        try std.testing.expectEqual(@as(u32, 22), sign.rest.start);
+        const strip = sign.signStrip();
+        const sample = try strip.sample(a, img, true);
+        defer sample.deinit(a);
+        const map = try strip.boundaries(a, sample.width);
+        defer a.free(map);
+        try std.testing.expectEqual(@as(u32, 22), map[35]);
+        for (0..img.height) |y| {
+            const row: u32 = @intCast(y);
+            try std.testing.expectEqualSlices(u8, img.row(row)[14..], sample.row(row)[27..]);
+        }
+        for (img.pixels) |*v| v.* = 255 - v.*;
+    }
+    for (4..20) |y| @memset(img.rowMut(@intCast(y))[9..14], 20);
+    try std.testing.expect(leadingSign(img, "123") == null);
 }

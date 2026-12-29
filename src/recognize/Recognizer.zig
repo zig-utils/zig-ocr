@@ -2063,7 +2063,8 @@ const Field = union(enum) {
     point: figures.Mark,
     percent: @import("Percent.zig"),
     prefix: figures.Prefix,
-    sign,
+    sign: figures.Prefix,
+    dash: @import("GlyphStrip.zig"),
     slash,
     initial: @import("isolated.zig").Initial,
     stem: AlignedStem,
@@ -2074,7 +2075,7 @@ const Field = union(enum) {
     fn measure(a: std.mem.Allocator, src: Image.GrayImage, text: []const u8, signed: bool) !?Field {
         if (figures.measure(src, text)) |m| return .{ .mark = m };
         if (figures.leadingSlash(src, text)) return .slash;
-        if (figures.leadingSign(src, text)) |s| return if (s.canVaryGap()) .{ .prefix = s } else .sign;
+        if (figures.leadingSign(src, text)) |s| return if (s.canVaryGap()) .{ .prefix = s } else .{ .sign = s };
         if (figures.leadingDigit(src, text)) |digit| return .{ .prefix = digit };
         if (@import("Detached.zig").measure(src, text)) |d| return .{ .detached = d };
         if (@import("WordGap.zig").measure(src, text)) |g| return .{ .gap = g };
@@ -2092,7 +2093,7 @@ const Field = union(enum) {
         return switch (self) {
             .slash, .sign, .initial, .leading_stem => .scaled,
             .slashed, .stem => .original,
-            .prefix, .detached, .point, .percent => .mapped,
+            .prefix, .detached, .point, .percent, .dash => .mapped,
             .gap => |g| if (g.expansion == null) .scaled else .mapped,
             .mark => |m| if (m.compact != null) .mapped else if (m.widen or m.faint != null or m.weak != null) .original else .scaled,
         };
@@ -2102,7 +2103,7 @@ const Field = union(enum) {
         return switch (self) {
             .slash, .sign, .initial, .leading_stem => src.resizeLanczos3(a, width, src.height),
             .prefix => |s| s.expand(a, src, second),
-            inline .gap, .detached, .slashed, .stem => |f| f.sample(a, src, second),
+            inline .gap, .detached, .slashed, .stem, .dash => |f| f.sample(a, src, second),
             .percent => |p| p.strip.sample(a, src, second),
             .point => |m| m.strip.?.sample(a, src, second),
             .mark => |m| if (m.compact) |c|
@@ -2118,7 +2119,7 @@ const Field = union(enum) {
         return switch (self) {
             .leading_stem => AlignedStem.confirmsLeading(net.codec, before, after),
             .slash => figures.confirmsSlash(net.codec, before, after),
-            .sign => figures.confirmsSign(net.codec, before, after),
+            .sign, .dash => figures.confirmsSign(net.codec, before, after),
             inline .prefix, .gap, .detached, .slashed, .initial, .stem, .percent => |f| f.confirms(net.codec, before, after),
             .mark, .point => |m| figures.supports(net.codec, before, after, m),
         };
@@ -2131,7 +2132,7 @@ const Field = union(enum) {
             .percent => |p| p.strip.boundaries(a, width),
             .point => |m| m.strip.?.boundaries(a, width),
             .mark => |m| m.compact.?.boundaries(a, width),
-            inline .prefix, .gap, .detached => |f| f.boundaries(a, width),
+            inline .prefix, .gap, .detached, .dash => |f| f.boundaries(a, width),
         };
     }
 };
@@ -2300,14 +2301,19 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
     defer if (field == .slashed) tmp.free(field.slashed.targets);
     var candidate = try confirmField(a, tmp, line, net, src, box, opts, before, field);
     if (candidate == null) switch (field) {
-        .prefix => |prefix| {
-            if (prefix.spaced()) |spaced| {
-                candidate = try confirmField(a, tmp, line, net, src, box, opts, before, .{ .prefix = spaced });
+        .prefix, .sign => |prefix| {
+            if (field == .prefix) {
+                if (prefix.spaced()) |spaced| {
+                    candidate = try confirmField(a, tmp, line, net, src, box, opts, before, .{ .prefix = spaced });
+                }
+                // A uniform pitch preserves the sign's advance
+                // relative to the digits.
+                if (candidate == null and prefix.kind == .sign) {
+                    candidate = try confirmField(a, tmp, line, net, src, box, opts, before, .{ .sign = prefix });
+                }
             }
-            // Expanding only the sign changes its advance relative to
-            // the digits. A uniform pitch preserves that relationship.
             if (candidate == null and prefix.kind == .sign) {
-                candidate = try confirmField(a, tmp, line, net, src, box, opts, before, .sign);
+                candidate = try confirmField(a, tmp, line, net, src, box, opts, before, .{ .dash = prefix.signStrip() });
             }
         },
         .gap => |gap| {
