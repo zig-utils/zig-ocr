@@ -15,6 +15,7 @@ entropy: f32,
 const side = 12;
 const input = side * side;
 const Print = Classifier("&#%$*+@?", 128, @embedFile("symbols.f32"));
+const Stops = Classifier(".,", 64, @embedFile("stops.f32"));
 const Marks = Classifier(":/-", 64, @embedFile("marks.f32"));
 const Digits = Classifier("0123456789", 128, @embedFile("digits.f32"));
 const Inline = Classifier("&#%$*+@?:/-", 160, @embedFile("inline.f32"));
@@ -72,6 +73,12 @@ fn ink(runs: projection.Runs, x: u32, y: u32) u32 {
 }
 
 fn bounds(runs: projection.Runs, percent: u32) ?projection.Bounds {
+    const box = threshold(runs, percent) orelse return null;
+    if (@max(box.end - box.start, box.height()) < 4) return null;
+    return box;
+}
+
+fn threshold(runs: projection.Runs, percent: u32) ?projection.Bounds {
     var box: projection.Bounds = .{};
     const cutoff = runs.contrast() * percent;
     for (0..runs.src.height) |j| {
@@ -83,7 +90,6 @@ fn bounds(runs: projection.Runs, percent: u32) ?projection.Bounds {
         }
     }
     if (box.end == 0) return null;
-    if (@max(box.end - box.start, box.height()) < 4) return null;
     return box;
 }
 
@@ -97,10 +103,16 @@ fn sample(runs: projection.Runs, box: projection.Bounds) [input]f32 {
     // should not stretch by more than twice the longer axis.
     const w = @max(width, (height + 1) / 2);
     const h = @max(height, (width + 1) / 2);
+    return raster(runs, box, w, h, (h - height) / 2);
+}
+
+fn raster(runs: projection.Runs, box: projection.Bounds, w: u32, h: u32, offset: u32) [input]f32 {
+    const width = box.end - box.start;
+    const height = box.height();
     var sums: [input]u32 = @splat(0);
     for (0..height) |j| {
         const y: u32 = @intCast(j);
-        const top = (y + (h - height) / 2) * side;
+        const top = (y + offset) * side;
         for (0..width) |i| {
             const x: u32 = @intCast(i);
             const depth = ink(runs, box.start + x, box.top + y);
@@ -119,6 +131,30 @@ fn sample(runs: projection.Runs, box: projection.Bounds) [input]f32 {
     var grid: [input]f32 = undefined;
     for (&grid, sums) |*v, s| v.* = @as(f32, @floatFromInt(s)) / norm;
     return grid;
+}
+
+// A comma tail can be only one scan row deep. Keep the mark at its
+// original distance from the baseline, including any paper below it.
+fn stopView(runs: projection.Runs, body: projection.Bounds, percent: u32) ?Symbol {
+    var box = threshold(runs, percent) orelse return null;
+    const size = (3 * body.height() + 2) / 4;
+    if (size == 0 or box.end - box.start > size or box.height() > size) return null;
+    const top = body.bottom - size / 2;
+    box.top = @max(box.top, top);
+    box.bottom = @min(box.bottom, top + size);
+    if (box.top >= box.bottom) return null;
+    return Stops.classify(&raster(runs, box, size, size, box.top - top), 0.90);
+}
+
+/// Use the contrast of the parent line so that faint dust in a small
+/// patch cannot establish a new black level.
+pub fn stop(runs: projection.Runs, body: projection.Bounds) ?Symbol {
+    const outer = stopView(runs, body, 35) orelse return null;
+    const inner = stopView(runs, body, 55) orelse return null;
+    if (outer.byte != inner.byte) return null;
+    const symbol = if (outer.prob < inner.prob) outer else inner;
+    if (symbol.byte == ',' and symbol.prob < 0.99) return null;
+    return symbol;
 }
 
 fn compact(box: projection.Bounds) bool {
