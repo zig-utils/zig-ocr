@@ -56,26 +56,27 @@ pub fn findIn(grid: projection.Runs, space: ?usize, length: usize) ?WeakPoint {
         break :blk n;
     };
     const base = (left.bottom + right.bottom + 1) / 2;
-    var area = Bounds{
-        .start = left.end + 1,
-        .end = right.start - 1,
+    const gap = Bounds{
+        .start = left.end,
+        .end = right.start,
         .top = base - h / 3,
         .bottom = @min(src.height, base + @max(1, h / 12)),
     };
-    if (measure(grid, area, base, h, index)) |point| return point;
+    if (measure(grid, gap, 1, base, h, index)) |point| return point;
 
     // In a wide gap, blurred edges of the adjacent figures can set
     // both the noise floor and the peak. Sample the central half
     // separately, retaining a guard column outside each edge.
     const inset = width / 4;
     if (inset <= 1) return null;
-    area.start = left.end + inset;
-    area.end = right.start - inset;
-    return measure(grid, area, base, h, index);
+    return measure(grid, gap, inset, base, h, index);
 }
 
-fn measure(grid: projection.Runs, area: Bounds, base: u32, h: u32, index: usize) ?WeakPoint {
+fn measure(grid: projection.Runs, gap: Bounds, inset: u32, base: u32, h: u32, index: usize) ?WeakPoint {
     const src = grid.src;
+    var area = gap;
+    area.start += inset;
+    area.end -= inset;
     var hist: [256]u32 = @splat(0);
     const top = base - 2 * h / 3;
     for (top..area.top) |y| {
@@ -106,8 +107,10 @@ fn measure(grid: projection.Runs, area: Bounds, base: u32, h: u32, index: usize)
     }
     if (samples < 3 or dot.height() < 2 or dot.end - dot.start < 2 or
         2 * @max(dot.height(), dot.end - dot.start) > h or dot.bottom + h / 4 < base) return null;
-    // A point may reach the measurement boundary. It still needs a
-    // clear column before any neighboring stroke, including below it.
+    // The first column outside a digit can still be its antialiased
+    // edge. Require a separate guard between that fringe and the dot,
+    // even if the central window ends exactly at the dot.
+    if (dot.start < gap.start + 2 or dot.end + 2 > gap.end) return null;
     for (area.top..src.height) |y| {
         const row = src.row(@intCast(y));
         if (dot.start == area.start and 2 * ink(grid.paper, row[area.start - 1]) >= peak + floor) return null;
@@ -171,4 +174,25 @@ test "a digit fringe cannot hide a detached point or supply its guard column" {
     src.set(14, 21, 240);
     src.set(15, 23, 200);
     try std.testing.expect(findIn(projection.Runs.init(src).?, 1, 3) == null);
+}
+
+test "a faint patch one column from a digit is not a detached point" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 32, 26, 240);
+    defer src.deinit(a);
+    for (2..22) |y| {
+        const row = src.rowMut(@intCast(y));
+        @memset(row[2..12], 40);
+        @memset(row[20..30], 40);
+    }
+    for (20..22) |y| @memset(src.rowMut(@intCast(y))[13..15], 205);
+    for (0..2) |_| {
+        try std.testing.expect(findIn(projection.Runs.init(src).?, null, 2) == null);
+        for (src.pixels) |*v| v.* = 255 - v.*;
+    }
+    for (20..22) |y| {
+        src.set(13, @intCast(y), 240);
+        src.set(15, @intCast(y), 205);
+    }
+    try std.testing.expect(findIn(projection.Runs.init(src).?, null, 2) != null);
 }
