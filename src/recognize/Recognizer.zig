@@ -2123,9 +2123,18 @@ fn predictIsolatedShape(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.
     const dec = original.prediction.dec;
     errdefer dec.deinit(a);
     const signed = net.norm_mode == .tesseract_signed;
-    if (net.input_width != 0 or dec.spans.len != 1 or
+    if (net.input_width != 0 or
         (!signed and (net.seg_type != .baselines or net.one_channel_mode != 'L'))) return original;
-    const view = try @import("isolated.zig").normalize(tmp, src, box, signed) orelse return original;
+    const isolated = @import("isolated.zig");
+    const pair = dec.spans.len == 2 and std.mem.eql(u8, dec.spans[1].text(net.codec), ".");
+    const view = if (pair) blk: {
+        const body = dec.spans[0].text(net.codec);
+        if (body.len != 1 or std.ascii.isUpper(body[0])) return original;
+        break :blk try isolated.initial(tmp, src, box) orelse return original;
+    } else if (dec.spans.len == 1)
+        try isolated.normalize(tmp, src, box, signed) orelse return original
+    else
+        return original;
 
     // Changing the paper margin also changes the contrast samples and
     // recurrent pitch. Require the same complete token on both grids.
@@ -2140,19 +2149,26 @@ fn predictIsolatedShape(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.
         };
         var pred = reading.prediction;
         const after = pred.dec;
-        if (after.spans.len != 1 or after.confidence < 60 or std.mem.eql(u8, after.text, dec.text)) {
+        if (after.spans.len != dec.spans.len or after.confidence < 60 or std.mem.eql(u8, after.text, dec.text)) {
             after.deinit(a);
             return original;
         }
         const token = after.spans[0];
-        // A continuous flagged shaft provides evidence for a numeral.
-        // It cannot justify an unrelated punctuation or letter change.
-        if (view.stem) {
-            const text = token.text(net.codec);
-            if (text.len != 1 or !std.ascii.isDigit(text[0])) {
+        const text = token.text(net.codec);
+        // Preserve the complete stop mapping on both passes. Changing
+        // the measured cap height must not rewrite an existing letter.
+        if (pair) {
+            const body = dec.spans[0].text(net.codec)[0];
+            if (text.len != 1 or !std.ascii.isUpper(text[0]) or
+                (std.ascii.isAlphabetic(body) and std.ascii.toUpper(body) != text[0]) or
+                dec.spans[1].label != after.spans[1].label or dec.spans[1].mapping != after.spans[1].mapping)
+            {
                 after.deinit(a);
                 return original;
             }
+        } else if (view.stem and (text.len != 1 or !std.ascii.isDigit(text[0]))) {
+            after.deinit(a);
+            return original;
         }
         if (probe) |prior| {
             // Trimming excess paper can collapse both views to one grid.

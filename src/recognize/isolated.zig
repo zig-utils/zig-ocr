@@ -5,6 +5,17 @@ const Image = @import("../image/Image.zig");
 const GrayImage = Image.GrayImage;
 const BBox = @import("../segment/types.zig").BBox;
 
+const Runs = @import("projection.zig").Runs;
+
+fn project(source_width: u32, x: u32, w: u32, box: BBox) BBox {
+    const x0 = @as(u64, x) * box.w / source_width;
+    const x1 = (@as(u64, x + w) * box.w + source_width - 1) / source_width;
+    var mapped = box;
+    mapped.x +|= @intCast(x0);
+    mapped.w = @intCast(x1 - x0);
+    return mapped;
+}
+
 const Core = struct {
     src: GrayImage,
     x: u32,
@@ -16,15 +27,6 @@ const Core = struct {
 
     fn ink(self: Core, x: u32, y: u32) u32 {
         return @abs(@as(i16, self.paper) - self.src.row(self.y + y)[self.x + x]);
-    }
-
-    fn project(self: Core, box: BBox) BBox {
-        const x0 = @as(u64, self.x) * box.w / self.src.width;
-        const x1 = (@as(u64, self.x + self.w) * box.w + self.src.width - 1) / self.src.width;
-        var mapped = box;
-        mapped.x +|= @intCast(x0);
-        mapped.w = @intCast(x1 - x0);
-        return mapped;
     }
 
     // A left-facing flag over a continuous shaft can resemble a
@@ -148,6 +150,42 @@ pub const View = struct {
     stem: bool = false,
 };
 
+// A detached stop anchors the baseline of an isolated initial. A tall
+// crop can shrink the body to x-height or merge its strokes. Measure the
+// complete pair, keeping the original separation and antialiasing.
+pub fn initial(a: std.mem.Allocator, src: GrayImage, box: BBox) !?View {
+    if (src.height < 8 or src.height > max_height or src.width > 3 * src.height) return null;
+    var runs = Runs.init(src) orelse return null;
+    const body = runs.next() orelse return null;
+    const dot = runs.next() orelse return null;
+    const h = body.height();
+    const w = body.end - body.start;
+    if (runs.next() != null or h < 8 or w > h or w < 3 or dot.start - body.end > h or
+        3 * dot.height() > h or 2 * (dot.end - dot.start) > h or
+        4 * @abs(@as(i64, body.bottom) - dot.bottom) > h) return null;
+
+    // A single upright through the middle has too little evidence to
+    // distinguish a numeral from a capital with the same foot.
+    var left = body.end;
+    var right = body.start;
+    for (body.top + h / 4..body.bottom - h / 4) |y| {
+        for (body.start..body.end) |x| {
+            if (!runs.ink(src.row(@intCast(y))[x])) continue;
+            left = @min(left, @as(u32, @intCast(x)));
+            right = @max(right, @as(u32, @intCast(x + 1)));
+        }
+    }
+    if (left >= body.start + w / 3 and right <= body.end - w / 3) return null;
+    const height = @max(dot.bottom, body.bottom) - body.top;
+    const width = dot.end - body.start;
+    return .{
+        .image = try src.crop(a, body.start, body.top, width, height),
+        .box = project(src.width, body.start, width, box),
+        .paper = runs.paper,
+        .margins = .{ 0, (h + 4) / 8 },
+    };
+}
+
 pub fn normalize(a: std.mem.Allocator, src: GrayImage, box: BBox, signed: bool) !?View {
     if (src.width < 2 or src.height < 8 or src.height > max_height or src.width > 2 * src.height) return null;
     const lo, const hi = std.mem.minMax(u8, src.pixels);
@@ -179,7 +217,7 @@ pub fn normalize(a: std.mem.Allocator, src: GrayImage, box: BBox, signed: bool) 
     // Both grids retain the original samples and vary only the paper.
     return .{
         .image = try src.crop(a, left, top, w, h),
-        .box = core.project(box),
+        .box = project(core.src.width, core.x, core.w, box),
         .paper = paper,
         .margins = .{ (3 * h + 4) / 8, (h + 1) / 2 },
         .stem = true,
@@ -198,7 +236,7 @@ fn oval(a: std.mem.Allocator, core: Core, box: BBox) !View {
     }
     // Sample a narrow pitch while retaining the original vertical
     // resolution. Carry the measured ink bounds through to projection.
-    return .{ .image = try balanced.resizeLanczos3(a, (2 * h + 2) / 5, h), .box = core.project(box) };
+    return .{ .image = try balanced.resizeLanczos3(a, (2 * h + 2) / 5, h), .box = project(core.src.width, core.x, core.w, box) };
 }
 
 test "a diagonal needs two counters and a rim, in either polarity" {
@@ -253,4 +291,27 @@ test "a left flag needs a continuous shaft and preserves its page interval" {
     @memset(img.rowMut(2)[6..14], 230);
     @memset(img.rowMut(8)[9..11], 230);
     try std.testing.expect(try normalize(a, img, box, false) == null);
+}
+
+test "a low stop anchors the initial but a central stem or raised mark does not" {
+    const a = std.testing.allocator;
+    const box = BBox{ .x = 4, .y = 2, .w = 32, .h = 16 };
+    var img = try GrayImage.initFill(a, 16, 16, 235);
+    defer img.deinit(a);
+    for (3..12) |y| img.rowMut(@intCast(y))[5] = 10;
+    @memset(img.rowMut(11)[2..9], 10);
+    img.rowMut(11)[12] = 10;
+    try std.testing.expect(try initial(a, img, box) == null);
+    for (3..12) |y| img.rowMut(@intCast(y))[8] = 10;
+    for (0..2) |_| {
+        const view = (try initial(a, img, box)).?;
+        defer view.image.deinit(a);
+        try std.testing.expectEqual(@as(u32, 8), view.box.x);
+        try std.testing.expectEqual(@as(u32, 22), view.box.w);
+        try std.testing.expectEqual(img.row(11)[12], view.image.row(8)[10]);
+        for (img.pixels) |*v| v.* = 255 - v.*;
+    }
+    img.rowMut(11)[12] = 235;
+    img.rowMut(5)[12] = 10;
+    try std.testing.expect(try initial(a, img, box) == null);
 }
