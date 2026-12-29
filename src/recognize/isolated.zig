@@ -229,7 +229,7 @@ pub fn normalize(a: std.mem.Allocator, src: GrayImage, box: BBox, signed: bool) 
     }
     const w = right -| left;
     const h = end -| top;
-    const core = Core{ .src = src, .x = left, .y = top, .w = w, .h = h, .paper = paper, .range = range };
+    const core = Core{ .src = src, .x = left, .y = top, .w = w, .h = h, .paper = paper, .dark = paper == hi, .range = range };
     if (signed and src.height <= 48 and h >= 8 and w >= 6 and w <= h and 2 * w >= h and core.balanced())
         return .{
             .image = try ovalImage(a, core, (2 * h + 2) / 5),
@@ -395,7 +395,7 @@ test "a displaced diagonal needs evidence in both halves of the outline" {
         row[0] = 40;
         row[11] = 40;
     }
-    const core = Core{ .src = src, .x = 0, .y = 0, .w = 12, .h = 16, .paper = 240, .range = 200 };
+    const core = Core{ .src = src, .x = 0, .y = 0, .w = 12, .h = 16, .paper = 240, .dark = true, .range = 200 };
     for (4..8) |y| src.rowMut(@intCast(y))[7] = 60;
     try std.testing.expect(!core.balanced());
     for (8..12) |y| src.rowMut(@intCast(y))[4] = 195;

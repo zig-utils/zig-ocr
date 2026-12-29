@@ -6,6 +6,7 @@ const SmallGlyph = @This();
 
 src: GrayImage,
 paper: u8,
+dark: bool,
 range: i32,
 
 pub fn init(src: GrayImage) ?SmallGlyph {
@@ -14,7 +15,7 @@ pub fn init(src: GrayImage) ?SmallGlyph {
 }
 
 pub fn fromRuns(runs: projection.Runs) SmallGlyph {
-    return .{ .src = runs.src, .paper = runs.paper, .range = @intCast(runs.contrast()) };
+    return .{ .src = runs.src, .paper = runs.paper, .dark = runs.dark, .range = @intCast(runs.contrast()) };
 }
 
 fn ink(self: SmallGlyph, x: u32, y: u32) i32 {
@@ -102,7 +103,7 @@ pub fn sharpen(self: SmallGlyph, a: std.mem.Allocator, strength: u2) !GrayImage 
             const below = @divTrunc(self.across(x, y + 1), 3);
             const detail = @divFloor((center * 2 - above - below) * strength, 4);
             const depth = std.math.clamp(self.ink(x, y) + detail, 0, self.range);
-            view.set(x, y, @intCast(@abs(self.paper - depth)));
+            view.set(x, y, projection.shade(self.paper, self.dark, @intCast(depth)));
             above = center;
             center = below;
         }
@@ -122,7 +123,9 @@ test "a weak crossbar needs a ridge in the projected bowl" {
     const bowl = projection.Columns{ .start = 2, .end = 5 };
     try std.testing.expect(!init(img).?.hasBar(bowl));
     for (2..6) |x| img.set(@intCast(x), 3, 150);
-    for (0..2) |_| {
+    const expected = try a.alloc(u8, img.pixels.len);
+    defer a.free(expected);
+    for (0..2) |pass| {
         const glyph = init(img).?;
         try std.testing.expect(glyph.hasBar(bowl));
         try std.testing.expect(!glyph.hasBar(.{ .start = 6, .end = 10 }));
@@ -131,6 +134,9 @@ test "a weak crossbar needs a ridge in the projected bowl" {
         try std.testing.expect(init(view).?.ink(3, 3) > glyph.ink(3, 3));
         try std.testing.expectEqualSlices(u8, img.row(0), view.row(0));
         try std.testing.expectEqualSlices(u8, img.row(6), view.row(6));
+        if (pass == 0) {
+            for (expected, view.pixels) |*out, v| out.* = 255 - v;
+        } else try std.testing.expectEqualSlices(u8, expected, view.pixels);
         for (img.pixels) |*px| px.* = 255 - px.*;
     }
 }

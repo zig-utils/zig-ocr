@@ -61,7 +61,7 @@ pub fn sample(self: SlashedFigure, a: std.mem.Allocator, src: GrayImage, strong:
             const row = out.rowMut(b.y + @as(u32, @intCast(y)))[b.x..][0..b.w];
             for (row, 0..) |*v, x| {
                 const coverage = b.axial(@intCast(x), @intCast(y), strong);
-                v.* = @intCast(@abs(@as(i32, b.paper) - @as(i32, @intCast(coverage))));
+                v.* = projection.shade(b.paper, b.dark, coverage);
             }
         }
     }
@@ -97,7 +97,9 @@ test "a slashed digit keeps its field width, point and adjacent ink" {
         @memset(row[25..28], 5);
     }
     src.set(20, 17, 5);
-    for (0..2) |_| {
+    const expected = try a.alloc(u8, src.pixels.len);
+    defer a.free(expected);
+    for (0..2) |pass| {
         const field = (try measure(a, src, "@.1")).?;
         defer a.free(field.targets);
         try std.testing.expectEqual(@as(usize, 0), field.targets[0].index);
@@ -112,6 +114,9 @@ test "a slashed digit keeps its field width, point and adjacent ink" {
             const k: u32 = @intCast(y);
             try std.testing.expectEqualSlices(u8, src.row(k)[15..], strong.row(k)[15..]);
         }
+        if (pass == 0) {
+            for (expected, strong.pixels) |*out, v| out.* = 255 - v;
+        } else try std.testing.expectEqualSlices(u8, expected, strong.pixels);
         for (src.pixels) |*px| px.* = 255 - px.*;
     }
 }

@@ -10,10 +10,11 @@ y: u32,
 w: u32,
 h: u32,
 paper: u8,
+dark: bool,
 range: u32,
 
 pub fn fromRun(runs: projection.Runs, run: projection.Bounds) Core {
-    return .{ .src = runs.src, .x = run.start, .y = run.top, .w = run.end - run.start, .h = run.height(), .paper = runs.paper, .range = runs.contrast() };
+    return .{ .src = runs.src, .x = run.start, .y = run.top, .w = run.end - run.start, .h = run.height(), .paper = runs.paper, .dark = runs.dark, .range = runs.contrast() };
 }
 
 pub fn ink(self: Core, x: u32, y: u32) u32 {
@@ -210,7 +211,7 @@ test "a central bridge alone cannot establish a full diagonal" {
         row[0] = 5;
         row[11] = 5;
     }
-    const box = Core{ .src = src, .x = 0, .y = 0, .w = 12, .h = 24, .paper = 245, .range = 240 };
+    const box = Core{ .src = src, .x = 0, .y = 0, .w = 12, .h = 24, .paper = 245, .dark = true, .range = 240 };
     for (10..12) |y| {
         @memset(src.rowMut(@intCast(y))[5..9], 5);
         @memset(src.rowMut(@intCast(23 - y))[3..7], 5);

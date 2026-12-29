@@ -2,6 +2,12 @@
 const std = @import("std");
 const GrayImage = @import("../image/Image.zig").GrayImage;
 
+/// Convert coverage back to the source polarity within the measured range.
+pub fn shade(paper: u8, dark: bool, depth: u32) u8 {
+    const amount: u8 = @intCast(depth);
+    return if (dark) paper - amount else paper + amount;
+}
+
 pub const Bounds = struct {
     start: u32 = std.math.maxInt(u32),
     end: u32 = 0,
