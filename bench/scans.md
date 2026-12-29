@@ -1435,3 +1435,40 @@ boxes stayed inside their source crops.
 Kraken still missed 25,447 regions and Tesseract missed 20,269. We used these
 scans to investigate the errors, so this comparison measures changes
 on the same corpus.
+
+## Decimal spacing and slashed zeros
+
+The fast Accelerate build at `14c2528` used the same crops, models, line
+mode and beam width of one as `60a49ee`. After 1,093 focused readings,
+both readers ran on all 54,234 regions and 496,768 reference characters
+from 636 scans.
+
+| Model | Edits | New CER | Exact regions | Better / equal / worse pages |
+|---|---:|---:|---:|---:|
+| Kraken | 136,816 → 136,785 | 27.535% | 28,787 → 28,815 | 15 / 621 / 0 |
+| Tesseract | 129,408 → 129,313 | 26.031% | 33,965 → 34,059 | 43 / 593 / 0 |
+
+* On receipts, the blank columns beside a small decimal point can look
+  like a word break. When the digits align across a detached point, the
+  reader samples two narrower gaps while retaining the ink. Both passes
+  must preserve every digit, the point and their codec entries. The
+  inverse map restores the original column positions. This fixed spacing in
+  31 Kraken and 62 Tesseract readings, including `278. 80` → `278.80`.
+* In a small slashed zero, the diagonal can merge with the rim on a
+  narrow grid. Tesseract now checks for contrast in both halves and
+  measures the strength of the whole diagonal. If the first grid fails
+  to confirm a digit, it resamples from the original pixels at a wider
+  pitch. Two margins must produce the same digit. This recovered 33
+  zeros. Nine other zeros changed between incorrect symbols, including
+  `Q` → `@`, and still count as errors.
+
+Of 126 improved readings, 122 became exact. Three Kraken amounts and
+one Tesseract amount still differ from the references by a digit or a
+sign. For example, Tesseract closed the gap in `574 .00` but still read
+the first digit of `674.00` as `5`. No region gained edits. The forms
+and historical readings stayed unchanged. A single worker reproduced
+all 135 changes and one historical control per model. All 167 checked
+word boxes stayed within their source crops.
+
+Kraken still missed 25,419 regions and Tesseract missed 20,175. We used these
+scans for error analysis, so the results describe this corpus only.
