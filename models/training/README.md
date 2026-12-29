@@ -355,3 +355,27 @@ five errors on its own validation set. Requiring both classifiers to
 agree at 0.99 on the first set accepted 3,934 crops with one error.
 These scores measure the classifiers before line alignment and codec
 checks. They do not estimate accuracy on real documents.
+
+### Letters in printed words
+
+The letter model uses the same grid as the digit classifiers. It learns
+from 208,000 synthetic crops. About four in five contain a Latin letter.
+The rejection examples include digits, punctuation and joined pairs.
+
+```sh
+VECLIB_MAXIMUM_THREADS=1 python3.11 models/training/symbols.py --letters "$work/letters.f32"
+cmp "$work/letters.f32" src/recognize/letters.f32
+```
+
+The file contains a 144 × 192 input kernel, 192 hidden biases, a 192 × 53
+output kernel and 53 output biases in little-endian float32 format.
+The first output is rejection, followed by lowercase `a` through `z`
+and uppercase `A` through `Z`. The SHA-256 digest is
+`e7f4e6278913f5804dbbedeba2d1e6c23c3eca9f0a77effd405b4012dfc07671`.
+
+Of 21,000 validation crops rendered in held-out fonts, 16,893 contained
+letters. At a minimum score of 0.999 on both views, the classifier
+accepted 9,604 crops and misclassified 19 of them. Tight normalization
+can erase distinctions in height and baseline position. The word
+reader checks these against neighboring glyphs in the original image
+and keeps the original token if the proposed change affects only case.

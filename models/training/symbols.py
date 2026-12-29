@@ -22,6 +22,8 @@ class Recipe:
     count: int
     validation_seed: int
     validation_count: int
+    positive_fraction: float = 0.4
+    pair_fraction: float = 0.25
 
 
 ALNUM = string.ascii_letters + string.digits
@@ -32,7 +34,11 @@ MARKS = Recipe(":/-", ALNUM + ";!()[]{}=<>\\^~.,|%#$&*@?", 64,
 DIGITS = Recipe(string.digits, string.ascii_letters + string.punctuation, 128,
                 (0.105, 0.42), (0.76, 1.24), 5172, 80000, 3563, 12000)
 FIELD = Recipe(string.digits, string.punctuation, 128,
-               (0.1, 0.48), (0.73, 1.25), 9127, 72000, 3177, 12000)
+               (0.1, 0.48), (0.73, 1.25), 9127, 72000, 3177, 12000,
+               positive_fraction=0.75, pair_fraction=0.5)
+LETTERS = Recipe(string.ascii_letters, string.digits + string.punctuation, 192,
+                 (0.105, 0.42), (0.76, 1.24), 7175, 208000, 3128, 21000,
+                 positive_fraction=0.8)
 TRAIN = FACES + ("Arial Italic", "Courier New Bold", "Georgia Bold",
                  "Times New Roman Italic", "Arial Narrow Bold", "Tahoma")
 VALIDATE = ("Microsoft Sans Serif", "Andale Mono", "Trebuchet MS Bold", "Verdana Italic")
@@ -120,10 +126,10 @@ def dataset(recipe, seed, count, faces, *, paired=False):
     rng = random.Random(seed)
     x, y = [], []
     while len(x) < count:
-        positive = rng.random() < (0.75 if recipe == FIELD else 0.4)
+        positive = rng.random() < recipe.positive_fraction
         if positive:
             text = rng.choice(recipe.symbols)
-        elif rng.random() < (0.5 if recipe == FIELD else 0.25):
+        elif rng.random() < recipe.pair_fraction:
             text = ''.join(rng.choices(recipe.other + recipe.symbols, k=2))
         else:
             text = rng.choice(recipe.other)
@@ -193,6 +199,7 @@ if __name__ == "__main__":
     for option, recipe, help_text in (
             ("--marks", MARKS, "train narrow punctuation"),
             ("--digits", DIGITS, "train digits against letter and punctuation negatives"),
+            ("--letters", LETTERS, "train Latin letters in segmented words"),
             ("--field", FIELD, "train digits in segmented numeric fields")):
         group.add_argument(option, dest="recipe", action="store_const", const=recipe, help=help_text)
     args = parser.parse_args()
