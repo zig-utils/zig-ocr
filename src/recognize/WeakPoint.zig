@@ -56,12 +56,26 @@ pub fn find(src: GrayImage, space: ?usize, length: usize) ?WeakPoint {
         break :blk n;
     };
     const base = (left.bottom + right.bottom + 1) / 2;
-    const area = Bounds{
+    var area = Bounds{
         .start = left.end + 1,
         .end = right.start - 1,
         .top = base - h / 3,
         .bottom = @min(src.height, base + @max(1, h / 12)),
     };
+    if (measure(grid, area, base, h, index)) |point| return point;
+
+    // In a wide gap, blurred edges of the adjacent figures can set
+    // both the noise floor and the peak. Sample the central half
+    // separately, retaining a guard column outside each edge.
+    const inset = width / 4;
+    if (inset <= 1) return null;
+    area.start = left.end + inset;
+    area.end = right.start - inset;
+    return measure(grid, area, base, h, index);
+}
+
+fn measure(grid: projection.Runs, area: Bounds, base: u32, h: u32, index: usize) ?WeakPoint {
+    const src = grid.src;
     var hist: [256]u32 = @splat(0);
     const top = base - 2 * h / 3;
     for (top..area.top) |y| {
@@ -85,13 +99,20 @@ pub fn find(src: GrayImage, space: ?usize, length: usize) ?WeakPoint {
     for (area.top..src.height) |y| {
         for (area.start..area.end) |x| {
             if (2 * ink(grid.paper, src.row(@intCast(y))[x]) < peak + floor) continue;
-            if (y >= area.bottom or y == area.top or x == area.start or x + 1 == area.end) return null;
+            if (y >= area.bottom or y == area.top) return null;
             dot.add(.{ .start = @intCast(x), .end = @intCast(x + 1), .top = @intCast(y), .bottom = @intCast(y + 1) });
             samples += 1;
         }
     }
     if (samples < 3 or dot.height() < 2 or dot.end - dot.start < 2 or
         2 * @max(dot.height(), dot.end - dot.start) > h or dot.bottom + h / 4 < base) return null;
+    // A point may reach the measurement boundary. It still needs a
+    // clear column before any neighboring stroke, including below it.
+    for (area.top..src.height) |y| {
+        const row = src.row(@intCast(y));
+        if (dot.start == area.start and 2 * ink(grid.paper, row[area.start - 1]) >= peak + floor) return null;
+        if (dot.end == area.end and 2 * ink(grid.paper, row[area.end]) >= peak + floor) return null;
+    }
     return .{ .index = index, .area = area, .paper = grid.paper, .range = range, .floor = floor, .peak = peak };
 }
 
@@ -121,4 +142,33 @@ pub fn enhance(self: WeakPoint, a: std.mem.Allocator, src: GrayImage, more: bool
         }
     }
     return dst;
+}
+
+test "a digit fringe cannot hide a detached point or supply its guard column" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 36, 26, 240);
+    defer src.deinit(a);
+    for (2..22) |y| {
+        const row = src.rowMut(@intCast(y));
+        @memset(row[2..12], 40);
+        @memset(row[24..34], 40);
+        @memset(row[12..14], 165);
+    }
+    try std.testing.expect(find(src, 1, 3) == null);
+    for (20..22) |y| @memset(src.rowMut(@intCast(y))[15..18], 200);
+    for (0..2) |_| {
+        const point = find(src, 1, 3).?;
+        try std.testing.expectEqual(@as(u32, 15), point.area.start);
+        try std.testing.expectEqual(@as(u32, 40), point.peak);
+        const enhanced = try point.enhance(a, src, false);
+        defer enhanced.deinit(a);
+        try std.testing.expectEqualSlices(u8, src.row(20)[0..15], enhanced.row(20)[0..15]);
+        try std.testing.expectEqual(src.row(20)[2], enhanced.row(20)[16]);
+        for (src.pixels) |*v| v.* = 255 - v.*;
+    }
+    src.set(14, 21, 200);
+    try std.testing.expect(find(src, 1, 3) == null);
+    src.set(14, 21, 240);
+    src.set(15, 23, 200);
+    try std.testing.expect(find(src, 1, 3) == null);
 }
