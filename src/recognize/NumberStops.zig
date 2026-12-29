@@ -70,6 +70,19 @@ fn classify(tmp: std.mem.Allocator, runs: projection.Runs, ink: []const Bounds, 
 }
 
 pub fn recognize(a: std.mem.Allocator, tmp: std.mem.Allocator, src: GrayImage, codec: Codec, line: ctc.DecodedSequence, grid: Field.Grid) !?ctc.DecodedSequence {
+    // A missing point shifts the alignment of the digits after it.
+    // Once the punctuation has its own span, the leading sign can
+    // be checked against the complete number without moving digits.
+    const stops = try readStops(a, tmp, src, codec, line, grid);
+    errdefer if (stops) |dec| dec.deinit(a);
+    if (try @import("PrintSign.zig").recognize(a, tmp, src, codec, stops orelse line, grid)) |signed| {
+        if (stops) |dec| dec.deinit(a);
+        return signed;
+    }
+    return stops;
+}
+
+fn readStops(a: std.mem.Allocator, tmp: std.mem.Allocator, src: GrayImage, codec: Codec, line: ctc.DecodedSequence, grid: Field.Grid) !?ctc.DecodedSequence {
     const n = line.spans.len;
     if (n < 2 or n > limit or src.height < 7 or src.height > 96 or src.width > 40 * src.height) return null;
     var bytes: [limit]u8 = undefined;
@@ -206,4 +219,41 @@ test "fractional gaps are limited to a single numeric field" {
         try std.testing.expect(fractional(s) == null);
     try std.testing.expect(!between("1,2345", 1));
     try std.testing.expect(!between("A,01", 1));
+}
+
+test "resolve a separate point and a misread sign without losing either correction" {
+    const a = std.testing.allocator;
+    const codec = try Codec.initFromMappings(a, &.{
+        .{ .text = "-", .ids = &.{ 1, 2 } },
+        .{ .text = ".", .ids = &.{ 1, 3 } },
+        .{ .text = "1", .ids = &.{4} },
+        .{ .text = "~", .ids = &.{5} },
+    }, 6, .nfc, .kraken);
+    defer codec.deinit(a);
+    var src = try GrayImage.initFill(a, 54, 24, 240);
+    defer src.deinit(a);
+    for (3..21) |y| {
+        const row = src.rowMut(@intCast(y));
+        for ([_]usize{ 16, 35, 46 }) |x| @memset(row[x .. x + 3], 15);
+        if (y == 11 or y == 12) @memset(row[0..10], 15);
+        if (y >= 18) @memset(row[25..28], 15);
+    }
+    var text = "~111".*;
+    var spans = [_]ctc.CharSpan{
+        .{ .label = 5, .mapping = 3, .start_t = 2, .end_t = 8, .prob = 0.82 },
+        .{ .label = 4, .mapping = 2, .start_t = 16, .end_t = 18, .prob = 1 },
+        .{ .label = 4, .mapping = 2, .start_t = 35, .end_t = 37, .prob = 1 },
+        .{ .label = 4, .mapping = 2, .start_t = 46, .end_t = 48, .prob = 1 },
+    };
+    const before = ctc.DecodedSequence{ .text = &text, .spans = &spans, .confidence = 96, .entropy = 0.01 };
+    const grid = Field.Grid{ .steps = src.width, .scaled = src.width, .pad = 0 };
+    const after = (try recognize(a, a, src, codec, before, grid)).?;
+    defer after.deinit(a);
+    try std.testing.expectEqualStrings("-1.11", after.text);
+    try std.testing.expectEqualStrings("~111", before.text);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 2 }, after.spans[0].ids(codec));
+    try std.testing.expectEqualSlices(u32, &.{ 1, 3 }, after.spans[2].ids(codec));
+    try std.testing.expectEqualDeep(spans[1], after.spans[1]);
+    try std.testing.expectEqualDeep(spans[2..], after.spans[3..]);
+    try std.testing.expectEqual(before.entropy, after.entropy);
 }

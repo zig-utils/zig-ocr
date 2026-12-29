@@ -2255,7 +2255,6 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
     };
     const replacement = try field.recognize(a, tmp, source, net.codec, before, grid) orelse
         try @import("InlineSymbols.zig").recognize(a, tmp, source, net.codec, before, grid) orelse
-        try @import("PrintSign.zig").recognize(a, tmp, source, net.codec, before, grid) orelse
         try @import("NumberStops.zig").recognize(a, tmp, source, net.codec, before, grid);
     if (replacement) |revised| {
         before.deinit(a);

@@ -270,7 +270,9 @@ The [numeric punctuation classifier](models/training/README.md#periods-and-comma
 keeps the mark at its original height relative to nearby digits.
 A visible tail below the baseline supports a comma. To recover a
 missing point before two fractional digits, the reader requires
-separate ink and unoccupied frames. When Tesseract trims side
+separate ink and unoccupied frames. The reader checks the leading
+sign after placing the point so the digits on both sides line up
+with their ink. When Tesseract trims side
 margins, the reader checks the original pixels in the retained
 columns if the page coordinates identify them exactly.
 
