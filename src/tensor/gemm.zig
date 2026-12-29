@@ -1596,9 +1596,14 @@ pub fn matmulInt8NT(
     }
 }
 
-/// Fast pure-SIMD `exp(x)` via Cody-Waite range reduction + degree-5 Estrin/Horner polynomial
-/// (zero libm calls, accurate to < 5e-7 relative error over `[-18, 18]`, ~10x faster than `@exp` on SIMD vectors!).
+/// SIMD exponential, with input clamped to [-20, 20] for gate activations.
 pub inline fn fastExpVec(x: Vec) Vec {
+    return reducedExp(x, false);
+}
+
+// Cody-Waite reduction x = n log(2) + r. Keep expm1(r) separate so
+// tanh need not subtract two almost equal numbers around the origin.
+inline fn reducedExp(x: Vec, comptime minus_one: bool) Vec {
     const IVec = @Vector(VecLen, i32);
     const lo: Vec = @splat(-20.0);
     const hi: Vec = @splat(20.0);
@@ -1611,23 +1616,26 @@ pub inline fn fastExpVec(x: Vec) Vec {
     const nf = @round(xc * log2e);
     const r = fma(Vec, nf, -ln2_lo, fma(Vec, nf, -ln2_hi, xc));
 
-    // Degree-5 minimax / Taylor polynomial on |r| <= 0.3466 (error < 3e-7)
-    const c5: Vec = @splat(0.0083333333);
-    const c4: Vec = @splat(0.0416666667);
-    const c3: Vec = @splat(0.1666666667);
+    // Interpolate exp on [-ln(2)/2, ln(2)/2] at the seven roots of T7.
+    // The constant and linear coefficients round to one in float32.
+    const c6: Vec = @splat(0.00139411085);
+    const c5: Vec = @splat(0.008375126);
+    const c4: Vec = @splat(0.04166635);
+    const c3: Vec = @splat(0.16666415);
     const c2: Vec = @splat(0.5);
     const one: Vec = @splat(1.0);
 
-    var p = fma(Vec, c5, r, c4);
+    var p = fma(Vec, c6, r, c5);
+    p = fma(Vec, p, r, c4);
     p = fma(Vec, p, r, c3);
     p = fma(Vec, p, r, c2);
-    p = fma(Vec, p, r, one);
     p = fma(Vec, p, r, one);
 
     const ni: IVec = @intFromFloat(nf);
     const pow2n_bits = (ni + @as(IVec, @splat(127))) << @splat(23);
     const pow2n: Vec = @bitCast(pow2n_bits);
-    return p * pow2n;
+    if (minus_one) return fma(Vec, p * r, pow2n, pow2n - one);
+    return fma(Vec, p, r, one) * pow2n;
 }
 
 /// SIMD sigmoid vector `1 / (1 + exp(-x))` (zero libm calls, accurate to < 5e-7).
@@ -1639,11 +1647,11 @@ pub inline fn sigmoidVec(x: Vec) Vec {
     return one / (one + fastExpVec(-clamped));
 }
 
-/// SIMD tanh vector `2 * sigmoid(2x) - 1` (zero libm calls, accurate to < 1e-6 across all inputs).
+/// tanh(x) = expm1(2x) / (expm1(2x) + 2).
 pub inline fn tanhVec(x: Vec) Vec {
     const two: Vec = @splat(2.0);
-    const one: Vec = @splat(1.0);
-    return two * sigmoidVec(two * x) - one;
+    const m = reducedExp(two * x, true);
+    return m / (m + two);
 }
 
 /// Fused FP16 weight matrix multiply: `Y[m, n] = X[m, k] @ W_fp16[n, k]^T + bias[n]`.
@@ -1774,5 +1782,33 @@ test "fastExpVec, sigmoidVec, and tanhVec match libm within 1e-6" {
         const tv = tanhVec(xv)[0];
         const t_ref = std.math.tanh(x);
         try std.testing.expectApproxEqAbs(t_ref, tv, 1e-6);
+    }
+}
+
+test "SIMD activations stay accurate across every range reduction boundary" {
+    // Each half-integer multiple of log(2) is a change of exponent.
+    // Check both sides, including different exponents in adjacent lanes.
+    for (0..52) |i| {
+        var input: Vec = undefined;
+        inline for (0..VecLen) |lane| {
+            const exponent = @as(f32, @floatFromInt(i)) - 25.5;
+            const offset = @as(f32, @floatFromInt(lane)) - @as(f32, VecLen / 2);
+            input[lane] = exponent * std.math.ln2 + offset * 0.000001;
+        }
+        const exp = fastExpVec(input);
+        const sigmoid = sigmoidVec(input);
+        const tanh = tanhVec(input);
+        inline for (0..VecLen) |lane| {
+            const x: f64 = input[lane];
+            try std.testing.expectApproxEqRel(@as(f32, @floatCast(@exp(x))), exp[lane], 2e-7);
+            try std.testing.expectApproxEqAbs(@as(f32, @floatCast(1.0 / (1.0 + @exp(-x)))), sigmoid[lane], 1.2e-7);
+            try std.testing.expectApproxEqAbs(@as(f32, @floatCast(std.math.tanh(x))), tanh[lane], 1.5e-7);
+        }
+    }
+}
+
+test "SIMD tanh preserves small signed cell updates" {
+    for ([_]f32{ -1e-8, 1e-8, 1e-6, -1e-6, 0.0 }) |x| {
+        try std.testing.expectApproxEqAbs(x, tanhVec(@splat(x))[0], @abs(x) * 2e-7);
     }
 }
