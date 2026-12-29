@@ -673,7 +673,9 @@ pub fn leadingPoint(src: GrayImage, text: []const u8) ?LeadingPoint {
 
 pub fn confirmsLeadingPoint(codec: Codec, before: ctc.DecodedSequence, after: ctc.DecodedSequence, skip: usize) bool {
     if (skip > 1 or before.text.len <= skip or before.spans.len != before.text.len or after.confidence < 75) return false;
-    return confirmsPrefix(codec, before, after, skip, '.') and after.spans[0].prob >= 0.8;
+    // The point may occupy just one frame. Use the confidence of the
+    // complete reading and agreement on the full point mapping.
+    return confirmsPrefix(codec, before, after, skip, '.');
 }
 
 test "a leading point needs a baseline, complete left edge and one run per digit" {

@@ -2310,7 +2310,13 @@ fn confirmShape(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allo
     var probe: ?ctc.CharSpan = null;
     var first_source: ?Image.GrayImage = null;
     for (view.margins) |margin| {
-        const side = if (view.kind == .point) (view.image.height + 2) / 4 else if (view.kind == .capital) @max(1, view.image.height / 4) else margin;
+        // Baseline normalization can remove both vertical margins.
+        // Vary the horizontal context too for a detached leading point.
+        const side = switch (view.kind) {
+            .point => (view.image.height + 2) / 4 + @as(u32, @intFromBool(probe != null and net.norm_mode == .kraken_invert)),
+            .capital => @max(1, view.image.height / 4),
+            else => margin,
+        };
         const sample = try view.image.pad(tmp, side, margin, side, margin, view.paper);
         const local = seg_types.BBox{ .x = 0, .y = 0, .w = sample.width, .h = sample.height };
         const reading = predictMarks(a, tmp, line, net, sample, local, opts) catch |err| switch (err) {
