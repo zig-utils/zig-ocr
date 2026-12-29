@@ -61,7 +61,7 @@ pub fn recognize(a: std.mem.Allocator, tmp: std.mem.Allocator, src: GrayImage, c
             if (2 * glyph.height() > h or 2 * glyph.top < digits.top + digits.bottom) return null;
         } else if (3 * glyph.height() < 2 * h) return null;
     }
-    if (skip == 1 and !grid.overlaps(line.spans[0], src.width, h / 4, sign)) return null;
+    if (skip == 1 and !grid.alignedToken(line.spans, 0, src.width, h / 4, sign)) return null;
     const crop = try src.crop(tmp, 0, 0, (sign.end + digits.start + 1) / 2, src.height);
     defer crop.deinit(tmp);
     const symbol = Symbol.embedded(crop, runs.dark) orelse return null;

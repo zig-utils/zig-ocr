@@ -79,7 +79,43 @@ pub const Grid = struct {
         const peak = projection.columns(width, margin, token.start_t, token.end_t, grid.steps, grid.scaled, grid.pad) orelse return false;
         return peak.end > glyph.start and peak.start < glyph.end;
     }
+
+    // Some recurrent models emit the first label entirely in the
+    // left padding. A CTC blank contributes no additional label.
+    // Accept the first ink run in that gap only when it fits entirely
+    // before the next peak. All other peaks must align independently.
+    pub fn alignedToken(grid: Grid, tokens: []const ctc.CharSpan, i: usize, width: u32, margin: u32, glyph: projection.Bounds) bool {
+        const token = tokens[i];
+        if (grid.overlaps(token, width, margin, glyph)) return true;
+        if (i != 0 or token.start_t != 0 or grid.pad == 0 or tokens.len < 2) return false;
+        const next = tokens[1].start_t;
+        if (next <= token.end_t or next >= grid.steps or grid.scaled == 0) return false;
+        const stride = @as(u64, grid.scaled) + 2 * @as(u64, grid.pad);
+        const offset = @as(u64, grid.pad) * grid.steps;
+        if (stride * (token.end_t + 1) > offset) return false;
+        const span = projection.frames(width, glyph, grid.steps, grid.scaled, grid.pad, grid.steps) orelse return false;
+        return span.end <= next;
+    }
 };
+
+test "a first peak in left padding can precede its ink but cannot cross the next peak" {
+    const grid = Grid{ .steps = 33, .scaled = 100, .pad = 16 };
+    const glyph = projection.Bounds{ .start = 8, .end = 16 };
+    var tokens = [_]ctc.CharSpan{
+        .{ .label = 1, .start_t = 0, .end_t = 0, .prob = 1 },
+        .{ .label = 2, .start_t = 8, .end_t = 8, .prob = 1 },
+    };
+    try std.testing.expect(grid.alignedToken(&tokens, 0, 100, 0, glyph));
+    try std.testing.expect(!grid.alignedToken(tokens[0..1], 0, 100, 0, glyph));
+    tokens[1].start_t = 7;
+    try std.testing.expect(!grid.alignedToken(&tokens, 0, 100, 0, glyph));
+    tokens[1].start_t = 8;
+    tokens[0].end_t = 4;
+    try std.testing.expect(!grid.alignedToken(&tokens, 0, 100, 0, glyph));
+    tokens[0].start_t = 1;
+    tokens[0].end_t = 1;
+    try std.testing.expect(!grid.alignedToken(&tokens, 0, 100, 0, glyph));
+}
 
 fn aligned(self: *Field, runs: projection.Runs, spans: []const ctc.CharSpan, grid: Grid) bool {
     var parts = runs;
@@ -103,9 +139,9 @@ fn aligned(self: *Field, runs: projection.Runs, spans: []const ctc.CharSpan, gri
         // tall as the lowercase letters between them.
         if (shortest < 5 or 2 * shortest < h) return false;
     } else if (3 * shortest < 2 * h or widest > h) return false;
-    for (cells, spans) |cell, token| {
+    for (cells, 0..) |cell, i| {
         const glyph = cell.ink;
-        if (!grid.overlaps(token, runs.src.width, h / 4, glyph)) return false;
+        if (!grid.alignedToken(spans, i, runs.src.width, h / 4, glyph)) return false;
         switch (cell.kind) {
             .sign => if (2 * glyph.height() > h or glyph.top < body.top or glyph.bottom > body.bottom) return false,
             .separator => if (2 * glyph.height() > h or 2 * glyph.top < body.top + body.bottom) return false,
@@ -357,6 +393,24 @@ test "a letter substitution needs two corroborating neighbors and an uncertain a
     const clipped = try src.crop(a, 0, 0, src.width, 14);
     defer clipped.deinit(a);
     try std.testing.expect(try recognize(a, a, clipped, codec, before, grid) == null);
+    // The T fires in left padding. Its ink ends before the H, whose
+    // full multi-ID mapping still occupies the original interior peak.
+    var early = tokens;
+    early[0].start_t = 0;
+    early[0].end_t = 0;
+    for (early[1..]) |*token| {
+        token.start_t += 8;
+        token.end_t += 8;
+    }
+    var padded = before;
+    padded.spans = &early;
+    const padded_result = (try recognize(a, a, src, codec, padded, .{ .scaled = 36, .pad = 8, .steps = 52 })).?;
+    defer padded_result.deinit(a);
+    try std.testing.expectEqualStrings("THE", padded_result.text);
+    try std.testing.expectEqualDeep(early[0], padded_result.spans[0]);
+    try std.testing.expectEqual(early[1].start_t, padded_result.spans[1].start_t);
+    try std.testing.expectEqualSlices(u32, &.{ 2, 3 }, padded_result.spans[1].ids(codec));
+
     tokens[1].prob = 1;
     try std.testing.expect(try recognize(a, a, src, codec, before, grid) == null);
     tokens[1].prob = 0.7;

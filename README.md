@@ -232,6 +232,11 @@ Narrow marks also require a matching stroke layout. The selected line
 model must have a matching codec entry, and its original alignment supplies
 the word position. The classifier weights are embedded in the Zig build.
 
+The first label can fire at frame zero, entirely inside the left
+padding. In that case the reader can match it to the first ink
+cluster if the cluster ends before the next label starts. It keeps
+the original frame range and checks each later label independently.
+
 For an isolated digit, two classifiers must agree. One learns to reject
 lookalike letters. The other learns from numeric fields with clipped
 strokes. In a number, the reader checks that each character lines up

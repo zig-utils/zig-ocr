@@ -103,11 +103,11 @@ pub fn recognize(a: std.mem.Allocator, tmp: std.mem.Allocator, src: GrayImage, c
     // side of a gap. Spaces own frames but have no ink of their own.
     var index: [limit]usize = undefined;
     var j: usize = 0;
-    for (text, line.spans, 0..) |byte, token, i| {
+    for (text, 0..) |byte, i| {
         if (byte == ' ') continue;
         if (missing and i == candidate.?) j += 1;
         index[i] = j;
-        if (!grid.overlaps(token, src.width, ink[j].height() / 4, ink[j])) return null;
+        if (!grid.alignedToken(line.spans, i, src.width, ink[j].height() / 4, ink[j])) return null;
         j += 1;
     }
     var revised: [limit + 1]ctc.CharSpan = undefined;

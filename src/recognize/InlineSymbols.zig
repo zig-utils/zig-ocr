@@ -104,7 +104,7 @@ pub fn recognize(a: std.mem.Allocator, tmp: std.mem.Allocator, src: GrayImage, c
     }
     if (offset != line.text.len or count < 2 or runs.next() != null) return null;
     for (glyphs[0..count]) |g| {
-        if (!grid.overlaps(line.spans[g.index], src.width, tallest / 4, g.ink)) return null;
+        if (!grid.alignedToken(line.spans, g.index, src.width, tallest / 4, g.ink)) return null;
     }
 
     var revised: [limit]ctc.CharSpan = undefined;
