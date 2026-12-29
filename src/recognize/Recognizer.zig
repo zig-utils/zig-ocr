@@ -2272,6 +2272,10 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
         before.deinit(a);
         result.prediction.dec = revised;
     }
+    if (try @import("RaisedMark.zig").recognize(a, tmp, source, net.codec, result.prediction.dec, grid)) |quoted| {
+        result.prediction.dec.deinit(a);
+        result.prediction.dec = quoted;
+    }
     // Both edges can need attention. Keep individually aligned
     // corrections while checking for a collapsed group at either end.
     if (try @import("PrintStars.zig").recognize(a, tmp, source, net.codec, result.prediction.dec, grid)) |marked| {

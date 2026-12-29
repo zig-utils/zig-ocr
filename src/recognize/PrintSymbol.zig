@@ -171,6 +171,26 @@ fn agree(comptime Model: type, runs: projection.Runs, outer: projection.Bounds, 
     return if (full.prob < core.prob) full else core;
 }
 
+// Unlike a period, an apostrophe is identified by the paper below
+// its stroke. Preserve its distance from the neighboring baseline.
+const Apostrophe = Classifier("'", 48, @embedFile("apostrophes.f32"));
+
+fn raisedView(runs: projection.Runs, body: projection.Bounds, percent: u32) ?Symbol {
+    var box = threshold(runs, percent) orelse return null;
+    const top = @min(body.top, box.top);
+    const size = body.bottom -| top;
+    if (size < 6 or box.end - box.start > size or box.top >= body.bottom) return null;
+    box.bottom = @min(box.bottom, body.bottom);
+    return Apostrophe.classify(&raster(runs, box, size, size, box.top - top), 0.95);
+}
+
+pub fn apostrophe(src: GrayImage, dark: bool, body: projection.Bounds) ?Symbol {
+    const runs = withPolarity(src, dark) orelse return null;
+    const outer = raisedView(runs, body, 35) orelse return null;
+    const inner = raisedView(runs, body, 55) orelse return null;
+    return if (inner.prob < outer.prob) inner else outer;
+}
+
 // The two foreground classes describe frame occupancy. They belong to
 // this classifier, independently of the line network's CTC alphabet.
 const Boxes = Classifier("01", 96, @embedFile("boxes.f32"));

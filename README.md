@@ -282,6 +282,12 @@ characters help distinguish a dash from an underline and a time
 separator from a decimal point. Each accepted symbol keeps its
 original frame range, including when several symbols occur together.
 
+An [apostrophe](models/training/README.md#raised-apostrophes) may
+leave a blank frame between two decoded characters. The reader
+checks the detached stroke relative to the neighboring baseline
+and looks for gaps on both sides. It needs a free frame and an
+exact codec mapping for `'`. It preserves both neighboring spans.
+
 At either end of a line, several printed asterisks can share one
 label, or a single star can produce several labels. The reader checks
 each separate ink cluster with both symbol classifiers. If the count

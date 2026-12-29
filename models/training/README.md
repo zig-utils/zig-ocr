@@ -454,3 +454,25 @@ marked box. With a minimum score of 0.95 on both views the classifier
 accepted 2,917 empty and 3,007 marked boxes with no errors. The reader
 also checks all four sides, horizontal continuity and the ink in the
 central third of the frame.
+
+### Raised apostrophes
+
+`apostrophes.py` reuses the baseline and font sampler for numeric
+punctuation. The square input includes the space below the mark down
+to the baseline. Training uses 48,000 synthetic samples, including
+partial letters, other punctuation and broken strokes.
+
+```sh
+VECLIB_MAXIMUM_THREADS=1 python3.11 models/training/apostrophes.py "$work/apostrophes.f32"
+cmp "$work/apostrophes.f32" src/recognize/apostrophes.f32
+```
+
+The file stores a 144 × 48 kernel, 48 biases, a 48 × 2 kernel and
+two biases as little-endian float32 values. The outputs are rejection
+and apostrophe. Its SHA-256 digest is
+`c3707cacc2aad5d741c39f25c2da34ef0b8c02bd50c1f5605cd1dc764552d731`.
+
+Of 12,000 held-out samples, 4,887 contained an apostrophe. At a
+minimum score of 0.95 on both views, the classifier alone accepted
+4,083 samples with 17 errors. The reader also checks the adjoining
+letters, the height and density of the stroke, and the gaps beside it.
