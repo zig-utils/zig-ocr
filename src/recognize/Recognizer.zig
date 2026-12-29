@@ -2211,6 +2211,23 @@ fn predictSegment(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Netw
 }
 
 fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
+    var result = try predictAligned(a, tmp, line, net, src, box, opts);
+    const before = result.prediction.dec;
+    errdefer before.deinit(a);
+    if (result.mapping != null or result.box.x != box.x or result.box.w != box.w or net.input_width != 0 or
+        (net.norm_mode != .tesseract_signed and (net.seg_type != .baselines or net.one_channel_mode != 'L'))) return result;
+    if (try @import("DigitField.zig").recognize(a, tmp, src, net.codec, before, .{
+        .steps = result.prediction.steps,
+        .scaled = result.prediction.scaled_w,
+        .pad = result.prediction.pad_px,
+    })) |digits| {
+        before.deinit(a);
+        result.prediction.dec = digits;
+    }
+    return result;
+}
+
+fn predictAligned(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
     const original = try predictFields(a, tmp, line, net, src, box, opts);
     const before = original.prediction.dec;
     errdefer before.deinit(a);

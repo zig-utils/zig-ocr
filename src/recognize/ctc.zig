@@ -1042,7 +1042,7 @@ fn scoreFinalWord(allocator: std.mem.Allocator, lex: *const Lexicon, codec: Code
     return lastWordBonus(allocator, lex, codec, ids, true);
 }
 
-fn computeConfidence(spans: []const CharSpan) u8 {
+pub fn computeConfidence(spans: []const CharSpan) u8 {
     if (spans.len == 0) return 0;
     var sum: f64 = 0.0;
     for (spans) |s| sum += s.prob;

@@ -226,11 +226,19 @@ support of the Lanczos filter. Word boxes exclude synthetic padding.
 
 For a single uncertain printed character, grayscale Kraken baseline
 models and Tesseract can also use small [symbol classifiers](models/training/README.md#isolated-print-symbols).
-They recognize `& # % $ * + @ ?` and narrow punctuation (`:`, `/`, `-`)
+They recognize digits, `& # % $ * + @ ?` and narrow punctuation (`:`, `/`, `-`)
 from the original ink. Two crop thresholds must agree at high confidence.
 Narrow marks also require a matching stroke layout. The selected line
 model must have a matching codec entry, and its original alignment supplies
 the word position. The classifier weights are embedded in the Zig build.
+
+For an isolated digit, two classifiers must agree. One learns to reject
+lookalike letters. The other learns from numeric fields with clipped
+strokes. In a number, the reader checks that each character lines up
+with its own ink cluster and preserves the sign and decimal separator.
+It can revise one uncertain token when the field classifier has support
+from another digit or the classifier trained to distinguish letters.
+Replacing a letter always needs agreement from both classifiers.
 
 On forms, a solid border sometimes touches bold letters. Both engines
 can compare a reading with the border removed, keeping stem ends that
