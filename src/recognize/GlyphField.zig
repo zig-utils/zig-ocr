@@ -29,6 +29,13 @@ pub fn singleToken(token: ctc.CharSpan, codec: Codec, remaining: []const u8) ?[]
     return text;
 }
 
+// Rounding the average confidence of a line can hide an uncertain
+// token, especially between strong peaks in a long word.
+pub fn hasUncertain(spans: []const ctc.CharSpan) bool {
+    for (spans) |token| if (token.prob < 0.99) return true;
+    return false;
+}
+
 fn parse(codec: Codec, line: ctc.DecodedSequence) ?Field {
     if (line.spans.len < 2 or line.spans.len > limit) return null;
     var result = Field{ .len = line.spans.len };
@@ -254,8 +261,9 @@ fn lettersInWord(self: *const Field, tmp: std.mem.Allocator, runs: projection.Ru
 }
 
 pub fn recognize(a: std.mem.Allocator, tmp: std.mem.Allocator, src: GrayImage, codec: Codec, line: ctc.DecodedSequence, grid: Grid) !?ctc.DecodedSequence {
-    if (src.height < 7 or src.height > 96 or src.width > limit * src.height or line.confidence >= 99) return null;
+    if (src.height < 7 or src.height > 96 or src.width > limit * src.height) return null;
     var field = parse(codec, line) orelse return null;
+    if (!hasUncertain(line.spans)) return null;
     const runs = projection.Runs.init(src) orelse return null;
     if (!field.aligned(runs, line.spans, grid)) return null;
     const change = (if (field.cells[0].kind == .letter)
@@ -335,6 +343,17 @@ test "a signed decimal preserves neighboring frames, multibyte offsets and multi
         if (i != 3) try std.testing.expectEqualDeep(old, new);
     }
 
+    // Four strong neighbors hide an uncertain digit in the rounded mean.
+    const saved = tokens;
+    for (&tokens) |*token| token.prob = 1;
+    tokens[3].prob = 0.98;
+    var rounded = before;
+    rounded.confidence = ctc.computeConfidence(&tokens);
+    try std.testing.expectEqual(@as(u8, 100), rounded.confidence);
+    const verified = (try recognize(a, a, src, codec, rounded, grid)).?;
+    defer verified.deinit(a);
+    try std.testing.expectEqualStrings("-5.55", verified.text);
+    tokens = saved;
     tokens[3].prob = 1;
     try std.testing.expect(try recognize(a, a, src, codec, before, grid) == null);
     tokens[3].prob = 0.21;

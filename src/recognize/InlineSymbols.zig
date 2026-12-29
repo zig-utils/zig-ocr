@@ -82,8 +82,9 @@ fn throughStroke(runs: projection.Runs, ink: projection.Bounds) bool {
 }
 
 pub fn recognize(a: std.mem.Allocator, tmp: std.mem.Allocator, src: GrayImage, codec: Codec, line: ctc.DecodedSequence, grid: Field.Grid) !?ctc.DecodedSequence {
-    if (line.spans.len < 2 or line.spans.len > limit or line.confidence >= 99 or
+    if (line.spans.len < 2 or line.spans.len > limit or
         src.height < 6 or src.height > 96 or src.width > 40 * src.height) return null;
+    if (!Field.hasUncertain(line.spans)) return null;
     var runs = projection.Runs.init(src) orelse return null;
     var glyphs: [limit]Glyph = undefined;
     var text: [limit]u8 = undefined;
@@ -172,6 +173,18 @@ test "embedded symbols preserve spaces, multi-ID mappings and the original frame
         }
         for (src.pixels) |*v| v.* = 255 - v.*;
     }
+    const saved = tokens;
+    for (&tokens) |*token| token.prob = 1;
+    try std.testing.expect(try recognize(a, a, src, codec, before, grid) == null);
+    tokens[1].prob = 0.97;
+    var rounded = before;
+    rounded.confidence = ctc.computeConfidence(&tokens);
+    try std.testing.expectEqual(@as(u8, 99), rounded.confidence);
+    const verified = (try recognize(a, a, src, codec, rounded, grid)).?;
+    defer verified.deinit(a);
+    try std.testing.expectEqualStrings("☐# 1", verified.text);
+    try std.testing.expectEqualDeep(tokens[0], verified.spans[0]);
+    tokens = saved;
     tokens[3].mapping = 4;
     try std.testing.expect(try recognize(a, a, src, codec, before, grid) == null);
     tokens[3].mapping = 3;
