@@ -10,11 +10,36 @@ const WordGap = @This();
 
 index: usize,
 scale: u32 = 18,
+fixed_pitch: bool = false,
 expansion: ?struct { cut: u32, extra: [2]u32 } = null,
+
+// In fixed-pitch text a narrow glyph leaves extra paper on either
+// side. A real space shifts the following centers by a full advance.
+// Measure in half pixels and allow for rounding of both ink edges.
+fn uniformAdvance(grid: projection.Runs, height: u32) bool {
+    var runs = grid;
+    const first = runs.next() orelse return false;
+    if (2 * first.height() < height) return false;
+    var previous = first.start + first.end;
+    var shortest: u32 = std.math.maxInt(u32);
+    var longest: u32 = 0;
+    var count: u32 = 0;
+    while (runs.next()) |run| {
+        if (2 * run.height() < height) return false;
+        const center = run.start + run.end;
+        shortest = @min(shortest, center - previous);
+        longest = @max(longest, center - previous);
+        previous = center;
+        count += 1;
+    }
+    if (count < 3 or 2 * longest > 3 * shortest) return false;
+    const span = previous - first.start - first.end;
+    return longest - shortest <= 4 or 4 * (longest - shortest) * count <= span;
+}
 
 // In very small type the whitespace around narrow glyphs rounds to
 // whole columns. Enlarging the line for inference can turn those
-// columns into a word break. Only retry when no gap stands out.
+// columns into a word break.
 fn smallPrint(src: GrayImage, text: []const u8) ?WordGap {
     if (src.height > @import("InkBox.zig").max_height or text.len < 4) return null;
     const at = std.mem.indexOfScalar(u8, text, ' ') orelse return null;
@@ -25,7 +50,8 @@ fn smallPrint(src: GrayImage, text: []const u8) ?WordGap {
     // A second capitalized word carries independent evidence of a break.
     if (std.ascii.isUpper(text[at + 1]) and at + 2 < text.len and std.ascii.isLower(text[at + 2])) return null;
 
-    var runs = projection.Runs.init(src) orelse return null;
+    const grid = projection.Runs.init(src) orelse return null;
+    var runs = grid;
     var body = runs.next() orelse return null;
     var largest: u32 = 0;
     var second: u32 = 0;
@@ -43,22 +69,29 @@ fn smallPrint(src: GrayImage, text: []const u8) ?WordGap {
     // width, line height and average letter advance. The one-column
     // tolerance accounts for the quantization on the source grid.
     const width = body.end - body.start;
-    if (count < 2 or body.height() < 5 or largest > second + 1 or
-        largest * count >= 2 * total or 2 * largest > body.height() or
-        3 * largest * (text.len - 1) > 2 * width) return null;
+    if (count < 2 or body.height() < 5) return null;
+    const similar = largest <= second + 1 and largest * count < 2 * total and
+        2 * largest <= body.height() and 3 * largest * (text.len - 1) <= 2 * width;
+    const fixed = count + 2 == text.len and std.ascii.isLower(text[at + 1]) and
+        body.height() >= 6 and uniformAdvance(grid, body.height());
+    if (!similar and !fixed) return null;
     if ((18 * src.width + 10) / 20 == (17 * src.width + 10) / 20) return null;
-    const gap = WordGap{ .index = at };
+    const gap = WordGap{ .index = at, .fixed_pitch = fixed };
     if (src.height <= 20) return gap;
     return gap.inWord(text);
 }
 
 // At the boundary of two lowercase runs, a thin upright beside a
 // side bearing may still occupy a full space on the first two grids.
-// Require a continuation beyond that letter and keep distinct capitals
+// In variable pitch require a continuation and keep distinct capitals
 // and isolated suffixes out of this tighter pitch check.
 pub fn inWord(self: WordGap, text: []const u8) ?WordGap {
     const at = self.index;
-    if (self.expansion != null or self.scale != 18 or at == 0 or at + 2 >= text.len or
+    if (self.expansion != null or self.scale != 18) return null;
+    // In a fixed cell the extra side bearings on a narrow letter
+    // survive modest compression. Use a tighter pair of grids.
+    if (self.fixed_pitch) return .{ .index = at, .scale = 14 };
+    if (at == 0 or at + 2 >= text.len or
         !std.ascii.isLower(text[at - 1]) or !std.ascii.isLower(text[at + 1])) return null;
     return contracted(at);
 }
@@ -289,8 +322,9 @@ test "a repeated small gap permits a pitch check but an isolated wide gap does n
         try std.testing.expect(gap.expansion == null);
         const tight = gap.inWord("ab cde").?;
         try std.testing.expect(tight.inWord("ab cde") == null);
-        try std.testing.expect(gap.inWord("AB CDE") == null);
-        try std.testing.expect(gap.inWord("ab c") == null);
+        const variable = WordGap{ .index = 2 };
+        try std.testing.expect(variable.inWord("AB CDE") == null);
+        try std.testing.expect(variable.inWord("ab c") == null);
         const enlarged = try src.resizeLanczos3(a, 68, 28);
         defer enlarged.deinit(a);
         try std.testing.expectEqual(tight.scale, measure(enlarged, "ab cde").?.scale);
@@ -342,4 +376,31 @@ test "only a detached two-dot colon can establish a new break" {
     try std.testing.expect(measure(src, "AB: 2") == null);
     for (7..15) |y| src.set(29, @intCast(y), 15);
     try std.testing.expect(measure(src, "AB: 2") == null);
+}
+
+test "uniform letter centers distinguish paired narrow stems from a full space" {
+    const a = std.testing.allocator;
+    var img = try GrayImage.initFill(a, 62, 14, 245);
+    defer img.deinit(a);
+    for (0..2) |shift| {
+        @memset(img.pixels, 245);
+        for (2..12) |y| {
+            const row = img.rowMut(@intCast(y));
+            for (0..6) |i| {
+                const width: usize = if (i == 2 or i == 3) 2 else 6;
+                const center = 5 + 8 * i + (if (i >= 3) 8 * shift else 0);
+                @memset(row[center - width / 2 ..][0..width], 15);
+            }
+        }
+        for (0..2) |_| {
+            if (shift == 0) {
+                const gap = measure(img, "let ter").?;
+                try std.testing.expect(gap.fixed_pitch);
+                try std.testing.expectEqual(@as(usize, 3), gap.index);
+                try std.testing.expect(measure(img, "let term") == null);
+                try std.testing.expect(measure(img, "one Two") == null);
+            } else try std.testing.expect(measure(img, "one two") == null);
+            for (img.pixels) |*v| v.* = 255 - v.*;
+        }
+    }
 }
