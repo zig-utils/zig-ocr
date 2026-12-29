@@ -140,7 +140,8 @@ fn segmentAligned(allocator: std.mem.Allocator, img: Image.GrayImage, opts: Segm
     // Tighten each final line box to its ink bounds and apply proportional white padding
     // so split halves never clip tall stamped digits (`6703343`) or German umlauts.
     if (opts.mode != .sparse) {
-        padDetectedLines(bin, opts, lines.items);
+        const kept = try padDetectedLines(allocator, bin, opts, lines.items);
+        lines.shrinkRetainingCapacity(kept);
     }
 
     for (lines.items, 0..) |*l, i| l.id = @intCast(i);
@@ -1197,34 +1198,95 @@ fn appendTightLine(
     });
 }
 
-fn padDetectedLines(bin: Image.GrayImage, opts: SegmentOptions, lines: []types.TextLine) void {
+const InkSpan = struct {
+    top: u32 = std.math.maxInt(u32),
+    bottom: u32 = 0, // exclusive
+
+    fn include(self: *InkSpan, other: InkSpan) void {
+        self.top = @min(self.top, other.top);
+        self.bottom = @max(self.bottom, other.bottom);
+    }
+
+    fn height(self: InkSpan) u32 {
+        return self.bottom -| self.top;
+    }
+};
+
+// A tilted rule can miss the row-wise run detector. Require a continuous
+// thin stroke across the entire candidate. A space, a disconnected dot or
+// a tall stroke (e.g. text touching an underline) protects the line.
+fn isRuleBand(columns: []const InkSpan, page_width: u32, height: u32) bool {
+    if (columns.len < @max(80, page_width / 4) or height > columns.len / 20) return false;
+    const max_thickness = @max(6, columns.len / 80);
+    var previous = columns[0];
+    for (columns) |span| {
+        if (span.height() == 0 or span.height() > max_thickness) return false;
+        if (span.top > previous.bottom or previous.top > span.bottom) return false;
+        previous = span;
+    }
+    return true;
+}
+
+fn padDetectedLines(allocator: std.mem.Allocator, bin: Image.GrayImage, opts: SegmentOptions, lines: []types.TextLine) !usize {
+    if (lines.len == 0) return 0;
+    const spans = try allocator.alloc(InkSpan, bin.width);
+    defer allocator.free(spans);
+    var kept: usize = 0;
     for (lines) |*l| {
         const bx0 = l.bbox.x;
         const by0 = l.bbox.y;
         const bx1 = @min(bin.width, l.bbox.x + l.bbox.w);
         const by1 = @min(bin.height, l.bbox.y + l.bbox.h);
-        var min_x: u32 = bx1;
-        var max_x: u32 = bx0;
-        var min_y: u32 = by1;
-        var max_y: u32 = by0;
+        @memset(spans[bx0..bx1], .{});
         for (by0..by1) |y_u| {
             const y: u32 = @intCast(y_u);
             const srow = bin.row(y);
-            for (bx0..bx1) |x_u| {
-                if (srow[x_u] == 0) {
-                    const x: u32 = @intCast(x_u);
-                    if (x < min_x) min_x = x;
-                    if (x > max_x) max_x = x;
-                    if (y < min_y) min_y = y;
-                    if (y > max_y) max_y = y;
-                }
+            for (spans[bx0..bx1], srow[bx0..bx1]) |*span, pixel| {
+                if (pixel == 0) span.include(.{ .top = y, .bottom = y + 1 });
             }
         }
-        const tx0 = if (max_x >= min_x) min_x else bx0;
-        const tx1 = if (max_x >= min_x) max_x + 1 else bx1;
-        const ty0 = if (max_y >= min_y) min_y else by0;
-        const ty1 = if (max_y >= min_y) max_y + 1 else by1;
+
+        // A blank gap at least as wide as the line is tall separates ink
+        // groups. Ignore marginal specks within the vertical padding scale,
+        // keeping punctuation within words and distant full-height columns.
+        const h = by1 - by0;
+        var tx0 = bx1;
+        var tx1 = bx0;
+        var x = bx0;
+        while (x < bx1) {
+            if (spans[x].bottom == 0) {
+                x += 1;
+                continue;
+            }
+            const start = x;
+            var end = x;
+            var group: InkSpan = .{};
+            var occupied: u32 = 0;
+            while (x < bx1 and x - end < h) : (x += 1) {
+                if (spans[x].bottom == 0) continue;
+                end = x + 1;
+                group.include(spans[x]);
+                occupied += 1;
+            }
+            // Count inked columns so a thin dash survives, but scattered
+            // dots spanning the same width do not look like a dash.
+            if (@max(group.height(), occupied) <= h / 4) continue;
+            tx0 = @min(tx0, start);
+            tx1 = end;
+        }
+        if (tx0 >= tx1) {
+            tx0 = bx0;
+            tx1 = bx1;
+        }
+        var vertical: InkSpan = .{};
+        for (spans[tx0..tx1]) |span| vertical.include(span);
+        const ty0 = if (vertical.bottom != 0) vertical.top else by0;
+        const ty1 = if (vertical.bottom != 0) vertical.bottom else by1;
         const lh = @max(1, ty1 - ty0);
+        if (opts.suppress_rules and isRuleBand(spans[tx0..tx1], bin.width, lh)) {
+            l.deinit(allocator);
+            continue;
+        }
         const eff_pad_x: u32 = @max(opts.pad_px, @min(16, lh / 3));
         const eff_pad_y: u32 = @max(opts.pad_px, @min(12, lh / 4));
         const px0 = if (tx0 > eff_pad_x) tx0 - eff_pad_x else 0;
@@ -1232,7 +1294,10 @@ fn padDetectedLines(bin: Image.GrayImage, opts: SegmentOptions, lines: []types.T
         const px1 = @min(bin.width, tx1 + eff_pad_x);
         const py1 = @min(bin.height, ty1 + eff_pad_y);
         l.bbox = .{ .x = px0, .y = py0, .w = px1 - px0, .h = py1 - py0 };
+        lines[kept] = l.*;
+        kept += 1;
     }
+    return kept;
 }
 
 /// Sparse text detector (Tesseract `--psm 11` equivalent): groups dilated ink clusters
@@ -1578,6 +1643,36 @@ test "pageseg keeps large block lettering joined by straight stems" {
     try std.testing.expectEqual(1, layout.lines.len);
 }
 
+test "pageseg excludes distant specks but keeps punctuation, dashes and separate fields" {
+    const a = std.testing.allocator;
+    var mask = try Image.GrayImage.initFill(a, 320, 60, 255);
+    defer mask.deinit(a);
+    for (10..42) |y| @memset(mask.rowMut(@intCast(y))[80..104], 0);
+    mask.rowMut(22)[10] = 0;
+    mask.rowMut(22)[30] = 0;
+    mask.rowMut(35)[310] = 0;
+    mask.rowMut(41)[119] = 0; // Nearby period.
+    const original = types.TextLine{
+        .id = 0,
+        .bbox = .{ .x = 0, .y = 10, .w = mask.width, .h = 32 },
+        .direction = .horizontal_lr,
+    };
+    var lines = [_]types.TextLine{original};
+    try std.testing.expectEqual(1, try padDetectedLines(a, mask, .{}, &lines));
+    try std.testing.expectEqual(70, lines[0].bbox.x);
+    try std.testing.expectEqual(60, lines[0].bbox.w);
+
+    @memset(mask.rowMut(24)[170..190], 0);
+    lines[0] = original;
+    try std.testing.expectEqual(1, try padDetectedLines(a, mask, .{}, &lines));
+    try std.testing.expectEqual(130, lines[0].bbox.w);
+
+    for (14..38) |y| mask.rowMut(@intCast(y))[243] = 0;
+    lines[0] = original;
+    try std.testing.expectEqual(1, try padDetectedLines(a, mask, .{}, &lines));
+    try std.testing.expectEqual(184, lines[0].bbox.w);
+}
+
 test "form suppression preserves crossing strokes and skips gaps in a broken rule" {
     const a = std.testing.allocator;
     var mask = try Image.GrayImage.initFill(a, 160, 160, 255);
@@ -1593,4 +1688,26 @@ test "form suppression preserves crossing strokes and skips gaps in a broken rul
             try std.testing.expectEqual(@as(u8, if (crossing) 0 else 255), pixel);
         }
     }
+}
+
+test "pageseg drops isolated sloping rules but keeps underlined text" {
+    const a = std.testing.allocator;
+    var mask = try Image.GrayImage.initFill(a, 520, 90, 255);
+    defer mask.deinit(a);
+    for (10..490) |x| {
+        const y = 5 + x / 32;
+        for (y..y + 4) |row| {
+            mask.rowMut(@intCast(row))[x] = 0;
+            mask.rowMut(@intCast(row + 40))[x] = 0;
+        }
+    }
+    for (44..57) |y| mask.rowMut(@intCast(y))[300] = 0;
+    var lines = [_]types.TextLine{
+        .{ .id = 0, .bbox = .{ .x = 0, .y = 5, .w = 500, .h = 20 }, .direction = .horizontal_lr },
+        .{ .id = 1, .bbox = .{ .x = 0, .y = 44, .w = 500, .h = 21 }, .direction = .horizontal_lr },
+    };
+    var unfiltered = lines;
+    try std.testing.expectEqual(2, try padDetectedLines(a, mask, .{ .suppress_rules = false }, &unfiltered));
+    try std.testing.expectEqual(1, try padDetectedLines(a, mask, .{}, &lines));
+    try std.testing.expectEqual(1, lines[0].id);
 }
