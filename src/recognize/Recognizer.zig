@@ -2135,11 +2135,12 @@ fn predictSegment(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Netw
     const grid = original.prediction;
     const window = region.frames(net.codec, grid.dec, grid.steps) orelse return null;
     const src = grid.source orelse return null;
-    const info = try tensorAtPitch(tmp, net, src, grid.scaled_w);
-    const line = (try forwardLine(a, net, src, info, opts.threads != 1)).logits;
-    defer line.deinit(a);
-    if (line.shape.w != grid.steps) return null;
-    const classes = line.shape.c;
+    const complete = window.start == 0 and window.end == grid.steps;
+    const line = if (complete) null else blk: {
+        const info = try tensorAtPitch(tmp, net, src, grid.scaled_w);
+        break :blk (try forwardLine(a, net, src, info, opts.threads != 1)).logits;
+    };
+    defer if (line) |v| v.deinit(a);
     var first: ?[]const ctc.CharSpan = null;
     var previous: ?Image.GrayImage = null;
     for ([_]bool{ false, true }) |wide| {
@@ -2150,7 +2151,11 @@ fn predictSegment(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Netw
         const local = try lineToInputTensorDetailed(tmp, net, view.image);
         const part = (try forwardLine(a, net, view.image, local, opts.threads != 1)).logits;
         defer part.deinit(a);
-        const data = try window.replace(tmp, line.data, part.data, classes);
+        const classes = part.shape.c;
+        const data = if (line) |v| blk: {
+            if (v.shape.w != grid.steps or v.shape.c != classes) return null;
+            break :blk try window.replace(tmp, v.data, part.data, classes);
+        } else part.data;
         const dec = try ctc.decode(a, data, classes, data.len / classes, net.codec, .{
             .beam_width = opts.beam_width,
             .lexicon = opts.lexicon,

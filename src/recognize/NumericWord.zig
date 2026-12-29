@@ -16,6 +16,7 @@ right: u32,
 height: u32,
 first: usize,
 end: usize,
+layout: enum { separated, standalone } = .separated,
 
 fn figure(c: u8) ?u8 {
     return switch (c) {
@@ -44,7 +45,8 @@ fn ambiguous(text: []const u8) bool {
     // Repeated ovals also occur in ordinary words. Require a digit,
     // a decimal separator, or a longer uniform run.
     return std.mem.indexOf(u8, text, "OO") != null and
-        (digits != 0 or stops != 0 or std.mem.indexOf(u8, text, "OOO") != null);
+        (digits != 0 or stops != 0 or std.mem.indexOf(u8, text, "OOO") != null or
+            std.mem.indexOfScalar(u8, text, 'I') != null);
 }
 
 const Group = struct {
@@ -100,10 +102,9 @@ fn locate(grid: projection.Runs, index: usize, count: usize, height: *u32) ?Grou
 }
 
 pub fn measure(src: GrayImage, codec: Codec, dec: ctc.DecodedSequence) ?Word {
-    if (src.height < 7 or src.height > max_height or dec.text.len < 5 or
+    if (src.height < 7 or src.height > max_height or dec.text.len < 3 or
         std.mem.indexOfAny(u8, dec.text, "OoIli") == null) return null;
     const count = std.mem.countScalar(u8, dec.text, ' ') + 1;
-    if (count < 2) return null;
     var words = std.mem.splitScalar(u8, dec.text, ' ');
     var index: usize = 0;
     while (words.next()) |text| : (index += 1) {
@@ -122,7 +123,22 @@ pub fn measure(src: GrayImage, codec: Codec, dec: ctc.DecodedSequence) ?Word {
             if (!std.mem.eql(u8, span.text(codec), text[i..][0..1])) return null;
         }
         if (end < dec.spans.len and !std.mem.eql(u8, dec.spans[end].text(codec), " ")) return null;
-        const runs = projection.Runs.init(src) orelse return null;
+        var runs = projection.Runs.init(src) orelse return null;
+        if (count == 1) {
+            if (end != dec.spans.len or 3 * src.width < text.len * src.height or
+                src.width > 2 * text.len * src.height) return null;
+            if (runs.next() == null or runs.next() == null) return null;
+            return .{
+                .src = src,
+                .paper = runs.paper,
+                .left = 0,
+                .right = src.width,
+                .height = src.height,
+                .first = 0,
+                .end = end,
+                .layout = .standalone,
+            };
+        }
         var h: u32 = 0;
         const group = locate(runs, index, count, &h) orelse continue;
         const second = group.second orelse continue;
@@ -159,6 +175,12 @@ pub fn frames(self: Word, _: Codec, dec: ctc.DecodedSequence, steps: usize) ?Fra
 }
 
 pub fn sample(self: Word, a: std.mem.Allocator, wide: bool) !GrayImage {
+    // A standalone field already includes its original margins. Keep
+    // those and vary only the horizontal pitch of the line.
+    if (self.layout == .standalone) {
+        const ratio: u32 = if (wide) 15 else 14;
+        return self.src.resizeLanczos3(a, (ratio * self.src.width + 10) / 20, self.src.height);
+    }
     const crop = try self.src.crop(a, self.left, 0, self.right - self.left, self.src.height);
     defer crop.deinit(a);
     const side = self.height / 5;
@@ -272,4 +294,13 @@ test "a narrow prefix stays attached to the original frame grid" {
     const word = measure(src, codec, dec).?;
     try std.testing.expectEqual(@as(u32, 5), word.left);
     try std.testing.expectEqual(FrameRange{ .start = 1, .end = 4 }, word.frames(codec, dec, 6).?);
+    const single = ctc.DecodedSequence{ .text = text[0..4], .spans = spans[0..4], .confidence = 98, .entropy = 0.01 };
+    const field = measure(src, codec, single).?;
+    try std.testing.expectEqual(FrameRange{ .start = 0, .end = 8 }, field.frames(codec, single, 8).?);
+    const sample_image = try field.sample(a, false);
+    defer sample_image.deinit(a);
+    try std.testing.expectEqual(@as(u32, 29), sample_image.width);
+    try std.testing.expect(!ambiguous("III."));
+    try std.testing.expect(!ambiguous("oil"));
+    try std.testing.expect(ambiguous("o.00"));
 }
