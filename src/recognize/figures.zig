@@ -66,6 +66,8 @@ pub const Mark = struct {
     index: usize,
     faint: ?Bounds = null,
     weak: ?WeakPoint = null,
+    cell: ?Bounds = null,
+    widen: bool = false,
     dark: bool = true,
 
     // A one- or two-sample point can disappear at a pooling boundary.
@@ -73,6 +75,24 @@ pub const Mark = struct {
     // measured blank columns and never below the original baseline.
     pub fn spread(self: Mark, a: std.mem.Allocator, src: GrayImage, full: bool) !GrayImage {
         if (self.weak) |point| return point.enhance(a, src, full);
+        if (self.widen) {
+            // The dot can be narrower than a single pooling cell.
+            // Resample only its measured ink into the clear space
+            // on either side. Keep the baseline and digits fixed.
+            const b = self.cell.?;
+            const w = b.end - b.start;
+            const extra: u32 = if (full) 2 else 1;
+            const patch = try src.crop(a, b.start, b.top, w, b.height());
+            defer patch.deinit(a);
+            const wide = try patch.resizeLanczos3(a, w + 2 * extra, b.height());
+            defer wide.deinit(a);
+            var result = try src.clone(a);
+            for (0..wide.height) |i| {
+                const y: u32 = @intCast(i);
+                @memcpy(result.rowMut(b.top + y)[b.start - extra .. b.end + extra], wide.row(y));
+            }
+            return result;
+        }
         const dot = self.faint.?;
         var dst = try src.clone(a);
         for (dot.top..dot.bottom) |y| {
@@ -136,7 +156,13 @@ fn aligned(src: GrayImage, digits: u32, mark: ?usize, faint: bool, space: ?usize
     // For a missing peak, predict the division using the measured
     // advance on the two sides. The decoder still has to put a point
     // there, with all surrounding digit mappings intact.
-    if (faint and @min(dot.end - dot.start, dot.height()) > 2) return null;
+    const w = dot.end - dot.start;
+    // At high resolution a small point may span more than two pixels
+    // on both axes. Measure it relative to the neighboring figures.
+    // A descending tail or a digit fragment must not grow into a stop.
+    const compact_point = 4 * w <= h and 3 * dot.height() <= h and dot.bottom <= baseline and
+        2 * @min(dot.start - left.end, right.start - dot.end) >= w;
+    if (faint and @min(w, dot.height()) > 2 and !compact_point) return null;
     const estimate = (digits * l + (l + r) / 2) / (l + r);
     const nleft: u32 = if (mark) |i| @intCast(i) else estimate;
     if (nleft == 0 or nleft >= digits or (faint and nleft != estimate)) return null;
@@ -148,7 +174,14 @@ fn aligned(src: GrayImage, digits: u32, mark: ?usize, faint: bool, space: ?usize
         if (std.meta.eql(compact.cuts(false), compact.cuts(true))) return null;
         return .{ .index = nleft, .compact = compact };
     }
-    return .{ .index = nleft, .faint = if (faint) dot else null, .dark = runs.dark };
+    const clear = @min(dot.start - left.end, right.start - dot.end) >= 3;
+    const narrow = compact_point and clear and w <= dot.height();
+    return .{
+        .index = nleft,
+        .faint = if (faint) dot else null,
+        .cell = if (narrow) dot else null,
+        .dark = runs.dark,
+    };
 }
 
 pub fn measure(src: GrayImage, text: []const u8) ?Mark {
@@ -176,7 +209,11 @@ pub fn measure(src: GrayImage, text: []const u8) ?Mark {
     const faint = if (mark) |i| text[i] == ' ' else true;
     if (faint and letters) return null;
     if (!faint and !letters and text[mark.?] == '.') return null;
-    if (aligned(src, @intCast(text.len - @as(usize, @intFromBool(mark != null))), mark, faint, null)) |field| return field;
+    if (aligned(src, @intCast(text.len - @as(usize, @intFromBool(mark != null))), mark, faint, null)) |field| {
+        var result = field;
+        if (letters) result.cell = null;
+        return result;
+    }
     if (!faint) return null;
     const weak = WeakPoint.find(src, mark, text.len) orelse return null;
     return .{ .index = weak.index, .weak = weak };
@@ -701,4 +738,43 @@ test "a weak point between digits needs no decoded space" {
     std.mem.swap(ctc.CharSpan, &right[1], &right[2]);
     std.mem.swap(u8, &recovered[1], &recovered[2]);
     try std.testing.expect(!supports(codec, before, after, measure(src, before.text).?));
+}
+
+test "a high resolution decimal point can span several pixels on both axes" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 54, 36, 235);
+    defer src.deinit(a);
+    for (3..33) |y| {
+        const row = src.rowMut(@intCast(y));
+        for ([_]usize{ 3, 35 }) |x| {
+            @memset(row[x..][0..16], 35);
+            if (y >= 6 and y < 30) @memset(row[x..][3..13], 235);
+        }
+    }
+    for (27..33) |y| @memset(src.rowMut(@intCast(y))[25..29], 35);
+    for (0..2) |_| {
+        var mark = measure(src, "00").?;
+        try std.testing.expectEqual(@as(usize, 1), mark.index);
+        try std.testing.expect(mark.faint != null);
+        try std.testing.expect(mark.cell != null);
+        mark.widen = true;
+        const wide = try mark.spread(a, src, true);
+        defer wide.deinit(a);
+        for (0..src.height) |row| {
+            const y: u32 = @intCast(row);
+            if (y < 27 or y >= 33) {
+                try std.testing.expectEqualSlices(u8, src.row(y), wide.row(y));
+                continue;
+            }
+            try std.testing.expectEqualSlices(u8, src.row(y)[0..23], wide.row(y)[0..23]);
+            try std.testing.expectEqualSlices(u8, src.row(y)[31..], wide.row(y)[31..]);
+            try std.testing.expectEqual(src.at(25, y), wide.at(23, y));
+        }
+        try std.testing.expect(measure(src, "0,0").?.cell != null);
+        try std.testing.expect(measure(src, "B,5").?.cell == null);
+        for (src.pixels) |*v| v.* = 255 - v.*;
+    }
+    src.set(25, 33, 35);
+    try std.testing.expect(measure(src, "0,0").?.cell == null);
+    try std.testing.expect(measure(src, "00") == null);
 }

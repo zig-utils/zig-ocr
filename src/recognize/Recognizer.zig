@@ -2082,7 +2082,7 @@ const Field = union(enum) {
             .slashed => .original,
             .sign, .detached => .mapped,
             .gap => |g| if (g.expansion == null) .scaled else .mapped,
-            .mark => |m| if (m.compact != null) .mapped else if (m.faint != null or m.weak != null) .original else .scaled,
+            .mark => |m| if (m.compact != null) .mapped else if (m.widen or m.faint != null or m.weak != null) .original else .scaled,
         };
     }
 
@@ -2144,10 +2144,18 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
     const field = try Field.measure(tmp, src, before.text) orelse return original;
     defer if (field == .slashed) tmp.free(field.slashed.targets);
     var candidate = try confirmField(a, tmp, line, net, src, box, opts, before, field);
-    if (candidate == null and field == .sign) {
-        if (field.sign.spaced()) |sign| {
-            candidate = try confirmField(a, tmp, line, net, src, box, opts, before, .{ .sign = sign });
-        }
+    if (candidate == null) {
+        const alternate: Field = switch (field) {
+            .sign => |sign| .{ .sign = sign.spaced() orelse return original },
+            .mark => |mark| blk: {
+                if (mark.cell == null) return original;
+                var cell = mark;
+                cell.widen = true;
+                break :blk .{ .mark = cell };
+            },
+            else => return original,
+        };
+        candidate = try confirmField(a, tmp, line, net, src, box, opts, before, alternate);
     }
     const result = candidate orelse return original;
     before.deinit(a);
