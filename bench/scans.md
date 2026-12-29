@@ -2077,3 +2077,43 @@ The saved Kraken 7.3 baseline and Tesseract 5.5.4 PSM 13 results had
 and more edits on 39 pages against Kraken and 7 against Tesseract.
 These scans guided development, so the comparison measures progress
 on this corpus only.
+
+## Initials and short letter pairs
+
+The fast Accelerate build at `22ed8f1` ran 17,727 focused readings
+before the full run of 54,234 regions per engine across 636 scans.
+The crops, 496,768 reference characters, weights, line mode and beam
+width of one match `69c3974`.
+
+| Model | Edits | New CER | Exact regions | Better / equal / worse pages |
+|---|---:|---:|---:|---:|
+| Kraken | 135,827 → 135,778 | 27.332% | 29,343 → 29,382 | 32 / 604 / 0 |
+| Tesseract | 128,891 → 128,879 | 25.943% | 34,434 → 34,444 | 9 / 627 / 0 |
+
+* Measuring an initial and its period together recovered 23 exact
+  readings. The detector checks the hook of `J`, the open curves of
+  `S` and the right crossbar of `G` before changing an ambiguous
+  symbol. Both passes must preserve the period's full codec entry.
+* Measuring the shared cap line and the neighboring strokes beside
+  a round letter recovered 17 exact readings, including `ro` → `TO`
+  and `or` → `OF`.
+* Checking for a separate bowl or dotted stem before a single decoded
+  letter recovered 9 exact readings, including `f` → `of` and
+  `n` → `in`. The second letter kept its original codec entry.
+
+Each changed reading required agreement on two distinct grids.
+Of 51 changes, 49 became exact. Two changes on page `716552`
+still differ from the reference. In region 63, Kraken changed
+`N0.` to `NO.`. The scan shows the period and the annotation reads
+`NO`, so the edit count fell from two to one. In region
+201, Tesseract changed `w.` to `W.`. The reference is empty,
+so both readings count as two insertions. No region gained edits.
+A single worker reproduced every change and one historical control
+per engine. All 83 checked word boxes stayed inside their crops.
+
+The remaining mismatch counts were 24,852 for Kraken and 19,790 for Tesseract.
+The saved Kraken 7.3 baseline and Tesseract 5.5.4 PSM 13 results had
+149,164 and 148,843 edits respectively. This build had fewer edits overall
+and more edits on 39 pages against Kraken and 7 against Tesseract.
+These scans guided development, so the comparison measures progress
+on this corpus only.
