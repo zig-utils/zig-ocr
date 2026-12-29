@@ -12,52 +12,55 @@ byte: u8,
 prob: f32,
 entropy: f32,
 
-const symbols = "&#%$*+@?";
-const classes = 1 + symbols.len;
 const side = 12;
-const hidden = 128;
 const input = side * side;
-const weights = @embedFile("symbols.f32");
+const Print = Classifier("&#%$*+@?", 128, @embedFile("symbols.f32"));
+const Marks = Classifier(":/-", 64, @embedFile("marks.f32"));
 
-comptime {
-    if (weights.len != 4 * ((input + 1) * hidden + (hidden + 1) * classes))
-        @compileError("Invalid print symbol weights");
-}
+fn Classifier(comptime symbols: []const u8, comptime hidden: usize, comptime weights: []const u8) type {
+    return struct {
+        const classes = 1 + symbols.len;
+        comptime {
+            if (weights.len != 4 * ((input + 1) * hidden + (hidden + 1) * classes))
+                @compileError("Invalid print symbol weights");
+        }
 
-fn weight(i: usize) f32 {
-    return @bitCast(std.mem.readInt(u32, weights[4 * i ..][0..4], .little));
-}
+        fn weight(i: usize) f32 {
+            return @bitCast(std.mem.readInt(u32, weights[4 * i ..][0..4], .little));
+        }
 
-fn classify(grid: *const [input]f32) ?Symbol {
-    const bias = input * hidden;
-    const output = bias + hidden;
-    var layer: [hidden]f32 = undefined;
-    for (&layer, 0..) |*h, j| h.* = weight(bias + j);
-    for (grid, 0..) |v, i| {
-        if (v == 0) continue;
-        for (&layer, 0..) |*h, j| h.* += v * weight(i * hidden + j);
-    }
-    var scores: [classes]f32 = undefined;
-    for (&scores, 0..) |*s, j| s.* = weight(output + hidden * classes + j);
-    for (layer, 0..) |h, i| {
-        if (h <= 0) continue;
-        for (&scores, 0..) |*s, j| s.* += h * weight(output + i * classes + j);
-    }
-    const best = std.mem.indexOfMax(f32, &scores);
-    if (best == 0) return null;
-    const peak = scores[best];
-    var sum: f32 = 0;
-    for (&scores) |*s| {
-        s.* = @exp(s.* - peak);
-        sum += s.*;
-    }
-    if (1 / sum < 0.999) return null;
-    var entropy: f32 = 0;
-    for (scores) |s| {
-        const p = s / sum;
-        if (p > 0) entropy -= p * @log(p);
-    }
-    return .{ .byte = symbols[best - 1], .prob = 1 / sum, .entropy = entropy / @log(@as(f32, classes)) };
+        fn classify(grid: *const [input]f32) ?Symbol {
+            const bias = input * hidden;
+            const output = bias + hidden;
+            var layer: [hidden]f32 = undefined;
+            for (&layer, 0..) |*h, j| h.* = weight(bias + j);
+            for (grid, 0..) |v, i| {
+                if (v == 0) continue;
+                for (&layer, 0..) |*h, j| h.* += v * weight(i * hidden + j);
+            }
+            var scores: [classes]f32 = undefined;
+            for (&scores, 0..) |*s, j| s.* = weight(output + hidden * classes + j);
+            for (layer, 0..) |h, i| {
+                if (h <= 0) continue;
+                for (&scores, 0..) |*s, j| s.* += h * weight(output + i * classes + j);
+            }
+            const best = std.mem.indexOfMax(f32, &scores);
+            if (best == 0) return null;
+            const peak = scores[best];
+            var sum: f32 = 0;
+            for (&scores) |*s| {
+                s.* = @exp(s.* - peak);
+                sum += s.*;
+            }
+            if (1 / sum < 0.999) return null;
+            var entropy: f32 = 0;
+            for (scores) |s| {
+                const p = s / sum;
+                if (p > 0) entropy -= p * @log(p);
+            }
+            return .{ .byte = symbols[best - 1], .prob = 1 / sum, .entropy = entropy / @log(@as(f32, classes)) };
+        }
+    };
 }
 
 fn ink(runs: projection.Runs, x: u32, y: u32) u32 {
@@ -76,9 +79,7 @@ fn bounds(runs: projection.Runs, percent: u32) ?projection.Bounds {
         }
     }
     if (box.end == 0) return null;
-    const w = box.end - box.start;
-    const h = box.height();
-    if (@min(w, h) < 4 or @max(w, h) > 2 * @min(w, h)) return null;
+    if (@max(box.end - box.start, box.height()) < 4) return null;
     return box;
 }
 
@@ -86,17 +87,21 @@ fn bounds(runs: projection.Runs, percent: u32) ?projection.Bounds {
 // source pixel spans 'side' and a destination cell spans w or h. Keeping
 // fractional coverage preserves narrow strokes in both scale directions.
 fn sample(runs: projection.Runs, box: projection.Bounds) [input]f32 {
-    const w = box.end - box.start;
-    const h = box.height();
+    const width = box.end - box.start;
+    const height = box.height();
+    // Center a narrow stroke in virtual paper. Its shorter axis
+    // should not stretch by more than twice the longer axis.
+    const w = @max(width, (height + 1) / 2);
+    const h = @max(height, (width + 1) / 2);
     var sums: [input]u32 = @splat(0);
-    for (0..h) |j| {
+    for (0..height) |j| {
         const y: u32 = @intCast(j);
-        const top = y * side;
-        for (0..w) |i| {
+        const top = (y + (h - height) / 2) * side;
+        for (0..width) |i| {
             const x: u32 = @intCast(i);
             const depth = ink(runs, box.start + x, box.top + y);
             if (depth == 0) continue;
-            const left = x * side;
+            const left = (x + (w - width) / 2) * side;
             for (top / h..(top + side - 1) / h + 1) |row| {
                 const dy = @min(top + side, (row + 1) * h) - @max(top, row * h);
                 for (left / w..(left + side - 1) / w + 1) |col| {
@@ -112,16 +117,67 @@ fn sample(runs: projection.Runs, box: projection.Bounds) [input]f32 {
     return grid;
 }
 
+fn compact(box: projection.Bounds) bool {
+    const w = box.end - box.start;
+    const h = box.height();
+    return @min(w, h) >= 4 and @max(w, h) <= 2 * @min(w, h);
+}
+
+fn agree(comptime Model: type, runs: projection.Runs, outer: projection.Bounds, inner: projection.Bounds) ?Symbol {
+    const full = Model.classify(&sample(runs, outer)) orelse return null;
+    if (std.meta.eql(outer, inner)) return full;
+    const core = Model.classify(&sample(runs, inner)) orelse return null;
+    if (full.byte != core.byte) return null;
+    return if (full.prob < core.prob) full else core;
+}
+
+// Verify the stroke layout at half contrast, separately from the
+// two normalized views. A word cut through its baseline can have
+// the overall proportions of a dash without a continuous bar.
+fn supports(mark: u8, runs: projection.Runs, box: projection.Bounds) bool {
+    const w = box.end - box.start;
+    const h = box.height();
+    var bands: u32 = 0;
+    var in_band = false;
+    var first: u32 = 0;
+    var last: u32 = 0;
+    for (box.top..box.bottom) |j| {
+        var count: u32 = 0;
+        var left = box.end;
+        var right = box.start;
+        for (box.start..box.end) |i| {
+            if (2 * ink(runs, @intCast(i), @intCast(j)) < runs.contrast()) continue;
+            count += 1;
+            left = @min(left, @as(u32, @intCast(i)));
+            right = @intCast(i);
+        }
+        if (mark == '-' and count == w) return w > h;
+        if (count != 0 and !in_band) bands += 1;
+        in_band = count != 0;
+        if (mark == '/') {
+            if (count == 0 or right - left + 1 != count) return false;
+            if (j == box.top) first = left + right;
+            last = left + right;
+        }
+    }
+    return switch (mark) {
+        ':' => bands == 2 and h > w,
+        '/' => first >= last + w and h >= w,
+        else => false,
+    };
+}
+
 fn predict(src: GrayImage) ?Symbol {
-    if (src.height < 6 or src.height > 96 or src.width < 4 or src.width > 2 * src.height) return null;
+    if (src.height < 2 or src.height > 96 or src.width < 2 or src.width > 8 * src.height) return null;
     const runs = projection.Runs.init(src) orelse return null;
     const outer = bounds(runs, 35) orelse return null;
     const inner = bounds(runs, 55) orelse return null;
-    const full = classify(&sample(runs, outer)) orelse return null;
-    if (std.meta.eql(outer, inner)) return full;
-    const core = classify(&sample(runs, inner)) orelse return null;
-    if (full.byte != core.byte) return null;
-    return if (full.prob < core.prob) full else core;
+    if (src.height >= 6 and src.width >= 4 and src.width <= 2 * src.height and compact(outer) and compact(inner)) {
+        if (agree(Print, runs, outer, inner)) |symbol| return symbol;
+    }
+    const mark = agree(Marks, runs, outer, inner) orelse return null;
+    const center = bounds(runs, 50) orelse return null;
+    return if (supports(mark.byte, runs, center)) mark else null;
 }
 
 fn span(self: Symbol, codec: Codec, anchor: ctc.CharSpan) ?ctc.CharSpan {
@@ -231,4 +287,35 @@ test "a symbol keeps the line alignment and resolves the complete model token" {
     tokens[0].mapping = 2;
     before.text = &bytes;
     try std.testing.expect(try recognize(a, src, codec, before) == null);
+}
+
+test "narrow symbols retain their ink layout after removing crop margins" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 20, 20, 230);
+    defer src.deinit(a);
+    for (":/-") |mark| {
+        @memset(src.pixels, 230);
+        for (0..12) |i| {
+            const row = src.rowMut(@intCast(4 + i));
+            switch (mark) {
+                ':' => if (i < 3 or i >= 9) @memset(row[8..11], 30),
+                '-' => if (i >= 4 and i < 7) @memset(row[4..16], 30),
+                '/' => @memset(row[6 + (11 - i) / 2 ..][0..2], 30),
+                else => unreachable,
+            }
+        }
+        for (0..2) |_| {
+            try std.testing.expectEqual(mark, predict(src).?.byte);
+            for (src.pixels) |*v| v.* = 255 - v.*;
+        }
+        switch (mark) {
+            ':' => src.set(9, 9, 30),
+            '-' => for (8..11) |j| src.set(12, @intCast(j), 230),
+            '/' => @memset(src.rowMut(8)[6..13], 230),
+            else => unreachable,
+        }
+        const runs = projection.Runs.init(src).?;
+        try std.testing.expect(!supports(mark, runs, bounds(runs, 50).?));
+        try std.testing.expect(predict(src) == null or predict(src).?.byte != mark);
+    }
 }
