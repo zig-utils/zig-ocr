@@ -19,7 +19,7 @@ else:
     from unlv import score
 
 
-def crop(image, points):
+def polygon_bounds(image, points):
     polygon = [tuple(map(int, xy.split(","))) for xy in points.split()]
     if len(polygon) < 3:
         raise ValueError("Incomplete line polygon")
@@ -27,14 +27,19 @@ def crop(image, points):
     left, top = min(xs), min(ys)
     if left < 0 or top < 0 or max(xs) > image.width or max(ys) > image.height:
         raise ValueError("Line polygon outside image")
-    line = image.crop((left, top, min(image.width, max(xs) + 1),
-                       min(image.height, max(ys) + 1)))
+    return polygon, (left, top, min(image.width, max(xs) + 1), min(image.height, max(ys) + 1))
+
+
+def crop(image, points):
+    polygon, bounds = polygon_bounds(image, points)
+    left, top, _, _ = bounds
+    line = image.crop(bounds)
     mask = Image.new("1", line.size)
     ImageDraw.Draw(mask).polygon([(x - left, y - top) for x, y in polygon], fill=1)
     return Image.composite(line, Image.new("L", line.size, 255), mask)
 
 
-def lines(path):
+def load_page(path):
     page = ET.parse(path).find("{*}Page")
     if page is None:
         raise ValueError(f"No Page in {path}")
@@ -42,6 +47,11 @@ def lines(path):
         if source.size != (int(page.attrib["imageWidth"]), int(page.attrib["imageHeight"])):
             raise ValueError(f"Image dimensions disagree with {path}")
         image = source.convert("L")
+    return page, image
+
+
+def lines(path):
+    page, image = load_page(path)
     for line in page.iterfind(".//{*}TextLine"):
         refs = line.findall("{*}TextEquiv/{*}Unicode")
         if len(refs) != 1:

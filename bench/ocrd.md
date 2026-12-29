@@ -88,3 +88,23 @@ Comparing the ground truth to the imported model's codec after scoring,
 alphabet. None are on the Herder page. All remain in the evaluation.
 Rates with a zero reference denominator are reported as JSON null, with
 insertion counts retained in the totals.
+
+## Automatic line detection
+
+Run `python3 bench/ocrd_layout.py "$data" --ocr zig-out/bin/ocr` on the same
+files. The CLI sees only a full grayscale PNG. The evaluator converts each
+PAGE line polygon to its enclosing pixel rectangle and compares it with
+the returned box including padding. At each intersection-over-union (IoU)
+threshold it finds the largest one-to-one matching. Each duplicate costs
+precision and a merged box can match at most one reference. Divide matches
+by detected boxes for precision or by reference lines for recall.
+
+This measures geometry independently of recognition and reading order.
+The drawing in Gerstner has just two annotated lines. Detected artwork and
+any unannotated text count as unmatched detections. As in the line test,
+pages without TextLine annotations are reported separately. Time includes
+one process launch and PNG decode per annotated page. Peak RSS is the
+largest child process measurement.
+
+At 53eca8e the four pages yielded 100 detections for 65 reference lines,
+51 matches at IoU ≥ 0.50 and 9 at IoU ≥ 0.75.

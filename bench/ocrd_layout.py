@@ -1,0 +1,83 @@
+"""Evaluate automatic segmentation against PAGE line boxes. See ocrd.md."""
+import argparse
+import json
+from pathlib import Path
+import resource
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import time
+
+if __package__:
+    from .ocrd import load_page, polygon_bounds
+else:
+    from ocrd import load_page, polygon_bounds
+
+
+def iou(a, b):
+    x, y, right, bottom = a
+    u, v, end, base = b
+    overlap = (max(0, min(right, end) - max(x, u)) *
+               max(0, min(bottom, base) - max(y, v)))
+    return overlap / ((right - x) * (bottom - y) + (end - u) * (base - v) - overlap)
+
+
+def matches(refs, boxes, threshold):
+    """Maximum cardinality one-to-one matching at a fixed IoU threshold."""
+    edges = [[i for i, box in enumerate(boxes) if iou(ref, box) >= threshold]
+             for ref in refs]
+    owners = {}
+
+    def assign(line, seen):
+        for box in edges[line]:
+            if box in seen:
+                continue
+            seen.add(box)
+            if box not in owners or assign(owners[box], seen):
+                owners[box] = line
+                return True
+        return False
+
+    return sum(assign(line, set()) for line in range(len(refs)))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", type=Path)
+    parser.add_argument("--ocr", default="zig-out/bin/ocr")
+    args = parser.parse_args()
+    pages, unannotated = {}, []
+    elapsed = 0
+    with TemporaryDirectory() as folder:
+        path = Path(folder) / "page.png"
+        for xml in sorted(args.source.glob("*.xml")):
+            page, image = load_page(xml)
+            refs = [polygon_bounds(image, line.find("{*}Coords").attrib["points"])[1]
+                    for line in page.iterfind(".//{*}TextLine")]
+            if not refs:
+                unannotated.append(xml.stem)
+                continue
+            image.save(path, compress_level=1)
+            start = time.perf_counter()
+            result = subprocess.check_output([args.ocr, "segment", path])
+            elapsed += time.perf_counter() - start
+            boxes = []
+            for line in json.loads(result)["lines"]:
+                x, y, w, h = line["bbox"]
+                if min(x, y) < 0 or min(w, h) <= 0 or x + w > image.width or y + h > image.height:
+                    raise ValueError(f"Invalid box on {xml.name}")
+                boxes.append((x, y, x + w, y + h))
+            pages[xml.stem] = dict(reference=len(refs), detected=len(boxes),
+                                   matched50=matches(refs, boxes, .5),
+                                   matched75=matches(refs, boxes, .75))
+    if not pages:
+        parser.error("no annotated pages")
+    total = {k: sum(p[k] for p in pages.values()) for k in next(iter(pages.values()))}
+    peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+    print(json.dumps(dict(total=total, by_page=pages, no_text_lines=unannotated,
+                          seconds=elapsed, peak_mib=peak / (1048576 if sys.platform == "darwin" else 1024)),
+                     indent=2))
+
+
+if __name__ == "__main__":
+    main()

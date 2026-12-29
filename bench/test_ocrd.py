@@ -40,3 +40,12 @@ class PageTests(unittest.TestCase):
         self.assertIsNone(result["wer"])
         result = score([("", "x"), ("ab", "ab")])
         self.assertEqual((result["cer"], result["wer"], result["exact"]), (0.5, 1, 1))
+
+    def test_layout_matches_once_and_can_reassign(self):
+        from .ocrd_layout import matches
+        left, right = (0, 0, 10, 4), (10, 0, 20, 4)
+        both = (0, 0, 20, 4)
+        self.assertEqual(matches([both, left], [left, right], .5), 2)
+        self.assertEqual(matches([both, left], [left, right], .75), 1)
+        self.assertEqual(matches([left], [left, left], .5), 1)
+        self.assertEqual(matches([left, right], [both], .5), 1)
