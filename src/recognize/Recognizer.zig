@@ -2395,15 +2395,26 @@ fn predictSmallGlyph(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem
     errdefer before.deinit(a);
     if (net.input_width != 0 or (net.norm_mode != .tesseract_signed and
         (net.norm_mode != .kraken_invert or net.seg_type != .baselines or net.one_channel_mode != 'L')) or
-        original.mapping != null or original.box.x != box.x or original.box.w != box.w) return original;
+        original.mapping != null) return original;
 
     const numeric = net.norm_mode == .tesseract_signed and leadingFigure(before.text);
     if (!numeric and (src.height > 20 or std.mem.indexOfAny(u8, before.text, "qvoc") == null)) return original;
-    const glyph = if (numeric) blk: {
+    const trimmed = original.box.x != box.x or original.box.w != box.w;
+    // A scaled page box can round several source columns to the same
+    // coordinate. Only invert an exact, unscaled horizontal crop.
+    if (trimmed and (numeric or box.w != src.width or original.box.x < box.x or
+        original.box.w == 0 or original.box.x - box.x > box.w or
+        original.box.w > box.w - (original.box.x - box.x))) return original;
+    var glyph = if (numeric) blk: {
         const runs = @import("projection.zig").Runs.init(src) orelse return original;
         if (!@import("isolated.zig").leadingFlag(runs)) return original;
         break :blk SmallGlyph.fromRuns(runs);
     } else SmallGlyph.init(src) orelse return original;
+
+    if (trimmed) {
+        const start = original.box.x - box.x;
+        glyph.window = .{ .start = start, .end = start + original.box.w };
+    }
 
     const checks: []const Stroke = if (numeric) &.{.flag} else &.{ .descender, .crossbar, .hook, .fork };
     for (checks) |stroke| {
@@ -2446,7 +2457,11 @@ const Stroke = enum {
         }) return false;
         const src = glyph.src;
         if (self == .flag) return i == 0;
-        const cols = @import("projection.zig").columns(src.width, @max(1, src.height / 6), span.start_t, span.end_t, grid.steps, grid.scaled_w, grid.pad_px) orelse return false;
+        const margin = @max(1, src.height / 6);
+        const cols = (if (glyph.window) |window|
+            window.project(src.width, margin, span.start_t, span.end_t, grid.steps, grid.scaled_w, grid.pad_px)
+        else
+            @import("projection.zig").columns(src.width, margin, span.start_t, span.end_t, grid.steps, grid.scaled_w, grid.pad_px)) orelse return false;
         return switch (self) {
             .flag => unreachable,
             .descender => glyph.touchesBottom(cols),

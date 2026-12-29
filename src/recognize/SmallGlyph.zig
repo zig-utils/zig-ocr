@@ -8,6 +8,7 @@ src: GrayImage,
 paper: u8,
 dark: bool,
 range: i32,
+window: ?projection.Columns = null,
 
 pub fn init(src: GrayImage) ?SmallGlyph {
     if (src.width < 5 or src.height < 7 or src.height > 20) return null;

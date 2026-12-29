@@ -122,7 +122,25 @@ test "a half-coverage gap separates runs including a final edge pixel" {
 
 /// Map an inclusive CTC frame interval back through the model padding.
 /// The result is a half-open interval on the original column grid.
-pub const Columns = struct { start: u32, end: u32 };
+pub const Columns = struct {
+    start: u32,
+    end: u32,
+
+    // Frames are relative to the model's selected crop. Translate them
+    // before applying the support margin so it can cross the crop edge.
+    pub fn project(self: Columns, width: u32, margin: u32, first: u32, last: u32, steps: usize, scaled: u32, pad: u32) ?Columns {
+        if (self.start >= self.end or self.end > width) return null;
+        const local = columns(self.end - self.start, 0, first, last, steps, scaled, pad) orelse return null;
+        return .{ .start = self.start + local.start -| margin, .end = @min(width, self.start + local.end +| margin) };
+    }
+};
+
+test "a trimmed scan maps model frames to the original stroke columns" {
+    const crop = Columns{ .start = 2, .end = 17 };
+    try std.testing.expectEqual(Columns{ .start = 7, .end = 12 }, crop.project(19, 1, 10, 11, 23, 60, 16).?);
+    try std.testing.expectEqual(Columns{ .start = 1, .end = 18 }, crop.project(19, 1, 4, 18, 23, 60, 16).?);
+    try std.testing.expect(crop.project(16, 1, 4, 18, 23, 60, 16) == null);
+}
 
 pub fn columns(width: u32, margin: u32, first: u32, last: u32, steps: usize, scaled: u32, pad: u32) ?Columns {
     if (steps == 0 or scaled == 0 or last < first or last >= steps) return null;
