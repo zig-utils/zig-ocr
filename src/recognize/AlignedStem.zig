@@ -72,7 +72,14 @@ fn dip(b: Core) ?Dip {
         const central = @min(head.peak, b.ink(head.axis, y + 1)) -| b.ink(head.axis, y);
         const flare = shoulder.left -| @max(head.left, gap.left, (left + count / 2) / count);
         const strength = @max(mass, central, flare);
-        if (best.y == 0 or strength > best.depth) best = .{ .y = y, .depth = strength, .flared = 3 * flare >= b.range };
+        // A clipped crossbar can project just like a left serif.
+        // Require space for the shoulder beside the stem before
+        // using the stronger separation on this evidence alone.
+        if (best.y == 0 or strength > best.depth) best = .{
+            .y = y,
+            .depth = strength,
+            .flared = b.w >= 4 and 3 * flare >= b.range,
+        };
     }
     return if (best.y != 0) best else null;
 }
@@ -295,4 +302,20 @@ test "a dropped initial needs surplus ink on a common baseline" {
     try std.testing.expect(!leading(src, "ln"));
     @memset(src.rowMut(2)[6..13], 20);
     try std.testing.expect(!leading(src, "n"));
+}
+
+test "a narrow clipped crossbar cannot justify stronger separation" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 18, 12, 230);
+    defer src.deinit(a);
+    for (1..11) |y| {
+        const row = src.rowMut(@intCast(y));
+        if (y >= 4) @memset(row[2..7], 30);
+        row[14] = 30;
+    }
+    src.set(13, 4, 30);
+    const stem = measure(src, "ol", false).?;
+    try std.testing.expect(!stem.flared);
+    @memset(src.rowMut(4)[11..14], 30);
+    try std.testing.expect(measure(src, "ol", false).?.flared);
 }
