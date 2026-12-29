@@ -411,16 +411,26 @@ test "recovering an omitted separator preserves multi-ID digits on both sides" {
 /// the rest of the field on the original grid.
 pub const Prefix = struct {
     glyph: Bounds,
-    one: bool = false,
+    kind: enum { sign, one, five } = .sign,
     rest: Bounds,
     paper: u8,
     bearing: u32 = 0,
+
+    pub fn confirms(self: Prefix, codec: Codec, before: ctc.DecodedSequence, after: ctc.DecodedSequence) bool {
+        if (self.kind == .sign) return confirmsSign(codec, before, after);
+        if (before.spans.len < 2 or after.confidence < 80) return false;
+        const original = before.spans[0].text(codec);
+        if (original.len == 0 or !std.mem.startsWith(u8, before.text, original) or
+            before.text.len - original.len != before.spans.len - 1) return false;
+        const digit: u8 = if (self.kind == .one) '1' else '5';
+        return confirmsPrefix(codec, before, after, 1, digit) and after.spans[0].prob >= 0.85;
+    }
 
     // In a tightly cropped field the minus can start within one
     // stroke of the edge. Sample it with the same clearance on its
     // left as the minimum gap to the digits on its right.
     pub fn spaced(self: Prefix) ?Prefix {
-        if (self.one) return null;
+        if (self.kind != .sign) return null;
         const margin = (3 * self.rest.height() + 5) / 10;
         if (self.glyph.start >= margin) return null;
         var result = self;
@@ -429,12 +439,12 @@ pub const Prefix = struct {
     }
 
     fn gap(self: Prefix, wide: bool) u32 {
-        if (self.one) return self.rest.start - self.glyph.end;
+        if (self.kind != .sign) return self.rest.start - self.glyph.end;
         return @max(self.rest.start - self.glyph.end, ((if (wide) @as(u32, 4) else 3) * self.rest.height() + 5) / 10);
     }
 
     fn width(self: Prefix, wide: bool) u32 {
-        if (self.one) {
+        if (self.kind != .sign) {
             const scale: u32 = if (wide) 16 else 13;
             return ((self.glyph.end - self.glyph.start) * scale + 5) / 10;
         }
@@ -492,15 +502,18 @@ pub const Prefix = struct {
     }
 };
 
-// A narrow flag can share the same pooled column as a vertical
+// A narrow flag or cap can share the same pooled column as a vertical
 // stroke. Measure only the first glyph and leave the following unit,
 // separator or digits untouched, including the gap before them.
-pub fn leadingOne(src: GrayImage, text: []const u8) ?Prefix {
+pub fn leadingDigit(src: GrayImage, text: []const u8) ?Prefix {
     const Core = @import("InkBox.zig");
     if (text.len < 2 or src.height < 9 or src.height > Core.max_height) return null;
-    if (std.mem.indexOfScalar(u8, "4iIlLt{", text[0]) == null) return null;
-    var tail = text[1..];
-    const multiplier = tail[0] == 'x' or tail[0] == 'X';
+    const section = std.mem.startsWith(u8, text, "§");
+    const five = section or text[0] == '$' or text[0] == 'S' or text[0] == 's';
+    if (!five and std.mem.indexOfScalar(u8, "4iIlLt{", text[0]) == null) return null;
+    var tail = text[if (section) @as(usize, 2) else 1..];
+    if (tail.len == 0) return null;
+    const multiplier = !five and (tail[0] == 'x' or tail[0] == 'X');
     if (multiplier) tail = std.mem.trimStart(u8, tail[1..], " ");
     var digit = false;
     for (tail) |c| {
@@ -512,22 +525,18 @@ pub fn leadingOne(src: GrayImage, text: []const u8) ?Prefix {
     const next = runs.next() orelse return null;
     if (2 * first.height() < src.height) return null;
     const core = Core.fromRun(runs, first);
-    if (!core.straightOne(next.start) and !core.serifOne()) return null;
+    if (five) {
+        if (!core.flatFive()) return null;
+    } else if (!core.straightOne(next.start) and !core.serifOne()) return null;
     const field = Prefix{
         .glyph = first,
         .rest = next,
-        .one = true,
+        .kind = if (five) .five else .one,
         .paper = runs.paper,
         .bearing = ((2 * core.h + 2) / 5) -| first.start,
     };
     if (field.width(false) == field.width(true)) return null;
     return field;
-}
-
-pub fn confirmsOne(codec: Codec, before: ctc.DecodedSequence, after: ctc.DecodedSequence) bool {
-    if (before.text.len < 2 or before.spans.len != before.text.len or after.confidence < 80 or
-        !std.mem.eql(u8, before.spans[0].text(codec), before.text[0..1])) return false;
-    return confirmsPrefix(codec, before, after, 1, '1') and after.spans[0].prob >= 0.85;
 }
 
 pub fn leadingSign(src: GrayImage, text: []const u8) ?Prefix {
@@ -632,10 +641,12 @@ pub fn confirmsSlash(codec: Codec, original: ctc.DecodedSequence, candidate: ctc
 }
 
 fn confirmsPrefix(codec: Codec, original: ctc.DecodedSequence, candidate: ctc.DecodedSequence, skip: usize, prefix: u8) bool {
-    if (candidate.spans.len != original.spans.len + 1 - skip or
+    // A single decoded span can occupy several UTF-8 bytes.
+    const bytes = if (skip == 0) 0 else original.spans[0].text(codec).len;
+    if (bytes > original.text.len or candidate.spans.len != original.spans.len + 1 - skip or
         candidate.text.len != candidate.spans.len or candidate.text[0] != prefix or
         !std.mem.eql(u8, candidate.spans[0].text(codec), &.{prefix}) or
-        !std.mem.eql(u8, original.text[skip..], candidate.text[1..])) return false;
+        !std.mem.eql(u8, original.text[bytes..], candidate.text[1..])) return false;
     for (original.spans[skip..], candidate.spans[1..]) |before, after| {
         if (before.label != after.label or before.mapping != after.mapping) return false;
     }
@@ -912,9 +923,9 @@ test "expanding a leading stem leaves every following column in place" {
         @memset(src.rowMut(@intCast(y))[15..20], 30);
     }
     for (5..7) |y| @memset(src.rowMut(@intCast(y))[2..7], 30);
-    const prefix = leadingOne(src, "47").?;
-    try std.testing.expect(leadingOne(src, "4A") == null);
-    try std.testing.expect(leadingOne(src, "I.") == null);
+    const prefix = leadingDigit(src, "47").?;
+    try std.testing.expect(leadingDigit(src, "4A") == null);
+    try std.testing.expect(leadingDigit(src, "I.") == null);
     try std.testing.expect(prefix.spaced() == null);
     const view = try prefix.expand(a, src, true);
     defer view.deinit(a);
@@ -925,5 +936,49 @@ test "expanding a leading stem leaves every following column in place" {
     for (map[start..], 9..) |x, i| try std.testing.expectEqual(@as(u32, @intCast(i)), x);
     for (0..src.height) |y| try std.testing.expectEqualSlices(u8, src.row(@intCast(y))[9..], view.row(@intCast(y))[start..]);
     @memset(src.rowMut(13)[2..9], 30);
-    try std.testing.expect(leadingOne(src, "47") == null);
+    try std.testing.expect(leadingDigit(src, "47") == null);
+}
+
+test "a five needs a flat cap and an opening clear of a currency stroke" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 33, 24, 225);
+    defer src.deinit(a);
+    for (2..22) |y| {
+        const row = src.rowMut(@intCast(y));
+        @memset(row[22..25], 15);
+        if (y < 5 or (y >= 10 and y < 13) or y >= 19) @memset(row[3..15], 15);
+        if (y < 10) @memset(row[3..6], 15);
+        if (y >= 12) @memset(row[12..15], 15);
+    }
+    for (0..2) |_| {
+        try std.testing.expect(leadingDigit(src, "§2").?.kind == .five);
+        try std.testing.expect(leadingDigit(src, "§") == null);
+        try std.testing.expect(leadingDigit(src, "S.") == null);
+        for (src.pixels) |*v| v.* = 255 - v.*;
+    }
+    for (1..23) |y| src.set(8, @intCast(y), 15);
+    try std.testing.expect(leadingDigit(src, "$2") == null);
+}
+
+test "prefix confirmation consumes one whole UTF-8 token before multi-ID digits" {
+    const a = std.testing.allocator;
+    const codec = try Codec.initFromMappings(a, &.{
+        .{ .text = "§", .ids = &.{ 1, 2 } },
+        .{ .text = "5", .ids = &.{ 1, 3 } },
+        .{ .text = "7", .ids = &.{ 4, 2 } },
+        .{ .text = "9", .ids = &.{ 4, 3 } },
+    }, 5, .nfc, .kraken);
+    defer codec.deinit(a);
+    const first = ctc.CharSpan{ .label = 1, .mapping = 0, .start_t = 0, .end_t = 1, .prob = 1 };
+    var prior = [_]ctc.CharSpan{ first, .{ .label = 4, .mapping = 2, .start_t = 3, .end_t = 4, .prob = 1 } };
+    var next = prior;
+    next[0].mapping = 1;
+    var x = "§7".*;
+    var y = "57".*;
+    const before = ctc.DecodedSequence{ .text = &x, .spans = &prior, .confidence = 90, .entropy = 0.03 };
+    const after = ctc.DecodedSequence{ .text = &y, .spans = &next, .confidence = 99, .entropy = 0.01 };
+    const field = Prefix{ .glyph = .{}, .rest = .{}, .paper = 255, .kind = .five };
+    try std.testing.expect(field.confirms(codec, before, after));
+    next[1].mapping = 3;
+    try std.testing.expect(!field.confirms(codec, before, after));
 }

@@ -334,3 +334,36 @@ pub fn straightOne(self: Core, limit: u32) bool {
     }
     return flag >= 2 and tip > 0 and missing <= 1 and 4 * outside <= h;
 }
+
+// A narrow five has a flat cap over an open right side and a
+// lower bowl. Require a clear path from the middle out to the
+// right so a currency stroke cannot be absorbed into the cap.
+pub fn flatFive(self: Core) bool {
+    const h = self.h;
+    const w = self.w;
+    if (h < 8 or h > max_height or w < 4 or 3 * w < h or w > h) return false;
+    var cap = false;
+    var opening: u32 = 0;
+    var bowl: u32 = 0;
+    for (0..h) |i| {
+        const y: u32 = @intCast(i);
+        var run: u32 = 0;
+        var left = false;
+        var center = false;
+        var right = false;
+        for (0..w) |j| {
+            const x: u32 = @intCast(j);
+            const depth = self.ink(x, y);
+            if (2 * depth > self.range) {
+                run += 1;
+                if (5 * y < h and 5 * run >= 3 * w and 4 * (x + 1) >= 3 * w) cap = true;
+                if (3 * x < w) left = true;
+                if (3 * x >= 2 * w) right = true;
+            } else run = 0;
+            if (2 * x + 2 >= w and 3 * depth >= self.range) center = true;
+        }
+        if (cap and 6 * y >= h and 5 * y < 2 * h and left and !center) opening += 1;
+        if (5 * y >= 3 * h and 5 * y < 4 * h and right) bowl += 1;
+    }
+    return 10 * opening >= h and 10 * bowl >= h;
+}

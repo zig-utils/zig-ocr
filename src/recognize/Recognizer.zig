@@ -2069,7 +2069,7 @@ const Field = union(enum) {
         if (figures.measure(src, text)) |m| return .{ .mark = m };
         if (figures.leadingSlash(src, text)) return .slash;
         if (figures.leadingSign(src, text)) |s| return .{ .prefix = s };
-        if (figures.leadingOne(src, text)) |one| return .{ .prefix = one };
+        if (figures.leadingDigit(src, text)) |digit| return .{ .prefix = digit };
         if (@import("Detached.zig").measure(src, text)) |d| return .{ .detached = d };
         if (@import("WordGap.zig").measure(src, text)) |g| return .{ .gap = g };
         if (try @import("SlashedFigure.zig").measure(a, src, text)) |d| return .{ .slashed = d };
@@ -2106,8 +2106,7 @@ const Field = union(enum) {
     fn supports(self: Field, net: *const Network, before: ctc.DecodedSequence, after: ctc.DecodedSequence) bool {
         return switch (self) {
             .slash => figures.confirmsSlash(net.codec, before, after),
-            .prefix => |s| if (s.one) figures.confirmsOne(net.codec, before, after) else figures.confirmsSign(net.codec, before, after),
-            inline .gap, .detached, .slashed, .initial => |f| f.confirms(net.codec, before, after),
+            inline .prefix, .gap, .detached, .slashed, .initial => |f| f.confirms(net.codec, before, after),
             .mark => |m| figures.supports(net.codec, before, after, m),
         };
     }
