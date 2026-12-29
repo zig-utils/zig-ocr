@@ -1472,3 +1472,38 @@ word boxes stayed within their source crops.
 
 Kraken still missed 25,419 regions and Tesseract missed 20,175. We used these
 scans for error analysis, so the results describe this corpus only.
+
+## Offset dots and faint decimal points
+
+After 1,428 focused readings, the fast Accelerate build at `a4f35be`
+ran on all 54,234 regions from 636 scans. The crops, models, line mode,
+beam width of one and 496,768 reference characters match `8b9e383`.
+
+| Model | Edits | New CER | Exact regions | Better / equal / worse pages |
+|---|---:|---:|---:|---:|
+| Kraken | 136,785 → 136,718 | 27.521% | 28,815 → 28,866 | 39 / 597 / 0 |
+| Tesseract | 129,313 → 129,303 | 26.029% | 34,059 → 34,069 | 9 / 627 / 0 |
+
+* At low resolution, an offset dot can overlap the stem of an `i`.
+  Kraken now checks for a short serif just below the dip in ink coverage.
+  It reduces the ink in that row by two different amounts and checks
+  that the changed character overlaps the measured dip. Both readings
+  must agree on the same codec entry.
+* A decimal point can fall below the contrast threshold for the whole
+  crop. When the model reads a space between digits, both readers now
+  measure the paper above the gap and check for a compact mark near
+  the baseline. Two levels of local contrast must yield the same point
+  and preserve the codec entries of every digit.
+
+All 77 changed readings improved by one edit. Kraken recovered 49
+dotted letters on forms and 18 decimal points on receipts. Tesseract
+recovered 10 decimal points. Of these readings, 61 became exact. The
+other 16 still contain errors. For example, Kraken changed `18 67` to
+`18.67` where the reference is `18.87`. No historical line changed.
+
+No region gained edits. A single worker reproduced every change and
+one historical control per model. All 109 checked word boxes stayed
+inside their source crops.
+
+Kraken still missed 25,368 regions and Tesseract missed 20,165. These scans guided
+development, so the results measure progress on this corpus only.
