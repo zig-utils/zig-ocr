@@ -2135,6 +2135,20 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
             }
         }
     }
+    if (before.spans.len <= 1 and !std.mem.eql(u8, before.text, "1")) {
+        if (try @import("isolated.zig").shaft(tmp, src, box)) |view| {
+            var accepted = try confirmShape(a, tmp, line, net, view, before, opts);
+            if (accepted == null) {
+                var wider = view;
+                wider.image = try view.image.resizeLanczos3(tmp, (13 * view.image.width + 5) / 10, view.image.height);
+                accepted = try confirmShape(a, tmp, line, net, wider, before, opts);
+            }
+            if (accepted) |result| {
+                before.deinit(a);
+                return result;
+            }
+        }
+    }
     if (try @import("isolated.zig").stop(tmp, src, box, before.text)) |view| {
         if (try confirmShape(a, tmp, line, net, view, before, opts)) |result| {
             before.deinit(a);

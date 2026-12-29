@@ -454,3 +454,51 @@ pub fn stop(a: std.mem.Allocator, src: GrayImage, box: BBox, text: []const u8) !
         .kind = .stop,
     };
 }
+
+pub fn shaft(a: std.mem.Allocator, src: GrayImage, box: BBox) !?View {
+    if (src.height < 9 or src.height > max_height or src.width > 2 * src.height) return null;
+    var runs = Runs.init(src) orelse return null;
+    var region = runs.next() orelse return null;
+    // A faint diagonal may separate at half coverage. Include it in
+    // the measurement, retaining the original grayscale bridge.
+    while (runs.next()) |run| {
+        // A separate sign must not be absorbed as a flag.
+        for (region.end..run.start) |x| {
+            var peak: u32 = 0;
+            for (0..src.height) |y| peak = @max(peak, @abs(@as(i16, runs.paper) - src.at(@intCast(x), @intCast(y))));
+            if (4 * peak < runs.contrast()) return null;
+        }
+        region.add(run);
+    }
+    const core = Core.fromRun(runs, region);
+    if (!core.straightOne(src.width)) return null;
+    return .{
+        .kind = .stem,
+        .image = try src.crop(a, core.x, core.y, core.w, core.h),
+        .box = project(src.width, core.x, core.w, box),
+        .paper = core.paper,
+        .margins = .{ (3 * core.h + 4) / 8, (core.h + 1) / 2 },
+    };
+}
+
+test "a blurred flag needs a persistent shaft without a faint right arm or crossbar" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 18, 24, 240);
+    defer src.deinit(a);
+    const box = BBox{ .x = 1, .y = 0, .w = 36, .h = 24 };
+    for (2..22) |y| @memset(src.rowMut(@intCast(y))[8..11], 30);
+    @memset(src.rowMut(5)[5..8], 75);
+    @memset(src.rowMut(6)[4..8], 75);
+    for (0..2) |_| {
+        const view = (try shaft(a, src, box)).?;
+        defer view.image.deinit(a);
+        try std.testing.expectEqual(@as(u32, 9), view.box.x);
+        try std.testing.expectEqual(@as(u32, 14), view.box.w);
+        for (src.pixels) |*v| v.* = 255 - v.*;
+    }
+    @memset(src.rowMut(5)[11..15], 150);
+    try std.testing.expect(try shaft(a, src, box) == null);
+    @memset(src.rowMut(5)[11..15], 240);
+    for (13..15) |y| @memset(src.rowMut(@intCast(y))[3..11], 20);
+    try std.testing.expect(try shaft(a, src, box) == null);
+}

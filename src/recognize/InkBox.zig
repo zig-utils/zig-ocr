@@ -275,3 +275,58 @@ pub fn serifOne(self: Core) bool {
     }
     return left >= 2 and left > 2 * right and 4 * foot >= 3 * w and foot >= width + 2;
 }
+
+// Half coverage separates the sloping flag from a blurred shaft.
+// Estimate the shaft from persistent columns instead of the outermost
+// visible pixel in each row. Check the lighter ink separately so that
+// dropping one arm of a capital T cannot turn it into a one.
+pub fn straightOne(self: Core, limit: u32) bool {
+    const h = self.h;
+    if (h < 9 or h > max_height or self.w < 3 or 3 * self.w > 2 * h or
+        limit < self.x + self.w or limit > self.src.width) return false;
+    const middle = 2 * h / 5;
+    const bottom = h - h / 6;
+    var stem: Extent = .{};
+    var peak: u32 = 0;
+    for (0..self.w) |col| {
+        const x: u32 = @intCast(col);
+        var count: u32 = 0;
+        for (middle..bottom) |row| {
+            count += @intFromBool(2 * self.ink(x, @intCast(row)) > self.range);
+        }
+        if (3 * count >= bottom - middle) stem.include(x);
+        peak = @max(peak, count);
+    }
+    if (stem.end == 0 or stem.start < 2 or 3 * (stem.end - stem.start) > h or
+        peak + 1 < bottom - middle) return false;
+
+    var flag: u32 = 0;
+    var tip: u32 = 0;
+    var outside: u32 = 0;
+    var missing: u32 = 0;
+    const right = @min(limit - self.x, stem.end + stem.start + 1);
+    for (0..h) |row| {
+        const y: u32 = @intCast(row);
+        if (y < middle) {
+            for (0..stem.start) |col| {
+                if (2 * self.ink(@intCast(col), y) <= self.range) continue;
+                flag += 1;
+                if (2 * col < stem.start) tip = y;
+            }
+            for (stem.end..right) |col| {
+                if (2 * (col - stem.end + 1) >= stem.start and
+                    3 * self.ink(@intCast(col), y) >= self.range) return false;
+            }
+        } else {
+            var support: u32 = 0;
+            for (0..self.w) |col| {
+                const v = self.ink(@intCast(col), y);
+                if (col >= stem.start and col < stem.end) {
+                    support = @max(support, v);
+                } else if (2 * v > self.range) outside += 1;
+            }
+            if (3 * support < self.range) missing += 1;
+        }
+    }
+    return flag >= 2 and tip > 0 and missing <= 1 and 4 * outside <= h;
+}
