@@ -190,7 +190,14 @@ fn aligned(src: GrayImage, digits: u32, mark: ?usize, faint: bool, space: ?usize
     if (nleft == 0 or nleft >= digits or (faint and nleft != estimate)) return null;
     const nright = digits - nleft;
     if (3 * l < h * nleft or 3 * r < h * nright or 2 * l > 3 * h * nleft or 2 * r > 3 * h * nright) return null;
-    if (@max(l * nright, r * nleft) > 2 * @min(l * nright, r * nleft)) return null;
+    const wide = @max(l * nright, r * nleft);
+    const narrow_pitch = @min(l * nright, r * nleft);
+    if (wide > 2 * narrow_pitch) return null;
+    // A well-resolved component between digits could also be stray
+    // ink. Before inserting a missing stop, require comparable average
+    // advances on both sides, allowing for a narrow outer digit.
+    if (faint and mark == null and @min(w, dot.height()) > 2 and
+        2 * @as(u64, wide) > 3 * @as(u64, narrow_pitch)) return null;
     if (space) |i| {
         const compact = Compact{ .space = i, .left = left.end, .point = dot, .right = right.start, .height = h };
         if (std.meta.eql(compact.cuts(false), compact.cuts(true))) return null;
@@ -827,4 +834,26 @@ test "one pixel of dust is not evidence for enlarging a decimal cell" {
         try std.testing.expectEqualSlices(u8, src.row(19), sample.row(19));
         for (src.pixels) |*v| v.* = 255 - v.*;
     }
+}
+
+test "a resolved spot between figures needs compatible advances before insertion" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 50, 36, 245);
+    defer src.deinit(a);
+    for (3..33) |y| {
+        const row = src.rowMut(@intCast(y));
+        @memset(row[6..12], 15);
+        @memset(row[28..32], 15);
+        @memset(row[38..42], 15);
+    }
+    for (29..33) |y| @memset(src.rowMut(@intCast(y))[17..21], 15);
+    try std.testing.expect(measure(src, "10") == null);
+    // The existing separator supplies its own position.
+    try std.testing.expect(measure(src, "1,0") != null);
+    for (29..33) |y| {
+        const row = src.rowMut(@intCast(y));
+        @memset(row[17..21], 245);
+        @memset(row[21..25], 15);
+    }
+    try std.testing.expectEqual(@as(usize, 1), measure(src, "10").?.index);
 }
