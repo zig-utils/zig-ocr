@@ -255,6 +255,12 @@ characters help distinguish a dash from an underline and a time
 separator from a decimal point. Each accepted symbol keeps its
 original frame range, including when several symbols occur together.
 
+A minus sign can touch the left crop edge or disappear into the blank
+frames before a number. The reader checks for a separate horizontal
+stroke near the middle of the digits. Both classifiers must agree on
+the sign and each remaining token must align with its own ink. A
+recovered sign uses only frames before the first digit.
+
 On forms, a solid border sometimes touches bold letters. Both engines
 can compare a reading with the border removed, keeping stem ends that
 continue through two neighboring rows. These extra passes can increase
