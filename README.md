@@ -232,6 +232,10 @@ Narrow marks also require a matching stroke layout. The selected line
 model must have a matching codec entry, and its original alignment supplies
 the word position. The classifier weights are embedded in the Zig build.
 
+The reader checks confidence for each token before comparing it with
+the printed glyph. A line can score 100% after rounding even when an
+individual digit, letter or symbol is uncertain.
+
 The first label can fire at frame zero, entirely inside the left
 padding. In that case the reader can match it to the first ink
 cluster if the cluster ends before the next label starts. It keeps
@@ -259,6 +263,12 @@ thresholds. The original stroke size, vertical position and nearby
 characters help distinguish a dash from an underline and a time
 separator from a decimal point. Each accepted symbol keeps its
 original frame range, including when several symbols occur together.
+
+At either end of a line, several printed asterisks can share one
+label, or a single star can produce several labels. The reader checks
+each separate ink cluster with both symbol classifiers. If the count
+changes, it assigns each star a distinct frame within the group and
+keeps the positions of surrounding words and spaces.
 
 A minus sign can touch the left crop edge or disappear into the blank
 frames before a number. The reader checks for a separate horizontal

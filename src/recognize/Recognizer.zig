@@ -2238,8 +2238,8 @@ test "recover a trimmed time grid only inside an unscaled line" {
 fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
     var result = try predictAligned(a, tmp, line, net, src, box, opts);
     const before = result.prediction.dec;
-    errdefer before.deinit(a);
-    if (result.mapping != null or net.input_width != 0 or before.spans.len == 0 or before.spans.len > 32 or src.height > 96 or
+    errdefer result.prediction.dec.deinit(a);
+    if (result.mapping != null or net.input_width != 0 or before.spans.len == 0 or before.spans.len > @import("PrintStars.zig").limit or src.height > 96 or
         (net.norm_mode != .tesseract_signed and (net.seg_type != .baselines or net.one_channel_mode != 'L'))) return result;
     const trimmed = result.box.x != box.x or result.box.w != box.w;
     const source = if (trimmed) blk: {
@@ -2259,6 +2259,12 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
     if (replacement) |revised| {
         before.deinit(a);
         result.prediction.dec = revised;
+    }
+    // Both edges can need attention. Keep individually aligned
+    // corrections while checking for a collapsed group at either end.
+    if (try @import("PrintStars.zig").recognize(a, tmp, source, net.codec, result.prediction.dec, grid)) |marked| {
+        result.prediction.dec.deinit(a);
+        result.prediction.dec = marked;
     }
     return result;
 }
