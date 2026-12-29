@@ -510,7 +510,83 @@ pub const GroupNormCache = struct {
     }
 };
 
-/// Zero-allocation in-place GroupNorm forward for inference (`!training`).
+// A group occupies one contiguous NCHW slice. Accumulate both reductions
+// in double precision so long stretches of paper don't bias the mean.
+// Center before squaring to retain the variance of low-contrast groups.
+fn groupMoments(data: []const f32, eps: f32) struct { f32, f32 } {
+    const VL = gemm.VecLen;
+    const Wide = @Vector(VL, f64);
+    const count: f64 = @floatFromInt(data.len);
+    var sums: Wide = @splat(0);
+    var i: usize = 0;
+    while (i + VL <= data.len) : (i += VL) {
+        sums += @floatCast(@as(gemm.Vec, data[i..][0..VL].*));
+    }
+    var sum = @reduce(.Add, sums);
+    for (data[i..]) |v| sum += v;
+    const mean = sum / count;
+
+    var squared: Wide = @splat(0);
+    i = 0;
+    while (i + VL <= data.len) : (i += VL) {
+        const values: Wide = @floatCast(@as(gemm.Vec, data[i..][0..VL].*));
+        const diff = values - @as(Wide, @splat(mean));
+        squared = gemm.fma(Wide, diff, diff, squared);
+    }
+    var ss = @reduce(.Add, squared);
+    for (data[i..]) |v| {
+        const diff = v - mean;
+        ss += diff * diff;
+    }
+    return .{ @floatCast(mean), @floatCast(1.0 / @sqrt(ss / count + eps)) };
+}
+
+// Input and output may alias. Finish the group statistics before writing
+// any channel and use the same centered transform with or without a cache.
+fn normalizeGroups(
+    x: Tensor,
+    out: Tensor,
+    gamma: []const f32,
+    beta: []const f32,
+    num_groups: usize,
+    eps: f32,
+    cache: ?GroupNormCache,
+) void {
+    const C = x.shape.c;
+    const HW = x.shape.h * x.shape.w;
+    const g = @min(num_groups, C);
+    const c_per_g = C / g;
+    const Vec = gemm.Vec;
+    const VL = gemm.VecLen;
+    for (0..x.shape.n) |n| {
+        for (0..g) |gi| {
+            const start = gi * c_per_g;
+            const end = if (gi + 1 == g) C else start + c_per_g;
+            const mean, const inv_std = groupMoments(x.data[(n * C + start) * HW .. (n * C + end) * HW], eps);
+            if (cache) |ca| ca.inv_std[n * g + gi] = inv_std;
+            const center: Vec = @splat(mean);
+            const inv: Vec = @splat(inv_std);
+            for (start..end) |c| {
+                const off = (n * C + c) * HW;
+                const weight: Vec = @splat(gamma[c]);
+                const bias: Vec = @splat(beta[c]);
+                var i = off;
+                while (i + VL <= off + HW) : (i += VL) {
+                    const norm = (@as(Vec, x.data[i..][0..VL].*) - center) * inv;
+                    if (cache) |ca| ca.x_hat[i..][0..VL].* = norm;
+                    out.data[i..][0..VL].* = gemm.fma(Vec, norm, weight, bias);
+                }
+                while (i < off + HW) : (i += 1) {
+                    const norm = (x.data[i] - mean) * inv_std;
+                    if (cache) |ca| ca.x_hat[i] = norm;
+                    out.data[i] = norm * gamma[c] + beta[c];
+                }
+            }
+        }
+    }
+}
+
+/// Zero-allocation in-place GroupNorm forward for inference.
 pub fn groupNormInPlace(
     x: *Tensor,
     gamma: []const f32,
@@ -518,62 +594,7 @@ pub fn groupNormInPlace(
     num_groups: usize,
     eps: f32,
 ) void {
-    const N = x.shape.n;
-    const C = x.shape.c;
-    const HW = x.shape.h * x.shape.w;
-    const g = @min(num_groups, C);
-    const c_per_g = @max(1, C / g);
-    const Vec = gemm.Vec;
-    const VL = gemm.VecLen;
-
-    for (0..N) |n| {
-        for (0..g) |gi| {
-            const c_start = gi * c_per_g;
-            const c_end = if (gi + 1 == g) C else (gi + 1) * c_per_g;
-            const count: f32 = @floatFromInt((c_end - c_start) * HW);
-
-            var mean_v: Vec = @splat(0.0);
-            var mean: f32 = 0.0;
-            for (c_start..c_end) |c| {
-                const slice = x.data[(n * C + c) * HW ..][0..HW];
-                var p: usize = 0;
-                while (p + VL <= HW) : (p += VL) mean_v += slice[p..][0..VL].*;
-                while (p < HW) : (p += 1) mean += slice[p];
-            }
-            mean = (mean + @reduce(.Add, mean_v)) / count;
-
-            const mv: Vec = @splat(mean);
-            var var_v: Vec = @splat(0.0);
-            var var_sum: f32 = 0.0;
-            for (c_start..c_end) |c| {
-                const slice = x.data[(n * C + c) * HW ..][0..HW];
-                var p: usize = 0;
-                while (p + VL <= HW) : (p += VL) {
-                    const dv = @as(Vec, slice[p..][0..VL].*) - mv;
-                    var_v = gemm.fma(Vec, dv, dv, var_v);
-                }
-                while (p < HW) : (p += 1) {
-                    const d = slice[p] - mean;
-                    var_sum += d * d;
-                }
-            }
-            const inv_std = 1.0 / @sqrt((var_sum + @reduce(.Add, var_v)) / count + eps);
-
-            for (c_start..c_end) |c| {
-                const off = (n * C + c) * HW;
-                const sc = inv_std * gamma[c];
-                const sh = beta[c] - mean * sc;
-                const scale_v: Vec = @splat(sc);
-                const shift_v: Vec = @splat(sh);
-                const s = x.data[off .. off + HW];
-                var p: usize = 0;
-                while (p + VL <= HW) : (p += VL) {
-                    s[p..][0..VL].* = gemm.fma(Vec, s[p..][0..VL].*, scale_v, shift_v);
-                }
-                while (p < HW) : (p += 1) s[p] = s[p] * sc + sh;
-            }
-        }
-    }
+    normalizeGroups(x.*, x.*, gamma, beta, num_groups, eps, null);
 }
 
 pub fn groupNormForward(
@@ -585,89 +606,18 @@ pub fn groupNormForward(
     eps: f32,
     need_cache: bool,
 ) !struct { out: Tensor, cache: ?GroupNormCache } {
-    const N = x.shape.n;
-    const C = x.shape.c;
-    const HW = x.shape.h * x.shape.w;
-    const g = @min(num_groups, C);
-    const c_per_g = @max(1, C / g);
-    const group_size = c_per_g * HW;
-
-    var out = try Tensor.init(allocator, x.shape);
+    const out = try Tensor.init(allocator, x.shape);
     errdefer out.deinit(allocator);
-
     var cache: ?GroupNormCache = null;
     if (need_cache) {
+        const normalized = try allocator.alloc(f32, x.data.len);
+        errdefer allocator.free(normalized);
         cache = .{
-            .x_hat = try allocator.alloc(f32, x.data.len),
-            .inv_std = try allocator.alloc(f32, N * g),
+            .x_hat = normalized,
+            .inv_std = try allocator.alloc(f32, x.shape.n * @min(num_groups, x.shape.c)),
         };
     }
-
-    for (0..N) |n| {
-        for (0..g) |gi| {
-            const c_start = gi * c_per_g;
-            const c_end = if (gi + 1 == g) C else (gi + 1) * c_per_g;
-            const count: f32 = @floatFromInt((c_end - c_start) * HW);
-            _ = group_size;
-
-            const Vec = gemm.Vec;
-            const VL = gemm.VecLen;
-            var mean_v: Vec = @splat(0.0);
-            var mean: f32 = 0.0;
-            for (c_start..c_end) |c| {
-                const slice = x.data[(n * C + c) * HW ..][0..HW];
-                var p: usize = 0;
-                while (p + VL <= HW) : (p += VL) mean_v += slice[p..][0..VL].*;
-                while (p < HW) : (p += 1) mean += slice[p];
-            }
-            mean = (mean + @reduce(.Add, mean_v)) / count;
-
-            const mv: Vec = @splat(mean);
-            var var_v: Vec = @splat(0.0);
-            var var_sum: f32 = 0.0;
-            for (c_start..c_end) |c| {
-                const slice = x.data[(n * C + c) * HW ..][0..HW];
-                var p: usize = 0;
-                while (p + VL <= HW) : (p += VL) {
-                    const dv = @as(Vec, slice[p..][0..VL].*) - mv;
-                    var_v = gemm.fma(Vec, dv, dv, var_v);
-                }
-                while (p < HW) : (p += 1) {
-                    const d = slice[p] - mean;
-                    var_sum += d * d;
-                }
-            }
-            const inv_std = 1.0 / @sqrt((var_sum + @reduce(.Add, var_v)) / count + eps);
-            if (cache) |*ca| ca.inv_std[n * g + gi] = inv_std;
-
-            const isv: Vec = @splat(inv_std);
-            for (c_start..c_end) |c| {
-                const off = (n * C + c) * HW;
-                const w = gamma[c];
-                const b = beta[c];
-                if (cache) |*ca| {
-                    for (0..HW) |p| {
-                        const xh = (x.data[off + p] - mean) * inv_std;
-                        ca.x_hat[off + p] = xh;
-                        out.data[off + p] = xh * w + b;
-                    }
-                } else {
-                    const scale_v: Vec = @splat(inv_std * w);
-                    const shift_v: Vec = @splat(b - mean * inv_std * w);
-                    const src_s = x.data[off .. off + HW];
-                    const dst_s = out.data[off .. off + HW];
-                    var p: usize = 0;
-                    while (p + VL <= HW) : (p += VL) {
-                        dst_s[p..][0..VL].* = gemm.fma(Vec, src_s[p..][0..VL].*, scale_v, shift_v);
-                    }
-                    const sc = inv_std * w;
-                    const sh = b - mean * sc;
-                    while (p < HW) : (p += 1) dst_s[p] = src_s[p] * sc + sh;
-                }
-            }
-            _ = isv;
-        }
-    }
+    normalizeGroups(x, out, gamma, beta, num_groups, eps, cache);
     return .{ .out = out, .cache = cache };
 }
 
@@ -1169,4 +1119,34 @@ test "channel log-softmax keeps the partition function at large frame offsets" {
     defer output.deinit(a);
     logSoftmaxChannel(input, &output);
     for (output.data) |v| try std.testing.expectApproxEqAbs(@as(f32, -std.math.ln2), v, 1e-6);
+}
+
+test "GroupNorm preserves uniform backgrounds across long groups and SIMD tails" {
+    const a = std.testing.allocator;
+    var x = try Tensor.init(a, .{ .n = 2, .c = 4, .h = 7, .w = 1025 });
+    defer x.deinit(a);
+    const gamma = [_]f32{ 1, 2, -1, 0.25 };
+    const beta = [_]f32{ 0, 0.25, 1, -1 };
+    const hw = x.shape.h * x.shape.w;
+    for ([_]f32{ 0.1, -0.3, 10000, 0.7 }, 0..) |level, i| @memset(x.data[i * 2 * hw ..][0 .. 2 * hw], level);
+    const training = try groupNormForward(a, x, &gamma, &beta, 2, 1e-5, true);
+    defer training.out.deinit(a);
+    defer training.cache.?.deinit(a);
+    groupNormInPlace(&x, &gamma, &beta, 2, 1e-5);
+    for (x.data, training.out.data, 0..) |v, t, i| {
+        try std.testing.expectEqual(beta[(i / hw) % 4], v);
+        try std.testing.expectEqual(v, t);
+    }
+}
+
+test "GroupNorm releases partial training caches on allocation failure" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(a: std.mem.Allocator) !void {
+            var data = [_]f32{ 0, 1, 2, 3 };
+            const x = Tensor{ .shape = .{ .w = data.len }, .data = &data };
+            const result = try groupNormForward(a, x, &.{1}, &.{0}, 1, 1e-5, true);
+            defer result.out.deinit(a);
+            defer result.cache.?.deinit(a);
+        }
+    }.run, .{});
 }
