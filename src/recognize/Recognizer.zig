@@ -2143,6 +2143,19 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
     }
     const field = try Field.measure(tmp, src, before.text) orelse return original;
     defer if (field == .slashed) tmp.free(field.slashed.targets);
+    var candidate = try confirmField(a, tmp, line, net, src, box, opts, before, field);
+    if (candidate == null and field == .sign) {
+        if (field.sign.spaced()) |sign| {
+            candidate = try confirmField(a, tmp, line, net, src, box, opts, before, .{ .sign = sign });
+        }
+    }
+    const result = candidate orelse return original;
+    before.deinit(a);
+    return result;
+}
+
+fn confirmField(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions, before: ctc.DecodedSequence, field: Field) !?LinePrediction {
+    const signed = net.norm_mode == .tesseract_signed;
     const grid = field.grid();
 
     // Wide ovals can resolve as capitals on a baseline model. On the
@@ -2155,12 +2168,12 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
         [_]u32{ (7 * src.width + 3) / 6, (4 * src.width + 1) / 3 }
     else
         [_]u32{ (5 * src.width + 3) / 6, (3 * src.width + 2) / 4 };
-    if (grid == .scaled and (widths[0] == widths[1] or widths[0] == src.width)) return original;
+    if (grid == .scaled and (widths[0] == widths[1] or widths[0] == src.width)) return null;
     var probe: ?Prediction = null;
     defer if (probe) |first| first.dec.deinit(a);
     for (widths, 0..) |width, index| {
         const sample = field.sample(tmp, src, index == 1, width) catch |err| switch (err) {
-            error.InvalidDimensions, error.ImageTooLarge => return original,
+            error.InvalidDimensions, error.ImageTooLarge => return null,
             else => return err,
         };
         var bounds = box;
@@ -2169,7 +2182,7 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
             bounds.w = sample.width;
         }
         var view = predictSparseInk(a, tmp, line, net, sample, bounds, opts) catch |err| switch (err) {
-            error.InvalidDimensions, error.ImageTooLarge => return original,
+            error.InvalidDimensions, error.ImageTooLarge => return null,
             else => return err,
         };
         const next = view.prediction.dec;
@@ -2177,7 +2190,7 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
             ((grid == .mapped or field == .gap) and view.mapping != null))
         {
             next.deinit(a);
-            return original;
+            return null;
         }
         if (probe) |first| {
             const same_grid = if (grid == .scaled)
@@ -2186,12 +2199,12 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
                 sameSource(first.source, view.prediction.source);
             if (same_grid) {
                 next.deinit(a);
-                return original;
+                return null;
             }
             for (first.dec.spans, next.spans) |left, right| {
                 if (left.label != right.label or left.mapping != right.mapping) {
                     next.deinit(a);
-                    return original;
+                    return null;
                 }
             }
             if (grid == .mapped) {
@@ -2199,12 +2212,11 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
                 const boundaries = try field.boundaries(line, sample.width);
                 view.mapping = .{ .boundaries = boundaries, .box = box };
             }
-            before.deinit(a);
             return view;
         }
         probe = view.prediction;
     }
-    return original;
+    return null;
 }
 
 fn sameSource(left: ?Image.GrayImage, right: ?Image.GrayImage) bool {

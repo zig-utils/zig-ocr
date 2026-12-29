@@ -341,22 +341,36 @@ test "recovering an omitted separator preserves multi-ID digits on both sides" {
 pub const Sign = struct {
     dash: Bounds,
     digits: Bounds,
+    paper: u8,
+    bearing: u32 = 0,
+
+    // In a tightly cropped field the minus can start within one
+    // stroke of the edge. Sample it with the same clearance on its
+    // left as the minimum gap to the digits on its right.
+    pub fn spaced(self: Sign) ?Sign {
+        const margin = (3 * self.digits.height() + 5) / 10;
+        if (self.dash.start >= margin) return null;
+        var result = self;
+        result.bearing = margin - self.dash.start;
+        return result;
+    }
 
     fn gap(self: Sign, wide: bool) u32 {
         return @max(self.digits.start - self.dash.end, ((if (wide) @as(u32, 4) else 3) * self.digits.height() + 5) / 10);
     }
 
     fn width(self: Sign) u32 {
-        return @max(self.dash.end - self.dash.start, (3 * self.digits.height() + 2) / 5);
+        const advance: u32 = if (self.bearing == 0) 3 else 4;
+        return @max(self.dash.end - self.dash.start, (advance * self.digits.height() + 2) / 5);
     }
 
     pub fn expand(self: Sign, a: std.mem.Allocator, src: GrayImage, wide: bool) !GrayImage {
-        const x = self.dash.start;
+        const x = self.bearing + self.dash.start;
         const end = self.digitStart(wide);
         const size = end + src.width - self.digits.start;
         const Image = @import("../image/Image.zig");
         _ = try Image.validateDimensions(size, src.height);
-        const strip = try src.crop(a, x, 0, self.dash.end - x, src.height);
+        const strip = try src.crop(a, self.dash.start, 0, self.dash.end - self.dash.start, src.height);
         defer strip.deinit(a);
         const mark = try strip.resizeLanczos3(a, self.width(), src.height);
         defer mark.deinit(a);
@@ -365,7 +379,8 @@ pub const Sign = struct {
             const y: u32 = @intCast(row);
             const dest = result.rowMut(y);
             const source = src.row(y);
-            @memcpy(dest[0..x], source[0..x]);
+            @memset(dest[0..self.bearing], self.paper);
+            @memcpy(dest[self.bearing..x], source[0..self.dash.start]);
             @memcpy(dest[x..][0..mark.width], mark.row(y));
             for (dest[x + mark.width .. end], 0..) |*px, i| {
                 px.* = source[self.dash.end + i * (self.digits.start - self.dash.end) / self.gap(wide)];
@@ -376,7 +391,7 @@ pub const Sign = struct {
     }
 
     fn digitStart(self: Sign, wide: bool) u32 {
-        return self.dash.start + self.width() + self.gap(wide);
+        return self.bearing + self.dash.start + self.width() + self.gap(wide);
     }
 
     // The accepted reading uses the wider grid. Undo both the change
@@ -384,10 +399,10 @@ pub const Sign = struct {
     pub fn boundaries(self: Sign, a: std.mem.Allocator, size: u32) ![]const u32 {
         const start = self.dash.start;
         const end = start + self.width();
-        const digit = self.digitStart(true);
+        const digit = self.digitStart(true) - self.bearing;
         const map = try a.alloc(u32, size + 1);
         for (map, 0..) |*v, i| {
-            const x: u32 = @intCast(i);
+            const x: u32 = @as(u32, @intCast(i)) -| self.bearing;
             v.* = if (x <= start) x else if (x <= end)
                 start + ((x - start) * (self.dash.end - start) + self.width() / 2) / self.width()
             else if (x < digit)
@@ -420,7 +435,7 @@ pub fn leadingSign(src: GrayImage, text: []const u8) ?Sign {
     if (h < 8 or 5 * w < h or w > h or dash.top <= digits.top or dash.bottom >= digits.bottom) return null;
     const center = dash.top + dash.bottom - 2 * digits.top;
     if (2 * center < h or 4 * center > 7 * h) return null;
-    const field = Sign{ .dash = dash, .digits = digits };
+    const field = Sign{ .dash = dash, .digits = digits, .paper = runs.paper };
     if (field.gap(false) == field.gap(true)) return null;
     return field;
 }
@@ -534,6 +549,21 @@ test "a leading sign expands independently and maps each digit boundary back" {
         for (map[1..], 0..) |x, i| try std.testing.expect(x >= map[i]);
         for (map[11..], 7..) |x, i| try std.testing.expectEqual(@as(u32, @intCast(i)), x);
         for (0..src.height) |y| try std.testing.expectEqualSlices(u8, src.row(@intCast(y))[7..], sample.row(@intCast(y))[11..]);
+        const spaced = sign.spaced().?;
+        const expanded = try spaced.expand(a, src, true);
+        defer expanded.deinit(a);
+        const bounds = try spaced.boundaries(a, expanded.width);
+        defer a.free(bounds);
+        try std.testing.expectEqual(@as(u32, 2), spaced.bearing);
+        try std.testing.expectEqual(@as(u32, 0), bounds[2]);
+        try std.testing.expectEqual(@as(u32, 1), bounds[3]);
+        try std.testing.expectEqual(@as(u32, 5), bounds[11]);
+        for (bounds[15..], 7..) |x, i| try std.testing.expectEqual(@as(u32, @intCast(i)), x);
+        for (0..src.height) |y| {
+            const row = expanded.row(@intCast(y));
+            try std.testing.expectEqual(sign.paper, row[0]);
+            try std.testing.expectEqualSlices(u8, src.row(@intCast(y))[7..], row[15..]);
+        }
         for (src.pixels) |*v| v.* = 255 - v.*;
     }
     src.rowMut(7)[0] = 30;
