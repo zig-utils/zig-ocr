@@ -485,6 +485,7 @@ pub const Prefix = struct {
     rest: Bounds,
     paper: u8,
     bearing: u32 = 0,
+    short: ?struct { pitch: u32, margin: u32 } = null,
 
     pub fn confirms(self: Prefix, codec: Codec, before: ctc.DecodedSequence, after: ctc.DecodedSequence) bool {
         if (self.kind == .sign) return confirmsSign(codec, before, after);
@@ -521,11 +522,16 @@ pub const Prefix = struct {
     }
 
     fn gap(self: Prefix, wide: bool) u32 {
+        if (self.short != null) return @max(self.rest.start - self.glyph.end, (self.rest.height() + 2) / 5);
         if (self.kind != .sign) return self.rest.start - self.glyph.end;
         return @max(self.rest.start - self.glyph.end, ((if (wide) @as(u32, 4) else 3) * self.rest.height() + 5) / 10);
     }
 
     fn width(self: Prefix, wide: bool) u32 {
+        if (self.short) |short| {
+            const first = @max(self.glyph.end - self.glyph.start + 1, (short.pitch * self.rest.height() + 5) / 10);
+            return if (wide) @max(first + 1, ((short.pitch + 1) * self.rest.height() + 5) / 10) else first;
+        }
         if (self.kind != .sign) {
             const scale: u32 = if (wide) 16 else 13;
             return ((self.glyph.end - self.glyph.start) * scale + 5) / 10;
@@ -535,6 +541,14 @@ pub const Prefix = struct {
     }
 
     pub fn expand(self: Prefix, a: std.mem.Allocator, src: GrayImage, wide: bool) !GrayImage {
+        const view = try self.expandColumns(a, src, wide);
+        const margin = if (self.short) |short| short.margin else 0;
+        if (margin == 0) return view;
+        defer view.deinit(a);
+        return view.pad(a, 0, margin, 0, margin, self.paper);
+    }
+
+    fn expandColumns(self: Prefix, a: std.mem.Allocator, src: GrayImage, wide: bool) !GrayImage {
         const x = self.bearing + self.glyph.start;
         const end = self.restStart(wide);
         const size = end + src.width - self.rest.start;
