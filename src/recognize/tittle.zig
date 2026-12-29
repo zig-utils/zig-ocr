@@ -26,7 +26,7 @@ pub const Views = struct {
     }
 };
 
-pub const Stem = enum { flared, straight, offset };
+pub const Stem = enum { flared, straight, offset, narrow };
 
 const Patch = struct {
     image: GrayImage,
@@ -54,7 +54,7 @@ const Patch = struct {
         const l = self.ink(x - 1, y - 1);
         const right = self.ink(x + 1, y - 1);
         if (l > peak or right >= peak) return false;
-        if (kind == .offset) {
+        if (kind == .offset or kind == .narrow) {
             // A low-resolution dot may occupy just one sample. Its
             // outside edges still need to fall below half coverage.
             if (2 * @max(self.ink(x - 2, y - 1), self.ink(x + 2, y - 1)) > r) return false;
@@ -72,6 +72,20 @@ const Patch = struct {
         const stem = self.mass(x, y + 1);
         const shoulder = @min(dot, stem);
         if (trough == 0) return false;
+        if (kind == .narrow) {
+            // A narrow shaft can be part of a larger column run.
+            // Test the entire trough for a through stroke. A shift
+            // to either side can leave a light central pixel on an l.
+            const through = self.strongest(x, y);
+            if (2 * through > r or 4 * stem < 3 * dot or
+                3 * @min(self.ink(x, y + 2), self.ink(x, y + 3)) < r) return false;
+            const recovery = @min(peak, self.ink(x, y + 1)) -| through;
+            if (6 * recovery < r or 5 * (shoulder -| trough) < r) return false;
+            // A top serif may taper into the upright. The central
+            // stroke must regain coverage below the gap as well.
+            return 2 * @min(peak, self.ink(x, y + 1)) >= r and
+                3 * @min(self.ink(x - 1, y + 1), self.ink(x + 1, y + 1)) < 2 * r;
+        }
         if (kind == .offset) {
             // An off-axis dot can overlap the stem in the center
             // column. The shoulder then appears mainly on one side.
@@ -124,7 +138,7 @@ pub fn measure(a: std.mem.Allocator, src: GrayImage, kind: Stem) !?Views {
     const patch = Patch{ .image = src, .paper = paper, .range = hi - lo };
     var views: ?Views = null;
     // The offset test can measure a single dot row touching the top.
-    const start: usize = if (kind == .offset) 1 else 2;
+    const start: usize = if (kind == .offset or kind == .narrow) 1 else 2;
     for (start..src.height / 2 + 1) |row| {
         const y: u32 = @intCast(row);
         for (2..src.width - 2) |col| {
@@ -140,8 +154,11 @@ pub fn measure(a: std.mem.Allocator, src: GrayImage, kind: Stem) !?Views {
                 // With central overlap, a faint attenuation can still
                 // leave a continuous stem after vertical pooling.
                 const weight: u32 = if (kind == .offset) 1 else 3;
-                const light: u8 = @intCast((weight * ink + 2) / 4);
-                const medium: u8 = @intCast((ink + 1) / 2);
+                // A subpixel gap loses separation during pooling.
+                // Keep some coverage in both views, even on the
+                // stronger pass for a single-column shaft.
+                const light: u8 = @intCast(if (kind == .narrow) (ink + 4) / 8 else (weight * ink + 2) / 4);
+                const medium: u8 = @intCast(if (kind == .narrow) (3 * ink + 4) / 8 else (ink + 1) / 2);
                 views.?.light.rowMut(y)[i] = if (paper == hi) hi - light else lo + light;
                 views.?.medium.rowMut(y)[i] = if (paper == hi) hi - medium else lo + medium;
             }
@@ -259,4 +276,26 @@ test "a top-edge dot can fade into a flared shoulder without a full row gap" {
     img.set(4, 3, 240);
     img.set(7, 1, 120);
     try std.testing.expect(try measure(a, img, .offset) == null);
+}
+
+test "a narrow tittle needs a local gap across the whole shaft" {
+    const a = std.testing.allocator;
+    var img = try GrayImage.initFill(a, 15, 10, 230);
+    defer img.deinit(a);
+    for (1..9) |y| img.set(6, @intCast(y), 30);
+    img.set(6, 2, 150);
+    // An adjacent letter touches the foot. The column run alone
+    // cannot identify the two letters.
+    @memset(img.rowMut(8)[6..13], 30);
+    for (3..9) |y| img.set(12, @intCast(y), 30);
+    for (0..2) |i| {
+        const views = (try measure(a, img, .narrow)).?;
+        defer views.deinit(a);
+        try std.testing.expectEqual(@as(u8, if (i == 0) 220 else 35), views.light.at(6, 2));
+        try std.testing.expectEqual(@as(u8, if (i == 0) 200 else 55), views.medium.at(6, 2));
+        try std.testing.expectEqualSlices(u8, img.row(8), views.medium.row(8));
+        for (img.pixels) |*v| v.* = 255 - v.*;
+    }
+    img.set(7, 2, 35);
+    try std.testing.expect(try measure(a, img, .narrow) == null);
 }

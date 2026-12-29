@@ -2763,8 +2763,8 @@ fn predictTittle(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.All
     // confirmed change into the next pass and preserve its codec entry.
     const tittle = @import("tittle.zig");
     var input = src;
-    for ([_]tittle.Stem{ .flared, .straight, .offset }) |kind| {
-        if (kind == .offset and std.mem.indexOfScalar(u8, best.prediction.dec.text, 'l') == null) continue;
+    for ([_]tittle.Stem{ .flared, .straight, .offset, .narrow }) |kind| {
+        if ((kind == .offset or kind == .narrow) and std.mem.indexOfScalar(u8, best.prediction.dec.text, 'l') == null) continue;
         const views = try tittle.measure(tmp, input, kind) orelse continue;
         const before = best.prediction.dec;
         const candidate = try confirmTittle(a, tmp, line, net, views, box, opts, before, kind) orelse continue;
@@ -2788,7 +2788,7 @@ fn confirmTittle(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.All
     const previous = before.spans[i].text(net.codec);
     if (std.mem.eql(u8, previous, "i") or std.mem.eql(u8, previous, "j")) return null;
     const glyph = probe.spans[i].text(net.codec);
-    if (kind == .offset) {
+    if (kind == .offset or kind == .narrow) {
         const grid = first.prediction;
         const span = probe.spans[i];
         if (!std.mem.eql(u8, previous, "l") or !std.mem.eql(u8, glyph, "i") or
