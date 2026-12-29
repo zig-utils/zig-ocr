@@ -2061,6 +2061,7 @@ const Field = union(enum) {
     mark: figures.Mark,
     prefix: figures.Prefix,
     slash,
+    initial: @import("isolated.zig").Initial,
     detached: @import("Detached.zig"),
     gap: @import("WordGap.zig"),
 
@@ -2072,6 +2073,7 @@ const Field = union(enum) {
         if (@import("Detached.zig").measure(src, text)) |d| return .{ .detached = d };
         if (@import("WordGap.zig").measure(src, text)) |g| return .{ .gap = g };
         if (try @import("SlashedFigure.zig").measure(a, src, text)) |d| return .{ .slashed = d };
+        if (@import("isolated.zig").Initial.measure(src, text)) |i| return .{ .initial = i };
         return null;
     }
 
@@ -2079,7 +2081,7 @@ const Field = union(enum) {
 
     fn grid(self: Field) Grid {
         return switch (self) {
-            .slash => .scaled,
+            .slash, .initial => .scaled,
             .slashed => .original,
             .prefix, .detached => .mapped,
             .gap => |g| if (g.expansion == null) .scaled else .mapped,
@@ -2089,7 +2091,7 @@ const Field = union(enum) {
 
     fn sample(self: Field, a: std.mem.Allocator, src: Image.GrayImage, second: bool, width: u32) !Image.GrayImage {
         return switch (self) {
-            .slash => src.resizeLanczos3(a, width, src.height),
+            .slash, .initial => src.resizeLanczos3(a, width, src.height),
             .prefix => |s| s.expand(a, src, second),
             inline .gap, .detached, .slashed => |f| f.sample(a, src, second),
             .mark => |m| if (m.compact) |c|
@@ -2105,7 +2107,7 @@ const Field = union(enum) {
         return switch (self) {
             .slash => figures.confirmsSlash(net.codec, before, after),
             .prefix => |s| if (s.one) figures.confirmsOne(net.codec, before, after) else figures.confirmsSign(net.codec, before, after),
-            inline .gap, .detached, .slashed => |f| f.confirms(net.codec, before, after),
+            inline .gap, .detached, .slashed, .initial => |f| f.confirms(net.codec, before, after),
             .mark => |m| figures.supports(net.codec, before, after, m),
         };
     }
@@ -2113,7 +2115,7 @@ const Field = union(enum) {
     fn boundaries(self: Field, a: std.mem.Allocator, width: u32) ![]const u32 {
         std.debug.assert(self.grid() == .mapped);
         return switch (self) {
-            .slashed, .slash => unreachable,
+            .slashed, .slash, .initial => unreachable,
             .mark => |m| m.compact.?.boundaries(a, width),
             inline .prefix, .gap, .detached => |f| f.boundaries(a, width),
         };
@@ -2185,7 +2187,7 @@ fn confirmField(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allo
     // signed input grid, a narrow dot can occupy too few horizontal
     // samples to separate it from a comma. Check two pitches, keeping
     // the original source coordinates for projection in both cases.
-    const widths = if (field == .slash)
+    const widths = if (field == .initial) field.initial.widths(src.width) else if (field == .slash)
         [_]u32{ (3 * src.width + 2) / 5, (7 * src.width + 5) / 10 }
     else if (signed)
         [_]u32{ (7 * src.width + 3) / 6, (4 * src.width + 1) / 3 }

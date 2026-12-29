@@ -54,7 +54,9 @@ pub const View = struct {
 // A detached stop anchors the baseline of an isolated initial. A tall
 // crop can shrink the body to x-height or merge its strokes. Measure the
 // complete pair, keeping the original separation and antialiasing.
-pub fn initial(a: std.mem.Allocator, src: GrayImage, box: BBox) !?View {
+const Pair = struct { body: Core, end: u32, height: u32 };
+
+fn initialPair(src: GrayImage) ?Pair {
     if (src.height < 8 or src.height > max_height or src.width > 3 * src.height) return null;
     var runs = Runs.init(src) orelse return null;
     const body = runs.next() orelse return null;
@@ -77,16 +79,100 @@ pub fn initial(a: std.mem.Allocator, src: GrayImage, box: BBox) !?View {
         }
     }
     if (left >= body.start + w / 3 and right <= body.end - w / 3) return null;
-    const height = @max(dot.bottom, body.bottom) - body.top;
-    const width = dot.end - body.start;
+    return .{ .body = Core.fromRun(runs, body), .end = dot.end, .height = @max(dot.bottom, body.bottom) - body.top };
+}
+
+pub fn initial(a: std.mem.Allocator, src: GrayImage, box: BBox) !?View {
+    const pair = initialPair(src) orelse return null;
+    const body = pair.body;
+    const width = pair.end - body.x;
     return .{
-        .image = try src.crop(a, body.start, body.top, width, height),
-        .box = project(src.width, body.start, width, box),
-        .paper = runs.paper,
-        .margins = .{ 0, (h + 4) / 8 },
+        .image = try src.crop(a, body.x, body.y, width, pair.height),
+        .box = project(src.width, body.x, width, box),
+        .paper = body.paper,
+        .margins = .{ 0, (body.h + 4) / 8 },
         .kind = .initial,
     };
 }
+
+// The upper stem of a hooked initial needs several rows on the
+// same axis. An open left side alone also fits a three. Its two
+// bowls shift the axis at the waist. At the foot, require a return
+// stroke or a broad base extending through the bottom two rows.
+fn hooked(core: Core) bool {
+    const w = core.w;
+    const h = core.h;
+    const upper = (2 * h + 1) / 3;
+    var aligned = false;
+    for (w / 2..w) |x| {
+        for (0..upper) |y| {
+            if (2 * core.ink(@intCast(x), @intCast(y)) <= core.range) break;
+        } else aligned = true;
+    }
+    if (!aligned) return false;
+    var foot: u32 = 0;
+    for (h / 4..h) |y| {
+        var occupied = false;
+        for (0..w / 2) |x| {
+            if (2 * core.ink(@intCast(x), @intCast(y)) <= core.range) continue;
+            if (2 * y <= h) return false;
+            if (x < w / 3) occupied = true;
+        }
+        foot += @intFromBool(occupied);
+    }
+    return foot >= 2;
+}
+
+// Check the opposite openings of the two curves. A vertical
+// currency stroke closes at least one of the central channels.
+fn doubleCurve(core: Core) bool {
+    const w = core.w;
+    const h = core.h;
+    for ([_]bool{ false, true }) |turn| {
+        var open = false;
+        for (h / 5..h / 2) |row| {
+            const y: u32 = @intCast(if (turn) h - 1 - row else row);
+            var edge: u32 = 0;
+            var center: u32 = 0;
+            for (0..w - (w + 1) / 3) |col| {
+                const v = core.ink(@intCast(if (turn) w - 1 - col else col), y);
+                if (col < (w + 1) / 3) edge = @max(v, edge) else center = @max(v, center);
+            }
+            if (2 * edge > core.range and 2 * center < core.range) open = true;
+        }
+        if (!open) return false;
+    }
+    return true;
+}
+
+pub const Initial = enum {
+    hook,
+    curve,
+
+    pub fn measure(src: GrayImage, text: []const u8) ?Initial {
+        if (text.len != 2 or text[1] != '.' or std.ascii.isAlphabetic(text[0])) return null;
+        const pair = initialPair(src) orelse return null;
+        const body = pair.body;
+        if (body.w < 4 or 2 * body.w < body.h) return null;
+        if (hooked(body)) return .hook;
+        if (doubleCurve(body)) return .curve;
+        return null;
+    }
+
+    pub fn widths(self: Initial, w: u32) [2]u32 {
+        return switch (self) {
+            .hook => .{ (7 * w + 5) / 10, (4 * w + 2) / 5 },
+            .curve => .{ (6 * w + 2) / 5, (7 * w + 2) / 5 },
+        };
+    }
+
+    pub fn confirms(self: Initial, codec: @import("../model/codec.zig").Codec, before: @import("ctc.zig").DecodedSequence, after: @import("ctc.zig").DecodedSequence) bool {
+        if (before.spans.len != 2 or after.spans.len != 2 or after.confidence < 70) return false;
+        const period = before.spans[1];
+        return std.mem.eql(u8, period.text(codec), ".") and period.mapping == after.spans[1].mapping and period.label == after.spans[1].label and
+            std.mem.eql(u8, after.spans[0].text(codec), if (self == .hook) "J" else "S");
+    }
+};
 
 // A dash has no ascender or descender. Scaling to its thickness
 // alone can turn it into a block. Use its advance to estimate the
@@ -501,4 +587,52 @@ test "a blurred flag needs a persistent shaft without a faint right arm or cross
     @memset(src.rowMut(5)[11..15], 240);
     for (13..15) |y| @memset(src.rowMut(@intCast(y))[3..11], 20);
     try std.testing.expect(try shaft(a, src, box) == null);
+}
+
+test "initial pitch needs an uninterrupted hook or two open curves beside a stop" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 14, 12, 240);
+    defer src.deinit(a);
+    for (1..10) |y| @memset(src.rowMut(@intCast(y))[5..7], 10);
+    for (7..10) |y| @memset(src.rowMut(@intCast(y))[1..3], 10);
+    for (9..11) |y| @memset(src.rowMut(@intCast(y))[2..6], 10);
+    for (9..11) |y| @memset(src.rowMut(@intCast(y))[10..12], 10);
+    for (0..2) |_| {
+        try std.testing.expect(Initial.measure(src, "3.") == .hook);
+        try std.testing.expect(Initial.measure(src, "3,") == null);
+        try std.testing.expect(Initial.measure(src, "I.") == null);
+        for (src.pixels) |*v| v.* = 255 - v.*;
+    }
+    @memset(src.rowMut(1)[1..7], 10);
+    @memset(src.rowMut(5)[2..7], 10);
+    try std.testing.expect(Initial.measure(src, "3.") == null);
+    for (2..5) |y| {
+        @memset(src.rowMut(@intCast(y))[5..7], 240);
+        @memset(src.rowMut(@intCast(y))[1..3], 10);
+    }
+    try std.testing.expect(Initial.measure(src, "$.") == .curve);
+    for (0..12) |y| src.set(4, @intCast(y), 10);
+    try std.testing.expect(Initial.measure(src, "$.") == null);
+}
+
+test "initial resampling retains the entire detached period mapping" {
+    const ctc = @import("ctc.zig");
+    const a = std.testing.allocator;
+    const codec = try @import("../model/codec.zig").Codec.initFromMappings(a, &.{
+        .{ .text = "3", .ids = &.{ 1, 2 } }, .{ .text = "J", .ids = &.{ 1, 3 } },
+        .{ .text = ".", .ids = &.{ 4, 2 } }, .{ .text = ",", .ids = &.{ 4, 3 } },
+    }, 5, .nfc, .kraken);
+    defer codec.deinit(a);
+    const first = ctc.CharSpan{ .label = 1, .mapping = 0, .start_t = 0, .end_t = 1, .prob = 1 };
+    var prior = [_]ctc.CharSpan{ first, .{ .label = 4, .mapping = 2, .start_t = 3, .end_t = 4, .prob = 1 } };
+    var next = prior;
+    next[0].mapping = 1;
+    var x = "3.".*;
+    var y = "J.".*;
+    const before = ctc.DecodedSequence{ .text = &x, .spans = &prior, .confidence = 95, .entropy = 0.03 };
+    const after = ctc.DecodedSequence{ .text = &y, .spans = &next, .confidence = 90, .entropy = 0.05 };
+    try std.testing.expect(Initial.hook.confirms(codec, before, after));
+    try std.testing.expect(!Initial.curve.confirms(codec, before, after));
+    next[1].mapping = 3;
+    try std.testing.expect(!Initial.hook.confirms(codec, before, after));
 }
