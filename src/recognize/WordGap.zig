@@ -67,11 +67,71 @@ pub fn contracted(at: usize) WordGap {
     return .{ .index = at, .scale = 16 };
 }
 
+// A colon has two short bands of ink. Its narrow projection can be
+// pooled into the preceding word even after a full word space.
+fn twoDots(grid: projection.Runs, run: projection.Bounds) bool {
+    const w = run.end - run.start;
+    if (2 * w > run.height()) return false;
+    var heights = [_]u32{ 0, 0 };
+    var count: usize = 0;
+    var occupied = false;
+    for (run.top..run.bottom) |y| {
+        const ink = for (grid.src.row(@intCast(y))[run.start..run.end]) |v| {
+            if (grid.ink(v)) break true;
+        } else false;
+        if (ink) {
+            if (!occupied) count += 1;
+            if (count > heights.len) return false;
+            heights[count - 1] += 1;
+        }
+        occupied = ink;
+    }
+    if (count != 2) return false;
+    const small, const large = std.mem.minMax(u32, &heights);
+    return 3 * small >= large and w <= 2 * large;
+}
+
+fn beforeColon(src: GrayImage, text: []const u8, at: usize) ?WordGap {
+    if (at < 2 or text[at - 1] == ' ' or std.mem.indexOfScalar(u8, text[at + 1 ..], ':') != null) return null;
+    var letters = false;
+    for (text[0..at]) |c| {
+        if (std.ascii.isAlphabetic(c)) letters = true;
+    }
+    if (!letters) return null;
+    var runs = projection.Runs.init(src) orelse return null;
+    var body = runs.next() orelse return null;
+    var largest: u32 = 0;
+    var found: ?WordGap = null;
+    while (runs.next()) |run| {
+        const gap = run.start - body.end;
+        const h = body.height();
+        // Compare against the printed line, including prior spaces.
+        // A normal side bearing on a narrow letter is insufficient.
+        if (h >= 8 and largest != 0 and 3 * gap > 2 * h and gap <= 2 * h and
+            gap >= 2 * largest and 2 * run.height() >= h and 4 * run.height() <= 5 * h and
+            3 * @abs(@as(i64, run.bottom) - body.bottom) <= h and twoDots(runs, run))
+        {
+            var tail = runs;
+            if ((tail.next() == null) == (at + 1 == text.len)) {
+                if (found != null) return null;
+                found = .{
+                    .index = at,
+                    .expansion = .{ .cut = body.end + gap / 2, .extra = .{ (4 * h + 2) / 5, h } },
+                };
+            }
+        }
+        largest = @max(largest, gap);
+        body.add(run);
+    }
+    return found;
+}
+
 // A quantity and a short unit can share a single recurrent context.
 // Require the break to follow the measured digit runs. A fragmented
 // digit or a subscript cannot establish a gap between full-size glyphs.
 pub fn measure(src: GrayImage, text: []const u8) ?WordGap {
     if (text.len < 2 or text.len > src.width) return null;
+    if (std.mem.indexOfScalar(u8, text, ':')) |at| return beforeColon(src, text, at);
     if (!std.ascii.isDigit(text[0])) return smallPrint(src, text);
     var n: usize = 1;
     while (n < text.len and std.ascii.isDigit(text[n])) n += 1;
@@ -247,4 +307,39 @@ test "a repeated small gap permits a pitch check but an isolated wide gap does n
     }
     for (2..12) |y| @memset(src.rowMut(@intCast(y))[14..18], 230);
     try std.testing.expect(measure(src, "ab cd") == null);
+}
+
+test "only a detached two-dot colon can establish a new break" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 40, 20, 235);
+    defer src.deinit(a);
+    for (2..18) |y| {
+        @memset(src.rowMut(@intCast(y))[1..7], 15);
+        @memset(src.rowMut(@intCast(y))[10..16], 15);
+    }
+    for ([_]u32{ 5, 6, 15, 16 }) |y| @memset(src.rowMut(y)[29..31], 15);
+    for (0..2) |_| {
+        const gap = measure(src, "AB:").?;
+        try std.testing.expectEqual(@as(usize, 2), gap.index);
+        try std.testing.expect(measure(src, "AB :") == null);
+        try std.testing.expect(measure(src, "AB:2") == null);
+        try std.testing.expect(measure(src, "12:") == null);
+        const widened = try gap.sample(a, src, true);
+        defer widened.deinit(a);
+        const map = try gap.boundaries(a, widened.width);
+        defer a.free(map);
+        try std.testing.expectEqual(src.width, map[widened.width]);
+        for (0..src.height) |y| {
+            const row: u32 = @intCast(y);
+            for (widened.row(row), map[0..widened.width]) |v, x| try std.testing.expectEqual(src.row(row)[x], v);
+        }
+        for (src.pixels) |*v| v.* = 255 - v.*;
+    }
+    for (2..18) |y| @memset(src.rowMut(@intCast(y))[36..39], 15);
+    try std.testing.expect(measure(src, "AB: 2") != null);
+    try std.testing.expect(measure(src, "AB:") == null);
+    src.set(29, 10, 15);
+    try std.testing.expect(measure(src, "AB: 2") == null);
+    for (7..15) |y| src.set(29, @intCast(y), 15);
+    try std.testing.expect(measure(src, "AB: 2") == null);
 }
