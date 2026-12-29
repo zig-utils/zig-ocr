@@ -3547,6 +3547,52 @@ fn predictStrokes(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Netw
     return original;
 }
 
+// A form mark has its own visual classes, probability and source
+// rectangle. It need not be encodable by the text model. Keep CTC
+// spans and codebooks untouched, including multi-label mappings.
+fn readFormBox(a: std.mem.Allocator, src: Image.GrayImage, bbox: seg_types.BBox, line_idx: u32, codec: @import("../model/codec.zig").Codec, dec: ctc.DecodedSequence) !?LineReading {
+    if (bbox.w != src.width or bbox.h != src.height or dec.spans.len > 3) return null;
+    if (bbox.x > std.math.maxInt(u32) - bbox.w or bbox.y > std.math.maxInt(u32) - bbox.h) return null;
+    if (dec.spans.len > 1 and !@import("GlyphField.zig").hasUncertain(dec.spans)) return null;
+    const mark = @import("PrintSymbol.zig").formBox(src) orelse return null;
+    // In East Asian text a square may itself be a written character.
+    for ([_][]const u8{ "口", "ロ", "囗" }) |square| {
+        if (codec.book) |book| {
+            if (book.match(square)) |entry| if (entry.len == square.len) return null;
+        } else {
+            for (codec.labels) |label| if (std.mem.eql(u8, label, square)) return null;
+        }
+    }
+    const label = if (mark.checked) "☑" else "☐";
+    const text = try a.dupe(u8, label);
+    errdefer a.free(text);
+    const raw = try a.dupe(u8, label);
+    errdefer a.free(raw);
+    const words = try a.alloc(seg_types.WordBox, 1);
+    errdefer a.free(words);
+    const confidence: u8 = @intFromFloat(@round(mark.prob * 100));
+    words[0] = .{
+        .text = try a.dupe(u8, label),
+        .conf = confidence,
+        .bbox = .{
+            .x = bbox.x + mark.frame.start,
+            .y = bbox.y + mark.frame.top,
+            .w = mark.frame.end - mark.frame.start,
+            .h = mark.frame.height(),
+        },
+        .line_idx = line_idx,
+    };
+    return .{
+        .line_idx = line_idx,
+        .bbox = bbox,
+        .text = text,
+        .raw_text = raw,
+        .confidence = confidence,
+        .entropy = mark.entropy,
+        .words = words,
+    };
+}
+
 fn recognizeHorizontal(
     allocator: std.mem.Allocator,
     models: []const *const Network,
@@ -3877,6 +3923,11 @@ fn recognizeHorizontal(
     defer dec.deinit(allocator);
 
     const best_net = models[best_codec_idx];
+    if (soft_src_img == null and unbanded_line_img == null and best_net.input_width == 0 and
+        (best_net.norm_mode == .tesseract_signed or (best_net.seg_type == .baselines and best_net.one_channel_mode == 'L')))
+    {
+        if (try readFormBox(allocator, line_img, bbox, line_idx, best_net.codec, dec)) |box| return box;
+    }
     // Project CTC character cut spans back into exact page WordBox pixel rectangles
     // subtracting the horizontal `pad_px` added by `lineToInputTensorDetailed`!
     const init_words = try projectWordBoxes(
@@ -4984,4 +5035,43 @@ test "paper spread distinguishes grayscale scans from solid outlines on either p
         for (0..image.height) |y| @memset(image.rowMut(@intCast(y))[24..32], if (ink == 0) 224 else 31);
         try std.testing.expect(hasPaperTexture(image));
     }
+}
+test "a form box projects its own word without assigning a text codec ID" {
+    const a = std.testing.allocator;
+    const codec = try @import("../model/codec.zig").Codec.initFromMappings(a, &.{
+        .{ .text = "o", .ids = &.{ 1, 2 } },
+    }, 3, .nfc, .tesseract);
+    defer codec.deinit(a);
+    var src = try Image.GrayImage.initFill(a, 22, 22, 245);
+    defer src.deinit(a);
+    for (3..19) |y| {
+        const row = src.rowMut(@intCast(y));
+        @memset(row[3..5], 10);
+        @memset(row[17..19], 10);
+        if (y < 5 or y >= 17) @memset(row[3..19], 10);
+    }
+    const bbox = seg_types.BBox{ .x = 101, .y = 38, .w = src.width, .h = src.height };
+    var tokens = [_]ctc.CharSpan{.{ .label = 1, .mapping = 0, .start_t = 2, .end_t = 4, .prob = 0.96 }};
+    var bytes = "o".*;
+    const line = ctc.DecodedSequence{ .text = &bytes, .spans = &tokens, .confidence = 96, .entropy = 0.05 };
+    var invalid = bbox;
+    invalid.x = std.math.maxInt(u32);
+    try std.testing.expect(try readFormBox(a, src, invalid, 5, codec, line) == null);
+    const result = (try readFormBox(a, src, bbox, 5, codec, line)).?;
+    defer result.deinit(a);
+    try std.testing.expectEqualStrings("☐", result.raw_text);
+    try std.testing.expectEqualStrings("☐", result.text);
+    try std.testing.expectEqual(@as(usize, 1), result.words.len);
+    try std.testing.expectEqualStrings("☐", result.words[0].text);
+    try std.testing.expectEqual(result.confidence, result.words[0].conf);
+    try std.testing.expectEqual(@as(u32, 5), result.words[0].line_idx);
+    try std.testing.expectEqual(seg_types.BBox{ .x = 104, .y = 41, .w = 16, .h = 16 }, result.words[0].bbox);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 2 }, tokens[0].ids(codec));
+    try std.testing.expect(codec.book.?.match("☐") == null);
+    const cjk = try @import("../model/codec.zig").Codec.initFromMappings(a, &.{
+        .{ .text = "o", .ids = &.{ 1, 2 } },
+        .{ .text = "口", .ids = &.{ 1, 3 } },
+    }, 4, .nfc, .kraken);
+    defer cjk.deinit(a);
+    try std.testing.expect(try readFormBox(a, src, bbox, 5, cjk, line) == null);
 }

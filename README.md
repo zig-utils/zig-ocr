@@ -232,6 +232,14 @@ Narrow marks also require a matching stroke layout. The selected line
 model must have a matching codec entry, and its original alignment supplies
 the word position. The classifier weights are embedded in the Zig build.
 
+For an [isolated checkbox](models/training/README.md#isolated-checkboxes),
+a separate classifier reads the frame and its interior directly.
+A tick or cross gives `☑` and an empty frame gives `☐`. The result
+has its own confidence and word rectangle. It can appear in raw and
+normalized text even when the text codec lacks these symbols. The
+reader skips this step for codecs containing `口`, `ロ` or `囗` to
+avoid confusing a written character with a form control.
+
 The reader checks confidence for each token before comparing it with
 the printed glyph. A line can score 100% after rounding even when an
 individual digit, letter or symbol is uncertain.

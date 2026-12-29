@@ -431,3 +431,26 @@ on 5,298 samples, all correct. At the reader's thresholds of 0.90 for
 a period and 0.99 for a comma, the classifier alone accepted 5,365
 periods with 80 errors and 5,371 commas with no errors. The reader
 also checks baseline agreement, descender depth and alignment.
+
+### Isolated checkboxes
+
+`boxes.py` draws empty frames and frames containing ticks and crosses.
+Negative examples include curved or open frames, loose marks, letters,
+numbers, and pairs of digits with overlapping edges. The model trains
+on 96,000 synthetic crops. Its three outputs represent rejection,
+an empty box and a marked box.
+
+```sh
+VECLIB_MAXIMUM_THREADS=1 python3.11 models/training/boxes.py "$work/boxes.f32"
+cmp "$work/boxes.f32" src/recognize/boxes.f32
+```
+
+The file stores a 144 × 96 kernel, 96 biases, a 96 × 3 kernel and
+three biases as little-endian float32 values. Its SHA-256 digest is
+`35dd6041c5295c80f65566c3970f23e1f7cd8561fd7fa00ede3483343dd3d1ff`.
+
+Of 16,000 validation crops, 3,020 contained an empty box and 3,078 a
+marked box. With a minimum score of 0.95 on both views the classifier
+accepted 2,917 empty and 3,007 marked boxes with no errors. The reader
+also checks all four sides, horizontal continuity and the ink in the
+central third of the frame.

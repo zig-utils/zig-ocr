@@ -171,6 +171,107 @@ fn agree(comptime Model: type, runs: projection.Runs, outer: projection.Bounds, 
     return if (full.prob < core.prob) full else core;
 }
 
+// The two foreground classes describe frame occupancy. They belong to
+// this classifier, independently of the line network's CTC alphabet.
+const Boxes = Classifier("01", 96, @embedFile("boxes.f32"));
+
+pub const FormBox = struct {
+    checked: bool,
+    frame: projection.Bounds,
+    prob: f32,
+    entropy: f32,
+};
+
+// Require a substantially continuous straight stroke on every side.
+// Two touching digits can form a square envelope and still lack sides.
+fn ruled(runs: projection.Runs, b: projection.Bounds, horizontal: bool, far: bool) bool {
+    const w = b.end - b.start;
+    const length = if (horizontal) w else b.height();
+    const depth = if (horizontal) b.height() else w;
+    for (0..1 + depth / 6) |i| {
+        const offset: u32 = @intCast(if (far) depth - 1 - i else i);
+        var count: u32 = 0;
+        for (0..length) |j| {
+            const x = if (horizontal) @as(u32, @intCast(j)) else offset;
+            const y = if (horizontal) offset else @as(u32, @intCast(j));
+            count += @intFromBool(10 * ink(runs, b.start + x, b.top + y) >= 3 * runs.contrast());
+        }
+        if (4 * count >= 3 * length) return true;
+    }
+    return false;
+}
+
+pub fn formBox(src: GrayImage) ?FormBox {
+    if (@min(src.width, src.height) < 6 or @max(src.width, src.height) > 96 or
+        @max(src.width, src.height) > 2 * @min(src.width, src.height)) return null;
+    const runs = projection.Runs.init(src) orelse return null;
+    const frame = bounds(runs, 50) orelse return null;
+    const w = frame.end - frame.start;
+    const h = frame.height();
+    if (@min(w, h) < 6 or 3 * @max(w, h) > 4 * @min(w, h)) return null;
+    for ([_]bool{ true, false }) |horizontal| {
+        if (!ruled(runs, frame, horizontal, false) or !ruled(runs, frame, horizontal, true)) return null;
+    }
+    // A pair of separate glyphs can have long straight outer edges.
+    // The outline of a frame must bridge every interior column.
+    var outline = runs;
+    const connected = outline.nextOutline() orelse return null;
+    if (connected.start > frame.start or connected.end < frame.end or outline.nextOutline() != null) return null;
+    const outer = bounds(runs, 35) orelse return null;
+    const inner = bounds(runs, 55) orelse return null;
+    const result = agree(Boxes, runs, outer, inner, 0.95) orelse return null;
+    const checked = result.byte == '1';
+
+    // The interior must support the predicted state on the source grid.
+    var center: u32 = 0;
+    for (frame.top + h / 3..frame.bottom - h / 3) |y| {
+        for (frame.start + w / 3..frame.end - w / 3) |x| {
+            center += ink(runs, @intCast(x), @intCast(y));
+        }
+    }
+    const scale = runs.contrast() * (w - 2 * (w / 3)) * (h - 2 * (h / 3));
+    if (if (checked) 5 * center < scale else 8 * center > scale) return null;
+    return .{ .checked = checked, .frame = frame, .prob = result.prob, .entropy = result.entropy };
+}
+
+test "a form mark needs a complete frame and distinct interior evidence" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 22, 22, 245);
+    defer src.deinit(a);
+    for (0..2) |polarity| {
+        const paper: u8 = if (polarity == 0) 245 else 10;
+        const pen: u8 = 255 - paper;
+        @memset(src.pixels, paper);
+        for (3..19) |y| {
+            const row = src.rowMut(@intCast(y));
+            @memset(row[3..5], pen);
+            @memset(row[17..19], pen);
+            if (y < 5 or y >= 17) @memset(row[3..19], pen);
+        }
+        const empty = formBox(src).?;
+        try std.testing.expect(!empty.checked);
+        for (3..19) |y| src.rowMut(@intCast(y))[11] = paper;
+        try std.testing.expect(formBox(src) == null);
+        for ([_]u32{ 3, 4, 17, 18 }) |y| src.rowMut(y)[11] = pen;
+        try std.testing.expectEqual(projection.Bounds{ .start = 3, .end = 19, .top = 3, .bottom = 19 }, empty.frame);
+        for (6..16) |j| {
+            const row = src.rowMut(@intCast(j));
+            @memset(row[j..][0..2], pen);
+            @memset(row[20 - j ..][0..2], pen);
+        }
+        try std.testing.expect(formBox(src).?.checked);
+        for (3..5) |y| @memset(src.rowMut(@intCast(y))[3..19], paper);
+        try std.testing.expect(formBox(src) == null);
+        for (5..19) |y| {
+            const row = src.rowMut(@intCast(y));
+            @memset(row[3..5], paper);
+            @memset(row[17..19], paper);
+            if (y >= 17) @memset(row[3..19], paper);
+        }
+        try std.testing.expect(formBox(src) == null);
+    }
+}
+
 // Verify the stroke layout at half contrast, separately from the
 // two normalized views. A word cut through its baseline can have
 // the overall proportions of a dash without a continuous bar.
