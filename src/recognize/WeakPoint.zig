@@ -12,8 +12,8 @@ range: u32,
 floor: u32,
 peak: u32,
 
-pub fn find(src: GrayImage, space: ?usize, length: usize) ?WeakPoint {
-    const grid = projection.Runs.init(src) orelse return null;
+pub fn findIn(grid: projection.Runs, space: ?usize, length: usize) ?WeakPoint {
+    const src = grid.src;
     var runs = grid;
     var field: Bounds = .{};
     while (runs.next()) |run| field.add(run);
@@ -154,10 +154,10 @@ test "a digit fringe cannot hide a detached point or supply its guard column" {
         @memset(row[24..34], 40);
         @memset(row[12..14], 165);
     }
-    try std.testing.expect(find(src, 1, 3) == null);
+    try std.testing.expect(findIn(projection.Runs.init(src).?, 1, 3) == null);
     for (20..22) |y| @memset(src.rowMut(@intCast(y))[15..18], 200);
     for (0..2) |_| {
-        const point = find(src, 1, 3).?;
+        const point = findIn(projection.Runs.init(src).?, 1, 3).?;
         try std.testing.expectEqual(@as(u32, 15), point.area.start);
         try std.testing.expectEqual(@as(u32, 40), point.peak);
         const enhanced = try point.enhance(a, src, false);
@@ -167,8 +167,8 @@ test "a digit fringe cannot hide a detached point or supply its guard column" {
         for (src.pixels) |*v| v.* = 255 - v.*;
     }
     src.set(14, 21, 200);
-    try std.testing.expect(find(src, 1, 3) == null);
+    try std.testing.expect(findIn(projection.Runs.init(src).?, 1, 3) == null);
     src.set(14, 21, 240);
     src.set(15, 23, 200);
-    try std.testing.expect(find(src, 1, 3) == null);
+    try std.testing.expect(findIn(projection.Runs.init(src).?, 1, 3) == null);
 }

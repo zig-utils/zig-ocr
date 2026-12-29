@@ -137,8 +137,9 @@ pub const Mark = struct {
 // Require one detached dot between two similarly tall groups. The
 // groups can have touching digits, so measure their collective extents
 // rather than assuming a blank column between each pair of digits.
-fn aligned(src: GrayImage, digits: u32, mark: ?usize, faint: bool, space: ?usize) ?Mark {
-    var runs = projection.Runs.init(src) orelse return null;
+fn aligned(grid: projection.Runs, digits: u32, mark: ?usize, faint: bool, space: ?usize) ?Mark {
+    const src = grid.src;
+    var runs = grid;
     var left: Bounds = .{};
     var dot: Bounds = .{};
     var right: Bounds = .{};
@@ -220,6 +221,18 @@ fn aligned(src: GrayImage, digits: u32, mark: ?usize, faint: bool, space: ?usize
 
 pub fn measure(src: GrayImage, text: []const u8) ?Mark {
     if (text.len < 2 or text.len > src.width or src.height < 6) return null;
+    if (text[0] != '-') return measureDigits(src, text, 0);
+    // The sign has its own advance. Exclude it from both digit pitch
+    // and gap estimates but retain it in the original inference grid.
+    if (text.len < 3 or !std.ascii.isDigit(text[1])) return null;
+    const sign = signBounds(src) orelse return null;
+    var result = measureDigits(src, text[1..], sign.rest.start) orelse return null;
+    result.index += 1;
+    if (result.compact) |*compact| compact.space += 1;
+    return result;
+}
+
+fn measureDigits(src: GrayImage, text: []const u8, start: u32) ?Mark {
     var mark: ?usize = null;
     var letters = false;
     var space: ?usize = null;
@@ -234,22 +247,24 @@ pub fn measure(src: GrayImage, text: []const u8) ?Mark {
             letters = true;
         } else if (!std.ascii.isDigit(c)) return null;
     }
+    const faint = if (mark) |i| text[i] == ' ' else true;
+    if (letters and (start != 0 or space != null or faint)) return null;
+    if (!faint and !letters and space == null and text[mark.?] == '.') return null;
+    var grid = projection.Runs.init(src) orelse return null;
+    grid.x = start;
     if (space) |i| {
-        if (letters or mark == null) return null;
+        if (mark == null) return null;
         const index = @min(mark.?, i);
         if (index == 0 or index + 2 >= text.len) return null;
-        return aligned(src, @intCast(text.len - 2), index, false, i);
+        return aligned(grid, @intCast(text.len - 2), index, false, i);
     }
-    const faint = if (mark) |i| text[i] == ' ' else true;
-    if (faint and letters) return null;
-    if (!faint and !letters and text[mark.?] == '.') return null;
-    if (aligned(src, @intCast(text.len - @as(usize, @intFromBool(mark != null))), mark, faint, null)) |field| {
+    if (aligned(grid, @intCast(text.len - @as(usize, @intFromBool(mark != null))), mark, faint, null)) |field| {
         var result = field;
         if (letters) result.cell = null;
         return result;
     }
     if (!faint) return null;
-    const weak = WeakPoint.find(src, mark, text.len) orelse return null;
+    const weak = WeakPoint.findIn(grid, mark, text.len) orelse return null;
     return .{ .index = weak.index, .weak = weak };
 }
 
@@ -275,6 +290,11 @@ pub fn supports(codec: Codec, original: ctc.DecodedSequence, candidate: ctc.Deco
     for (candidate.spans, 0..) |after, i| {
         const b = after.text(codec);
         if (b.len != 1 or b[0] != candidate.text[i]) return false;
+        if (i == 0 and original.text[0] == '-') {
+            const sign = original.spans[0];
+            if (b[0] != '-' or sign.label != after.label or sign.mapping != after.mapping) return false;
+            continue;
+        }
         if (if (i == mark.index) b[0] != '.' else !std.ascii.isDigit(b[0])) return false;
         if (inserted and i == mark.index) continue;
         const j = i - @as(usize, @intFromBool(inserted and i > mark.index));
@@ -549,6 +569,12 @@ pub fn leadingSign(src: GrayImage, text: []const u8) ?Prefix {
         separator = true;
     }
     if (number.len == 0) return null;
+    const field = signBounds(src) orelse return null;
+    if (field.gap(false) == field.gap(true)) return null;
+    return field;
+}
+
+fn signBounds(src: GrayImage) ?Prefix {
     var runs = projection.Runs.init(src) orelse return null;
     const dash = runs.next() orelse return null;
     const w = dash.end - dash.start;
@@ -560,9 +586,7 @@ pub fn leadingSign(src: GrayImage, text: []const u8) ?Prefix {
     if (h < 8 or 5 * w < h or w > h or dash.top <= digits.top or dash.bottom >= digits.bottom) return null;
     const center = dash.top + dash.bottom - 2 * digits.top;
     if (2 * center < h or 4 * center > 7 * h) return null;
-    const field = Prefix{ .glyph = dash, .rest = digits, .paper = runs.paper };
-    if (field.gap(false) == field.gap(true)) return null;
-    return field;
+    return .{ .glyph = dash, .rest = digits, .paper = runs.paper };
 }
 
 // A slash before a short number can occupy the advance of a seven.
@@ -1071,4 +1095,45 @@ test "prefix confirmation consumes one whole UTF-8 token before multi-ID digits"
     try std.testing.expect(field.confirms(codec, before, after));
     next[1].mapping = 3;
     try std.testing.expect(!field.confirms(codec, before, after));
+}
+
+test "a sign is outside the digit pitch but must survive decimal recognition" {
+    const a = std.testing.allocator;
+    const codec = try Codec.initFromMappings(a, &.{
+        .{ .text = "-", .ids = &.{ 1, 2 } },
+        .{ .text = "+", .ids = &.{ 1, 3 } },
+        .{ .text = "3", .ids = &.{4} },
+        .{ .text = ",", .ids = &.{5} },
+        .{ .text = ".", .ids = &.{6} },
+    }, 7, .nfc, .kraken);
+    defer codec.deinit(a);
+    var img = try GrayImage.initFill(a, 55, 24, 240);
+    defer img.deinit(a);
+    for (11..13) |y| @memset(img.rowMut(@intCast(y))[2..12], 30);
+    for (2..22) |y| {
+        @memset(img.rowMut(@intCast(y))[21..29], 30);
+        @memset(img.rowMut(@intCast(y))[42..51], 30);
+    }
+    for (19..22) |y| @memset(img.rowMut(@intCast(y))[34..37], 30);
+    var left: [4]ctc.CharSpan = undefined;
+    for (&left, [_]u32{ 1, 4, 5, 4 }, [_]u32{ 0, 2, 3, 2 }) |*span, label, mapping| {
+        span.* = .{ .label = label, .mapping = mapping, .start_t = 0, .end_t = 1, .prob = 1 };
+    }
+    var right = left;
+    right[2].mapping = 4;
+    right[2].label = 6;
+    var original = "-3,3".*;
+    var recovered = "-3.3".*;
+    const before = ctc.DecodedSequence{ .text = &original, .spans = &left, .confidence = 90, .entropy = 0.01 };
+    const after = ctc.DecodedSequence{ .text = &recovered, .spans = &right, .confidence = 99, .entropy = 0.01 };
+    const mark = measure(img, before.text).?;
+    try std.testing.expectEqual(@as(usize, 2), mark.index);
+    try std.testing.expect(supports(codec, before, after, mark));
+    right[0].mapping = 1;
+    try std.testing.expect(!supports(codec, before, after, mark));
+    for (19..22) |y| @memset(img.rowMut(@intCast(y))[34..37], 202);
+    const weak = measure(img, "-33").?;
+    try std.testing.expect(weak.weak != null and weak.index == 2);
+    for (11..13) |y| @memset(img.rowMut(@intCast(y))[2..12], 240);
+    try std.testing.expect(measure(img, "-33") == null);
 }
