@@ -108,3 +108,56 @@ largest child process measurement.
 
 At 53eca8e the four pages yielded 100 detections for 65 reference lines,
 51 matches at IoU ≥ 0.50 and 9 at IoU ≥ 0.75.
+
+### Detected-crop diagnostic
+
+Add `--model "$data/deu_latf.traineddata"` to the layout command to run the
+raw line reader on **all** detected rectangles. This includes duplicates,
+artwork and unmatched boxes. Join the results in detector order with one
+newline between lines. Join reference TextLine transcriptions in XML order
+with the same separator. The reading report uses one zone per page. This
+diagnostic includes ordering errors (XML order sometimes differs from
+vertical order) and should be kept separate from the known-polygon test.
+It measures crop quality without downstream page postprocessing. The
+optional timer includes launching the reader once per page. Peak memory
+then includes both types of child process.
+
+| Page | IoU ≥ 0.50 before → after | IoU ≥ 0.75 before → after | Character edits | Word edits |
+|---|---:|---:|---:|---:|
+| Clauren | 21 → 23 | 6 → 8 | 254 → 237 | 81 → 74 |
+| Gerstner | 0 → 0 | 0 → 0 | 1467 → 1463 | 241 → 241 |
+| Herder | 9 → 14 | 2 → 4 | 318 → 258 | 64 → 58 |
+| Laube | 21 → 22 | 1 → 1 | 70 → 68 | 23 → 21 |
+
+The change from 53eca8e to the ink-span detector reduces detections from
+100 to 98. CER goes from 2109/2299 to 2026/2299 and WER from 409/365 to
+394/365. Neither version reads any page exactly. Gerstner dominates
+insertions. Just two lines are annotated and the dense mechanical drawings
+contain additional small labels. On Herder, cropping alone increased errors
+by exposing a slanted separator to the recognizer. Checking for a continuous
+thin stroke across the candidate removes both plain separators.
+The English UNLV check retained 220 character edits, 162 word edits and
+two exact zones.
+
+### Independent geometry check
+
+The six additional scans are the middle TIFF in each of the first six
+volumes containing TIFFs in sorted repository order at the revision above.
+Use a separate directory with the same download loop, extensions `tif xml`
+and the following basenames.
+
+```text
+aepinus_bekentnis_1548_0007
+alberti_pictura_1540_0008
+arnimb_goethe03_1835_0029
+arnold_ketzerhistorie01_1699_0114
+aventinus_grammatica_1515_0007
+ballenstedt_delatio_1777_00005
+```
+
+The first run after developing the ink-span detector gave 99 matches at
+0.50 and 26 at 0.75, up from 92 and 16, with 211 detections for 325 lines.
+No page lost matches at either threshold. Geometry-only peak memory fell
+from 37.3 to 28.4 MiB and elapsed time was 2.21 and 2.25 seconds respectively
+on a busy host. The largest misses are Arnold (3/159 at 0.50, two tightly
+set columns with marginalia) and Aventinus (2/49, a branching diagram).

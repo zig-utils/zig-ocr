@@ -49,3 +49,41 @@ class PageTests(unittest.TestCase):
         self.assertEqual(matches([both, left], [left, right], .75), 1)
         self.assertEqual(matches([left], [left, left], .5), 1)
         self.assertEqual(matches([left, right], [both], .5), 1)
+
+    def test_layout_reading_counts_extra_lines_in_returned_order(self):
+        import io
+        import json
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+        from . import ocrd_layout
+
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "example.xml"
+            path.write_text("""<PcGts xmlns="urn:page">
+              <Page imageFilename="example.png" imageWidth="6" imageHeight="5">
+                <TextRegion>
+                  <TextLine>
+                    <Coords points="2,2 4,2 2,4"/>
+                    <TextEquiv><Unicode>ſ</Unicode></TextEquiv>
+                  </TextLine>
+                </TextRegion>
+              </Page>
+            </PcGts>""")
+            Image.new("L", (6, 5), 0).save(path.with_suffix(".png"))
+            result = {"lines": [{"bbox": [0, 0, 2, 2]}, {"bbox": [2, 2, 3, 3]}]}
+
+            def read(config, directory, count):
+                self.assertEqual(count, 2)
+                with Image.open(directory / "0.png") as first:
+                    self.assertEqual(first.size, (2, 2))
+                return ["?", "ſ"]
+
+            with (patch("sys.argv", ["layout", folder, "--model", "test"]),
+                  patch("subprocess.check_output", return_value=json.dumps(result)),
+                  patch.object(ocrd_layout, "predict_batch", read),
+                  redirect_stdout(io.StringIO()) as output):
+                ocrd_layout.main()
+            report = json.loads(output.getvalue())
+            self.assertEqual(report["total"]["matched75"], 1)
+            self.assertEqual(report["reading"]["total"]["edits"], 2)
+            self.assertEqual(report["reading"]["total"]["word_edits"], 1)
