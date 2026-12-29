@@ -2202,6 +2202,16 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
             return result;
         }
     }
+    if (@import("NumericWord.zig").measure(src, net.codec, before)) |word| {
+        const segmented = predictSegment(a, tmp, net, word, original, opts) catch |err| switch (err) {
+            error.ImageTooLarge, error.InvalidDimensions => null,
+            else => return err,
+        };
+        if (segmented) |result| {
+            before.deinit(a);
+            return result;
+        }
+    }
     if (before.spans.len == 1 and !std.mem.eql(u8, before.text, "0") and !std.mem.eql(u8, before.text, "1")) {
         const isolated = @import("isolated.zig");
         const view = try isolated.closedOval(tmp, src, box) orelse try isolated.serif(tmp, src, box);
