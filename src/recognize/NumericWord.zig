@@ -16,7 +16,9 @@ right: u32,
 height: u32,
 first: usize,
 end: usize,
-layout: enum { separated, standalone } = .separated,
+layout: Layout,
+
+const Layout = enum { separated, standalone, attached };
 
 fn figure(c: u8) ?u8 {
     return switch (c) {
@@ -141,24 +143,89 @@ pub fn measure(src: GrayImage, codec: Codec, dec: ctc.DecodedSequence) ?Word {
         }
         var h: u32 = 0;
         const group = locate(runs, index, count, &h) orelse continue;
-        const second = group.second orelse continue;
-        const width = group.right - group.first.start;
-        if (3 * width < text.len * h or width > 2 * text.len * h) continue;
-        // A bare leading shaft can be an identifier prefix. Keep its
-        // original frames when the following figures have their own gap.
-        const stem = group.first;
-        const keep = text[0] == 'I' and 4 * (stem.end - stem.start) < stem.height() and
-            2 * stem.height() >= h and second.start > stem.end;
-        if (keep and !ambiguous(text[1..])) continue;
-        return .{
-            .src = src,
-            .paper = runs.paper,
-            .left = if (keep) second.start else stem.start,
-            .right = group.right,
-            .height = h,
-            .first = first + @as(usize, @intFromBool(keep)),
-            .end = end,
-        };
+        if (select(runs, group, h, text, first, .separated)) |word| return word;
+    }
+    return attached(src, codec, dec);
+}
+
+fn select(runs: projection.Runs, group: Group, h: u32, text: []const u8, first: usize, layout: Layout) ?Word {
+    const second = group.second orelse return null;
+    const width = group.right - group.first.start;
+    if (3 * width < text.len * h or width > 2 * text.len * h) return null;
+    // A bare leading shaft can be an identifier prefix. Keep its
+    // original frames when the following figures have their own gap.
+    const stem = group.first;
+    const keep = text[0] == 'I' and 4 * (stem.end - stem.start) < stem.height() and
+        2 * stem.height() >= h and second.start > stem.end;
+    if (keep and !ambiguous(text[1..])) return null;
+    return .{
+        .src = runs.src,
+        .layout = layout,
+        .paper = runs.paper,
+        .left = if (keep) second.start else stem.start,
+        .right = group.right,
+        .height = h,
+        .first = first + @as(usize, @intFromBool(keep)),
+        .end = first + text.len,
+    };
+}
+
+// Within a single token there is no word gap to anchor the field.
+// Count occupied column runs from the nearest unambiguous edge. For
+// an interior field both edges must give exactly the same alignment.
+fn alignRuns(grid: projection.Runs, offset: usize, length: usize, count: usize) ?Group {
+    var runs = grid;
+    var total: usize = 0;
+    while (runs.next() != null) total += 1;
+    if (total < length) return null;
+    const start = if (offset + length == count) total - length else if (offset == 0 or total == count) offset else return null;
+    runs = grid;
+    for (0..start) |_| _ = runs.next();
+    var group = Group.init(runs.next().?);
+    for (1..length) |_| {
+        const run = runs.next().?;
+        if (group.second == null) group.second = run;
+        group.right = run.end;
+    }
+    return group;
+}
+
+fn possible(c: u8) bool {
+    return std.ascii.isDigit(c) or figure(c) != null;
+}
+
+fn attached(src: GrayImage, codec: Codec, dec: ctc.DecodedSequence) ?Word {
+    const s = dec.text;
+    if (s.len != dec.spans.len) return null;
+    const count = s.len - std.mem.countScalar(u8, s, ' ');
+    var end: usize = 0;
+    while (end < s.len) {
+        if (!possible(s[end])) {
+            end += 1;
+            continue;
+        }
+        const first = end;
+        while (end < s.len and possible(s[end])) end += 1;
+        if (end - first < 3) continue;
+        if (end + 1 < s.len and (s[end] == '.' or s[end] == ',') and possible(s[end + 1])) {
+            end += 1;
+            while (end < s.len and possible(s[end])) end += 1;
+        }
+        if ((first == 0 or s[first - 1] == ' ') and (end == s.len or s[end] == ' ')) continue;
+        const text = s[first..end];
+        if (text.len < 4 or !ambiguous(text)) continue;
+        var digits: usize = 0;
+        for (text) |c| {
+            if (std.ascii.isDigit(c)) digits += 1;
+        }
+        if (digits < 2) continue;
+        for (dec.spans, s) |span, c| {
+            if (!std.mem.eql(u8, span.text(codec), &.{c})) return null;
+        }
+        const grid = projection.Runs.init(src) orelse return null;
+        const offset = first - std.mem.countScalar(u8, s[0..first], ' ');
+        const group = alignRuns(grid, offset, text.len, count) orelse continue;
+        if (select(grid, group, src.height, text, first, .attached)) |word| return word;
     }
     return null;
 }
@@ -183,10 +250,11 @@ pub fn sample(self: Word, a: std.mem.Allocator, wide: bool) !GrayImage {
     }
     const crop = try self.src.crop(a, self.left, 0, self.right - self.left, self.src.height);
     defer crop.deinit(a);
-    const side = self.height / 5;
+    const side = if (self.layout == .attached) self.height / 6 else self.height / 5;
     const padded = try crop.pad(a, side, 0, side, 0, self.paper);
+    if (self.layout == .attached and wide) return padded;
     defer padded.deinit(a);
-    const pitch: u32 = if (wide) 9 else 8;
+    const pitch: u32 = if (wide or self.layout == .attached) 9 else 8;
     return padded.resizeLanczos3(a, (pitch * padded.width + 5) / 10, padded.height);
 }
 
@@ -303,4 +371,32 @@ test "a narrow prefix stays attached to the original frame grid" {
     try std.testing.expect(!ambiguous("III."));
     try std.testing.expect(!ambiguous("oil"));
     try std.testing.expect(ambiguous("o.00"));
+}
+
+test "attached digits require a matching column grid between letters" {
+    const a = std.testing.allocator;
+    const codec = try Codec.initFromMappings(a, &.{
+        .{ .text = "A", .ids = &.{ 1, 2 } },
+        .{ .text = "O", .ids = &.{ 1, 3 } },
+        .{ .text = "5", .ids = &.{4} },
+    }, 5, .nfc, .kraken);
+    defer codec.deinit(a);
+    var src = try GrayImage.initFill(a, 41, 12, 255);
+    defer src.deinit(a);
+    for (1..11) |y| {
+        for ([_]u32{ 1, 8, 15, 22, 29, 36 }) |x| @memset(src.rowMut(@intCast(y))[x..][0..4], 0);
+    }
+    var spans: [6]ctc.CharSpan = undefined;
+    for (&spans, [_]u32{ 0, 1, 2, 2, 2, 0 }, 0..) |*token, mapping, i| {
+        const t: u32 = @intCast(i * 2);
+        token.* = .{ .label = if (mapping == 2) 4 else 1, .mapping = mapping, .start_t = t, .end_t = t + 1, .prob = 0.98 };
+    }
+    var text = "AO555A".*;
+    const dec = ctc.DecodedSequence{ .text = &text, .spans = &spans, .confidence = 98, .entropy = 0.01 };
+    const word = measure(src, codec, dec).?;
+    try std.testing.expectEqual(@as(u32, 8), word.left);
+    try std.testing.expectEqual(@as(u32, 33), word.right);
+    try std.testing.expectEqual(FrameRange{ .start = 2, .end = 10 }, word.frames(codec, dec, 12).?);
+    @memset(src.rowMut(5)[5..8], 0);
+    try std.testing.expect(measure(src, codec, dec) == null);
 }
