@@ -107,7 +107,7 @@ pub fn contracted(at: usize) WordGap {
 
 // A colon has two short bands of ink. Its narrow projection can be
 // pooled into the preceding word even after a full word space.
-fn twoDots(grid: projection.Runs, run: projection.Bounds) bool {
+pub fn twoDots(grid: projection.Runs, run: projection.Bounds) bool {
     const w = run.end - run.start;
     if (2 * w > run.height()) return false;
     var heights = [_]u32{ 0, 0 };

@@ -2130,6 +2130,7 @@ const Field = union(enum) {
 };
 
 const DetachedCode = @import("DetachedCode.zig");
+const LeadingColon = @import("LeadingColon.zig");
 
 // Restart recurrent context within an isolated word. Decode its
 // scores and the unchanged surrounding frames as one CTC sequence.
@@ -2164,7 +2165,7 @@ fn predictSegment(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Netw
             .lexicon_weight = opts.lexicon_weight,
             .norm_form = opts.norm_form,
         });
-        if (dec.spans.len != grid.dec.spans.len or !region.accepts(net.codec, grid.dec, dec, window, part.shape.w)) {
+        if (!region.accepts(net.codec, grid.dec, dec, window, part.shape.w)) {
             dec.deinit(a);
             return null;
         }
@@ -2175,9 +2176,15 @@ fn predictSegment(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Netw
                     return null;
                 }
             }
-            // Correspondence is one to one. Preserve the original line
-            // grid for projecting word boxes after the local pitch change.
-            for (grid.dec.spans, dec.spans) |old, *token| {
+            // Preserve the original grid for all existing tokens.
+            const offset = if (@TypeOf(region) == LeadingColon) blk: {
+                if (!region.project(&dec.spans[0], window, grid.steps, grid.scaled_w, grid.pad_px)) {
+                    dec.deinit(a);
+                    return null;
+                }
+                break :blk 1;
+            } else 0;
+            for (grid.dec.spans, dec.spans[offset..]) |old, *token| {
                 token.start_t = old.start_t;
                 token.end_t = old.end_t;
             }
@@ -2199,6 +2206,18 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
     const before = original.prediction.dec;
     errdefer before.deinit(a);
     if (net.input_width != 0 or (!signed and (net.seg_type != .baselines or net.one_channel_mode != 'L'))) return original;
+    if (original.prediction.source) |source| {
+        if (LeadingColon.measure(source, before.text)) |colon| {
+            const segmented = predictSegment(a, tmp, net, colon, original, opts) catch |err| switch (err) {
+                error.ImageTooLarge, error.InvalidDimensions => null,
+                else => return err,
+            };
+            if (segmented) |result| {
+                before.deinit(a);
+                return result;
+            }
+        }
+    }
     if (DetachedCode.measure(src, before.text)) |code| {
         const segmented = predictSegment(a, tmp, net, code, original, opts) catch |err| switch (err) {
             error.ImageTooLarge, error.InvalidDimensions => null,
