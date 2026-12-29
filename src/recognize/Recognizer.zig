@@ -2052,25 +2052,72 @@ fn predictContrast(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Net
     return best;
 }
 
+const figures = @import("figures.zig");
+
+// These measurements are mutually exclusive. Keep the choice throughout
+// both inferences so the accepted view uses its own inverse projection.
+const Field = union(enum) {
+    mark: figures.Mark,
+    sign: figures.Sign,
+    detached: @import("Detached.zig"),
+    gap: @import("WordGap.zig"),
+
+    fn measure(src: Image.GrayImage, text: []const u8) ?Field {
+        if (figures.measure(src, text)) |m| return .{ .mark = m };
+        if (figures.leadingSign(src, text)) |s| return .{ .sign = s };
+        if (@import("Detached.zig").measure(src, text)) |d| return .{ .detached = d };
+        if (@import("WordGap.zig").measure(src, text)) |g| return .{ .gap = g };
+        return null;
+    }
+
+    const Grid = enum { original, scaled, mapped };
+
+    fn grid(self: Field) Grid {
+        return switch (self) {
+            .sign, .detached => .mapped,
+            .gap => |g| if (g.expansion == null) .scaled else .mapped,
+            .mark => |m| if (m.compact != null) .mapped else if (m.faint != null or m.weak != null) .original else .scaled,
+        };
+    }
+
+    fn sample(self: Field, a: std.mem.Allocator, src: Image.GrayImage, second: bool, width: u32) !Image.GrayImage {
+        return switch (self) {
+            .sign => |s| s.expand(a, src, second),
+            inline .gap, .detached => |f| f.sample(a, src, second),
+            .mark => |m| if (m.compact) |c|
+                c.sample(a, src, second)
+            else if (self.grid() == .scaled)
+                src.resizeLanczos3(a, width, src.height)
+            else
+                m.spread(a, src, second),
+        };
+    }
+
+    fn supports(self: Field, net: *const Network, before: ctc.DecodedSequence, after: ctc.DecodedSequence) bool {
+        return switch (self) {
+            .sign => figures.confirmsSign(net.codec, before, after),
+            inline .gap, .detached => |f| f.confirms(net.codec, before, after),
+            .mark => |m| figures.supports(net.codec, before, after, m),
+        };
+    }
+
+    fn boundaries(self: Field, a: std.mem.Allocator, width: u32) ![]const u32 {
+        std.debug.assert(self.grid() == .mapped);
+        return switch (self) {
+            .mark => |m| m.compact.?.boundaries(a, width),
+            inline .sign, .gap, .detached => |f| f.boundaries(a, width),
+        };
+    }
+};
+
 fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
     const signed = net.norm_mode == .tesseract_signed;
     const original = try predictIsolatedShape(a, tmp, line, net, src, box, opts);
     const before = original.prediction.dec;
     errdefer before.deinit(a);
     if (net.input_width != 0 or (!signed and (net.seg_type != .baselines or net.one_channel_mode != 'L'))) return original;
-    const figures = @import("figures.zig");
-    const mark = figures.measure(src, before.text);
-    const sign = if (mark == null) figures.leadingSign(src, before.text) else null;
-    const detached = if (mark == null and sign == null) @import("Detached.zig").measure(src, before.text) else null;
-    const gap = if (mark == null and sign == null and detached == null)
-        @import("WordGap.zig").measure(src, before.text)
-    else
-        null;
-    if (mark == null and sign == null and detached == null and gap == null) return original;
-    const compact = if (mark) |m| m.compact else null;
-    const compact_pitch = if (gap) |g| g.expansion == null else false;
-    const remap = sign != null or compact != null or detached != null or (gap != null and !compact_pitch);
-    const pitch = mark != null and compact == null and mark.?.faint == null and mark.?.weak == null;
+    const field = Field.measure(src, before.text) orelse return original;
+    const grid = field.grid();
 
     // Wide ovals can resolve as capitals on a baseline model. On the
     // signed input grid, a narrow dot can occupy too few horizontal
@@ -2080,27 +2127,16 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
         [_]u32{ (7 * src.width + 3) / 6, (4 * src.width + 1) / 3 }
     else
         [_]u32{ (5 * src.width + 3) / 6, (3 * src.width + 2) / 4 };
-    if (pitch and (widths[0] == widths[1] or widths[0] == src.width)) return original;
+    if (field == .mark and grid == .scaled and (widths[0] == widths[1] or widths[0] == src.width)) return original;
     var probe: ?Prediction = null;
     defer if (probe) |first| first.dec.deinit(a);
     for (widths, 0..) |width, index| {
-        const sample = (if (sign) |field|
-            field.expand(tmp, src, index == 1)
-        else if (detached) |field|
-            field.sample(tmp, src, index == 1)
-        else if (gap) |field|
-            field.sample(tmp, src, index == 1)
-        else if (compact) |field|
-            field.sample(tmp, src, index == 1)
-        else if (pitch)
-            src.resizeLanczos3(tmp, width, src.height)
-        else
-            mark.?.spread(tmp, src, index == 1)) catch |err| switch (err) {
+        const sample = field.sample(tmp, src, index == 1, width) catch |err| switch (err) {
             error.InvalidDimensions, error.ImageTooLarge => return original,
             else => return err,
         };
         var bounds = box;
-        if (remap) {
+        if (grid == .mapped) {
             bounds.x = 0;
             bounds.w = sample.width;
         }
@@ -2109,20 +2145,14 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
             else => return err,
         };
         const next = view.prediction.dec;
-        const supported = if (sign != null)
-            figures.confirmsSign(net.codec, before, next)
-        else if (detached) |field|
-            field.confirms(net.codec, before, next)
-        else if (gap) |field|
-            field.confirms(net.codec, before, next)
-        else
-            figures.supports(net.codec, before, next, mark.?);
-        if (!supported or ((remap or compact_pitch) and view.mapping != null)) {
+        if (!field.supports(net, before, next) or
+            ((grid == .mapped or field == .gap) and view.mapping != null))
+        {
             next.deinit(a);
             return original;
         }
         if (probe) |first| {
-            const same_grid = if (pitch or compact_pitch)
+            const same_grid = if (grid == .scaled)
                 first.scaled_w == view.prediction.scaled_w
             else
                 sameSource(first.source, view.prediction.source);
@@ -2136,16 +2166,9 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
                     return original;
                 }
             }
-            if (remap) {
+            if (grid == .mapped) {
                 errdefer next.deinit(a);
-                const boundaries = if (sign) |field|
-                    try field.boundaries(line, sample.width)
-                else if (detached) |field|
-                    try field.boundaries(line, sample.width)
-                else if (gap) |field|
-                    try field.boundaries(line, sample.width)
-                else
-                    try compact.?.boundaries(line, sample.width);
+                const boundaries = try field.boundaries(line, sample.width);
                 view.mapping = .{ .boundaries = boundaries, .box = box };
             }
             before.deinit(a);
