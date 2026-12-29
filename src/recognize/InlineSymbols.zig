@@ -49,7 +49,8 @@ fn plausible(text: []const u8, i: usize, proposed: u8, height: u32, body: u32) b
         '%' => std.ascii.isDigit(left) or (right == ' ' and std.ascii.isAlphabetic(left)),
         '+' => !(std.ascii.isAlphabetic(left) and std.ascii.isAlphabetic(right)),
         '?' => std.ascii.isAlphabetic(left) and right == ' ',
-        '&' => std.ascii.isUpper(left) or std.ascii.isUpper(right) or (left == ' ' and right == ' '),
+        '&' => std.ascii.isUpper(left) or std.ascii.isUpper(right) or (left == ' ' and right == ' ') or
+            (left == '.' and right == '.' and i >= 2 and std.ascii.isUpper(text[i - 2])),
         '@' => edge or std.ascii.isDigit(right) or (std.ascii.isUpper(left) and std.ascii.isUpper(right)),
         '#' => true,
         else => false,
@@ -201,6 +202,8 @@ test "symbol context keeps decimal points, letter strokes and existing separator
     try std.testing.expect(!plausible("addition", 4, '+', 7, 8));
     try std.testing.expect(!plausible("sell", 0, '$', 8, 8));
     try std.testing.expect(!plausible("NAME:", 3, ':', 6, 9));
+    try std.testing.expect(plausible("A.8.B.", 2, '&', 12, 13));
+    try std.testing.expect(!plausible("4.8.2", 2, '&', 12, 13));
     try std.testing.expect(plausible("R8D", 1, '&', 12, 13));
     try std.testing.expect(plausible("481", 0, '$', 13, 13));
     try std.testing.expect(plausible("Fee:58.20", 4, '$', 12, 14));
