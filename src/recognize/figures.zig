@@ -28,10 +28,24 @@ pub const Compact = struct {
     point: Bounds,
     right: u32,
     height: u32,
+    tight: bool = false,
 
     fn cuts(self: Compact, more: bool) [2]Cut {
-        const limit = if (more) (3 * self.height + 10) / 20 else (self.height + 5) / 10;
+        const scale: u32 = if (self.tight) 5 else 2;
+        const limit = ((scale + @as(u32, @intFromBool(more))) * self.height + 10) / 20;
         return .{ Cut.middle(self.left, self.point.start, limit), Cut.middle(self.point.end, self.right, limit) };
+    }
+
+    // Wide bearings can leave a word-sized gap after the first pair
+    // of cuts. Only resample if both new grids are distinct and the
+    // blank columns alone can absorb the larger contraction.
+    pub fn tighter(self: Compact) ?Compact {
+        if (self.tight) return null;
+        var result = self;
+        result.tight = true;
+        if (std.meta.eql(self.cuts(true), result.cuts(false)) or
+            std.meta.eql(result.cuts(false), result.cuts(true))) return null;
+        return result;
     }
 
     pub fn sample(self: Compact, a: std.mem.Allocator, src: GrayImage, more: bool) !GrayImage {
@@ -1186,6 +1200,7 @@ test "decimal spacing keeps a separated label and its multi-ID entries" {
     try std.testing.expect(measure(src, "AB 3 33") == null);
     const view = try field.compact.?.sample(a, src, true);
     defer view.deinit(a);
+    try std.testing.expect(field.compact.?.tighter() == null);
     for (0..src.height) |y| {
         const row: u32 = @intCast(y);
         try std.testing.expectEqualSlices(u8, src.row(row)[0..38], view.row(row)[0..38]);
@@ -1210,4 +1225,29 @@ test "decimal spacing keeps a separated label and its multi-ID entries" {
     try std.testing.expect(supports(codec, before, after, field));
     joined[1].mapping = 0;
     try std.testing.expect(!supports(codec, before, after, field));
+}
+
+test "wide decimal bearings contract without consuming the point or adjacent figures" {
+    const a = std.testing.allocator;
+    var img = try GrayImage.initFill(a, 48, 24, 240);
+    defer img.deinit(a);
+    for (2..22) |y| {
+        @memset(img.rowMut(@intCast(y))[1..11], 10);
+        @memset(img.rowMut(@intCast(y))[34..44], 10);
+    }
+    for (19..22) |y| @memset(img.rowMut(@intCast(y))[21..24], 10);
+    const cell = measure(img, "1. 2").?.compact.?;
+    const tight = cell.tighter().?;
+    try std.testing.expect(tight.tighter() == null);
+    const view = try tight.sample(a, img, true);
+    defer view.deinit(a);
+    const map = try tight.boundaries(a, view.width);
+    defer a.free(map);
+    try std.testing.expectEqual(@as(u32, 36), view.width);
+    try std.testing.expectEqual(img.width, map[view.width]);
+    for (0..img.height) |y| {
+        const row: u32 = @intCast(y);
+        for (view.row(row), map[0..view.width]) |v, x| try std.testing.expectEqual(img.row(row)[x], v);
+        try std.testing.expectEqual(std.mem.countScalar(u8, img.row(row), 10), std.mem.countScalar(u8, view.row(row), 10));
+    }
 }

@@ -2275,11 +2275,27 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
                 candidate = try confirmField(a, tmp, line, net, src, box, opts, before, .sign);
             }
         },
+        .gap => |gap| {
+            const joined = gap.inWord(before.text) orelse return original;
+            candidate = try confirmField(a, tmp, line, net, src, box, opts, before, .{ .gap = joined });
+        },
         .mark => |mark| {
-            if (mark.cell == null) return original;
-            var cell = mark;
-            cell.widen = true;
-            candidate = try confirmField(a, tmp, line, net, src, box, opts, before, .{ .mark = cell });
+            var alternate = mark;
+            if (mark.compact) |compact| {
+                if (compact.tighter()) |tight| {
+                    alternate.compact = tight;
+                    candidate = try confirmField(a, tmp, line, net, src, box, opts, before, .{ .mark = alternate });
+                }
+                // Preserve the decimal cell proportions if contracting
+                // only the paper does not produce two matching readings.
+                if (candidate == null) {
+                    const joined = @import("WordGap.zig").contracted(compact.space);
+                    candidate = try confirmField(a, tmp, line, net, src, box, opts, before, .{ .gap = joined });
+                }
+            } else if (mark.cell != null) {
+                alternate.widen = true;
+                candidate = try confirmField(a, tmp, line, net, src, box, opts, before, .{ .mark = alternate });
+            }
         },
         else => return original,
     };

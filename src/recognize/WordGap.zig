@@ -9,13 +9,14 @@ const Codec = @import("../model/codec.zig").Codec;
 const WordGap = @This();
 
 index: usize,
+scale: u32 = 18,
 expansion: ?struct { cut: u32, extra: [2]u32 } = null,
 
 // In very small type the whitespace around narrow glyphs rounds to
 // whole columns. Enlarging the line for inference can turn those
 // columns into a word break. Only retry when no gap stands out.
 fn smallPrint(src: GrayImage, text: []const u8) ?WordGap {
-    if (src.height > 20 or text.len < 4) return null;
+    if (src.height > @import("InkBox.zig").max_height or text.len < 4) return null;
     const at = std.mem.indexOfScalar(u8, text, ' ') orelse return null;
     if (at == 0 or at + 1 == text.len) return null;
     for (text, 0..) |c, i| {
@@ -46,7 +47,24 @@ fn smallPrint(src: GrayImage, text: []const u8) ?WordGap {
         largest * count >= 2 * total or 2 * largest > body.height() or
         3 * largest * (text.len - 1) > 2 * width) return null;
     if ((18 * src.width + 10) / 20 == (17 * src.width + 10) / 20) return null;
-    return .{ .index = at };
+    const gap = WordGap{ .index = at };
+    if (src.height <= 20) return gap;
+    return gap.inWord(text);
+}
+
+// At the boundary of two lowercase runs, a thin upright beside a
+// side bearing may still occupy a full space on the first two grids.
+// Require a continuation beyond that letter and keep distinct capitals
+// and isolated suffixes out of this tighter pitch check.
+pub fn inWord(self: WordGap, text: []const u8) ?WordGap {
+    const at = self.index;
+    if (self.expansion != null or self.scale != 18 or at == 0 or at + 2 >= text.len or
+        !std.ascii.isLower(text[at - 1]) or !std.ascii.isLower(text[at + 1])) return null;
+    return contracted(at);
+}
+
+pub fn contracted(at: usize) WordGap {
+    return .{ .index = at, .scale = 16 };
 }
 
 // A quantity and a short unit can share a single recurrent context.
@@ -94,7 +112,7 @@ pub fn measure(src: GrayImage, text: []const u8) ?WordGap {
 
 pub fn sample(self: WordGap, a: std.mem.Allocator, src: GrayImage, second: bool) !GrayImage {
     const expansion = self.expansion orelse {
-        const scale: u32 = if (second) 17 else 18;
+        const scale = self.scale - @as(u32, @intFromBool(second));
         return src.resizeLanczos3(a, (scale * src.width + 10) / 20, src.height);
     };
     const extra = expansion.extra[@intFromBool(second)];
@@ -209,6 +227,14 @@ test "a repeated small gap permits a pitch check but an isolated wide gap does n
         const gap = measure(src, "ab cde").?;
         try std.testing.expectEqual(@as(usize, 2), gap.index);
         try std.testing.expect(gap.expansion == null);
+        const tight = gap.inWord("ab cde").?;
+        try std.testing.expect(tight.inWord("ab cde") == null);
+        try std.testing.expect(gap.inWord("AB CDE") == null);
+        try std.testing.expect(gap.inWord("ab c") == null);
+        const enlarged = try src.resizeLanczos3(a, 68, 28);
+        defer enlarged.deinit(a);
+        try std.testing.expectEqual(tight.scale, measure(enlarged, "ab cde").?.scale);
+        try std.testing.expect(measure(enlarged, "AB CDE") == null);
         const first = try gap.sample(a, src, false);
         defer first.deinit(a);
         const second = try gap.sample(a, src, true);
