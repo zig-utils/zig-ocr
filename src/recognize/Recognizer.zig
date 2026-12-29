@@ -2063,12 +2063,12 @@ const Field = union(enum) {
     detached: @import("Detached.zig"),
     gap: @import("WordGap.zig"),
 
-    fn measure(src: Image.GrayImage, text: []const u8) ?Field {
+    fn measure(a: std.mem.Allocator, src: Image.GrayImage, text: []const u8) !?Field {
         if (figures.measure(src, text)) |m| return .{ .mark = m };
         if (figures.leadingSign(src, text)) |s| return .{ .sign = s };
         if (@import("Detached.zig").measure(src, text)) |d| return .{ .detached = d };
         if (@import("WordGap.zig").measure(src, text)) |g| return .{ .gap = g };
-        if (@import("SlashedFigure.zig").measure(src, text)) |d| return .{ .slashed = d };
+        if (try @import("SlashedFigure.zig").measure(a, src, text)) |d| return .{ .slashed = d };
         return null;
     }
 
@@ -2130,7 +2130,8 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
             }
         }
     }
-    const field = Field.measure(src, before.text) orelse return original;
+    const field = try Field.measure(tmp, src, before.text) orelse return original;
+    defer if (field == .slashed) tmp.free(field.slashed.targets);
     const grid = field.grid();
 
     // Wide ovals can resolve as capitals on a baseline model. On the
