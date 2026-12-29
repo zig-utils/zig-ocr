@@ -221,6 +221,9 @@ fn aligned(grid: projection.Runs, digits: u32, mark: ?usize, faint: bool, space:
 
 pub fn measure(src: GrayImage, text: []const u8) ?Mark {
     if (text.len < 2 or text.len > src.width or src.height < 6) return null;
+    if (std.ascii.isUpper(text[0]) and std.mem.indexOfScalar(u8, text, ' ') != null) {
+        if (prefixedDecimal(src, text)) |field| return field;
+    }
     if (text[0] != '-') return measureDigits(src, text, 0);
     // The sign has its own advance. Exclude it from both digit pitch
     // and gap estimates but retain it in the original inference grid.
@@ -230,6 +233,30 @@ pub fn measure(src: GrayImage, text: []const u8) ?Mark {
     result.index += 1;
     if (result.compact) |*compact| compact.space += 1;
     return result;
+}
+
+// A label before the amount can be separated by a real word space.
+// Keep that space and the label in both readings, but start the pitch
+// measurement at the first digit. Only a break next to an existing
+// decimal point can be reconsidered here.
+fn prefixedDecimal(src: GrayImage, text: []const u8) ?Mark {
+    var letters: usize = 0;
+    while (letters < text.len and std.ascii.isUpper(text[letters])) letters += 1;
+    if (letters == text.len) return null;
+    const offset = letters + @as(usize, @intFromBool(text[letters] == ' '));
+    const number = text[offset..];
+    if (number.len < 4 or !std.ascii.isDigit(number[0])) return null;
+    const point = std.mem.indexOfScalar(u8, number, '.') orelse return null;
+    if (point + 1 == number.len or (number[point - 1] != ' ' and number[point + 1] != ' ')) return null;
+
+    var runs = projection.Runs.init(src) orelse return null;
+    for (0..letters) |_| _ = runs.next() orelse return null;
+    const first = runs.next() orelse return null;
+    var field = measureDigits(src, number, first.start) orelse return null;
+    if (field.compact == null) return null;
+    field.compact.?.space += offset;
+    field.index += offset;
+    return field;
 }
 
 fn measureDigits(src: GrayImage, text: []const u8, start: u32) ?Mark {
@@ -1142,4 +1169,45 @@ test "a sign is outside the digit pitch but must survive decimal recognition" {
     try std.testing.expect(weak.weak != null and weak.index == 2);
     for (11..13) |y| @memset(img.rowMut(@intCast(y))[2..12], 240);
     try std.testing.expect(measure(img, "-33") == null);
+}
+
+test "decimal spacing keeps a separated label and its multi-ID entries" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 74, 24, 240);
+    defer src.deinit(a);
+    for (2..22) |y| {
+        for ([_]usize{ 1, 12, 30, 52, 64 }) |x| @memset(src.rowMut(@intCast(y))[x..][0..8], 20);
+    }
+    for (19..22) |y| @memset(src.rowMut(@intCast(y))[43..46], 20);
+    const field = measure(src, "AB 3. 33").?;
+    try std.testing.expectEqual(@as(usize, 5), field.compact.?.space);
+    try std.testing.expectEqual(@as(usize, 3), measure(src, "AB3 .33").?.compact.?.space);
+    try std.testing.expect(measure(src, "AB 3.33") == null);
+    try std.testing.expect(measure(src, "AB 3 33") == null);
+    const view = try field.compact.?.sample(a, src, true);
+    defer view.deinit(a);
+    for (0..src.height) |y| {
+        const row: u32 = @intCast(y);
+        try std.testing.expectEqualSlices(u8, src.row(row)[0..38], view.row(row)[0..38]);
+    }
+    const codec = try Codec.initFromMappings(a, &.{
+        .{ .text = "A", .ids = &.{ 1, 2 } },
+        .{ .text = "B", .ids = &.{ 1, 3 } },
+        .{ .text = " ", .ids = &.{4} },
+        .{ .text = "3", .ids = &.{5} },
+        .{ .text = ".", .ids = &.{6} },
+    }, 7, .nfc, .kraken);
+    defer codec.deinit(a);
+    var spans: [8]ctc.CharSpan = undefined;
+    for (&spans, [_]u32{ 1, 1, 4, 5, 6, 4, 5, 5 }, [_]u32{ 0, 1, 2, 3, 4, 2, 3, 3 }) |*token, label, mapping| {
+        token.* = .{ .label = label, .mapping = mapping, .start_t = 0, .end_t = 1, .prob = 1 };
+    }
+    var joined = spans[0..5].* ++ spans[6..].*;
+    var split = "AB 3. 33".*;
+    var amount = "AB 3.33".*;
+    const before = ctc.DecodedSequence{ .text = &split, .spans = &spans, .confidence = 95, .entropy = 0.01 };
+    const after = ctc.DecodedSequence{ .text = &amount, .spans = &joined, .confidence = 98, .entropy = 0.01 };
+    try std.testing.expect(supports(codec, before, after, field));
+    joined[1].mapping = 0;
+    try std.testing.expect(!supports(codec, before, after, field));
 }
