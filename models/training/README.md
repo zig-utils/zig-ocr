@@ -262,3 +262,40 @@ the blank, use the blended group. Every label competes at every time
 step. The script verifies the final SHA-256 before writing the file.
 The tests check the combined matrix products against independent gate
 and output calculations.
+
+## Isolated print symbols
+
+A single character offers little context for a recurrent line reader.
+The auxiliary classifier in `src/recognize/PrintSymbol.zig` sees a
+12 × 12 grid of ink coverage. A 128-unit ReLU layer feeds a softmax
+over rejection and the eight characters `&#%$*+@?`, in that order.
+The Zig reader uses the same area integrals as the Python trainer.
+It requires a score of at least 0.999 for the same symbol at 35% and
+55% foreground contrast. These scores can be overconfident on new fonts.
+
+The training script renders 64,000 synthetic examples. Negatives include
+letters, numbers, punctuation, short pairs and neighboring stroke
+fragments. Separate validation uses four held-out font faces. No benchmark
+images or reference strings enter training. The script uses the macOS
+supplemental fonts listed in `scans.py` and `symbols.py`. To reproduce
+the weights from the repository root with Python 3.11, NumPy 2.4.6 and
+Pillow 13.0.0, run
+
+```sh
+work=$(mktemp -d)
+VECLIB_MAXIMUM_THREADS=1 python3.11 models/training/symbols.py "$work/symbols.f32"
+cmp "$work/symbols.f32" src/recognize/symbols.f32
+```
+
+The file contains little-endian float32 values in row-major order.
+The arrays are the input kernel (144 × 128), hidden biases (128),
+output kernel (128 × 9) and output biases (9). The checked-in file has
+SHA-256 `b668a8472cf0d571bfed3d2a338d96b0fc5f7d563fd480ff39ac3b594bd38284`.
+Font revisions and numerical libraries can change the result.
+
+On 8,000 validation crops with measurable ink at both thresholds,
+3,319 depicted one of the target symbols. The classifier accepted
+2,845 crops, including one low-resolution `S` mistaken for `$`.
+This measures the classifier on its own. The line reader also requires
+a single aligned character below 99 confidence and a supported codec
+entry. It keeps the line model's prediction in all other cases.
