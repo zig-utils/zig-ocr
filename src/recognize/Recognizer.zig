@@ -2216,13 +2216,13 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
     errdefer before.deinit(a);
     if (result.mapping != null or result.box.x != box.x or result.box.w != box.w or net.input_width != 0 or
         (net.norm_mode != .tesseract_signed and (net.seg_type != .baselines or net.one_channel_mode != 'L'))) return result;
-    if (try @import("DigitField.zig").recognize(a, tmp, src, net.codec, before, .{
+    if (try @import("GlyphField.zig").recognize(a, tmp, src, net.codec, before, .{
         .steps = result.prediction.steps,
         .scaled = result.prediction.scaled_w,
         .pad = result.prediction.pad_px,
-    })) |digits| {
+    })) |revised| {
         before.deinit(a);
-        result.prediction.dec = digits;
+        result.prediction.dec = revised;
     }
     return result;
 }

@@ -1,4 +1,4 @@
-//! Compare uncertain CTC peaks with the ink of individual digits.
+//! Compare uncertain CTC peaks with the ink of individual glyphs.
 //! A split or joined glyph must not shift the rest of the alignment.
 const std = @import("std");
 const ctc = @import("ctc.zig");
@@ -100,14 +100,14 @@ fn crop(self: *const Field, a: std.mem.Allocator, src: GrayImage, index: usize) 
 
 const Change = struct { index: usize, symbol: Symbol };
 
-fn measure(self: *const Field, tmp: std.mem.Allocator, runs: projection.Runs, line: ctc.DecodedSequence) !?Change {
+fn number(self: *const Field, tmp: std.mem.Allocator, runs: projection.Runs, line: ctc.DecodedSequence) !?Change {
     var change: ?Change = null;
     var corroborated = false;
     for (self.cells[0..self.len], line.spans, 0..) |cell, token, index| {
         if (cell.kind == .sign or cell.kind == .separator) continue;
         const view = try self.crop(tmp, runs.src, index);
         defer view.deinit(tmp);
-        const digit = Symbol.readDigit(view, runs.dark, false, 0.90) orelse continue;
+        const digit = Symbol.readGlyph(view, runs.dark, .numeric, 0.90) orelse continue;
         if (line.text[cell.offset] == digit.byte) {
             corroborated = true;
             continue;
@@ -123,7 +123,7 @@ fn measure(self: *const Field, tmp: std.mem.Allocator, runs: projection.Runs, li
     if (!self.mixed and corroborated and result.symbol.prob >= 0.999) return result;
     const view = try self.crop(tmp, runs.src, result.index);
     defer view.deinit(tmp);
-    const other = Symbol.readDigit(view, runs.dark, true, 0.90) orelse return null;
+    const other = Symbol.readGlyph(view, runs.dark, .digit, 0.90) orelse return null;
     if (other.byte != result.symbol.byte) return null;
     return result;
 }
@@ -133,7 +133,7 @@ pub fn recognize(a: std.mem.Allocator, tmp: std.mem.Allocator, src: GrayImage, c
     var field = parse(codec, line) orelse return null;
     const runs = projection.Runs.init(src) orelse return null;
     if (!field.aligned(runs, line.spans, grid)) return null;
-    const change = try field.measure(tmp, runs, line) orelse return null;
+    const change = try field.number(tmp, runs, line) orelse return null;
     const i = change.index;
     const old = line.spans[i];
     const token = change.symbol.span(codec, old) orelse return null;

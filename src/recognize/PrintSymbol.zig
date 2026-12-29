@@ -335,7 +335,7 @@ test "narrow symbols retain their ink layout after removing crop margins" {
 
 /// Keep the polarity of the parent line. Tight crops of heavy print
 /// can have more ink than paper even when the full line does not.
-pub fn readDigit(src: GrayImage, dark: bool, comptime mixed: bool, minimum: f32) ?Symbol {
+pub fn readGlyph(src: GrayImage, dark: bool, comptime model: enum { digit, numeric }, minimum: f32) ?Symbol {
     var runs = projection.Runs.init(src) orelse return null;
     if (runs.dark != dark) {
         runs.dark = dark;
@@ -343,7 +343,10 @@ pub fn readDigit(src: GrayImage, dark: bool, comptime mixed: bool, minimum: f32)
     }
     const outer = bounds(runs, 35) orelse return null;
     const inner = bounds(runs, 55) orelse return null;
-    return agree(if (mixed) Digits else Field, runs, outer, inner, minimum);
+    return agree(switch (model) {
+        .digit => Digits,
+        .numeric => Field,
+    }, runs, outer, inner, minimum);
 }
 
 test "an isolated numeral needs consistent ink across both digit models" {
