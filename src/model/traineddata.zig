@@ -123,7 +123,7 @@ const TFile = struct {
     }
 
     fn skip(self: *TFile, n: usize) !void {
-        if (self.pos + n > self.buf.len) return error.InvalidModel;
+        if (n > self.buf.len - self.pos) return error.InvalidModel;
         self.pos += n;
     }
 };
@@ -139,70 +139,59 @@ const TessWeightMatrix = struct {
     }
 };
 
-/// Exact port of `tesseract::WeightMatrix::DeSerialize` (supports BOTH `tessdata_best`
-/// FP64/FP32 and `tessdata_fast` per-row INT8 + scales, including `GENERIC_2D_ARRAY`'s
-/// `empty_` sentinel element and `kDoubleFlag` / `kTransposed` mode bits).
+/// WeightMatrix::Serialize sets kDoubleFlag independently of kAdamFlag.
+/// Legacy matrices store floats and carry a second training array (errors).
 fn deserializeWeightMatrix(allocator: std.mem.Allocator, fp: *TFile, is_training_ckpt: bool) !TessWeightMatrix {
     const mode = try fp.readU8();
     const int_mode = (mode & 0x01) != 0;
-    const use_adam = (mode & 0x02) != 0;
-    const double_flag = (mode & 0x04) != 0;
-    const has_float_flag = (mode & 0x80) != 0;
-    const elem_is_f64 = double_flag or !has_float_flag; // legacy mode=0 used double; 0x84 uses double; 0x80 uses float
+    const use_adam = (mode & 0x04) != 0;
+    const double = (mode & 0x80) != 0;
+    const es: usize = if (double) 8 else 4;
+    const rows = try fp.readU32();
+    const cols = try fp.readU32();
+    const count64 = @as(u64, rows) * cols;
+    if (count64 == 0 or count64 > 64_000_000) return error.InvalidModel;
+    const count: usize = @intCast(count64);
+    try fp.skip(if (int_mode) 1 else es); // GENERIC_2D_ARRAY::empty_
 
+    const start = fp.pos;
+    var num_scales: usize = 0;
     if (int_mode) {
-        const dim1 = try fp.readU32();
-        const dim2 = try fp.readU32();
-        if (dim1 == 0 or dim2 == 0 or @as(u64, dim1) * @as(u64, dim2) > 64_000_000) return error.InvalidModel;
-        _ = try fp.readU8(); // GENERIC_2D_ARRAY<int8_t>::empty_
-        const count = @as(usize, dim1) * @as(usize, dim2);
-        if (fp.pos + count > fp.buf.len) return error.InvalidModel;
-        const raw_i8 = fp.buf[fp.pos .. fp.pos + count];
-        fp.pos += count;
+        try fp.skip(count);
+        num_scales = try fp.readU32();
+        if (num_scales < rows or num_scales > (fp.buf.len - fp.pos) / es) return error.InvalidModel;
+    } else if (count > (fp.buf.len - fp.pos) / es) return error.InvalidModel;
 
-        const num_scales = try fp.readU32();
-        if (num_scales < dim1 or num_scales > 10_000_000) return error.InvalidModel;
-        const scales = try allocator.alloc(f32, num_scales);
-        defer allocator.free(scales);
-        for (0..num_scales) |i| {
-            scales[i] = if (elem_is_f64) @floatCast(try fp.readF64()) else try fp.readF32();
-        }
-
-        const out = try allocator.alloc(f32, count);
-        for (0..dim1) |r| {
-            const s = scales[r];
-            for (0..dim2) |c| {
-                const q: i8 = @bitCast(raw_i8[r * dim2 + c]);
-                out[r * dim2 + c] = @as(f32, @floatFromInt(q)) * s;
+    const out = try allocator.alloc(f32, count);
+    errdefer allocator.free(out);
+    if (int_mode) {
+        for (0..rows) |r| {
+            // Old scales already include 1/127 for integer inputs. Our
+            // normalized input tensor has that divisor applied to pixels.
+            const scale: f32 = if (double) @floatCast(try fp.readF64()) else (try fp.readF32()) * 127;
+            const off = r * cols;
+            for (out[off..][0..cols], fp.buf[start + off ..][0..cols]) |*v, byte| {
+                const q: i8 = @bitCast(byte);
+                v.* = @as(f32, @floatFromInt(q)) * scale;
             }
         }
-        return .{ .int_mode = true, .rows = dim1, .cols = dim2, .data = out };
+        try fp.skip((num_scales - rows) * es);
     } else {
-        const dim1 = try fp.readU32();
-        const dim2 = try fp.readU32();
-        if (dim1 == 0 or dim2 == 0 or @as(u64, dim1) * @as(u64, dim2) > 64_000_000) return error.InvalidModel;
-        const es: usize = if (elem_is_f64) 8 else 4;
-        try fp.skip(es); // GENERIC_2D_ARRAY<double/float>::empty_
-
-        const count = @as(usize, dim1) * @as(usize, dim2);
-        const out = try allocator.alloc(f32, count);
-        errdefer allocator.free(out);
-        for (0..count) |i| {
-            out[i] = if (elem_is_f64) @floatCast(try fp.readF64()) else try fp.readF32();
-        }
-
-        if (is_training_ckpt) {
-            const skip_mats: usize = if (use_adam) 2 else 1;
-            for (0..skip_mats) |_| {
-                const sd1 = try fp.readU32();
-                const sd2 = try fp.readU32();
-                try fp.skip(es); // empty_
-                const skip_bytes = @as(usize, sd1) * @as(usize, sd2) * es;
-                try fp.skip(skip_bytes);
-            }
-        }
-        return .{ .rows = dim1, .cols = dim2, .data = out };
+        for (out) |*v| v.* = if (double) @floatCast(try fp.readF64()) else try fp.readF32();
     }
+
+    if (is_training_ckpt and (!int_mode or !double)) {
+        const arrays: usize = if (!double or use_adam) 2 else 1;
+        for (0..arrays) |_| {
+            const h = try fp.readU32();
+            const w = try fp.readU32();
+            try fp.skip(es);
+            const elements = @as(u64, h) * w;
+            if (elements > (fp.buf.len - fp.pos) / es) return error.InvalidModel;
+            try fp.skip(@as(usize, @intCast(elements)) * es);
+        }
+    }
+    return .{ .int_mode = int_mode, .rows = rows, .cols = cols, .data = out };
 }
 
 /// Split Tesseract `[no, ni + 1]` weight matrix into contiguous `W[no, ni]` and `b[no]`.
@@ -722,4 +711,45 @@ test "Tesseract recoder rejects incomplete, invalid, oversized and blank-contain
         try std.testing.expectError(error.InvalidCodec, buildRecodedCodecAndSwapBlank(a, uc, &.{ 1, 0, 0, 0, 1, 2, 0, 0, 0, 1, 0, 0, 0, bad, 0, 0, 0 }, 3, 0, &layer));
     }
     for ([_]u8{ 0, 10 }) |bad| try std.testing.expectError(error.InvalidCodec, buildRecodedCodecAndSwapBlank(a, uc, &.{ 1, 0, 0, 0, 1, bad, 0, 0, 0 }, 3, 0, &layer));
+}
+
+test "weight precision and optimizer flags preserve the next matrix boundary" {
+    const a = std.testing.allocator;
+    const shape = "\x01\x00\x00\x00\x01\x00\x00\x00";
+    const single = shape ++ "\x00\x00\x00\x00\x00\x00\x80\x3f";
+    const double = shape ++ "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xf0\x3f";
+    var fp = TFile{ .buf = "\x80" ++ double ++ double ++
+        "\x84" ++ double ++ double ++ double ++
+        "\x00" ++ single ++ single ++ single ++ "\xaa" };
+    for (0..3) |_| {
+        const mat = try deserializeWeightMatrix(a, &fp, true);
+        defer mat.deinit(a);
+        try std.testing.expectEqualSlices(f32, &.{1}, mat.data);
+    }
+    try std.testing.expectEqual(@as(u8, 0xaa), try fp.readU8());
+}
+
+test "integer weight scales distinguish legacy normalized floats from serialized doubles" {
+    const a = std.testing.allocator;
+    const matrix = "\x01\x00\x00\x00\x02\x00\x00\x00\x00\xff\x02";
+    const modern = "\x81" ++ matrix ++ "\x02\x00\x00\x00" ++
+        "\x00\x00\x00\x00\x00\x00\xe0\x3f\x00\x00\x00\x00\x00\x00\x00\x00";
+    const legacy = "\x01" ++ matrix ++ "\x01\x00\x00\x00\x00\x00\x00\x3f";
+    var fp = TFile{ .buf = modern ++ legacy };
+    for ([_]f32{ 0.5, 63.5 }) |scale| {
+        const mat = try deserializeWeightMatrix(a, &fp, false);
+        defer mat.deinit(a);
+        try std.testing.expectEqualSlices(f32, &.{ -scale, 2 * scale }, mat.data);
+    }
+    try std.testing.expectEqual(fp.buf.len, fp.pos);
+}
+
+test "truncated matrices and scale vectors fail before allocation" {
+    const shape = "\x01\x00\x00\x00\x01\x00\x00\x00";
+    const empty = "\x00\x00\x00\x00\x00\x00\x00\x00";
+    const a = std.testing.failing_allocator;
+    var fp = TFile{ .buf = "\x80" ++ shape ++ empty };
+    try std.testing.expectError(error.InvalidModel, deserializeWeightMatrix(a, &fp, false));
+    fp = .{ .buf = "\x81" ++ shape ++ "\x00\x01\x01\x00\x00\x00" };
+    try std.testing.expectError(error.InvalidModel, deserializeWeightMatrix(a, &fp, false));
 }
