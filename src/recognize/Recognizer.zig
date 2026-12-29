@@ -2252,10 +2252,11 @@ fn predictTittle(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.All
     // confirmed change into the next pass and preserve its codec entry.
     const tittle = @import("tittle.zig");
     var input = src;
-    for ([_]tittle.Stem{ .flared, .straight }) |kind| {
+    for ([_]tittle.Stem{ .flared, .straight, .offset }) |kind| {
+        if (kind == .offset and std.mem.indexOfScalar(u8, best.prediction.dec.text, 'l') == null) continue;
         const views = try tittle.measure(tmp, input, kind) orelse continue;
         const before = best.prediction.dec;
-        const candidate = try confirmTittle(a, tmp, line, net, views, box, opts, before) orelse continue;
+        const candidate = try confirmTittle(a, tmp, line, net, views, box, opts, before, kind) orelse continue;
         before.deinit(a);
         best = candidate;
         input = views.medium;
@@ -2263,7 +2264,7 @@ fn predictTittle(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.All
     return best;
 }
 
-fn confirmTittle(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, views: @import("tittle.zig").Views, box: seg_types.BBox, opts: ReadOptions, before: ctc.DecodedSequence) !?LinePrediction {
+fn confirmTittle(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, views: @import("tittle.zig").Views, box: seg_types.BBox, opts: ReadOptions, before: ctc.DecodedSequence, kind: @import("tittle.zig").Stem) !?LinePrediction {
     const first = predictBodies(a, tmp, line, net, views.light, box, opts) catch |err| switch (err) {
         error.InvalidDimensions, error.ImageTooLarge => return null,
         else => return err,
@@ -2276,6 +2277,12 @@ fn confirmTittle(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.All
     const previous = before.spans[i].text(net.codec);
     if (std.mem.eql(u8, previous, "i") or std.mem.eql(u8, previous, "j")) return null;
     const glyph = probe.spans[i].text(net.codec);
+    if (kind == .offset) {
+        const grid = first.prediction;
+        const span = probe.spans[i];
+        if (!std.mem.eql(u8, previous, "l") or !std.mem.eql(u8, glyph, "i") or
+            !views.overlaps(span.start_t, span.end_t, grid.steps, grid.scaled_w, grid.pad_px)) return null;
+    }
     if (!std.mem.eql(u8, glyph, "i") and !std.mem.eql(u8, glyph, "j")) return null;
     const second = predictBodies(a, tmp, line, net, views.medium, box, opts) catch |err| switch (err) {
         error.InvalidDimensions, error.ImageTooLarge => return null,

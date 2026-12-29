@@ -7,13 +7,34 @@ pub const Views = struct {
     light: GrayImage,
     medium: GrayImage,
 
+    // A local change can shift a different CTC peak in the word.
+    // Allow one stem width around the projected inclusive frame span.
+    pub fn overlaps(self: Views, first: u32, last: u32, steps: usize, scaled: u32, pad: u32) bool {
+        if (steps == 0 or scaled == 0) return false;
+        const width = self.light.width;
+        const stride = (@as(u64, scaled) + 2 * @as(u64, pad)) * width;
+        const margin = @max(1, self.light.height / 6);
+        const low = first * stride / steps;
+        const high = (@as(u64, last) + 1) * stride / steps;
+        const offset = @as(u64, pad) * width;
+        const start = (low -| offset) / scaled -| margin;
+        const end = @min(width, (high -| offset) / scaled + margin + 1);
+        if (start >= end) return false;
+        for (0..self.light.height) |y| {
+            const a = self.light.row(@intCast(y));
+            const b = self.medium.row(@intCast(y));
+            if (!std.mem.eql(u8, a[start..end], b[start..end])) return true;
+        }
+        return false;
+    }
+
     pub fn deinit(self: Views, a: std.mem.Allocator) void {
         self.light.deinit(a);
         self.medium.deinit(a);
     }
 };
 
-pub const Stem = enum { flared, straight };
+pub const Stem = enum { flared, straight, offset };
 
 const Patch = struct {
     image: GrayImage,
@@ -51,7 +72,20 @@ const Patch = struct {
         const dot = self.mass(x, y - 1);
         const stem = self.mass(x, y + 1);
         const shoulder = @min(dot, stem);
-        if (trough == 0 or 5 * trough > 4 * shoulder or 4 * (shoulder - trough) < r) return false;
+        if (trough == 0) return false;
+        if (kind == .offset) {
+            // An off-axis dot can overlap the stem in the center
+            // column. The shoulder then appears mainly on one side.
+            // Require a localized left serif directly below the dip.
+            // Persistent ink beside the stem indicates a neighboring
+            // stroke or crossbar, not the start of a dotted stem.
+            const flare = self.left(x, y + 1);
+            const adjacent = @max(self.left(x, y - 1), self.left(x, y), self.left(x, y + 2));
+            return 8 * shoulder >= 8 * trough + r and
+                3 * flare >= 3 * adjacent + r and 3 * self.ink(x - 2, y + 2) <= r and
+                2 * @min(self.ink(x - 1, y + 1), self.ink(x + 1, y + 1)) < r;
+        }
+        if (5 * trough > 4 * shoulder or 4 * (shoulder - trough) < r) return false;
         // A continuous ascender often has a serif at its very top. A
         // dotted serif stem flares below the valley, then narrows again.
         const flare = self.left(x, y + 1);
@@ -97,7 +131,10 @@ pub fn measure(a: std.mem.Allocator, src: GrayImage, kind: Stem) !?Views {
             }
             for (x - 1..x + 2) |i| {
                 const ink = patch.ink(@intCast(i), y);
-                const light: u8 = @intCast((3 * ink + 2) / 4);
+                // With central overlap, a faint attenuation can still
+                // leave a continuous stem after vertical pooling.
+                const weight: u32 = if (kind == .offset) 1 else 3;
+                const light: u8 = @intCast((weight * ink + 2) / 4);
                 const medium: u8 = @intCast((ink + 1) / 2);
                 views.?.light.rowMut(y)[i] = if (paper == hi) hi - light else lo + light;
                 views.?.medium.rowMut(y)[i] = if (paper == hi) hi - medium else lo + medium;
@@ -164,4 +201,31 @@ test "unflared stems require a central trough and a compact top" {
     img.rowMut(4)[6] = 180;
     img.rowMut(3)[5] = 40;
     try std.testing.expect(try measure(a, img, .straight) == null);
+}
+
+test "an offset dot needs a short flare below a shallow trough" {
+    const a = std.testing.allocator;
+    var img = try GrayImage.initFill(a, 15, 12, 240);
+    defer img.deinit(a);
+    for (2..10) |y| img.rowMut(@intCast(y))[7] = 40;
+    img.rowMut(2)[6] = 125;
+    img.rowMut(3)[6] = 160;
+    img.rowMut(4)[6] = 45;
+    img.rowMut(4)[5] = 115;
+    try std.testing.expect(try measure(a, img, .flared) == null);
+    for (0..2) |i| {
+        const views = (try measure(a, img, .offset)).?;
+        defer views.deinit(a);
+        try std.testing.expectEqual(@as(u8, if (i == 0) 190 else 65), views.light.row(3)[7]);
+        try std.testing.expect(views.overlaps(11, 11, 23, 60, 16));
+        try std.testing.expect(!views.overlaps(4, 5, 23, 60, 16));
+        try std.testing.expect(!views.overlaps(17, 18, 23, 60, 16));
+        try std.testing.expectEqualSlices(u8, img.row(4), views.medium.row(4));
+        for (img.pixels) |*v| v.* = 255 - v.*;
+    }
+    img.rowMut(5)[5] = 115;
+    try std.testing.expect(try measure(a, img, .offset) == null);
+    img.rowMut(5)[5] = 240;
+    img.rowMut(4)[8] = 45;
+    try std.testing.expect(try measure(a, img, .offset) == null);
 }
