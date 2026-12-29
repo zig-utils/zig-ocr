@@ -2063,7 +2063,7 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
     const sign = if (mark == null) figures.leadingSign(src, before.text) else null;
     if (mark == null and sign == null) return original;
     const compact = if (mark) |m| m.compact else null;
-    const pitch = mark != null and compact == null and mark.?.faint == null;
+    const pitch = mark != null and compact == null and mark.?.faint == null and mark.?.weak == null;
 
     // Wide ovals can resolve as capitals on a baseline model. On the
     // signed input grid, a narrow dot can occupy too few horizontal

@@ -1,0 +1,110 @@
+//! Measure subthreshold ink in a numeric gap against the paper above it.
+const std = @import("std");
+const GrayImage = @import("../image/Image.zig").GrayImage;
+const projection = @import("projection.zig");
+const Bounds = projection.Bounds;
+const WeakPoint = @This();
+
+area: Bounds,
+paper: u8,
+range: u32,
+floor: u32,
+peak: u32,
+
+pub fn find(src: GrayImage, space: usize, length: usize) ?WeakPoint {
+    const grid = projection.Runs.init(src) orelse return null;
+    var runs = grid;
+    var field: Bounds = .{};
+    while (runs.next()) |run| field.add(run);
+    if (field.height() < 6) return null;
+
+    // The digits can touch. Locate the widest gap within a digit
+    // advance of the decoded space without counting components.
+    const center = field.start + @as(u64, field.end - field.start) * (2 * space + 1) / (2 * length);
+    runs = grid;
+    var left = runs.next().?;
+    var right: Bounds = .{};
+    var prefix = left;
+    var width: u32 = 0;
+    while (runs.next()) |run| {
+        const gap = run.start - prefix.end;
+        const mid = prefix.end + gap / 2;
+        if (gap >= 5 and gap > width and 3 * (@max(mid, center) - @min(mid, center)) <= 2 * field.height()) {
+            left = prefix;
+            right = run;
+            width = gap;
+        } else if (width != 0) right.add(run);
+        prefix.add(run);
+    }
+    if (width == 0) return null;
+    const h = @max(left.height(), right.height());
+    if (h < 6 or width > h or 4 * @abs(@as(i64, left.top) - right.top) > h or
+        4 * @abs(@as(i64, left.bottom) - right.bottom) > h) return null;
+
+    const base = (left.bottom + right.bottom + 1) / 2;
+    const area = Bounds{
+        .start = left.end + 1,
+        .end = right.start - 1,
+        .top = base - h / 3,
+        .bottom = @min(src.height, base + @max(1, h / 12)),
+    };
+    var hist: [256]u32 = @splat(0);
+    const top = base - 2 * h / 3;
+    for (top..area.top) |y| {
+        for (src.row(@intCast(y))[area.start..area.end]) |v| hist[ink(grid.paper, v)] += 1;
+    }
+    const count = (area.top - top) * (area.end - area.start);
+    const floor = quantile(&hist, count / 2);
+    const noise = quantile(&hist, count - 1 - count / 10);
+    const range = @abs(@as(i32, grid.paper) * 2 - grid.mid);
+    var peak: u32 = 0;
+    for (area.top..area.bottom) |y| {
+        for (src.row(@intCast(y))[area.start..area.end]) |v| peak = @max(peak, ink(grid.paper, v));
+    }
+    if (peak < floor + @max(16, range / 12) or peak + floor < 2 * noise) return null;
+
+    // A compact mark must have thickness in both dimensions, clear
+    // the adjacent strokes and end at the baseline. Check the rest of
+    // the gap as well so a descending comma cannot be clipped to a dot.
+    var dot: Bounds = .{};
+    var samples: usize = 0;
+    for (area.top..src.height) |y| {
+        for (area.start..area.end) |x| {
+            if (2 * ink(grid.paper, src.row(@intCast(y))[x]) < peak + floor) continue;
+            if (y >= area.bottom or y == area.top or x == area.start or x + 1 == area.end) return null;
+            dot.add(.{ .start = @intCast(x), .end = @intCast(x + 1), .top = @intCast(y), .bottom = @intCast(y + 1) });
+            samples += 1;
+        }
+    }
+    if (samples < 3 or dot.height() < 2 or dot.end - dot.start < 2 or
+        2 * @max(dot.height(), dot.end - dot.start) > h or dot.bottom + h / 4 < base) return null;
+    return .{ .area = area, .paper = grid.paper, .range = range, .floor = floor, .peak = peak };
+}
+
+fn ink(paper: u8, v: u8) u32 {
+    return @abs(@as(i16, paper) - v);
+}
+
+fn quantile(hist: *const [256]u32, rank: u32) u32 {
+    var n: u32 = 0;
+    for (hist, 0..) |freq, i| {
+        n += freq;
+        if (n > rank) return @intCast(i);
+    }
+    unreachable;
+}
+
+// Rescale the measured contrast without filling in missing samples.
+pub fn enhance(self: WeakPoint, a: std.mem.Allocator, src: GrayImage, more: bool) !GrayImage {
+    var dst = try src.clone(a);
+    const gain: u32 = if (more) 3 else 2;
+    for (self.area.top..self.area.bottom) |y| {
+        for (dst.rowMut(@intCast(y))[self.area.start..self.area.end]) |*v| {
+            const old = ink(self.paper, v.*);
+            const scaled = (old -| self.floor) * self.range * gain / (2 * (self.peak - self.floor));
+            const value: u8 = @intCast(@max(old, @min(self.range, scaled)));
+            v.* = if (self.paper >= v.*) self.paper - value else self.paper + value;
+        }
+    }
+    return dst;
+}

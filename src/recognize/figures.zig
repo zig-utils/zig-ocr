@@ -7,6 +7,7 @@ const Codec = @import("../model/codec.zig").Codec;
 
 const projection = @import("projection.zig");
 const Bounds = projection.Bounds;
+const WeakPoint = @import("WeakPoint.zig");
 
 // A decimal stop occupies very little of its advance. At small sizes
 // the paper beside it can look like a word break. Contract the middle
@@ -64,12 +65,14 @@ pub const Mark = struct {
     compact: ?Compact = null,
     index: usize,
     faint: ?Bounds = null,
+    weak: ?WeakPoint = null,
     dark: bool = true,
 
     // A one- or two-sample point can disappear at a pooling boundary.
     // Compare half and full edge coverage, extending only into the
     // measured blank columns and never below the original baseline.
     pub fn spread(self: Mark, a: std.mem.Allocator, src: GrayImage, full: bool) !GrayImage {
+        if (self.weak) |point| return point.enhance(a, src, full);
         const dot = self.faint.?;
         var dst = try src.clone(a);
         for (dot.top..dot.bottom) |y| {
@@ -173,7 +176,10 @@ pub fn measure(src: GrayImage, text: []const u8) ?Mark {
     const faint = if (mark) |i| text[i] == ' ' else true;
     if (faint and letters) return null;
     if (!faint and !letters and text[mark.?] == '.') return null;
-    return aligned(src, @intCast(text.len - @as(usize, @intFromBool(mark != null))), mark, faint, null);
+    if (aligned(src, @intCast(text.len - @as(usize, @intFromBool(mark != null))), mark, faint, null)) |field| return field;
+    if (!faint or mark == null) return null;
+    const weak = WeakPoint.find(src, mark.?, text.len) orelse return null;
+    return .{ .index = mark.?, .weak = weak };
 }
 
 // Only accept a complete, independently decoded field. Preserve every
@@ -521,4 +527,38 @@ test "contracting a decimal cell preserves ink and maps both sides to the source
     }
     for (19..22) |y| @memset(img.rowMut(@intCast(y))[18..21], 240);
     try std.testing.expect(measure(img, "3. 83") == null);
+}
+
+test "local contrast isolates a weak point between digits in either polarity" {
+    const a = std.testing.allocator;
+    var img = try GrayImage.initFill(a, 36, 26, 240);
+    defer img.deinit(a);
+    for (2..22) |y| {
+        @memset(img.rowMut(@intCast(y))[2..12], 40);
+        @memset(img.rowMut(@intCast(y))[24..34], 40);
+    }
+    try std.testing.expect(measure(img, "1 2") == null);
+    for (16..22) |y| img.rowMut(@intCast(y))[17] = 204;
+    try std.testing.expect(measure(img, "1 2") == null);
+    for (16..20) |y| img.rowMut(@intCast(y))[17] = 240;
+    img.rowMut(20)[18] = 215;
+    img.rowMut(21)[18] = 204;
+    img.rowMut(23)[17] = 204;
+    try std.testing.expect(measure(img, "1 2") == null);
+    img.rowMut(23)[17] = 240;
+    try std.testing.expect(measure(img, "1,2") == null);
+    try std.testing.expect(measure(img, "A 2") == null);
+    for (0..2) |i| {
+        const mark = measure(img, "1 2").?;
+        try std.testing.expect(mark.weak != null and mark.index == 1);
+        const low = try mark.spread(a, img, false);
+        defer low.deinit(a);
+        const high = try mark.spread(a, img, true);
+        defer high.deinit(a);
+        try std.testing.expectEqual(img.row(2)[2], low.row(21)[17]);
+        try std.testing.expect(low.row(20)[18] != high.row(20)[18]);
+        try std.testing.expectEqual(@as(u8, if (i == 0) 215 else 40), img.row(20)[18]);
+        try std.testing.expectEqualSlices(u8, img.row(20)[0..17], high.row(20)[0..17]);
+        for (img.pixels) |*v| v.* = 255 - v.*;
+    }
 }
