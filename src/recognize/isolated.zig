@@ -211,6 +211,33 @@ fn openCenter(round: Core) bool {
     return 3 * center < round.range * (round.w - 2 * (round.w / 3)) * (round.h - 2 * (round.h / 3));
 }
 
+// A light center alone fits c, u and n. Look for rim support
+// across the center third of all four sides, including faded edges.
+fn bowl(b: Core) bool {
+    if (!openCenter(b)) return false;
+    var left: u32 = 0;
+    var right: u32 = 0;
+    var top: u32 = 0;
+    var bottom: u32 = 0;
+    for (b.h / 3..b.h - b.h / 3) |row| {
+        const y: u32 = @intCast(row);
+        for (0..b.w / 3) |col| {
+            const x: u32 = @intCast(col);
+            left = @max(left, b.ink(x, y));
+            right = @max(right, b.ink(b.w - 1 - x, y));
+        }
+    }
+    for (b.w / 3..b.w - b.w / 3) |col| {
+        const x: u32 = @intCast(col);
+        for (0..b.h / 3) |row| {
+            const y: u32 = @intCast(row);
+            top = @max(top, b.ink(x, y));
+            bottom = @max(bottom, b.ink(x, b.h - 1 - y));
+        }
+    }
+    return 3 * @min(left, right, top, bottom) >= b.range;
+}
+
 // A G opens above a right-hand spur. A six joins its bowl back
 // to the left stem instead. Look for paper between stem and spur.
 fn rightSpur(b: Core) bool {
@@ -246,7 +273,7 @@ pub fn measuredInitial(a: std.mem.Allocator, src: GrayImage, box: BBox, symbol: 
         'J'
     else if (symbol == '$' and doubleCurve(b))
         'S'
-    else if (symbol == '0' and 4 * b.w >= 3 * b.h and openCenter(b))
+    else if (symbol == '0' and 4 * b.w >= 3 * b.h and bowl(b))
         'O'
     else if (symbol == '6' and rightSpur(b))
         'G'
@@ -794,7 +821,7 @@ pub fn leadingLetter(a: std.mem.Allocator, src: GrayImage, box: BBox) !?View {
     if (b.w < 3 or b.h < 5 or 2 * b.h < second.height()) return null;
     const letter: u8 = if (dottedStem(b, second.height()))
         'i'
-    else if (b.h <= second.height() + 1 and 3 * b.w >= 2 * b.h and 4 * b.w <= 5 * b.h and openCenter(b))
+    else if (b.h <= second.height() + 1 and 3 * b.w >= 2 * b.h and 4 * b.w <= 5 * b.h and bowl(b))
         'o'
     else
         return null;
@@ -870,15 +897,14 @@ pub fn capitals(a: std.mem.Allocator, src: GrayImage, box: BBox, text: []const u
         }
     }
     if (3 * (right -| left) < 2 * cap.w) return null;
-    if (!openCenter(round)) return null;
     var capital = Capital{ .index = index };
     if (!known) {
         // Both readings would change. Require an independently
-        // recognizable companion on the same cap line, so an ascender
-        // above a lowercase bowl cannot promote the whole pair.
-        if (round.y < cap.y or round.h < 7) return null;
+        // recognizable companion and a closed bowl. A one-pixel
+        // overshoot at either edge is common in rounded capitals.
+        if (round.h < 7 or cap.h > round.h + 1 or !bowl(round)) return null;
         capital.companion = companionShape(cap) orelse return null;
-    }
+    } else if (!openCenter(round)) return null;
     var bounds = pair[0];
     bounds.add(pair[1]);
     if (text.len == 3) {
@@ -940,6 +966,12 @@ test "round capitals share a cap line with a broad companion" {
         for (src.pixels) |*v| v.* = 255 - v.*;
     }
     @memset(src.rowMut(2)[13..21], 240);
+    @memset(src.rowMut(3)[13..21], 20);
+    @memset(src.rowMut(11)[13..21], 240);
+    @memset(src.rowMut(10)[13..21], 20);
+    try std.testing.expect(try capitals(a, src, box, "ro") == null);
+    @memset(src.rowMut(11)[13..21], 20);
+    @memset(src.rowMut(10)[14..20], 240);
     @memset(src.rowMut(3)[13..21], 240);
     @memset(src.rowMut(4)[13..21], 20);
     try std.testing.expect(try capitals(a, src, box, "To") == null);
@@ -1036,11 +1068,13 @@ test "an omitted leading letter needs a separate bowl or tittle on the shared ba
     }
     @memset(src.rowMut(4)[2..8], 10);
     @memset(src.rowMut(11)[2..8], 10);
-    const bowl = (try leadingLetter(a, src, box)).?;
-    defer bowl.image.deinit(a);
-    try std.testing.expectEqual(@as(u8, 'o'), bowl.kind.leading);
-    try std.testing.expectEqual(@as(u32, 6), bowl.box.x);
-    try std.testing.expectEqual(@as(u32, 26), bowl.box.w);
+    const oval = (try leadingLetter(a, src, box)).?;
+    defer oval.image.deinit(a);
+    try std.testing.expectEqual(@as(u8, 'o'), oval.kind.leading);
+    try std.testing.expectEqual(@as(u32, 6), oval.box.x);
+    try std.testing.expectEqual(@as(u32, 26), oval.box.w);
+    for (5..11) |y| src.set(7, @intCast(y), 240);
+    try std.testing.expect(try leadingLetter(a, src, box) == null);
     for (1..12) |y| {
         const row = src.rowMut(@intCast(y));
         @memset(row[2..8], 240);
