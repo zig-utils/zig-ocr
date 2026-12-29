@@ -1351,3 +1351,46 @@ The historical page `sophokle1v3soph_0011`
 still scores 72 edits above `6f245e2` on each model. As before, these
 scans have been used for error analysis and do not measure generalization
 to unseen documents.
+
+## Isolated digits and faint decimal points
+
+The fast Accelerate build at `474f0c1` read the same 54,234 regions
+and 496,768 reference characters on 636 pages as `346109b`. The models,
+line mode, beam width of one and raw scoring stayed the same.
+
+| Model | Edits | New CER | Exact regions | Better / equal / worse pages |
+|---|---:|---:|---:|---:|
+| Kraken | 136,941 → 136,890 | 27.556% | 28,664 → 28,715 | 35 / 601 / 0 |
+| Tesseract | 129,473 → 129,438 | 26.056% | 33,901 → 33,935 | 29 / 607 / 0 |
+
+* Tight crops of an isolated `1` sometimes produced `I` or `4`. The reader
+  checks for a continuous upright stroke with a short flag extending to
+  the left. It centers the original ink on two widths of paper and
+  requires the model to decode the same digit on both. This recovered
+  46 ones with Kraken and 25 with Tesseract.
+* A decimal point only one or two pixels across can disappear during
+  sampling. The reader checks for a detached mark near the baseline,
+  estimates its position from the spacing on both sides, then extends
+  its edges upward and sideways at two coverage levels. Both readings
+  must agree on the point and retain every digit and its codec mapping.
+  Kraken recovered five points and Tesseract recovered ten. For example,
+  `31 80` became `31.80`. In `284` → `2.84`, the first digit
+  still differs from the reference `3.84`.
+
+All 86 improvements were on receipts. Kraken recovered 51 exact readings
+and Tesseract recovered 34. The form and historical readings were
+unchanged. No region gained edits. A single worker reproduced every
+change and one historical control per model. All 118 checked word boxes
+stayed within the source crops.
+
+Kraken still missed 25,519 regions and Tesseract missed 20,299.
+The raw scores include reference conflicts. We used these scans for
+error analysis, so the gains describe this corpus only.
+
+The two sets of misses overlap on 17,548 regions. Among all current
+mismatches, 1,628 Kraken and 1,550 Tesseract readings have an exact
+match in at least one of the two cached upstream modes for that model.
+Those counts include shared misses. After Unicode decomposition, 161
+Kraken and 2,301 Tesseract references contain at least one character
+absent from the corresponding model's output alphabet. For the English
+Tesseract model, 2,101 of those regions are on historical pages.
