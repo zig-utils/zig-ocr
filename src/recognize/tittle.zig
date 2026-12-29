@@ -53,9 +53,16 @@ const Patch = struct {
         // plateau only once, at its rightmost column.
         const l = self.ink(x - 1, y - 1);
         const right = self.ink(x + 1, y - 1);
-        if (l > peak or right >= peak or 4 * @max(l, right) < r) return false;
-        for (y - 2..y) |row| {
-            if (3 * @max(self.ink(x - 2, @intCast(row)), self.ink(x + 2, @intCast(row))) > r) return false;
+        if (l > peak or right >= peak) return false;
+        if (kind == .offset) {
+            // A low-resolution dot may occupy just one sample. Its
+            // outside edges still need to fall below half coverage.
+            if (2 * @max(self.ink(x - 2, y - 1), self.ink(x + 2, y - 1)) > r) return false;
+        } else {
+            if (4 * @max(l, right) < r) return false;
+            for (y - 2..y) |row| {
+                if (3 * @max(self.ink(x - 2, @intCast(row)), self.ink(x + 2, @intCast(row))) > r) return false;
+            }
         }
         if (y >= 3 and 2 * self.strongest(x, y - 3) >= r) return false;
         if (3 * @min(self.strongest(x, y + 2), self.strongest(x, y + 3)) < r) return false;
@@ -73,9 +80,14 @@ const Patch = struct {
             // stroke or crossbar, not the start of a dotted stem.
             const flare = self.left(x, y + 1);
             const adjacent = @max(self.left(x, y - 1), self.left(x, y), self.left(x, y + 2));
-            return 8 * shoulder >= 8 * trough + r and
-                3 * flare >= 3 * adjacent + r and 3 * self.ink(x - 2, y + 2) <= r and
-                2 * @min(self.ink(x - 1, y + 1), self.ink(x + 1, y + 1)) < r;
+            if (3 * flare < 3 * adjacent + r or 2 * self.ink(x - 2, y + 2) >= r or
+                2 * @min(self.ink(x - 1, y + 1), self.ink(x + 1, y + 1)) >= r) return false;
+            if (8 * shoulder >= 8 * trough + r) return true;
+
+            // The serif can extend outside the three-column stem.
+            // Look for a fading dot and a stronger flare when the
+            // center of the stem alone does not regain enough ink.
+            return 2 * flare >= 2 * adjacent + r and 8 * dot >= 8 * trough + r;
         }
         if (5 * trough > 4 * shoulder or 4 * (shoulder - trough) < r) return false;
         // A continuous ascender often has a serif at its very top. A
@@ -111,7 +123,9 @@ pub fn measure(a: std.mem.Allocator, src: GrayImage, kind: Stem) !?Views {
     const paper = if (2 * sum > (@as(u64, lo) + hi) * src.pixels.len) hi else lo;
     const patch = Patch{ .image = src, .paper = paper, .range = hi - lo };
     var views: ?Views = null;
-    for (2..src.height / 2 + 1) |row| {
+    // The offset test can measure a single dot row touching the top.
+    const start: usize = if (kind == .offset) 1 else 2;
+    for (start..src.height / 2 + 1) |row| {
         const y: u32 = @intCast(row);
         for (2..src.width - 2) |col| {
             const x: u32 = @intCast(col);
@@ -219,5 +233,30 @@ test "an offset dot needs a short flare below a shallow trough" {
     try std.testing.expect(try measure(a, img, .offset) == null);
     img.rowMut(5)[5] = 240;
     img.rowMut(4)[8] = 45;
+    try std.testing.expect(try measure(a, img, .offset) == null);
+}
+
+test "a top-edge dot can fade into a flared shoulder without a full row gap" {
+    const a = std.testing.allocator;
+    var img = try GrayImage.initFill(a, 13, 9, 240);
+    defer img.deinit(a);
+    for (0..7) |y| img.set(6, @intCast(y), 40);
+    // The dot fades on the right. The serif starts two columns
+    // to the left, outside the three central samples of the stem.
+    img.set(7, 0, 120);
+    img.set(7, 1, 175);
+    img.set(4, 2, 65);
+    for (0..2) |_| {
+        const views = (try measure(a, img, .offset)).?;
+        defer views.deinit(a);
+        try std.testing.expect(views.light.row(1)[6] != views.medium.row(1)[6]);
+        try std.testing.expectEqualSlices(u8, img.row(0), views.light.row(0));
+        try std.testing.expectEqualSlices(u8, img.row(2), views.medium.row(2));
+        for (img.pixels) |*px| px.* = 255 - px.*;
+    }
+    img.set(4, 3, 80);
+    try std.testing.expect(try measure(a, img, .offset) == null);
+    img.set(4, 3, 240);
+    img.set(7, 1, 120);
     try std.testing.expect(try measure(a, img, .offset) == null);
 }
