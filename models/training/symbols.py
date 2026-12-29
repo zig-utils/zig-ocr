@@ -39,6 +39,13 @@ FIELD = Recipe(string.digits, string.punctuation, 128,
 LETTERS = Recipe(string.ascii_letters, string.digits + string.punctuation, 192,
                  (0.105, 0.42), (0.76, 1.24), 7175, 208000, 3128, 21000,
                  positive_fraction=0.8)
+# A full-height letter or a pair of fragments can look like punctuation
+# once the neighboring text has been cropped away.
+INLINE = Recipe(PRINT.symbols + MARKS.symbols,
+                "".join(ch for ch in PRINT.other if ch not in MARKS.symbols)
+                + "αβγδεζηθικλμνξοπρσςτυφχψω", 160,
+                (0.105, 0.45), (0.71, 1.3), 1623, 136000, 9011, 16000,
+                positive_fraction=0.45)
 TRAIN = FACES + ("Arial Italic", "Courier New Bold", "Georgia Bold",
                  "Times New Roman Italic", "Arial Narrow Bold", "Tahoma")
 VALIDATE = ("Microsoft Sans Serif", "Andale Mono", "Trebuchet MS Bold", "Verdana Italic")
@@ -197,6 +204,7 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     group = parser.add_mutually_exclusive_group()
     for option, recipe, help_text in (
+            ("--inline", INLINE, "verify symbols embedded in printed text"),
             ("--marks", MARKS, "train narrow punctuation"),
             ("--digits", DIGITS, "train digits against letter and punctuation negatives"),
             ("--letters", LETTERS, "train Latin letters in segmented words"),

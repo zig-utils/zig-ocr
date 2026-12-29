@@ -379,3 +379,29 @@ accepted 9,604 crops and misclassified 19 of them. Tight normalization
 can erase distinctions in height and baseline position. The word
 reader checks these against neighboring glyphs in the original image
 and keeps the original token if the proposed change affects only case.
+
+### Symbols embedded in a line
+
+A classifier trained on isolated punctuation can give a high score to
+a partial letter between two other strokes. The second classifier sees
+compact symbols and narrow marks together. Its rejection class includes
+Latin letters, lowercase Greek letters, digits, other punctuation and
+pairs of characters. Training uses 136,000 synthetic crops.
+
+```sh
+VECLIB_MAXIMUM_THREADS=1 python3.11 models/training/symbols.py --inline "$work/inline.f32"
+cmp "$work/inline.f32" src/recognize/inline.f32
+```
+
+The arrays in little-endian float32 order are the 144 × 160 input
+kernel, 160 hidden biases, 160 × 12 output kernel and 12 output biases.
+Rejection comes first, followed by the characters in `&#%$*+@?:/-`.
+The SHA-256 digest is
+`7c9baf2f6b67c0fd51cf862a053662c59c125665e123aa1560eb22ac74409d16`.
+
+On 16,000 held-out synthetic examples, 7,194 contained target symbols.
+At the trainer's two-view minimum score of 0.999, the joint classifier
+accepted 5,761 and made seven mistakes. The line reader requires a score
+of at least 0.99 from this classifier and 0.999 from the corresponding
+specialist on both views. It also checks the original character height,
+line-model alignment and neighboring tokens.
