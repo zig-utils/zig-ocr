@@ -261,6 +261,14 @@ stroke near the middle of the digits. Both classifiers must agree on
 the sign and each remaining token must align with its own ink. A
 recovered sign uses only frames before the first digit.
 
+The [numeric punctuation classifier](models/training/README.md#periods-and-commas-in-numbers)
+keeps the mark at its original height relative to nearby digits.
+A visible tail below the baseline supports a comma. To recover a
+missing point before two fractional digits, the reader requires
+separate ink and unoccupied frames. When Tesseract trims side
+margins, the reader checks the original pixels in the retained
+columns if the page coordinates identify them exactly.
+
 On forms, a solid border sometimes touches bold letters. Both engines
 can compare a reading with the border removed, keeping stem ends that
 continue through two neighboring rows. These extra passes can increase

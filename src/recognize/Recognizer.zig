@@ -2210,22 +2210,53 @@ fn predictSegment(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Netw
     return null;
 }
 
+// Recover the source columns covered by the winning time grid.
+// A scaled page box can round several columns to the same coordinate.
+// Only an unscaled box gives an exact inverse for a horizontal trim.
+fn trimmedColumns(width: u32, box: seg_types.BBox, kept: seg_types.BBox) ?@import("projection.zig").Columns {
+    if (box.w != width or kept.x < box.x or kept.w == 0) return null;
+    const start = kept.x - box.x;
+    if (start > width or kept.w > width - start) return null;
+    return .{ .start = start, .end = start + kept.w };
+}
+
+test "recover a trimmed time grid only inside an unscaled line" {
+    const box = seg_types.BBox{ .x = 120, .y = 5, .w = 40, .h = 18 };
+    var kept = seg_types.BBox{ .x = 123, .y = 6, .w = 35, .h = 16 };
+    const cols = trimmedColumns(40, box, kept).?;
+    try std.testing.expectEqual(@as(u32, 3), cols.start);
+    try std.testing.expectEqual(@as(u32, 38), cols.end);
+    try std.testing.expect(trimmedColumns(80, box, kept) == null);
+    kept.x = 119;
+    try std.testing.expect(trimmedColumns(40, box, kept) == null);
+    kept.x = 126;
+    try std.testing.expect(trimmedColumns(40, box, kept) == null);
+    kept.w = 0;
+    try std.testing.expect(trimmedColumns(40, box, kept) == null);
+}
+
 fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
     var result = try predictAligned(a, tmp, line, net, src, box, opts);
     const before = result.prediction.dec;
     errdefer before.deinit(a);
-    if (result.mapping != null or result.box.x != box.x or result.box.w != box.w or net.input_width != 0 or
+    if (result.mapping != null or net.input_width != 0 or before.spans.len == 0 or before.spans.len > 32 or src.height > 96 or
         (net.norm_mode != .tesseract_signed and (net.seg_type != .baselines or net.one_channel_mode != 'L'))) return result;
+    const trimmed = result.box.x != box.x or result.box.w != box.w;
+    const source = if (trimmed) blk: {
+        const cols = trimmedColumns(src.width, box, result.box) orelse return result;
+        break :blk try src.crop(tmp, cols.start, 0, cols.end - cols.start, src.height);
+    } else src;
+    defer if (trimmed) source.deinit(tmp);
     const field = @import("GlyphField.zig");
     const grid = field.Grid{
         .steps = result.prediction.steps,
         .scaled = result.prediction.scaled_w,
         .pad = result.prediction.pad_px,
     };
-    const replacement = try field.recognize(a, tmp, src, net.codec, before, grid) orelse
-        try @import("InlineSymbols.zig").recognize(a, tmp, src, net.codec, before, grid) orelse
-        try @import("PrintSign.zig").recognize(a, tmp, src, net.codec, before, grid) orelse
-        try @import("NumberStops.zig").recognize(a, tmp, src, net.codec, before, grid);
+    const replacement = try field.recognize(a, tmp, source, net.codec, before, grid) orelse
+        try @import("InlineSymbols.zig").recognize(a, tmp, source, net.codec, before, grid) orelse
+        try @import("PrintSign.zig").recognize(a, tmp, source, net.codec, before, grid) orelse
+        try @import("NumberStops.zig").recognize(a, tmp, source, net.codec, before, grid);
     if (replacement) |revised| {
         before.deinit(a);
         result.prediction.dec = revised;
@@ -2691,21 +2722,14 @@ fn predictSmallGlyph(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem
     const numeric = net.norm_mode == .tesseract_signed and leadingFigure(before.text);
     if (!numeric and (src.height > 20 or std.mem.indexOfAny(u8, before.text, "qvocPI") == null)) return original;
     const trimmed = original.box.x != box.x or original.box.w != box.w;
-    // A scaled page box can round several source columns to the same
-    // coordinate. Only invert an exact, unscaled horizontal crop.
-    if (trimmed and (numeric or box.w != src.width or original.box.x < box.x or
-        original.box.w == 0 or original.box.x - box.x > box.w or
-        original.box.w > box.w - (original.box.x - box.x))) return original;
+    if (trimmed and numeric) return original;
     var glyph = if (numeric) blk: {
         const runs = @import("projection.zig").Runs.init(src) orelse return original;
         if (!@import("isolated.zig").leadingFlag(runs)) return original;
         break :blk SmallGlyph.fromRuns(runs);
     } else SmallGlyph.init(src) orelse return original;
 
-    if (trimmed) {
-        const start = original.box.x - box.x;
-        glyph.window = .{ .start = start, .end = start + original.box.w };
-    }
+    if (trimmed) glyph.window = trimmedColumns(src.width, box, original.box) orelse return original;
 
     const checks: []const Stroke = if (numeric) &.{.flag} else &.{ .descender, .crossbar, .hook, .fork, .arm, .crosspiece };
     for (checks) |stroke| {
