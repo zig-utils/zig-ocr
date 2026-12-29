@@ -2117,3 +2117,41 @@ The saved Kraken 7.3 baseline and Tesseract 5.5.4 PSM 13 results had
 and more edits on 39 pages against Kraken and 7 against Tesseract.
 These scans guided development, so the comparison measures progress
 on this corpus only.
+
+## Letter codes after amounts and narrow dotted stems
+
+The fast Accelerate build at `9002513` ran 8,159 focused readings
+before processing all 54,234 regions per engine across 636 scans.
+The inputs, 496,768 reference characters, weights, line mode and beam
+width of one match `389c426`.
+
+| Model | Edits | New CER | Exact regions | Better / equal / worse pages |
+|---|---:|---:|---:|---:|
+| Kraken | 135,778 → 135,755 | 27.328% | 29,382 → 29,399 | 15 / 621 / 0 |
+| Tesseract | 128,879 → 128,853 | 25.938% | 34,444 → 34,462 | 12 / 624 / 0 |
+
+* A decimal amount can run straight into a pair of letters. Using the
+  second capital to measure both letters and restarting the recurrent
+  context at the boundary changed 25 readings. Of these, 19 became
+  exact, including `9.155R` → `9.15SR` and `0.482R` → `0.48ZR`.
+* The detached code reader now measures the complete final codec entry
+  even when it spans multiple UTF-8 bytes. A narrow curved letter can
+  also need more vertical space when read alone. These changes recovered
+  14 exact readings from 16 changes, including `7.20 §` → `7.20 S`.
+  Both code paths retain the amount's original token mappings and frames.
+* Joined letters can leave a single narrow stroke beneath a dot.
+  Checking the entire gap for a continuous stroke before varying
+  contrast changed 11 readings. Of these, 2 became exact,
+  including `Prlze` → `Prize` and `ralsed` → `raised`.
+
+Of 52 changes, 35 became exact, 14 improved partially and 3 kept the
+same edit count. No region gained edits. A single worker reproduced
+all changes and one historical control per engine. All 110 checked
+word boxes stayed within their crops.
+
+The remaining mismatch counts were 24,835 for Kraken and 19,772 for Tesseract.
+The saved Kraken 7.3 baseline and Tesseract 5.5.4 PSM 13 results had
+149,164 and 148,843 edits respectively. This build had fewer edits overall
+and more edits on 39 pages against Kraken and 7 against Tesseract.
+These scans guided development, so the comparison measures progress
+on this corpus only.
