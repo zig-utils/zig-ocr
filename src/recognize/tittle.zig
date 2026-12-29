@@ -20,13 +20,33 @@ pub const Views = struct {
         return false;
     }
 
+    // Check the changed source columns against the selected token.
+    // A blurred dot on a neighboring i can otherwise affect a later l.
+    pub fn aligned(self: Views, spans: []const @import("ctc.zig").CharSpan, i: usize, grid: @import("GlyphField.zig").Grid) bool {
+        for (0..self.light.height) |y| {
+            const a = self.light.row(@intCast(y));
+            const b = self.medium.row(@intCast(y));
+            var x: u32 = 0;
+            while (x < a.len) {
+                if (a[x] == b[x]) {
+                    x += 1;
+                    continue;
+                }
+                const start = x;
+                while (x < a.len and a[x] != b[x]) x += 1;
+                if (grid.alignedToken(spans, i, self.light.width, 0, .{ .start = start, .end = x })) return true;
+            }
+        }
+        return false;
+    }
+
     pub fn deinit(self: Views, a: std.mem.Allocator) void {
         self.light.deinit(a);
         self.medium.deinit(a);
     }
 };
 
-pub const Stem = enum { flared, straight, offset, narrow };
+pub const Stem = enum { flared, straight, offset, narrow, blurred };
 
 const Patch = struct {
     image: GrayImage,
@@ -54,7 +74,7 @@ const Patch = struct {
         const l = self.ink(x - 1, y - 1);
         const right = self.ink(x + 1, y - 1);
         if (l > peak or right >= peak) return false;
-        if (kind == .offset or kind == .narrow) {
+        if (kind == .offset or kind == .narrow or kind == .blurred) {
             // A low-resolution dot may occupy just one sample. Its
             // outside edges still need to fall below half coverage.
             if (2 * @max(self.ink(x - 2, y - 1), self.ink(x + 2, y - 1)) > r) return false;
@@ -72,6 +92,26 @@ const Patch = struct {
         const stem = self.mass(x, y + 1);
         const shoulder = @min(dot, stem);
         if (trough == 0) return false;
+        if (kind == .blurred) {
+            // Blur fills the gap above half coverage. Compare the
+            // trough with three rows of shaft so a flared top serif
+            // alone cannot establish recovery. Both the center and
+            // total ink must drop, even if the stroke shifts sideways.
+            const shaft = @min(self.ink(x, y + 1), self.ink(x, y + 2), self.ink(x, y + 3));
+            if (2 * shaft < r or 8 * self.strongest(x, y) + r > 8 * @min(shaft, peak)) return false;
+            const level = @min(shoulder, self.mass(x, y + 2), self.mass(x, y + 3));
+            if (4 * trough > 3 * level or 4 * trough + r > 4 * level) return false;
+            if (3 * @min(self.ink(x - 1, y + 1), self.ink(x + 1, y + 1)) >= 2 * r) return false;
+
+            // A compact dot has paper on each side. Reject a widening
+            // cap or a horizontal line above the measured peak.
+            const sides = self.ink(x - 2, y - 1) + self.ink(x + 2, y - 1);
+            if (3 * @max(self.ink(x - 2, y - 1), self.ink(x + 2, y - 1)) > r) return false;
+            if (y == 1) return true;
+            const a = self.ink(x - 2, y - 2);
+            const b = self.ink(x + 2, y - 2);
+            return 3 * @max(a, b) <= r and a + b + self.mass(x, y - 2) <= dot + sides;
+        }
         if (kind == .narrow) {
             // A narrow shaft can be part of a larger column run.
             // Test the entire trough for a through stroke. A shift
@@ -138,7 +178,7 @@ pub fn measure(a: std.mem.Allocator, src: GrayImage, kind: Stem) !?Views {
     const patch = Patch{ .image = src, .paper = paper, .range = hi - lo };
     var views: ?Views = null;
     // The offset test can measure a single dot row touching the top.
-    const start: usize = if (kind == .offset or kind == .narrow) 1 else 2;
+    const start: usize = if (kind == .offset or kind == .narrow or kind == .blurred) 1 else 2;
     for (start..src.height / 2 + 1) |row| {
         const y: u32 = @intCast(row);
         for (2..src.width - 2) |col| {
@@ -157,8 +197,8 @@ pub fn measure(a: std.mem.Allocator, src: GrayImage, kind: Stem) !?Views {
                 // A subpixel gap loses separation during pooling.
                 // Keep some coverage in both views, even on the
                 // stronger pass for a single-column shaft.
-                const light: u8 = @intCast(if (kind == .narrow) (ink + 4) / 8 else (weight * ink + 2) / 4);
-                const medium: u8 = @intCast(if (kind == .narrow) (3 * ink + 4) / 8 else (ink + 1) / 2);
+                const light: u8 = @intCast(if (kind == .narrow or kind == .blurred) (ink + 4) / 8 else (weight * ink + 2) / 4);
+                const medium: u8 = @intCast(if (kind == .narrow or kind == .blurred) (3 * ink + 4) / 8 else (ink + 1) / 2);
                 views.?.light.rowMut(y)[i] = if (paper == hi) hi - light else lo + light;
                 views.?.medium.rowMut(y)[i] = if (paper == hi) hi - medium else lo + medium;
             }
@@ -298,4 +338,34 @@ test "a narrow tittle needs a local gap across the whole shaft" {
     }
     img.set(7, 2, 35);
     try std.testing.expect(try measure(a, img, .narrow) == null);
+}
+
+test "a blurred dot needs a compact peak and sustained recovery down the stem" {
+    const a = std.testing.allocator;
+    var img = try GrayImage.initFill(a, 14, 11, 240);
+    defer img.deinit(a);
+    for (1..10) |y| @memset(img.rowMut(@intCast(y))[5..7], 40);
+    // The shaft stays above half coverage even in the gap.
+    @memset(img.rowMut(2)[5..7], 120);
+    const spans = [_]@import("ctc.zig").CharSpan{
+        .{ .start_t = 0, .end_t = 0, .label = 1, .prob = 1 },
+        .{ .start_t = 12, .end_t = 12, .label = 2, .prob = 1 },
+    };
+    const grid = @import("GlyphField.zig").Grid{ .steps = 22, .scaled = img.width, .pad = 4 };
+    for (0..2) |_| {
+        try std.testing.expect(try measure(a, img, .narrow) == null);
+        const views = (try measure(a, img, .blurred)).?;
+        defer views.deinit(a);
+        try std.testing.expect(views.aligned(&spans, 0, grid));
+        try std.testing.expect(!views.aligned(&spans, 1, grid));
+        try std.testing.expectEqualSlices(u8, img.row(1), views.light.row(1));
+        try std.testing.expectEqualSlices(u8, img.row(3), views.medium.row(3));
+        try std.testing.expect(views.light.at(6, 2) != views.medium.at(6, 2));
+        for (img.pixels) |*px| px.* = 255 - px.*;
+    }
+    @memset(img.rowMut(4)[5..7], 120);
+    try std.testing.expect(try measure(a, img, .blurred) == null);
+    @memset(img.rowMut(4)[5..7], 40);
+    @memset(img.rowMut(0)[4..8], 40);
+    try std.testing.expect(try measure(a, img, .blurred) == null);
 }
