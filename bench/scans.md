@@ -1616,3 +1616,43 @@ readers still won on 45 and 7 pages respectively.
 Kraken still missed 25,262 regions and Tesseract missed 20,066.
 These scans guided development, so the results measure progress
 on this corpus only.
+
+## Slashed zeros and wide base serifs
+
+The fast Accelerate build at `9541457` ran 4,323 focused readings, then
+read all 54,234 regions on 636 scans with both engines. The models, crops,
+line mode, beam width of one and 496,768 reference characters match
+`0880c85`.
+
+| Model | Edits | New CER | Exact regions | Better / equal / worse pages |
+|---|---:|---:|---:|---:|
+| Kraken | 136,584 → 136,566 | 27.491% | 28,972 → 28,990 | 14 / 622 / 0 |
+| Tesseract | 129,188 → 129,119 | 25.992% | 34,168 → 34,235 | 31 / 605 / 0 |
+
+* A slash can merge with a printed zero's rim during resizing.
+  The reader checks both sides of the oval and looks for a diagonal
+  crossing the center. It gives more weight to ink shared by the two
+  sides. Two margins confirmed 42 isolated zeros, including
+  Tesseract's `@` → `0`.
+* Inside a number, the reader adjusts only the measured digits.
+  Two contrast levels must agree on every codec entry. This recovered
+  30 zeros in 29 fields, including `5.48` → `5.40` with Kraken and `@.72` → `0.72`
+  with Tesseract.
+* A wide foot can make a printed one look like a capital I. Measuring
+  the shaft above the foot and checking for a left flag recovered
+  15 ones at two margins.
+
+The first full run exposed a regression from `2.99` to `2.09` on
+`X51007391390`. Averaging the two openings of a nine hid the ink in
+the lower opening. Checking each opening independently preserved
+`2.99` in the second full run.
+
+All 86 changes were on receipts. They removed 87 edits and brought
+85 readings into exact agreement. Tesseract improved `53.88` to
+`53.08` against `53.00`. No region gained edits. A single worker
+reproduced all changes and one historical control per engine. All 118
+checked word boxes stayed within their crops.
+
+Kraken still missed 25,244 regions and Tesseract missed 19,999.
+These scans guided development, so the results measure progress
+on this corpus only.
