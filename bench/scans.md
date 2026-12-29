@@ -2192,3 +2192,53 @@ The saved Kraken 7.3 baseline and Tesseract 5.5.4 PSM 13 results had
 and more edits on 39 pages against Kraken and 7 against Tesseract.
 These scans guided development, so the comparison measures progress
 on this corpus only.
+
+## Short and faint minus signs
+
+The fast Accelerate build at `44f09b2` ran 7,601 focused readings
+before processing all 54,234 regions per engine across 636 scans.
+The inputs, 496,768 reference characters, weights, line mode and beam
+width of one match `b4f6ddb`.
+
+| Model | Edits | New CER | Exact regions | Better / equal / worse pages |
+|---|---:|---:|---:|---:|
+| Kraken | 135,747 → 135,730 | 27.323% | 29,406 → 29,423 | 13 / 623 / 0 |
+| Tesseract | 128,823 → 128,819 | 25.931% | 34,492 → 34,496 | 4 / 632 / 0 |
+
+A faint minus can disappear at the contrast threshold of the digits.
+A short one can have a nearly square bounding box even when most of
+its ink lies on a horizontal line. The reader measures local contrast
+before the first digit and compares horizontal and vertical ink spread.
+It checks two stroke widths while keeping the digit pixels intact.
+Both readings must agree and preserve the original digit mappings.
+
+All 21 changes became exact. Kraken recovered 17 omitted signs,
+including `10.00` → `-10.00`. Tesseract recovered two omitted signs
+and two read as tildes, including `~2.66` → `-2.66`. No region gained
+edits. A single worker reproduced all changes and one historical
+control per engine. All 53 checked word boxes stayed inside their crops.
+
+The remaining mismatch counts were 24,811 for Kraken and 19,738 for Tesseract.
+The saved Kraken 7.3 baseline and Tesseract 5.5.4 PSM 13 results had
+149,164 and 148,843 edits respectively. This build had fewer edits overall
+and more edits on 39 pages against Kraken and 7 against Tesseract.
+These scans guided development, so the comparison measures progress
+on this corpus only.
+
+### Cumulative comparison with `14c2528`
+
+Matching by corpus, page, region index, crop dimensions and reference
+length gave 54,234 pairs per engine. Partial improvements count regions
+that still contain errors but need fewer character edits.
+
+| Model | Mismatches | Newly exact | Partially improved | Regions with more edits | Better / equal / worse pages |
+|---|---:|---:|---:|---:|---:|
+| Kraken | 25,419 → 24,811 | 608 | 254 | 0 | 358 / 278 / 0 |
+| Tesseract | 20,175 → 19,738 | 437 | 39 | 0 | 224 / 412 / 0 |
+
+On 2,128 receipt regions both readers returned the same text and
+differed from an uppercase reference only in case. Those differences
+still contribute 11,988 edits per engine. For example, region 14 on
+`X51005675103` shows `Cashier` and region 22 on `X51006414592` shows
+`Amount`. The references read `CASHIER` and `AMOUNT`. Agreement between
+the readers alone cannot establish which case appears in a crop.
