@@ -2289,7 +2289,11 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
         }
     }
     if (try @import("isolated.zig").capitals(tmp, src, box, before.text)) |view| {
-        if (try confirmShape(a, tmp, line, net, view, before, opts)) |result| {
+        var candidate = if (view.kind.capital.companion == null) try confirmShape(a, tmp, line, net, view, before, opts) else null;
+        if (candidate == null) {
+            candidate = try confirmShape(a, tmp, line, net, try view.letterPitch(tmp, 12), before, opts);
+        }
+        if (candidate) |result| {
             before.deinit(a);
             return result;
         }
@@ -2476,13 +2480,14 @@ fn confirmShape(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allo
     // Changing the paper margin also changes the contrast samples and
     // recurrent pitch. Require the same complete token on both grids.
     var probe: ?ctc.CharSpan = null;
+    var companion: ?ctc.CharSpan = null;
     var first_source: ?Image.GrayImage = null;
     for (view.margins) |margin| {
         // Baseline normalization can remove both vertical margins.
         // Vary the horizontal context too for a detached leading point.
         const side = switch (view.kind) {
             .point => |point| if (point.equal_margins) margin else (view.image.height + 2) / 4 + @as(u32, @intFromBool(probe != null and net.norm_mode == .kraken_invert)),
-            .capital => @max(1, view.image.height / 4),
+            .capital => |cap| if (cap.pitched) margin else @max(1, view.image.height / 4),
             else => margin,
         };
         const sample = try view.image.pad(tmp, side, margin, side, margin, view.paper);
@@ -2506,7 +2511,17 @@ fn confirmShape(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allo
             after.deinit(a);
             return null;
         }
-        const token = after.spans[if (view.kind == .capital) view.kind.capital else if (stop) after.spans.len - 1 else 0];
+        if (view.kind == .capital and view.kind.capital.companion != null) {
+            const other = after.spans[1 - view.kind.capital.index];
+            if (companion) |prior| {
+                if (prior.label != other.label or prior.mapping != other.mapping) {
+                    after.deinit(a);
+                    return null;
+                }
+            }
+            companion = other;
+        }
+        const token = after.spans[if (view.kind == .capital) view.kind.capital.index else if (stop) after.spans.len - 1 else 0];
         const text = token.text(net.codec);
         // Preserve the complete stop mapping on both passes. Changing
         // the measured cap height must not rewrite an existing letter.

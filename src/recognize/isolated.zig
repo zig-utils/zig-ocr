@@ -24,7 +24,7 @@ pub const View = struct {
     box: BBox,
     margins: [2]u32 = .{ 2, 3 },
     paper: u8 = 255,
-    kind: union(enum) { oval, closed, stem, initial: ?u8, stop, bar, capital: usize, point: struct { skip: usize, equal_margins: bool = false } } = .oval,
+    kind: union(enum) { oval, closed, stem, initial: ?u8, stop, bar, capital: Capital, point: struct { skip: usize, equal_margins: bool = false } } = .oval,
     outline: ?Core = null,
 
     // Resample the entire ink group on one horizontal grid. Both
@@ -34,6 +34,7 @@ pub const View = struct {
         const h = self.image.height;
         var result = self;
         result.image = try self.image.resizeLanczos3(a, (tenths * self.image.width + 5) / 10, h);
+        if (result.kind == .capital) result.kind.capital.pitched = true;
         result.margins = .{ (h + 5) / 10, (3 * h + 5) / 10 };
         return result;
     }
@@ -763,14 +764,46 @@ test "initial resampling retains the entire detached period mapping" {
     try std.testing.expect(!Initial.hook.confirms(codec, before, after));
 }
 
+const Capital = struct {
+    index: usize,
+    companion: ?u8 = null,
+    pitched: bool = false,
+};
+
+// A broad head alone also fits a lowercase r. Check where its
+// shaft continues below the middle arm, above any bottom serif.
+fn companionShape(cap: Core) ?u8 {
+    if (cap.h < 6 or 2 * cap.w < cap.h) return null;
+    var left = cap.w;
+    var right: u32 = 0;
+    for (3 * cap.h / 5..cap.h - @max(1, cap.h / 5)) |y| {
+        for (0..cap.w) |x| {
+            if (2 * cap.ink(@intCast(x), @intCast(y)) <= cap.range) continue;
+            left = @min(left, @as(u32, @intCast(x)));
+            right = @max(right, @as(u32, @intCast(x + 1)));
+        }
+    }
+    if (left >= right) return null;
+    if (4 * left >= cap.w and 4 * right <= 3 * cap.w + 1) return 'T';
+    if (3 * left >= cap.w) return null;
+    var arm = false;
+    for (cap.h / 3..3 * cap.h / 5) |y| {
+        if (2 * cap.ink(cap.w / 2, @intCast(y)) > cap.range) arm = true;
+    }
+    if (4 * right > 3 * cap.w) return if (arm) 'R' else null;
+    return if (arm) 'F' else 'C';
+}
+
 // A round letter has no stem of its own to establish cap height.
 // In a short pair, use a neighboring capital with a broad upper
 // stroke and check the shared baseline before normalizing margins.
 pub fn capitals(a: std.mem.Allocator, src: GrayImage, box: BBox, text: []const u8) !?View {
     if (src.height < 6 or src.height > 24 or src.width > 5 * src.height or
         (text.len != 2 and !(text.len == 3 and (text[2] == '.' or text[2] == ':')))) return null;
-    const index: usize = if (std.ascii.isUpper(text[0])) 1 else 0;
-    if (!std.ascii.isUpper(text[1 - index]) or (text[index] != 'o' and text[index] != '0')) return null;
+    const index: usize = if (text[0] == 'o' or text[0] == '0') 0 else 1;
+    if (text[index] != 'o' and text[index] != '0') return null;
+    const known = std.ascii.isUpper(text[1 - index]);
+    if (!known and (text[index] != 'o' or !std.ascii.isLower(text[1 - index]))) return null;
     var runs = Runs.init(src) orelse return null;
     const pair = [_]@import("projection.zig").Bounds{ runs.next() orelse return null, runs.next() orelse return null };
     const round = Core.fromRun(runs, pair[index]);
@@ -792,6 +825,14 @@ pub fn capitals(a: std.mem.Allocator, src: GrayImage, box: BBox, text: []const u
     }
     if (3 * (right -| left) < 2 * cap.w) return null;
     if (!openCenter(round)) return null;
+    var capital = Capital{ .index = index };
+    if (!known) {
+        // Both readings would change. Require an independently
+        // recognizable companion on the same cap line, so an ascender
+        // above a lowercase bowl cannot promote the whole pair.
+        if (round.y < cap.y or round.h < 7) return null;
+        capital.companion = companionShape(cap) orelse return null;
+    }
     var bounds = pair[0];
     bounds.add(pair[1]);
     if (text.len == 3) {
@@ -802,7 +843,7 @@ pub fn capitals(a: std.mem.Allocator, src: GrayImage, box: BBox, text: []const u
     if (runs.next() != null) return null;
     const width = bounds.end - bounds.start;
     return .{
-        .kind = .{ .capital = index },
+        .kind = .{ .capital = capital },
         .image = try src.crop(a, bounds.start, bounds.top, width, bounds.height()),
         .box = project(src.width, bounds.start, width, box),
         .margins = .{ 0, (bounds.height() + 5) / 10 },
@@ -810,12 +851,16 @@ pub fn capitals(a: std.mem.Allocator, src: GrayImage, box: BBox, text: []const u
     };
 }
 
-pub fn confirmsCapital(index: usize, codec: @import("../model/codec.zig").Codec, before: @import("ctc.zig").DecodedSequence, after: @import("ctc.zig").DecodedSequence) bool {
+pub fn confirmsCapital(capital: Capital, codec: @import("../model/codec.zig").Codec, before: @import("ctc.zig").DecodedSequence, after: @import("ctc.zig").DecodedSequence) bool {
+    const index = capital.index;
     if (before.spans.len != before.text.len or index >= before.spans.len or after.spans.len != before.spans.len or after.confidence < 80) return false;
     for (before.spans, after.spans, 0..) |old, new, i| {
         if (!std.mem.eql(u8, old.text(codec), before.text[i..][0..1])) return false;
         if (i == index) {
             if (new.prob < 0.85 or !std.mem.eql(u8, new.text(codec), "O")) return false;
+        } else if (i == 1 - index and capital.companion != null) {
+            const text = new.text(codec);
+            if (new.prob < 0.85 or text.len != 1 or text[0] != capital.companion.?) return false;
         } else if (old.label != new.label or old.mapping != new.mapping) return false;
     }
     return true;
@@ -838,9 +883,12 @@ test "round capitals share a cap line with a broad companion" {
     for (0..2) |_| {
         const view = (try capitals(a, src, box, "To")).?;
         defer view.image.deinit(a);
-        try std.testing.expectEqual(@as(usize, 1), view.kind.capital);
+        try std.testing.expectEqual(@as(usize, 1), view.kind.capital.index);
         try std.testing.expectEqual(@as(u32, 14), view.box.x);
         try std.testing.expectEqual(@as(u32, 38), view.box.w);
+        const pair = (try capitals(a, src, box, "ro")).?;
+        defer pair.image.deinit(a);
+        try std.testing.expectEqual(@as(?u8, 'T'), pair.kind.capital.companion);
         try std.testing.expect(try capitals(a, src, box, "10") == null);
         try std.testing.expect(try capitals(a, src, box, "To.") == null);
         for (src.pixels) |*v| v.* = 255 - v.*;
@@ -849,6 +897,7 @@ test "round capitals share a cap line with a broad companion" {
     @memset(src.rowMut(3)[13..21], 240);
     @memset(src.rowMut(4)[13..21], 20);
     try std.testing.expect(try capitals(a, src, box, "To") == null);
+    try std.testing.expect(try capitals(a, src, box, "ro") == null);
     @memset(src.rowMut(2)[13..21], 20);
     @memset(src.rowMut(2)[2..10], 240);
     @memset(src.rowMut(2)[5..7], 20);
@@ -899,4 +948,31 @@ test "an initial spur needs paper between the stem and the right crossbar" {
     try std.testing.expectEqual(@as(?u8, 'G'), view.kind.initial);
     @memset(src.rowMut(6)[3..6], 20);
     try std.testing.expect(try measuredInitial(a, src, box, '6') == null);
+}
+
+test "both letters in a remeasured pair must match their full codec entries" {
+    const ctc = @import("ctc.zig");
+    const a = std.testing.allocator;
+    const codec = try @import("../model/codec.zig").Codec.initFromMappings(a, &.{
+        .{ .text = "r", .ids = &.{ 1, 2 } }, .{ .text = "T", .ids = &.{ 1, 3 } },
+        .{ .text = "o", .ids = &.{ 4, 2 } }, .{ .text = "O", .ids = &.{ 4, 3 } },
+        .{ .text = "F", .ids = &.{ 1, 4 } },
+    }, 5, .nfc, .kraken);
+    defer codec.deinit(a);
+    var prior = [_]ctc.CharSpan{
+        .{ .label = 1, .mapping = 0, .start_t = 0, .end_t = 1, .prob = 1 },
+        .{ .label = 4, .mapping = 2, .start_t = 3, .end_t = 4, .prob = 1 },
+    };
+    var next = prior;
+    next[0].mapping = 1;
+    next[1].mapping = 3;
+    var x = "ro".*;
+    var y = "TO".*;
+    const before = ctc.DecodedSequence{ .text = &x, .spans = &prior, .confidence = 95, .entropy = 0.03 };
+    const after = ctc.DecodedSequence{ .text = &y, .spans = &next, .confidence = 90, .entropy = 0.05 };
+    const pair = Capital{ .index = 1, .companion = 'T' };
+    try std.testing.expect(confirmsCapital(pair, codec, before, after));
+    try std.testing.expect(!confirmsCapital(.{ .index = 1 }, codec, before, after));
+    next[0].mapping = 4;
+    try std.testing.expect(!confirmsCapital(pair, codec, before, after));
 }
