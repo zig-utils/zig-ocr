@@ -87,13 +87,18 @@ fn smallPrint(src: GrayImage, text: []const u8) ?WordGap {
 // and isolated suffixes out of this tighter pitch check.
 pub fn inWord(self: WordGap, text: []const u8) ?WordGap {
     const at = self.index;
-    if (self.expansion != null or self.scale != 18) return null;
-    // In a fixed cell the extra side bearings on a narrow letter
-    // survive modest compression. Use a tighter pair of grids.
-    if (self.fixed_pitch) return .{ .index = at, .scale = 14 };
-    if (at == 0 or at + 2 >= text.len or
-        !std.ascii.isLower(text[at - 1]) or !std.ascii.isLower(text[at + 1])) return null;
-    return contracted(at);
+    if (self.expansion != null) return null;
+    // Start with the least compression that can resolve a break.
+    // A tighter grid can merge neighboring letters in small print.
+    if (self.scale == 18 and at > 0 and at + 2 < text.len and
+        std.ascii.isLower(text[at - 1]) and std.ascii.isLower(text[at + 1]))
+    {
+        return .{ .index = at, .scale = 16, .fixed_pitch = self.fixed_pitch };
+    }
+    // A narrow glyph in a fixed cell can retain wide side bearings
+    // even on the intermediate grid.
+    if (self.fixed_pitch and self.scale > 14) return .{ .index = at, .scale = 14 };
+    return null;
 }
 
 pub fn contracted(at: usize) WordGap {
@@ -321,8 +326,9 @@ test "a repeated small gap permits a pitch check but an isolated wide gap does n
         try std.testing.expectEqual(@as(usize, 2), gap.index);
         try std.testing.expect(gap.expansion == null);
         const tight = gap.inWord("ab cde").?;
-        try std.testing.expect(tight.inWord("ab cde") == null);
+        try std.testing.expectEqual(@as(u32, 16), tight.scale);
         const variable = WordGap{ .index = 2 };
+        try std.testing.expect(variable.inWord("ab cde").?.inWord("ab cde") == null);
         try std.testing.expect(variable.inWord("AB CDE") == null);
         try std.testing.expect(variable.inWord("ab c") == null);
         const enlarged = try src.resizeLanczos3(a, 68, 28);
@@ -396,6 +402,11 @@ test "uniform letter centers distinguish paired narrow stems from a full space" 
             if (shift == 0) {
                 const gap = measure(img, "let ter").?;
                 try std.testing.expect(gap.fixed_pitch);
+                const medium = gap.inWord("let ter").?;
+                try std.testing.expectEqual(@as(u32, 16), medium.scale);
+                const narrow = medium.inWord("let ter").?;
+                try std.testing.expectEqual(@as(u32, 14), narrow.scale);
+                try std.testing.expect(narrow.inWord("let ter") == null);
                 try std.testing.expectEqual(@as(usize, 3), gap.index);
                 try std.testing.expect(measure(img, "let term") == null);
                 try std.testing.expect(measure(img, "one Two") == null);

@@ -2276,8 +2276,12 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
             }
         },
         .gap => |gap| {
-            const joined = gap.inWord(before.text) orelse return original;
-            candidate = try confirmField(a, tmp, line, net, src, box, opts, before, .{ .gap = joined });
+            var current = gap;
+            while (current.inWord(before.text)) |joined| {
+                candidate = try confirmField(a, tmp, line, net, src, box, opts, before, .{ .gap = joined });
+                if (candidate != null) break;
+                current = joined;
+            }
         },
         .mark => |mark| {
             var alternate = mark;
