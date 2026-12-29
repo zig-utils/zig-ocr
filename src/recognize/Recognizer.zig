@@ -2235,6 +2235,17 @@ test "recover a trimmed time grid only inside an unscaled line" {
     try std.testing.expect(trimmedColumns(40, box, kept) == null);
 }
 
+const AmountReader = struct {
+    net: *const Network,
+    opts: ReadOptions,
+
+    pub fn read(self: AmountReader, tmp: std.mem.Allocator, image: Image.GrayImage) !ctc.DecodedSequence {
+        const box = seg_types.BBox{ .x = 0, .y = 0, .w = image.width, .h = image.height };
+        const local = try predictFields(tmp, tmp, tmp, self.net, image, box, self.opts);
+        return local.prediction.dec;
+    }
+};
+
 fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
     var result = try predictAligned(a, tmp, line, net, src, box, opts);
     const before = result.prediction.dec;
@@ -2254,6 +2265,7 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
         .pad = result.prediction.pad_px,
     };
     const replacement = try field.recognize(a, tmp, source, net.codec, before, grid) orelse
+        try @import("PrintedAmount.zig").recognize(a, tmp, source, net.codec, before, grid, AmountReader{ .net = net, .opts = opts }) orelse
         try @import("InlineSymbols.zig").recognize(a, tmp, source, net.codec, before, grid) orelse
         try @import("NumberStops.zig").recognize(a, tmp, source, net.codec, before, grid);
     if (replacement) |revised| {

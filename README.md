@@ -249,6 +249,16 @@ It can revise one uncertain token when the field classifier has support
 from another digit or the classifier trained to distinguish letters.
 Replacing a letter always needs agreement from both classifiers.
 
+When a quantity shares a line with a price or an item number, the
+reader checks their digits separately. It keeps the operator and
+any spaces on their original frames. For a prefixed amount or a
+price, two readings of the isolated decimal can also confirm an
+ambiguous glyph. They must preserve the decimal separator and
+every existing digit, and the numeric classifier must agree.
+A capital just before a period can belong to an abbreviation.
+The reader checks for a matching digit after the period with
+similar dimensions and ink at the center.
+
 In a printed Latin word, the [letter classifier](models/training/README.md#letters-in-printed-words)
 can revise a single uncertain token. Each token has to align with a
 separate group of ink columns and at least two other letters must
