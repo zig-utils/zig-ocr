@@ -1020,6 +1020,93 @@ fn xyCutRecursive(
     try extractHorizontalProjectionLines(allocator, bin.*, x0, x1, y0, y1, opts, out);
 }
 
+// Overlapping ascenders and descenders can join an entire paragraph into
+// one band. Find repeated line spacing from the dense bodies of the lines
+// before measuring band heights. The mask itself retains all of the ink.
+const LineBody = struct {
+    start: usize,
+    end: usize,
+    peak: u32,
+
+    fn center(self: LineBody) usize {
+        return (self.start + self.end) / 2;
+    }
+
+    fn valley(a: LineBody, b: LineBody, rows: []const u32) ?usize {
+        if (a.end >= b.start) return null;
+        const gap = rows[a.end..b.start];
+        const min, const max = std.mem.minMax(u32, gap);
+        // Uniform, nonempty support between crossbars is consistent
+        // with a vertical stem, not a separate line of print.
+        if (min != 0 and min == max) return null;
+        // Require the same contrast as a double-line split, on both sides.
+        if (min * 100 > @min(a.peak, b.peak) * 28) return null;
+        // Break ties towards the middle so neither box absorbs the gap.
+        const mid = gap.len / 2;
+        for (0..mid + 1) |d| {
+            if (gap[mid - d] == min) return a.end + mid - d;
+            if (mid + d < gap.len and gap[mid + d] == min) return a.end + mid + d;
+        }
+        unreachable;
+    }
+
+    fn separate(a: LineBody, b: LineBody, c: LineBody, rows: []u32) void {
+        const left = a.valley(b, rows) orelse return;
+        const right = b.valley(c, rows) orelse return;
+        rows[left] = 0;
+        rows[right] = 0;
+    }
+};
+
+fn separateLineBodies(rows: []u32, min_ink: u32, min_height: u32) void {
+    if (rows.len == 0) return;
+    var sum: u64 = 0;
+    for (rows) |row| sum += row;
+    const mean = sum / rows.len;
+    if (mean < min_ink) return;
+    var first: ?LineBody = null;
+    var prev: ?LineBody = null;
+    var y: usize = 0;
+    while (y < rows.len) {
+        if (rows[y] <= mean) {
+            y += 1;
+            continue;
+        }
+        const start = y;
+        while (y < rows.len and rows[y] > mean) y += 1;
+        if (y - start < min_height) continue;
+        const body = LineBody{ .start = start, .end = y, .peak = std.mem.max(u32, rows[start..y]) };
+        if (first) |a| {
+            const b = prev.?;
+            // Interpolating the two outer centers must land inside the
+            // middle body. An isolated tall heading supplies no pitch.
+            const predicted = (a.center() + body.center()) / 2;
+            if (predicted >= b.start and predicted < b.end) {
+                a.separate(b, body, rows);
+            } else {
+                // A short line can be entirely below the paragraph mean.
+                // Test the intermediate position only when one measured
+                // pitch fits twice, and require a full core and both valleys.
+                const pitch = b.center() - a.center();
+                const mid = (b.center() + body.center()) / 2;
+                const start_mid = mid -| min_height / 2;
+                const end_mid = start_mid + min_height;
+                const expected = b.center() + pitch;
+                if (start_mid >= b.end and end_mid <= body.start and
+                    expected >= start_mid and expected < end_mid)
+                {
+                    const core = rows[start_mid..end_mid];
+                    if (core.len != 0 and std.mem.min(u32, core) >= min_ink) {
+                        b.separate(.{ .start = start_mid, .end = end_mid, .peak = std.mem.max(u32, core) }, body, rows);
+                    }
+                }
+            }
+        }
+        first = prev;
+        prev = body;
+    }
+}
+
 fn extractHorizontalProjectionLines(
     allocator: std.mem.Allocator,
     bin: Image.GrayImage,
@@ -1043,6 +1130,7 @@ fn extractHorizontalProjectionLines(
     }
 
     const min_ink: u32 = @max(2, (x1 - x0) / 110);
+    separateLineBodies(row_ink, min_ink, opts.min_line_height);
     var in_line = false;
     var ly0: u32 = 0;
     for (0..h) |dy| {
@@ -1422,4 +1510,64 @@ test "pageseg splits two columns separated by a tilted double vertical divider" 
     try std.testing.expect(seg.lines[1].bbox.x + seg.lines[1].bbox.w <= 296);
     try std.testing.expect(seg.lines[2].bbox.x >= 312);
     try std.testing.expect(seg.lines[3].bbox.x >= 312);
+}
+
+test "pageseg separates regular lines even when every row gap contains ink" {
+    const a = std.testing.allocator;
+    var page = try Image.GrayImage.initFill(a, 240, 160, 255);
+    defer page.deinit(a);
+    for (0..5) |i| {
+        const top: u32 = 12 + @as(u32, @intCast(i)) * 30;
+        // Solid x-height, with descenders and ascenders that overlap in
+        // the projection but occupy different horizontal positions.
+        for (top..top + 14) |y| {
+            for (0..10) |j| @memset(page.rowMut(@intCast(y))[12 + 20 * j ..][0..12], 0);
+        }
+        if (i != 4) {
+            for (top + 14..top + 23) |y| @memset(page.rowMut(@intCast(y))[12..16], 0);
+            for (top + 21..top + 30) |y| @memset(page.rowMut(@intCast(y))[72..76], 0);
+        }
+    }
+    const layout = try segment(a, page, .{ .mode = .block, .suppress_rules = false });
+    defer layout.deinit(a);
+    try std.testing.expectEqual(5, layout.lines.len);
+    for (layout.lines, 0..) |l, i| {
+        const center = 19 + i * 30;
+        try std.testing.expect(l.bbox.y <= center and l.bbox.y + l.bbox.h > center);
+        try std.testing.expect(l.bbox.y + l.bbox.h < center + 30);
+        try std.testing.expect(l.bbox.x <= 12 and l.bbox.x + l.bbox.w >= 204);
+    }
+}
+
+test "pageseg keeps short paragraph endings on the measured line grid" {
+    const a = std.testing.allocator;
+    var page = try Image.GrayImage.initFill(a, 250, 180, 255);
+    defer page.deinit(a);
+    for (0..6) |i| {
+        const top = 8 + i * 30;
+        const end: usize = if (i == 3) 32 else 200;
+        for (top..top + 14) |y| @memset(page.rowMut(@intCast(y))[8..end], 0);
+    }
+    for (82..92) |y| @memset(page.rowMut(@intCast(y))[12..15], 0);
+    for (90..98) |y| @memset(page.rowMut(@intCast(y))[20..23], 0);
+    const layout = try segment(a, page, .{ .mode = .column, .suppress_rules = false });
+    defer layout.deinit(a);
+    try std.testing.expectEqual(6, layout.lines.len);
+    try std.testing.expect(layout.lines[3].bbox.w < page.width / 2);
+}
+
+test "pageseg keeps large block lettering joined by straight stems" {
+    const a = std.testing.allocator;
+    var page = try Image.GrayImage.initFill(a, 190, 110, 255);
+    defer page.deinit(a);
+    for (0..3) |letter| {
+        const x = 10 + letter * 60;
+        for (10..100) |y| @memset(page.rowMut(@intCast(y))[x .. x + 8], 0);
+        for ([_]u32{ 10, 50, 90 }) |top| {
+            for (top..top + 10) |y| @memset(page.rowMut(@intCast(y))[x .. x + 48], 0);
+        }
+    }
+    const layout = try segment(a, page, .{ .mode = .block, .suppress_rules = false });
+    defer layout.deinit(a);
+    try std.testing.expectEqual(1, layout.lines.len);
 }
