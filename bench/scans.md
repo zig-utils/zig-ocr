@@ -1690,3 +1690,45 @@ per engine. All 109 checked word boxes stayed within their crops.
 Kraken still missed 25,199 regions and Tesseract missed 19,972.
 These scans guided development, so the results measure progress
 on this corpus only.
+
+## Slashes, minus signs and decimal points in numeric fields
+
+The final fast Accelerate build at `1842506` ran 1,444 focused readings before
+both engines read all 54,234 regions on 636 scans. The models, line mode,
+beam width of one, crops and 496,768 reference characters match `9b770cb`.
+
+| Model | Edits | New CER | Exact regions | Better / equal / worse pages |
+|---|---:|---:|---:|---:|
+| Kraken | 136,517 → 136,493 | 27.476% | 29,035 → 29,059 | 16 / 620 / 0 |
+| Tesseract | 129,092 → 129,071 | 25.982% | 34,262 → 34,281 | 19 / 617 / 0 |
+
+* A leading slash can take up the width of a seven. The reader checks
+  for a continuous diagonal without a top bar. Two horizontal scales
+  agreed on 12 slashes and preserved every following digit, including
+  Kraken’s `716` → `/16`.
+* Tight crops left too little paper before some minus signs. Restoring
+  that margin and measuring the sign separately from the digits recovered
+  11 signs, including `10.00` → `-10.00`. The reader maps both the added
+  margin and the change in spacing back to the source.
+* The reader now measures small decimal points relative to digit height.
+  It samples a narrow point at two widths within its own gap and keeps
+  the lower edge fixed. This recovered 13 missing points and corrected
+  10 comma readings. Tesseract recovered `5.00` from `500` and
+  `4.40` from `4,40`.
+
+The first full run introduced a decimal in `13` on page
+`Wecklein1894_0016`, region 23. The ink between the digits ended at
+the baseline, but the estimated digit advances were 27 and 44 pixels.
+The reader now requires comparable advances before inserting a point
+from a mark spanning more than two pixels on both axes. The second
+full run restored `13`. All other raw readings matched the first run.
+
+Of 46 changes, 45 reduced the edit count and 43 became exact. On
+page `83624198`, region 41 shows `/335`. Kraken changed `7335` to `/335`,
+which ties against the supplied `335-` reference. No region gained edits.
+One worker reproduced the changed readings and one historical control
+per engine. All 78 checked word boxes stayed within their crops.
+
+Kraken still missed 25,175 regions and Tesseract missed 19,953.
+These scans guided development, so the results measure progress
+on this corpus only.
