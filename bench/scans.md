@@ -1578,3 +1578,41 @@ control per engine. All 219 checked word boxes stayed within their crops.
 
 Kraken still missed 25,277 regions and Tesseract missed 20,069. These scans guided
 development, so the results measure progress on this corpus only.
+
+## Clipped descenders, faint crossbars and leading digits
+
+The fast Accelerate build at `941841c` ran 9,283 focused readings before
+both engines read all 54,234 regions from 636 scans. The models, crops,
+496,768 reference characters, line mode and beam width of one match
+`95708e5`.
+
+| Model | Edits | New CER | Exact regions | Better / equal / worse pages |
+|---|---:|---:|---:|---:|
+| Kraken | 136,606 → 136,584 | 27.495% | 28,957 → 28,972 | 18 / 618 / 0 |
+| Tesseract | 129,192 → 129,188 | 26.006% | 34,165 → 34,168 | 4 / 632 / 0 |
+
+* In 8 readings, a descender reached the bottom edge. Adding paper
+  below the stroke before scaling resolved the hook in words such
+  as `Aqency` → `Agency`.
+* In 15 readings, a faint horizontal stroke lay between two curves
+  within the predicted letter. Increasing vertical contrast resolved
+  the crossbar, including `seoms` → `seems`.
+* In 3 numeric fields, the leading digit had a short flag above a
+  continuous stem. Two narrower pitches resolved `48.02` → `18.02`.
+  In `465,00` → `165,00`, the comma still differed from the reference
+  `165.00`.
+
+Each change required agreement on the same single codec substitution
+in two distinct views. All 26 changes removed one edit and 18 made the
+entire region exact. No region gained edits. Historical lines stayed
+unchanged. A single worker reproduced all changes and one historical
+control per engine. All 60 checked word boxes stayed within their crops.
+
+Against the saved upstream readings on the same crops, Kraken 7.3
+in baseline mode had 149,164 edits and Tesseract 5.5.4 in PSM 13 had
+148,843. Both zig-ocr runs had fewer edits overall. The upstream
+readers still won on 45 and 7 pages respectively.
+
+Kraken still missed 25,262 regions and Tesseract missed 20,066.
+These scans guided development, so the results measure progress
+on this corpus only.
