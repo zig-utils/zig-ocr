@@ -2278,7 +2278,16 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
         }
     }
     if (try @import("isolated.zig").leadingPoint(tmp, src, box, before.text)) |view| {
-        if (try confirmShape(a, tmp, line, net, view, before, opts)) |result| {
+        var candidate = try confirmShape(a, tmp, line, net, view, before, opts);
+        if (candidate == null) {
+            candidate = try confirmShape(a, tmp, line, net, view.pointContext(), before, opts);
+        }
+        if (candidate == null) {
+            if (try view.pointPitch(tmp, signed)) |adjusted| {
+                candidate = try confirmShape(a, tmp, line, net, adjusted, before, opts);
+            }
+        }
+        if (candidate) |result| {
             before.deinit(a);
             return result;
         }
@@ -2450,7 +2459,7 @@ fn confirmShape(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allo
         // Baseline normalization can remove both vertical margins.
         // Vary the horizontal context too for a detached leading point.
         const side = switch (view.kind) {
-            .point => (view.image.height + 2) / 4 + @as(u32, @intFromBool(probe != null and net.norm_mode == .kraken_invert)),
+            .point => |point| if (point.equal_margins) margin else (view.image.height + 2) / 4 + @as(u32, @intFromBool(probe != null and net.norm_mode == .kraken_invert)),
             .capital => @max(1, view.image.height / 4),
             else => margin,
         };
@@ -2464,7 +2473,7 @@ fn confirmShape(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allo
         const after = pred.dec;
         const stop = view.kind == .stop;
         const matches = if (view.kind == .point)
-            figures.confirmsLeadingPoint(net.codec, dec, after, view.kind.point)
+            figures.confirmsLeadingPoint(net.codec, dec, after, view.kind.point.skip)
         else if (view.kind == .capital)
             @import("isolated.zig").confirmsCapital(view.kind.capital, net.codec, dec, after)
         else if (stop)

@@ -24,8 +24,33 @@ pub const View = struct {
     box: BBox,
     margins: [2]u32 = .{ 2, 3 },
     paper: u8 = 255,
-    kind: union(enum) { oval, closed, stem, initial, stop, bar, capital: usize, point: usize } = .oval,
+    kind: union(enum) { oval, closed, stem, initial, stop, bar, capital: usize, point: struct { skip: usize, equal_margins: bool = false } } = .oval,
     outline: ?Core = null,
+
+    // A leading point has no previous digit to anchor the horizontal
+    // margin. Compare equal paper on all four sides while keeping the
+    // mark and the digits on one shared grid.
+    pub fn pointContext(self: View) View {
+        const h = self.image.height;
+        var result = self;
+        result.kind.point.equal_margins = true;
+        const margin = (h + 2) / 5;
+        result.margins = .{ margin, @max(margin + 1, (3 * h + 5) / 10) };
+        return result;
+    }
+
+    // A narrow point can collapse into a single horizontal sample
+    // during baseline normalization. On the signed grid, an over-wide
+    // point instead resembles a short dash.
+    pub fn pointPitch(self: View, a: std.mem.Allocator, signed: bool) !?View {
+        var result = self;
+        const img = self.image;
+        const width = if (signed) (4 * img.width + 2) / 5 else (6 * img.width + 2) / 5;
+        if (width > Image.max_image_dim or width == img.width) return null;
+        result.image = try img.resizeLanczos3(a, width, img.height);
+        result.kind.point.equal_margins = true;
+        return result;
+    }
 
     // Resample from the original pixels, never from the narrower grid.
     // Otherwise the two openings may have already merged with the rim.
@@ -61,7 +86,7 @@ pub fn leadingPoint(a: std.mem.Allocator, src: GrayImage, box: BBox, text: []con
         .box = project(src.width, b.start, width, box),
         .margins = .{ (h + 5) / 10, @max((h + 5) / 10 + 1, (2 * h + 5) / 10) },
         .paper = point.paper,
-        .kind = .{ .point = point.skip },
+        .kind = .{ .point = .{ .skip = point.skip } },
     };
 }
 
@@ -751,4 +776,31 @@ test "round capitals share a cap line with a broad companion" {
     @memset(src.rowMut(2)[5..7], 20);
     @memset(src.rowMut(11)[2..10], 20);
     try std.testing.expect(try capitals(a, src, box, "L0") == null);
+}
+
+test "point context and digit pitch preserve the original field extent" {
+    const a = std.testing.allocator;
+    var img = try GrayImage.initFill(a, 27, 17, 220);
+    defer img.deinit(a);
+    for (3..13) |y| {
+        @memset(img.rowMut(@intCast(y))[8..12], 30);
+        @memset(img.rowMut(@intCast(y))[15..20], 30);
+    }
+    for (11..13) |y| @memset(img.rowMut(@intCast(y))[2..5], 30);
+    @memset(img.rowMut(15), 30);
+    const box = BBox{ .x = 10, .y = 5, .w = 27, .h = 17 };
+    const view = (try leadingPoint(a, img, box, "283")).?;
+    defer view.image.deinit(a);
+    const context = view.pointContext();
+    try std.testing.expectEqual([2]u32{ 2, 3 }, context.margins);
+    try std.testing.expectEqual(@as(usize, 1), context.kind.point.skip);
+    try std.testing.expectEqual(@as(u32, 12), context.box.x);
+    try std.testing.expectEqual(@as(u32, 18), context.box.w);
+    for ([_]bool{ false, true }) |signed| {
+        const sample = (try view.pointPitch(a, signed)).?;
+        defer sample.image.deinit(a);
+        try std.testing.expectEqual(signed, sample.image.width < view.image.width);
+        try std.testing.expectEqual(context.box, sample.box);
+        try std.testing.expectEqual(context.kind.point, sample.kind.point);
+    }
 }
