@@ -2512,14 +2512,20 @@ fn confirmStroke(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.All
             .fork => "y",
             .crossbar => "e",
         };
-        if (token.prob < 0.9 or !std.mem.eql(u8, token.text(net.codec), expected) or
+        // Shifting a clipped tail changes how much of its peak lands
+        // in one frame. Require majority support on both grids and a
+        // strong peak on at least one of them.
+        const tail = stroke == .fork or stroke == .hook;
+        const threshold: f32 = if (tail) 0.5 else 0.9;
+        if (token.prob < threshold or !std.mem.eql(u8, token.text(net.codec), expected) or
             !stroke.supported(glyph, grid, i, net))
         {
             after.deinit(a);
             return null;
         }
         if (probe) |first| {
-            if (index == i and first.label == token.label and first.mapping == token.mapping and !sameSource(source, result.prediction.source)) return result;
+            if (index == i and first.label == token.label and first.mapping == token.mapping and
+                @max(first.prob, token.prob) >= 0.9 and !sameSource(source, result.prediction.source)) return result;
         }
         probe = token;
         index = i;
