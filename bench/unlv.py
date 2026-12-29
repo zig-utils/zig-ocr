@@ -1,0 +1,105 @@
+"""Score entire UNLV zones, including line segmentation within each zone."""
+import argparse
+import json
+from pathlib import Path
+import resource
+import subprocess
+import sys
+import tempfile
+import time
+
+from PIL import Image
+from rapidfuzz.distance import Levenshtein
+
+
+def zones(root):
+    for path in sorted(root.glob("*.uzn")):
+        boxes = path.read_text().splitlines()
+        # Three line feeds separate zones. Only discard the file terminator.
+        texts = path.with_suffix(".txt").read_text().removesuffix("\n").split("\n\n\n")
+        if len(texts) == len(boxes) + 1 and not texts[-1].strip():
+            texts.pop()  # optional final zone separator followed by whitespace
+        with Image.open(path.with_suffix(".tif")) as page:
+            for box, text in zip(boxes, texts, strict=True):
+                x, y, w, h = map(int, box.split()[:4])
+                if min(x, y) < 0 or min(w, h) <= 0 or x + w > page.width or y + h > page.height:
+                    raise ValueError(f"{path}: invalid zone {box}")
+                yield path.stem, text, page.crop((x, y, x + w, y + h)).convert("L")
+
+
+def native(model, images):
+    import tesserocr as tess
+
+    model = Path(model).resolve(strict=True)
+    if model.suffix != ".traineddata":
+        raise ValueError("Expected a .traineddata model")
+    texts = []
+    start = time.perf_counter()
+    with tess.PyTessBaseAPI(path=str(model.parent), lang=model.stem,
+                           oem=tess.OEM.LSTM_ONLY, psm=tess.PSM.SINGLE_BLOCK) as api:
+        for image in images:
+            api.SetImage(image)
+            texts.append(api.GetUTF8Text().removesuffix("\n"))
+    return texts, time.perf_counter() - start, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+
+
+def recognize(args, folder, images):
+    jobs = folder / "jobs.jsonl"
+    with jobs.open("w") as f:
+        for i, image in enumerate(images):
+            path = folder / f"{i}.png"
+            image.save(path)
+            print(json.dumps({"path": str(path)}), file=f)
+    start = time.perf_counter()
+    output = subprocess.check_output([
+        args.ocr, "read", "--batch", jobs, "--mode", "block", "--threads", "1",
+        "--beam-width", "1", "-m", args.model,
+    ])
+    elapsed = time.perf_counter() - start
+    peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+    results = json.loads(output)["results"]
+    if len(results) != len(images) or any(
+            not r["ok"] or r["index"] != i for i, r in enumerate(results)):
+        raise RuntimeError("Missing or failed zone")
+    return [r["raw_text"] for r in results], elapsed, peak
+
+
+def score(pairs):
+    chars = words = edits = word_edits = exact = 0
+    for truth, text in pairs:
+        chars += len(truth)
+        words += len(truth.split())
+        edits += Levenshtein.distance(truth, text)
+        word_edits += Levenshtein.distance(truth.split(), text.split())
+        exact += truth == text
+    return dict(zones=len(pairs), exact=exact, chars=chars, edits=edits,
+                words=words, word_edits=word_edits, cer=edits / chars, wer=word_edits / words)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("data", type=Path)
+    p.add_argument("--ocr", default="zig-out/bin/ocr")
+    p.add_argument("--model", required=True)
+    p.add_argument("--engine", choices=("zig", "tesseract"), default="zig")
+    args = p.parse_args()
+    rows = list(zones(args.data))
+    if not rows:
+        p.error("no UNLV zones found")
+    images = [image for _, _, image in rows]
+    if args.engine == "tesseract":
+        texts, elapsed, peak = native(args.model, images)
+    else:
+        with tempfile.TemporaryDirectory() as folder:
+            texts, elapsed, peak = recognize(args, Path(folder), images)
+    peak /= 1048576 if sys.platform == "darwin" else 1024
+    pages = {}
+    for (page, truth, _), text in zip(rows, texts, strict=True):
+        pages.setdefault(page, []).append((truth, text))
+    print(json.dumps(dict(total=score([pair for page in pages.values() for pair in page]),
+                          by_page={k: score(v) for k, v in pages.items()},
+                          seconds=elapsed, peak_mib=peak), indent=2))
+
+
+if __name__ == "__main__":
+    main()
