@@ -2040,3 +2040,40 @@ The saved Kraken 7.3 baseline and Tesseract 5.5.4 PSM 13 results had
 and more edits on 39 pages against Kraken and 7 against Tesseract.
 These scans guided development, so the comparison measures progress
 on this corpus only.
+
+## Underlines, percentage signs and broken minus strokes
+
+The fast Accelerate build at `b4ac276` ran 18,339 focused readings
+and then all 54,234 regions per engine on 636 scans. The crops,
+496,768 reference characters, weights, line mode and beam width
+of one match `c3c2491`.
+
+| Model | Edits | New CER | Exact regions | Better / equal / worse pages |
+|---|---:|---:|---:|---:|
+| Kraken | 135,841 → 135,827 | 27.342% | 29,329 → 29,343 | 14 / 622 / 0 |
+| Tesseract | 128,897 → 128,891 | 25.946% | 34,428 → 34,434 | 6 / 630 / 0 |
+
+* A thin underline can join a leading point to the digits even if
+  paper remains below the rule. Measuring above the rule and
+  varying the margins and digit pitch recovered 9 leading points,
+  including `00` → `.00`.
+* A narrow percent sign can resemble an extra digit. Checking the
+  offset of the two loops and the rising stroke before resampling
+  the sign recovered 3 percentages, including `38` → `3%` and
+  `1008` → `100%`.
+* A broken minus can occupy multiple runs of ink. Measuring aligned
+  fragments together and resampling the sign separately from its
+  gap to the digits recovered 8 minus signs, including
+  `~1.20` → `-1.20`.
+
+Each change required agreement on two input grids. All 20 changed
+readings became exact. No region gained edits. A single worker
+reproduced all changes and one historical control per engine.
+All 52 checked word boxes stayed within their crops.
+
+The remaining mismatch counts were 24,891 for Kraken and 19,800 for Tesseract.
+The saved Kraken 7.3 baseline and Tesseract 5.5.4 PSM 13 results had
+149,164 and 148,843 edits respectively. This build had fewer edits overall
+and more edits on 39 pages against Kraken and 7 against Tesseract.
+These scans guided development, so the comparison measures progress
+on this corpus only.
