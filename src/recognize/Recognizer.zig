@@ -2061,6 +2061,7 @@ const Field = union(enum) {
     slashed: @import("SlashedFigure.zig"),
     mark: figures.Mark,
     point: figures.Mark,
+    percent: @import("Percent.zig"),
     prefix: figures.Prefix,
     sign,
     slash,
@@ -2081,6 +2082,7 @@ const Field = union(enum) {
         if (@import("isolated.zig").Initial.measure(src, text)) |i| return .{ .initial = i };
         if (AlignedStem.leading(src, text)) return .leading_stem;
         if (AlignedStem.measure(src, text, signed)) |s| return .{ .stem = s };
+        if (@import("Percent.zig").measure(src, text)) |p| return .{ .percent = p };
         return null;
     }
 
@@ -2090,7 +2092,7 @@ const Field = union(enum) {
         return switch (self) {
             .slash, .sign, .initial, .leading_stem => .scaled,
             .slashed, .stem => .original,
-            .prefix, .detached, .point => .mapped,
+            .prefix, .detached, .point, .percent => .mapped,
             .gap => |g| if (g.expansion == null) .scaled else .mapped,
             .mark => |m| if (m.compact != null) .mapped else if (m.widen or m.faint != null or m.weak != null) .original else .scaled,
         };
@@ -2101,6 +2103,7 @@ const Field = union(enum) {
             .slash, .sign, .initial, .leading_stem => src.resizeLanczos3(a, width, src.height),
             .prefix => |s| s.expand(a, src, second),
             inline .gap, .detached, .slashed, .stem => |f| f.sample(a, src, second),
+            .percent => |p| p.strip.sample(a, src, second),
             .point => |m| m.strip.?.sample(a, src, second),
             .mark => |m| if (m.compact) |c|
                 c.sample(a, src, second)
@@ -2116,7 +2119,7 @@ const Field = union(enum) {
             .leading_stem => AlignedStem.confirmsLeading(net.codec, before, after),
             .slash => figures.confirmsSlash(net.codec, before, after),
             .sign => figures.confirmsSign(net.codec, before, after),
-            inline .prefix, .gap, .detached, .slashed, .initial, .stem => |f| f.confirms(net.codec, before, after),
+            inline .prefix, .gap, .detached, .slashed, .initial, .stem, .percent => |f| f.confirms(net.codec, before, after),
             .mark, .point => |m| figures.supports(net.codec, before, after, m),
         };
     }
@@ -2125,6 +2128,7 @@ const Field = union(enum) {
         std.debug.assert(self.grid() == .mapped);
         return switch (self) {
             .slashed, .slash, .sign, .initial, .stem, .leading_stem => unreachable,
+            .percent => |p| p.strip.boundaries(a, width),
             .point => |m| m.strip.?.boundaries(a, width),
             .mark => |m| m.compact.?.boundaries(a, width),
             inline .prefix, .gap, .detached => |f| f.boundaries(a, width),
