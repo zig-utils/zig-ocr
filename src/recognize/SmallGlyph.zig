@@ -179,3 +179,107 @@ test "a weak crossbar needs a ridge in the projected bowl" {
         for (img.pixels) |*px| px.* = 255 - px.*;
     }
 }
+
+pub const Cap = enum { arm, crosspiece };
+
+// A cap and a narrow shaft can share one pooling cell. Require the
+// projected peak to meet a separate run before measuring its arms.
+pub fn hasCap(self: SmallGlyph, cols: projection.Columns, index: usize, count: usize, kind: Cap) bool {
+    if (count < 2 or index >= count) return false;
+    var runs = projection.Runs.init(self.src) orelse return false;
+    const rule = projection.bottomRule(self.src, runs.paper, runs.contrast());
+    runs.src.height -= rule;
+    var n: usize = 0;
+    var selected: ?projection.Bounds = null;
+    while (runs.next()) |r| : (n += 1) {
+        if (n == index or index + 1 == count) selected = r;
+        if (index == 0) break;
+    }
+    if (index != 0 and index + 1 != count and n != count) return false;
+    const b = selected orelse return false;
+    const w = b.end - b.start;
+    const h = b.height();
+    if (cols.start >= b.end or cols.end <= b.start or h < 6 or h * 2 < runs.src.height or w < 3 or w > h) return false;
+    const quarter = (h + 2) / 4;
+    var cap: u32 = 0;
+    for (b.top..b.top + quarter) |y| {
+        var width: u32 = 0;
+        for (b.start..b.end) |x| {
+            if (3 * self.ink(@intCast(x), @intCast(y)) >= self.range) width += 1;
+        }
+        cap = @max(cap, width);
+    }
+    if (4 * cap < 3 * w) return false;
+    switch (kind) {
+        .arm => {
+            // Unlike a closed bowl the outer edge of the top arm
+            // retreats before the middle bar reaches the stem.
+            if (w * 2 < h) return false;
+            var open = false;
+            for (b.top + quarter..b.top + (h + 1) / 2) |row| {
+                const y: u32 = @intCast(row);
+                var left: i32 = 0;
+                for (b.start..b.start + (w + 1) / 2) |x| left = @max(left, self.ink(@intCast(x), y));
+                if (2 * left < self.range) return false;
+                if (2 * self.ink(b.end - 1, y) < self.range) open = true;
+            }
+            return open;
+        },
+        .crosspiece => {
+            // Both ends overhang a centered shaft. A matching foot
+            // would instead be evidence for a serifed capital I.
+            // A thin serif can fall between rows and miss the
+            // half-coverage bounds entirely. Include the adjacent
+            // baseline row, stopping before any measured rule.
+            for (b.bottom - quarter..@min(b.bottom + 1, runs.src.height)) |row| {
+                var foot: u32 = 0;
+                for (b.start..b.end) |col| {
+                    if (3 * self.ink(@intCast(col), @intCast(row)) >= self.range) foot += 1;
+                }
+                if (4 * foot >= 3 * cap) return false;
+            }
+            var shaft: projection.Bounds = .{};
+            for (b.top + quarter..b.bottom) |row| {
+                var occupied = false;
+                for (b.start..b.end) |col| {
+                    const x: u32 = @intCast(col);
+                    if (2 * self.ink(x, @intCast(row)) < self.range) continue;
+                    shaft.start = @min(shaft.start, x);
+                    shaft.end = @max(shaft.end, x + 1);
+                    occupied = true;
+                }
+                if (!occupied) return false;
+            }
+            return shaft.start > b.start and shaft.end < b.end and 2 * (shaft.end - shaft.start) <= cap;
+        },
+    }
+}
+
+test "capital arms need a gap in the bowl or a centered shaft without a foot" {
+    const a = std.testing.allocator;
+    var img = try GrayImage.initFill(a, 20, 14, 220);
+    defer img.deinit(a);
+    for (1..13) |y| {
+        img.set(1, @intCast(y), 20);
+        img.set(14, @intCast(y), 20);
+    }
+    @memset(img.rowMut(1)[1..9], 20);
+    @memset(img.rowMut(1)[11..18], 20);
+    @memset(img.rowMut(7)[1..7], 20);
+    const left = projection.Columns{ .start = 2, .end = 6 };
+    const right = projection.Columns{ .start = 13, .end = 17 };
+    for (0..2) |_| {
+        const glyph = init(img).?;
+        try std.testing.expect(glyph.hasCap(left, 0, 2, .arm));
+        try std.testing.expect(!glyph.hasCap(right, 0, 2, .arm));
+        try std.testing.expect(glyph.hasCap(right, 1, 2, .crosspiece));
+        for (img.pixels) |*v| v.* = 255 - v.*;
+    }
+    @memset(img.rowMut(13)[11..18], 140);
+    try std.testing.expect(!init(img).?.hasCap(right, 1, 2, .crosspiece));
+    @memset(img.rowMut(13)[11..18], 220);
+    for (1..8) |y| img.set(8, @intCast(y), 20);
+    @memset(img.rowMut(12)[11..18], 20);
+    try std.testing.expect(!init(img).?.hasCap(left, 0, 2, .arm));
+    try std.testing.expect(!init(img).?.hasCap(right, 1, 2, .crosspiece));
+}

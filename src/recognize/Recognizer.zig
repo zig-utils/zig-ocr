@@ -2471,7 +2471,7 @@ fn predictSmallGlyph(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem
         original.mapping != null) return original;
 
     const numeric = net.norm_mode == .tesseract_signed and leadingFigure(before.text);
-    if (!numeric and (src.height > 20 or std.mem.indexOfAny(u8, before.text, "qvoc") == null)) return original;
+    if (!numeric and (src.height > 20 or std.mem.indexOfAny(u8, before.text, "qvocPI") == null)) return original;
     const trimmed = original.box.x != box.x or original.box.w != box.w;
     // A scaled page box can round several source columns to the same
     // coordinate. Only invert an exact, unscaled horizontal crop.
@@ -2489,7 +2489,7 @@ fn predictSmallGlyph(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem
         glyph.window = .{ .start = start, .end = start + original.box.w };
     }
 
-    const checks: []const Stroke = if (numeric) &.{.flag} else &.{ .descender, .crossbar, .hook, .fork };
+    const checks: []const Stroke = if (numeric) &.{.flag} else &.{ .descender, .crossbar, .hook, .fork, .arm, .crosspiece };
     for (checks) |stroke| {
         for (before.spans, 0..) |_, i| {
             if (!stroke.supported(glyph, grid, i, net)) continue;
@@ -2517,6 +2517,8 @@ const Stroke = enum {
     descender,
     hook,
     fork,
+    arm,
+    crosspiece,
     crossbar,
 
     fn supported(self: Stroke, glyph: SmallGlyph, grid: Prediction, i: usize, net: *const Network) bool {
@@ -2525,6 +2527,8 @@ const Stroke = enum {
         if (text.len != 1 or switch (self) {
             .flag => text[0] != '4',
             .fork => text[0] != 'v',
+            .arm => text[0] != 'P',
+            .crosspiece => text[0] != 'I',
             .descender, .hook => text[0] != 'q',
             .crossbar => text[0] != 'o' and text[0] != 'c',
         }) return false;
@@ -2539,6 +2543,8 @@ const Stroke = enum {
             .flag => unreachable,
             .descender => glyph.touchesBottom(cols),
             .hook, .fork => glyph.hasTail(cols),
+            .arm => glyph.hasCap(cols, i, grid.dec.spans.len, .arm),
+            .crosspiece => glyph.hasCap(cols, i, grid.dec.spans.len, .crosspiece),
             .crossbar => glyph.hasBar(cols),
         };
     }
@@ -2561,6 +2567,10 @@ fn confirmStroke(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.All
             .hook => try glyph.src.pad(tmp, 0, 0, 0, 2 + @as(u32, amount), glyph.paper),
             .fork => try glyph.src.pad(tmp, 0, 0, 0, 1 + @as(u32, amount), glyph.paper),
             .descender => try glyph.src.pad(tmp, 0, 0, 0, amount, glyph.paper),
+            .arm, .crosspiece => blk: {
+                const pitch: u32 = if (stroke == .arm) (if (amount == 1) 12 else 14) else (if (amount == 1) 14 else 15);
+                break :blk try glyph.src.resizeLanczos3(tmp, (glyph.src.width * pitch + 5) / 10, glyph.src.height);
+            },
             .crossbar => try glyph.sharpen(tmp, amount),
         };
         const result = predictBodies(a, tmp, line, net, view, box, opts) catch |err| switch (err) {
@@ -2577,6 +2587,8 @@ fn confirmStroke(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.All
             .flag => "1",
             .descender, .hook => "g",
             .fork => "y",
+            .arm => "F",
+            .crosspiece => "T",
             .crossbar => "e",
         };
         // Shifting a clipped tail changes how much of its peak lands
