@@ -318,6 +318,7 @@ pub fn straightOne(self: Core, limit: u32) bool {
                     3 * self.ink(@intCast(col), y) >= self.range) return false;
             }
         } else {
+            const previous = outside;
             var support: u32 = 0;
             for (0..self.w) |col| {
                 const v = self.ink(@intCast(col), y);
@@ -325,6 +326,9 @@ pub fn straightOne(self: Core, limit: u32) bool {
                     support = @max(support, v);
                 } else if (2 * v > self.range) outside += 1;
             }
+            // Even a one-row bar can reach the tip of the flag in
+            // low resolution print. Test its width before averaging.
+            if (y < bottom and 2 * (outside - previous) >= stem.start) return false;
             if (3 * support < self.range) missing += 1;
         }
     }

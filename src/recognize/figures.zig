@@ -407,43 +407,50 @@ test "recovering an omitted separator preserves multi-ID digits on both sides" {
     try std.testing.expect(!supports(codec, before, after, mark));
 }
 
-/// A narrow leading dash can share the first digit's recurrent steps.
-/// Resample only its advance, keeping all digit columns unchanged.
-pub const Sign = struct {
-    dash: Bounds,
-    digits: Bounds,
+/// Vary the advance of a leading sign or stem independently, keeping
+/// the rest of the field on the original grid.
+pub const Prefix = struct {
+    glyph: Bounds,
+    one: bool = false,
+    rest: Bounds,
     paper: u8,
     bearing: u32 = 0,
 
     // In a tightly cropped field the minus can start within one
     // stroke of the edge. Sample it with the same clearance on its
     // left as the minimum gap to the digits on its right.
-    pub fn spaced(self: Sign) ?Sign {
-        const margin = (3 * self.digits.height() + 5) / 10;
-        if (self.dash.start >= margin) return null;
+    pub fn spaced(self: Prefix) ?Prefix {
+        if (self.one) return null;
+        const margin = (3 * self.rest.height() + 5) / 10;
+        if (self.glyph.start >= margin) return null;
         var result = self;
-        result.bearing = margin - self.dash.start;
+        result.bearing = margin - self.glyph.start;
         return result;
     }
 
-    fn gap(self: Sign, wide: bool) u32 {
-        return @max(self.digits.start - self.dash.end, ((if (wide) @as(u32, 4) else 3) * self.digits.height() + 5) / 10);
+    fn gap(self: Prefix, wide: bool) u32 {
+        if (self.one) return self.rest.start - self.glyph.end;
+        return @max(self.rest.start - self.glyph.end, ((if (wide) @as(u32, 4) else 3) * self.rest.height() + 5) / 10);
     }
 
-    fn width(self: Sign) u32 {
+    fn width(self: Prefix, wide: bool) u32 {
+        if (self.one) {
+            const scale: u32 = if (wide) 16 else 13;
+            return ((self.glyph.end - self.glyph.start) * scale + 5) / 10;
+        }
         const advance: u32 = if (self.bearing == 0) 3 else 4;
-        return @max(self.dash.end - self.dash.start, (advance * self.digits.height() + 2) / 5);
+        return @max(self.glyph.end - self.glyph.start, (advance * self.rest.height() + 2) / 5);
     }
 
-    pub fn expand(self: Sign, a: std.mem.Allocator, src: GrayImage, wide: bool) !GrayImage {
-        const x = self.bearing + self.dash.start;
-        const end = self.digitStart(wide);
-        const size = end + src.width - self.digits.start;
+    pub fn expand(self: Prefix, a: std.mem.Allocator, src: GrayImage, wide: bool) !GrayImage {
+        const x = self.bearing + self.glyph.start;
+        const end = self.restStart(wide);
+        const size = end + src.width - self.rest.start;
         const Image = @import("../image/Image.zig");
         _ = try Image.validateDimensions(size, src.height);
-        const strip = try src.crop(a, self.dash.start, 0, self.dash.end - self.dash.start, src.height);
+        const strip = try src.crop(a, self.glyph.start, 0, self.glyph.end - self.glyph.start, src.height);
         defer strip.deinit(a);
-        const mark = try strip.resizeLanczos3(a, self.width(), src.height);
+        const mark = try strip.resizeLanczos3(a, self.width(wide), src.height);
         defer mark.deinit(a);
         var result = try GrayImage.init(a, size, src.height);
         for (0..src.height) |row| {
@@ -451,41 +458,79 @@ pub const Sign = struct {
             const dest = result.rowMut(y);
             const source = src.row(y);
             @memset(dest[0..self.bearing], self.paper);
-            @memcpy(dest[self.bearing..x], source[0..self.dash.start]);
+            @memcpy(dest[self.bearing..x], source[0..self.glyph.start]);
             @memcpy(dest[x..][0..mark.width], mark.row(y));
             for (dest[x + mark.width .. end], 0..) |*px, i| {
-                px.* = source[self.dash.end + i * (self.digits.start - self.dash.end) / self.gap(wide)];
+                px.* = source[self.glyph.end + i * (self.rest.start - self.glyph.end) / self.gap(wide)];
             }
-            @memcpy(dest[end..], source[self.digits.start..]);
+            @memcpy(dest[end..], source[self.rest.start..]);
         }
         return result;
     }
 
-    fn digitStart(self: Sign, wide: bool) u32 {
-        return self.bearing + self.dash.start + self.width() + self.gap(wide);
+    fn restStart(self: Prefix, wide: bool) u32 {
+        return self.bearing + self.glyph.start + self.width(wide) + self.gap(wide);
     }
 
     // The accepted reading uses the wider grid. Undo both the change
     // of advance and the spacing before projecting the word to the page.
-    pub fn boundaries(self: Sign, a: std.mem.Allocator, size: u32) ![]const u32 {
-        const start = self.dash.start;
-        const end = start + self.width();
-        const digit = self.digitStart(true) - self.bearing;
+    pub fn boundaries(self: Prefix, a: std.mem.Allocator, size: u32) ![]const u32 {
+        const start = self.glyph.start;
+        const end = start + self.width(true);
+        const digit = self.restStart(true) - self.bearing;
         const map = try a.alloc(u32, size + 1);
         for (map, 0..) |*v, i| {
             const x: u32 = @as(u32, @intCast(i)) -| self.bearing;
             v.* = if (x <= start) x else if (x <= end)
-                start + ((x - start) * (self.dash.end - start) + self.width() / 2) / self.width()
+                start + ((x - start) * (self.glyph.end - start) + self.width(true) / 2) / self.width(true)
             else if (x < digit)
-                self.dash.end + ((x - end) * (self.digits.start - self.dash.end) + self.gap(true) / 2) / self.gap(true)
+                self.glyph.end + ((x - end) * (self.rest.start - self.glyph.end) + self.gap(true) / 2) / self.gap(true)
             else
-                self.digits.start + x - digit;
+                self.rest.start + x - digit;
         }
         return map;
     }
 };
 
-pub fn leadingSign(src: GrayImage, text: []const u8) ?Sign {
+// A narrow flag can share the same pooled column as a vertical
+// stroke. Measure only the first glyph and leave the following unit,
+// separator or digits untouched, including the gap before them.
+pub fn leadingOne(src: GrayImage, text: []const u8) ?Prefix {
+    const Core = @import("InkBox.zig");
+    if (text.len < 2 or src.height < 9 or src.height > Core.max_height) return null;
+    if (std.mem.indexOfScalar(u8, "4iIlLt{", text[0]) == null) return null;
+    var tail = text[1..];
+    const multiplier = tail[0] == 'x' or tail[0] == 'X';
+    if (multiplier) tail = std.mem.trimStart(u8, tail[1..], " ");
+    var digit = false;
+    for (tail) |c| {
+        if (std.ascii.isDigit(c)) digit = true else if (c != '.' and c != ',') return null;
+    }
+    if (!digit and (!multiplier or tail.len != 0)) return null;
+    var runs = projection.Runs.init(src) orelse return null;
+    const first = runs.next() orelse return null;
+    const next = runs.next() orelse return null;
+    if (2 * first.height() < src.height) return null;
+    const core = Core.fromRun(runs, first);
+    if (!core.straightOne(next.start) and !core.serifOne()) return null;
+    const field = Prefix{
+        .glyph = first,
+        .rest = next,
+        .one = true,
+        .paper = runs.paper,
+        .bearing = ((2 * core.h + 2) / 5) -| first.start,
+    };
+    if (field.width(false) == field.width(true)) return null;
+    return field;
+}
+
+pub fn confirmsOne(codec: Codec, before: ctc.DecodedSequence, after: ctc.DecodedSequence) bool {
+    if (before.text.len < 2 or before.spans.len != before.text.len or after.confidence < 80 or
+        !std.mem.eql(u8, before.spans[0].text(codec), before.text[0..1])) return false;
+    return confirmsPrefix(codec, before, after, 1, '1') and after.spans[0].prob >= 0.85;
+}
+
+pub fn leadingSign(src: GrayImage, text: []const u8) ?Prefix {
     if (text.len == 0 or text.len > src.width or src.height < 8) return null;
     const number = if (text[0] == '~') text[1..] else text;
     var separator = false;
@@ -506,7 +551,7 @@ pub fn leadingSign(src: GrayImage, text: []const u8) ?Sign {
     if (h < 8 or 5 * w < h or w > h or dash.top <= digits.top or dash.bottom >= digits.bottom) return null;
     const center = dash.top + dash.bottom - 2 * digits.top;
     if (2 * center < h or 4 * center > 7 * h) return null;
-    const field = Sign{ .dash = dash, .digits = digits, .paper = runs.paper };
+    const field = Prefix{ .glyph = dash, .rest = digits, .paper = runs.paper };
     if (field.gap(false) == field.gap(true)) return null;
     return field;
 }
@@ -856,4 +901,29 @@ test "a resolved spot between figures needs compatible advances before insertion
         @memset(row[21..25], 15);
     }
     try std.testing.expectEqual(@as(usize, 1), measure(src, "10").?.index);
+}
+
+test "expanding a leading stem leaves every following column in place" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 30, 24, 230);
+    defer src.deinit(a);
+    for (2..22) |y| {
+        @memset(src.rowMut(@intCast(y))[6..9], 30);
+        @memset(src.rowMut(@intCast(y))[15..20], 30);
+    }
+    for (5..7) |y| @memset(src.rowMut(@intCast(y))[2..7], 30);
+    const prefix = leadingOne(src, "47").?;
+    try std.testing.expect(leadingOne(src, "4A") == null);
+    try std.testing.expect(leadingOne(src, "I.") == null);
+    try std.testing.expect(prefix.spaced() == null);
+    const view = try prefix.expand(a, src, true);
+    defer view.deinit(a);
+    const map = try prefix.boundaries(a, view.width);
+    defer a.free(map);
+    const start = view.width - (src.width - 9);
+    for (map[1..], 0..) |x, i| try std.testing.expect(x >= map[i]);
+    for (map[start..], 9..) |x, i| try std.testing.expectEqual(@as(u32, @intCast(i)), x);
+    for (0..src.height) |y| try std.testing.expectEqualSlices(u8, src.row(@intCast(y))[9..], view.row(@intCast(y))[start..]);
+    @memset(src.rowMut(13)[2..9], 30);
+    try std.testing.expect(leadingOne(src, "47") == null);
 }

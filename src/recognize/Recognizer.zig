@@ -2059,7 +2059,7 @@ const figures = @import("figures.zig");
 const Field = union(enum) {
     slashed: @import("SlashedFigure.zig"),
     mark: figures.Mark,
-    sign: figures.Sign,
+    prefix: figures.Prefix,
     slash,
     detached: @import("Detached.zig"),
     gap: @import("WordGap.zig"),
@@ -2067,7 +2067,8 @@ const Field = union(enum) {
     fn measure(a: std.mem.Allocator, src: Image.GrayImage, text: []const u8) !?Field {
         if (figures.measure(src, text)) |m| return .{ .mark = m };
         if (figures.leadingSlash(src, text)) return .slash;
-        if (figures.leadingSign(src, text)) |s| return .{ .sign = s };
+        if (figures.leadingSign(src, text)) |s| return .{ .prefix = s };
+        if (figures.leadingOne(src, text)) |one| return .{ .prefix = one };
         if (@import("Detached.zig").measure(src, text)) |d| return .{ .detached = d };
         if (@import("WordGap.zig").measure(src, text)) |g| return .{ .gap = g };
         if (try @import("SlashedFigure.zig").measure(a, src, text)) |d| return .{ .slashed = d };
@@ -2080,7 +2081,7 @@ const Field = union(enum) {
         return switch (self) {
             .slash => .scaled,
             .slashed => .original,
-            .sign, .detached => .mapped,
+            .prefix, .detached => .mapped,
             .gap => |g| if (g.expansion == null) .scaled else .mapped,
             .mark => |m| if (m.compact != null) .mapped else if (m.widen or m.faint != null or m.weak != null) .original else .scaled,
         };
@@ -2089,7 +2090,7 @@ const Field = union(enum) {
     fn sample(self: Field, a: std.mem.Allocator, src: Image.GrayImage, second: bool, width: u32) !Image.GrayImage {
         return switch (self) {
             .slash => src.resizeLanczos3(a, width, src.height),
-            .sign => |s| s.expand(a, src, second),
+            .prefix => |s| s.expand(a, src, second),
             inline .gap, .detached, .slashed => |f| f.sample(a, src, second),
             .mark => |m| if (m.compact) |c|
                 c.sample(a, src, second)
@@ -2103,7 +2104,7 @@ const Field = union(enum) {
     fn supports(self: Field, net: *const Network, before: ctc.DecodedSequence, after: ctc.DecodedSequence) bool {
         return switch (self) {
             .slash => figures.confirmsSlash(net.codec, before, after),
-            .sign => figures.confirmsSign(net.codec, before, after),
+            .prefix => |s| if (s.one) figures.confirmsOne(net.codec, before, after) else figures.confirmsSign(net.codec, before, after),
             inline .gap, .detached, .slashed => |f| f.confirms(net.codec, before, after),
             .mark => |m| figures.supports(net.codec, before, after, m),
         };
@@ -2114,7 +2115,7 @@ const Field = union(enum) {
         return switch (self) {
             .slashed, .slash => unreachable,
             .mark => |m| m.compact.?.boundaries(a, width),
-            inline .sign, .gap, .detached => |f| f.boundaries(a, width),
+            inline .prefix, .gap, .detached => |f| f.boundaries(a, width),
         };
     }
 };
@@ -2160,7 +2161,7 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
     var candidate = try confirmField(a, tmp, line, net, src, box, opts, before, field);
     if (candidate == null) {
         const alternate: Field = switch (field) {
-            .sign => |sign| .{ .sign = sign.spaced() orelse return original },
+            .prefix => |sign| .{ .prefix = sign.spaced() orelse return original },
             .mark => |mark| blk: {
                 if (mark.cell == null) return original;
                 var cell = mark;
