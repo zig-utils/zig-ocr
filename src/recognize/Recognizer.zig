@@ -2278,8 +2278,8 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
     }
     if (before.spans.len == 1 and before.text.len == 1 and std.ascii.isLower(before.text[0])) {
         if (try @import("isolated.zig").leadingLetter(tmp, src, box)) |view| {
-            const pair = if (view.kind.leading == 'i') try view.letterPitch(tmp, 12) else view;
-            if (try confirmShape(a, tmp, line, net, pair, before, opts)) |result| {
+            const pitch: u32 = if (view.kind.leading == 'i') 12 else 8;
+            if (try confirmLetter(a, tmp, line, net, view, pitch, before, opts)) |result| {
                 before.deinit(a);
                 return result;
             }
@@ -2290,7 +2290,7 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
         if (body.len == 1) {
             if (try @import("isolated.zig").measuredInitial(tmp, src, box, body[0])) |view| {
                 const pitch: u32 = if (signed or view.kind.initial == 'J') 8 else 14;
-                if (try confirmShape(a, tmp, line, net, try view.letterPitch(tmp, pitch), before, opts)) |result| {
+                if (try confirmLetter(a, tmp, line, net, view, pitch, before, opts)) |result| {
                     before.deinit(a);
                     return result;
                 }
@@ -2300,7 +2300,7 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
     if (try @import("isolated.zig").capitals(tmp, src, box, before.text)) |view| {
         var candidate = if (view.kind.capital.companion == null) try confirmShape(a, tmp, line, net, view, before, opts) else null;
         if (candidate == null) {
-            candidate = try confirmShape(a, tmp, line, net, try view.letterPitch(tmp, 12), before, opts);
+            candidate = try confirmLetter(a, tmp, line, net, view, 12, before, opts);
         }
         if (candidate) |result| {
             before.deinit(a);
@@ -2484,6 +2484,14 @@ fn predictIsolatedShape(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.
     return result;
 }
 
+// Test margin changes at native pitch first. On tiny crops even a
+// single column of resampling can fill a counter or merge the stop.
+// Both observations used for confirmation must share one pitch.
+fn confirmLetter(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, view: @import("isolated.zig").View, pitch: u32, dec: ctc.DecodedSequence, opts: ReadOptions) !?LinePrediction {
+    if (try confirmShape(a, tmp, line, net, view.letterContext(), dec, opts)) |result| return result;
+    return confirmShape(a, tmp, line, net, try view.letterPitch(tmp, pitch), dec, opts);
+}
+
 fn confirmShape(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allocator, net: *const Network, view: @import("isolated.zig").View, dec: ctc.DecodedSequence, opts: ReadOptions) !?LinePrediction {
     const pair = view.kind == .initial;
     // Changing the paper margin also changes the contrast samples and
@@ -2496,7 +2504,7 @@ fn confirmShape(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Allo
         // Vary the horizontal context too for a detached leading point.
         const side = switch (view.kind) {
             .point => |point| if (point.equal_margins) margin else (view.image.height + 2) / 4 + @as(u32, @intFromBool(probe != null and net.norm_mode == .kraken_invert)),
-            .capital => |cap| if (cap.pitched) margin else @max(1, view.image.height / 4),
+            .capital => |cap| if (cap.equal_margins) margin else @max(1, view.image.height / 4),
             else => margin,
         };
         const sample = try view.image.pad(tmp, side, margin, side, margin, view.paper);

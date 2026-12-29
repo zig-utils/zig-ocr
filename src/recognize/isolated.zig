@@ -27,15 +27,20 @@ pub const View = struct {
     kind: union(enum) { oval, closed, stem, initial: ?u8, leading: u8, stop, bar, capital: Capital, point: struct { skip: usize, equal_margins: bool = false } } = .oval,
     outline: ?Core = null,
 
-    // Resample the entire ink group on one horizontal grid. Both
+    // Keep the entire ink group on one horizontal grid. Both
     // margins scale with the measured line height, independent of the
     // source crop's paper. Keep the original box for span projection.
-    pub fn letterPitch(self: View, a: std.mem.Allocator, tenths: u32) !View {
+    pub fn letterContext(self: View) View {
         const h = self.image.height;
         var result = self;
-        result.image = try self.image.resizeLanczos3(a, (tenths * self.image.width + 5) / 10, h);
-        if (result.kind == .capital) result.kind.capital.pitched = true;
+        if (result.kind == .capital) result.kind.capital.equal_margins = true;
         result.margins = .{ (h + 5) / 10, (3 * h + 5) / 10 };
+        return result;
+    }
+
+    pub fn letterPitch(self: View, a: std.mem.Allocator, tenths: u32) !View {
+        var result = self.letterContext();
+        result.image = try self.image.resizeLanczos3(a, (tenths * self.image.width + 5) / 10, self.image.height);
         return result;
     }
 
@@ -759,6 +764,9 @@ test "initial pitch needs an uninterrupted hook or two open curves beside a stop
     const curve = (try measuredInitial(a, src, box, '$')).?;
     defer curve.image.deinit(a);
     try std.testing.expectEqual(@as(?u8, 'S'), curve.kind.initial);
+    const native = curve.letterContext();
+    try std.testing.expectEqual(curve.image.pixels.ptr, native.image.pixels.ptr);
+    try std.testing.expectEqual([2]u32{ 1, 3 }, native.margins);
     const pitched = try curve.letterPitch(a, 14);
     defer pitched.image.deinit(a);
     try std.testing.expectEqual(curve.box, pitched.box);
@@ -840,7 +848,7 @@ pub fn leadingLetter(a: std.mem.Allocator, src: GrayImage, box: BBox) !?View {
 const Capital = struct {
     index: usize,
     companion: ?u8 = null,
-    pitched: bool = false,
+    equal_margins: bool = false,
 };
 
 // A broad head alone also fits a lowercase r. Check where its
