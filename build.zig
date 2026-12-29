@@ -180,6 +180,18 @@ pub fn build(b: *std.Build) void {
     run_fuzz.addArgs(&.{ b.fmt("{d}", .{fuzz_iterations}), b.fmt("{d}", .{fuzz_seed}) });
     b.step("fuzz", "Run deterministic fuzz cases").dependOn(&run_fuzz.step);
 
+    const layers = b.addExecutable(.{
+        .name = "ocr-layers",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("bench/layers.zig"),
+            .target = target,
+            .optimize = optimize,
+            .strip = strip,
+            .imports = &.{.{ .name = "ocr", .module = lib_mod }},
+        }),
+    });
+    b.step("layers", "Build the layer comparison probe").dependOn(&b.addInstallArtifact(layers, .{}).step);
+
     // Benchmarks with zig-bench: `zig build bench -- zig-out/bench.json`.
     const bench_step = b.step("bench", "Run benchmarks and write a JSON result file");
     if (b.lazyDependency("bench", .{ .target = target, .optimize = .fast })) |bench_dep| {
