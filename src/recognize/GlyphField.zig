@@ -9,7 +9,7 @@ const Symbol = @import("PrintSymbol.zig");
 const Field = @This();
 const limit = 24;
 
-const Kind = enum { sign, separator, digit, unknown };
+const Kind = enum { sign, separator, digit, unknown, letter };
 const Cell = struct {
     kind: Kind,
     ink: projection.Bounds = .{},
@@ -23,6 +23,11 @@ mixed: bool = false,
 fn parse(codec: Codec, line: ctc.DecodedSequence) ?Field {
     if (line.spans.len < 2 or line.spans.len > limit) return null;
     var result = Field{ .len = line.spans.len };
+    // Word and number hypotheses are disjoint. A word needs two
+    // other Latin letters even if a symbol replaced one of its letters.
+    var letters: usize = 0;
+    for (line.text) |byte| letters += @intFromBool(std.ascii.isAlphabetic(byte));
+    const word = result.len >= 3 and letters + 1 >= result.len;
     var offset: usize = 0;
     var digits: usize = 0;
     var separator = false;
@@ -30,7 +35,10 @@ fn parse(codec: Codec, line: ctc.DecodedSequence) ?Field {
         const text = span.text(codec);
         if (text.len == 0 or (std.unicode.utf8ByteSequenceLength(text[0]) catch return null) != text.len or
             !std.mem.startsWith(u8, line.text[offset..], text)) return null;
-        const kind: Kind = switch (text[0]) {
+        const kind: Kind = if (word) blk: {
+            if (std.ascii.isWhitespace(text[0])) return null;
+            break :blk .letter;
+        } else switch (text[0]) {
             '0'...'9' => blk: {
                 digits += 1;
                 break :blk .digit;
@@ -51,7 +59,7 @@ fn parse(codec: Codec, line: ctc.DecodedSequence) ?Field {
         result.cells[i] = .{ .kind = kind, .offset = offset };
         offset += text.len;
     }
-    if (offset != line.text.len or digits < 2) return null;
+    if (offset != line.text.len or (!word and digits < 2)) return null;
     return result;
 }
 
@@ -77,7 +85,12 @@ fn aligned(self: *Field, runs: projection.Runs, spans: []const ctc.CharSpan, gri
     }
     if (parts.next() != null) return false;
     const h = body.height();
-    if (h < 7 or 3 * shortest < 2 * h or widest > h) return false;
+    if (h < 7) return false;
+    if (cells[0].kind == .letter) {
+        // Descenders and ascenders can make a line almost twice as
+        // tall as the lowercase letters between them.
+        if (shortest < 5 or 2 * shortest < h) return false;
+    } else if (3 * shortest < 2 * h or widest > h) return false;
     for (cells, spans) |cell, token| {
         const glyph = cell.ink;
         const peak = projection.columns(runs.src.width, h / 4, token.start_t, token.end_t, grid.steps, grid.scaled, grid.pad) orelse return false;
@@ -85,6 +98,7 @@ fn aligned(self: *Field, runs: projection.Runs, spans: []const ctc.CharSpan, gri
         switch (cell.kind) {
             .sign => if (2 * glyph.height() > h or glyph.top < body.top or glyph.bottom > body.bottom) return false,
             .separator => if (2 * glyph.height() > h or 2 * glyph.top < body.top + body.bottom) return false,
+            .letter => if (glyph.end - glyph.start > 2 * glyph.height()) return false,
             .digit, .unknown => if (glyph.top - body.top > h / 4 or body.bottom - glyph.bottom > h / 4) return false,
         }
     }
@@ -128,12 +142,79 @@ fn number(self: *const Field, tmp: std.mem.Allocator, runs: projection.Runs, lin
     return result;
 }
 
+fn tall(byte: u8) bool {
+    return std.ascii.isUpper(byte) or std.mem.indexOfScalar(u8, "bdfhijklt", byte) != null;
+}
+
+fn descends(byte: u8) bool {
+    return std.mem.indexOfScalar(u8, "gjpqy", byte) != null;
+}
+
+// Normalization removes the baseline and the height difference between
+// capitals and lowercase. Check the proposed letter against its neighbors
+// in source pixels. A short letter cannot establish the cap line.
+fn fitsWord(self: *const Field, text: []const u8, change: Change) bool {
+    const candidate = change.symbol.byte;
+    const ink = self.cells[change.index].ink;
+    const slack = @max(1, ink.height() / 6);
+    var upper: usize = 0;
+    for (self.cells[0..self.len], 0..) |cell, i| {
+        const byte = if (change.index == i) candidate else text[cell.offset];
+        if (!std.ascii.isAlphabetic(byte)) return false;
+        if (std.ascii.isUpper(byte)) upper += 1;
+        if (change.index == i) continue;
+        const other = cell.ink;
+        if (tall(candidate) == tall(byte)) {
+            if (@abs(@as(i64, ink.top) - other.top) > slack) return false;
+        } else if (tall(candidate)) {
+            if (ink.top > other.top or (ink.top == other.top and std.ascii.isUpper(candidate))) return false;
+        } else if (ink.top < other.top) return false;
+        if (descends(candidate) == descends(byte)) {
+            if (@abs(@as(i64, ink.bottom) - other.bottom) > slack) return false;
+        } else if (descends(candidate)) {
+            if (ink.bottom <= other.bottom) return false;
+        } else if (ink.bottom >= other.bottom) return false;
+    }
+    const first = if (change.index == 0) candidate else text[0];
+    return upper == 0 or upper == self.len or (upper == 1 and std.ascii.isUpper(first));
+}
+
+fn lettersInWord(self: *const Field, tmp: std.mem.Allocator, runs: projection.Runs, line: ctc.DecodedSequence) !?Change {
+    var change: ?Change = null;
+    var matches: usize = 0;
+    for (self.cells[0..self.len], line.spans, 0..) |cell, token, i| {
+        const view = try self.crop(tmp, runs.src, i);
+        defer view.deinit(tmp);
+        const letter = Symbol.readGlyph(view, runs.dark, .letter, 0.80) orelse continue;
+        const prior = line.text[cell.offset];
+        if (letter.byte == prior) {
+            matches += 1;
+            continue;
+        }
+        // A second disagreement weakens the evidence for one glyph
+        // per peak. A tight glyph alone cannot decide a case change.
+        if (change != null or letter.prob < 0.999 or token.prob >= 0.99 or
+            std.ascii.toLower(letter.byte) == std.ascii.toLower(prior)) return null;
+        // When the crop ends at the foot of the glyph, the missing
+        // rows could contain a descender or a lower serif. In this
+        // case a high score for the visible stem is insufficient.
+        if (cell.ink.bottom == runs.src.height) return null;
+        change = .{ .index = i, .symbol = letter };
+    }
+    const result = change orelse return null;
+    if (matches < 2 or !self.fitsWord(line.text, result)) return null;
+    return result;
+}
+
 pub fn recognize(a: std.mem.Allocator, tmp: std.mem.Allocator, src: GrayImage, codec: Codec, line: ctc.DecodedSequence, grid: Grid) !?ctc.DecodedSequence {
     if (src.height < 7 or src.height > 96 or src.width > limit * src.height or line.confidence >= 99) return null;
     var field = parse(codec, line) orelse return null;
     const runs = projection.Runs.init(src) orelse return null;
     if (!field.aligned(runs, line.spans, grid)) return null;
-    const change = try field.number(tmp, runs, line) orelse return null;
+    const change = (if (field.cells[0].kind == .letter)
+        try field.lettersInWord(tmp, runs, line)
+    else
+        try field.number(tmp, runs, line)) orelse return null;
     const i = change.index;
     const old = line.spans[i];
     const token = change.symbol.span(codec, old) orelse return null;
@@ -206,4 +287,83 @@ test "a signed decimal preserves neighboring frames, multibyte offsets and multi
     try std.testing.expect(try recognize(a, a, src, codec, before, grid) == null);
     @memset(src.rowMut(8)[27..37], 0);
     try std.testing.expect(try recognize(a, a, src, codec, before, grid) == null);
+}
+
+test "a letter substitution needs two corroborating neighbors and an uncertain aligned peak" {
+    const a = std.testing.allocator;
+    const codec = try Codec.initFromMappings(a, &.{
+        .{ .text = "T", .ids = &.{1} },
+        .{ .text = "H", .ids = &.{ 2, 3 } },
+        .{ .text = "E", .ids = &.{4} },
+        .{ .text = "¢", .ids = &.{5} },
+        .{ .text = "h", .ids = &.{6} },
+    }, 7, .nfc, .kraken);
+    defer codec.deinit(a);
+    var src = try GrayImage.initFill(a, 36, 16, 245);
+    defer src.deinit(a);
+    for (2..14) |y| {
+        const row = src.rowMut(@intCast(y));
+        @memset(row[5..7], 5);
+        @memset(row[14..16], 5);
+        @memset(row[20..22], 5);
+        @memset(row[26..28], 5);
+        if (y < 4) @memset(row[2..10], 5);
+        if (y < 4 or y >= 12) @memset(row[26..34], 5);
+        if (y == 7 or y == 8) {
+            @memset(row[14..22], 5);
+            @memset(row[26..33], 5);
+        }
+    }
+    var bytes = "T¢E".*;
+    var tokens = [_]ctc.CharSpan{
+        .{ .label = 1, .mapping = 0, .start_t = 5, .end_t = 6, .prob = 0.96 },
+        .{ .label = 5, .mapping = 3, .start_t = 15, .end_t = 20, .prob = 0.7 },
+        .{ .label = 4, .mapping = 2, .start_t = 28, .end_t = 29, .prob = 0.97 },
+    };
+    var before = ctc.DecodedSequence{ .text = &bytes, .spans = &tokens, .confidence = ctc.computeConfidence(&tokens), .entropy = 0.01 };
+    const grid = Grid{ .steps = src.width, .scaled = src.width, .pad = 0 };
+    const after = (try recognize(a, a, src, codec, before, grid)).?;
+    defer after.deinit(a);
+    try std.testing.expectEqualStrings("THE", after.text);
+    try std.testing.expectEqualSlices(u32, &.{ 2, 3 }, after.spans[1].ids(codec));
+    try std.testing.expectEqual(tokens[1].start_t, after.spans[1].start_t);
+    try std.testing.expectEqual(tokens[1].end_t, after.spans[1].end_t);
+    try std.testing.expectEqualStrings("T¢E", before.text);
+    // Removing paper up to the baseline should not change the line.
+    const clipped = try src.crop(a, 0, 0, src.width, 14);
+    defer clipped.deinit(a);
+    try std.testing.expect(try recognize(a, a, clipped, codec, before, grid) == null);
+    tokens[1].prob = 1;
+    try std.testing.expect(try recognize(a, a, src, codec, before, grid) == null);
+    tokens[1].prob = 0.7;
+    var different_case = "ThE".*;
+    before.text = &different_case;
+    tokens[1].label = 6;
+    tokens[1].mapping = 4;
+    try std.testing.expect(try recognize(a, a, src, codec, before, grid) == null);
+    var two_errors = "ETE".*;
+    before.text = &two_errors;
+    tokens[0].label = 4;
+    tokens[0].mapping = 2;
+    tokens[0].prob = 0.7;
+    tokens[1].label = 1;
+    tokens[1].mapping = 0;
+    try std.testing.expect(try recognize(a, a, src, codec, before, grid) == null);
+}
+
+test "tight crops lose the difference between x-height, ascenders and descenders" {
+    var word = Field{ .len = 3 };
+    for (word.cells[0..3], 0..) |*cell, i| {
+        cell.* = .{ .kind = .letter, .offset = i, .ink = .{ .top = 5, .bottom = 13 } };
+    }
+    const capital = Change{ .index = 0, .symbol = .{ .byte = 'D', .prob = 1, .entropy = 0 } };
+    try std.testing.expect(!word.fitsWord("pue", capital));
+    word.cells[0].ink.top = 2;
+    try std.testing.expect(word.fitsWord("pue", capital));
+
+    const descender = Change{ .index = 2, .symbol = .{ .byte = 'g', .prob = 1, .entropy = 0 } };
+    try std.testing.expect(!word.fitsWord("Doo", descender));
+    word.cells[2].ink.bottom = 16;
+    try std.testing.expect(word.fitsWord("Doo", descender));
+    try std.testing.expect(!word.fitsWord("dOo", descender));
 }

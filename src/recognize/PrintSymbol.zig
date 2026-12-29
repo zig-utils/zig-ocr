@@ -17,6 +17,7 @@ const input = side * side;
 const Print = Classifier("&#%$*+@?", 128, @embedFile("symbols.f32"));
 const Marks = Classifier(":/-", 64, @embedFile("marks.f32"));
 const Digits = Classifier("0123456789", 128, @embedFile("digits.f32"));
+const Letters = Classifier("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ", 192, @embedFile("letters.f32"));
 const Field = Classifier("0123456789", 128, @embedFile("field.f32"));
 
 fn Classifier(comptime symbols: []const u8, comptime hidden: usize, comptime weights: []const u8) type {
@@ -335,7 +336,7 @@ test "narrow symbols retain their ink layout after removing crop margins" {
 
 /// Keep the polarity of the parent line. Tight crops of heavy print
 /// can have more ink than paper even when the full line does not.
-pub fn readGlyph(src: GrayImage, dark: bool, comptime model: enum { digit, numeric }, minimum: f32) ?Symbol {
+pub fn readGlyph(src: GrayImage, dark: bool, comptime model: enum { digit, numeric, letter }, minimum: f32) ?Symbol {
     var runs = projection.Runs.init(src) orelse return null;
     if (runs.dark != dark) {
         runs.dark = dark;
@@ -344,6 +345,7 @@ pub fn readGlyph(src: GrayImage, dark: bool, comptime model: enum { digit, numer
     const outer = bounds(runs, 35) orelse return null;
     const inner = bounds(runs, 55) orelse return null;
     return agree(switch (model) {
+        .letter => Letters,
         .digit => Digits,
         .numeric => Field,
     }, runs, outer, inner, minimum);

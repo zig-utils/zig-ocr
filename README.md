@@ -240,6 +240,13 @@ It can revise one uncertain token when the field classifier has support
 from another digit or the classifier trained to distinguish letters.
 Replacing a letter always needs agreement from both classifiers.
 
+In a printed Latin word, the [letter classifier](models/training/README.md#letters-in-printed-words)
+can revise a single uncertain token. Each token has to align with a
+separate group of ink columns and at least two other letters must
+agree with the line model. The reader checks the proposed letter
+against neighboring stems and descenders. It keeps the line reading
+when the letter touches the bottom edge or only its case differs.
+
 On forms, a solid border sometimes touches bold letters. Both engines
 can compare a reading with the border removed, keeping stem ends that
 continue through two neighboring rows. These extra passes can increase
