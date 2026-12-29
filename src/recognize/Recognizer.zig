@@ -2129,55 +2129,57 @@ const Field = union(enum) {
 
 const DetachedCode = @import("DetachedCode.zig");
 
-// Restart recurrent context for a physically separate one-character
-// word. Decode the original prefix through its space and the isolated
-// word as a single frame stream, including for beam and multi-ID codecs.
-fn predictCode(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Network, code: DetachedCode, original: LinePrediction, opts: ReadOptions) !?LinePrediction {
+// Restart recurrent context within an isolated word. Decode its
+// scores and the unchanged surrounding frames as one CTC sequence.
+fn predictSegment(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Network, region: anytype, original: LinePrediction, opts: ReadOptions) !?LinePrediction {
     const grid = original.prediction;
-    const cut = DetachedCode.split(net.codec, grid.dec) orelse return null;
+    const window = region.frames(net.codec, grid.dec, grid.steps) orelse return null;
     const src = grid.source orelse return null;
     const info = try tensorAtPitch(tmp, net, src, grid.scaled_w);
     const line = (try forwardLine(a, net, src, info, opts.threads != 1)).logits;
     defer line.deinit(a);
-    if (line.shape.w != grid.steps or cut >= grid.steps) return null;
+    if (line.shape.w != grid.steps) return null;
     const classes = line.shape.c;
-    var first: ?ctc.CharSpan = null;
+    var first: ?[]const ctc.CharSpan = null;
     var previous: ?Image.GrayImage = null;
     for ([_]bool{ false, true }) |wide| {
-        const sample = try code.sample(tmp, wide);
+        const sample = try region.sample(tmp, wide);
         const box = seg_types.BBox{ .x = 0, .y = 0, .w = sample.width, .h = sample.height };
         const view = try recognitionView(tmp, net, sample, box);
         if (wide and sameSource(previous, view.image)) return null;
         const local = try lineToInputTensorDetailed(tmp, net, view.image);
-        const tail = (try forwardLine(a, net, view.image, local, opts.threads != 1)).logits;
-        defer tail.deinit(a);
-        const data = try DetachedCode.join(tmp, line.data, cut, tail.data, classes);
-        const dec = try ctc.decode(a, data, classes, cut + tail.shape.w, net.codec, .{
+        const part = (try forwardLine(a, net, view.image, local, opts.threads != 1)).logits;
+        defer part.deinit(a);
+        const data = try window.replace(tmp, line.data, part.data, classes);
+        const dec = try ctc.decode(a, data, classes, data.len / classes, net.codec, .{
             .beam_width = opts.beam_width,
             .lexicon = opts.lexicon,
             .lexicon_weight = opts.lexicon_weight,
             .norm_form = opts.norm_form,
         });
-        if (!DetachedCode.confirms(net.codec, grid.dec, dec, cut)) {
+        if (dec.spans.len != grid.dec.spans.len or !region.accepts(net.codec, grid.dec, dec, window, part.shape.w)) {
             dec.deinit(a);
             return null;
         }
-        const end = dec.spans.len - 1;
-        const token = dec.spans[end];
         if (first) |probe| {
-            if (probe.label != token.label or probe.mapping != token.mapping) {
-                dec.deinit(a);
-                return null;
+            for (probe, dec.spans) |left, right| {
+                if (left.label != right.label or left.mapping != right.mapping) {
+                    dec.deinit(a);
+                    return null;
+                }
             }
-            // The prefix frames are identical. Anchor the single isolated
-            // word to its original peak for projection on the line grid.
-            dec.spans[end].start_t = grid.dec.spans[end].start_t;
-            dec.spans[end].end_t = grid.dec.spans[end].end_t;
+            // Correspondence is one to one. Preserve the original line
+            // grid for projecting word boxes after the local pitch change.
+            for (grid.dec.spans, dec.spans) |old, *token| {
+                token.start_t = old.start_t;
+                token.end_t = old.end_t;
+            }
             var result = original;
             result.prediction.dec = dec;
             return result;
         }
-        first = token;
+        errdefer dec.deinit(a);
+        first = try tmp.dupe(ctc.CharSpan, dec.spans);
         previous = view.image;
         dec.deinit(a);
     }
@@ -2191,7 +2193,7 @@ fn predictLine(a: std.mem.Allocator, tmp: std.mem.Allocator, line: std.mem.Alloc
     errdefer before.deinit(a);
     if (net.input_width != 0 or (!signed and (net.seg_type != .baselines or net.one_channel_mode != 'L'))) return original;
     if (DetachedCode.measure(src, before.text)) |code| {
-        const segmented = predictCode(a, tmp, net, code, original, opts) catch |err| switch (err) {
+        const segmented = predictSegment(a, tmp, net, code, original, opts) catch |err| switch (err) {
             error.ImageTooLarge, error.InvalidDimensions => null,
             else => return err,
         };

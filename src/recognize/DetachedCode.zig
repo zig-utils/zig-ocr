@@ -68,7 +68,12 @@ pub fn sample(self: Code, a: std.mem.Allocator, wide: bool) !GrayImage {
 
 // The separator must be a complete codec entry before splitting its
 // frame stream. In particular, a digit and space can share one mapping.
-pub fn split(codec: Codec, dec: ctc.DecodedSequence) ?usize {
+pub fn frames(_: Code, codec: Codec, dec: ctc.DecodedSequence, steps: usize) ?@import("FrameRange.zig") {
+    const cut = split(codec, dec) orelse return null;
+    return .{ .start = cut, .end = steps };
+}
+
+fn split(codec: Codec, dec: ctc.DecodedSequence) ?usize {
     if (dec.text.len == 0 or dec.spans.len < 3) return null;
     const end = dec.spans.len - 1;
     const space = dec.spans[end - 1];
@@ -78,7 +83,11 @@ pub fn split(codec: Codec, dec: ctc.DecodedSequence) ?usize {
     return @as(usize, space.end_t) + 1;
 }
 
-pub fn confirms(codec: Codec, before: ctc.DecodedSequence, after: ctc.DecodedSequence, cut: usize) bool {
+pub fn accepts(_: Code, codec: Codec, before: ctc.DecodedSequence, after: ctc.DecodedSequence, window: @import("FrameRange.zig"), _: usize) bool {
+    return confirms(codec, before, after, window.start);
+}
+
+fn confirms(codec: Codec, before: ctc.DecodedSequence, after: ctc.DecodedSequence, cut: usize) bool {
     if (before.spans.len < 3 or before.text.len == 0 or before.spans.len != after.spans.len or after.text.len != before.text.len) return false;
     const end = after.spans.len - 1;
     const token = after.spans[end];
@@ -158,26 +167,4 @@ test "segmented CTC retains the entire prefix mapping and the space boundary" {
     try std.testing.expect(!confirms(codec, before, after, cut));
     old[1].end_t = 6;
     try std.testing.expect(split(codec, before) == null);
-}
-
-// CTC logits are channel-major. Replace the final word along the
-// time axis independently for every class, including the blank.
-pub fn join(a: std.mem.Allocator, line: []const f32, cut: usize, tail: []const f32, classes: usize) ![]f32 {
-    const steps = line.len / classes;
-    const extra = tail.len / classes;
-    const width = cut + extra;
-    const out = try a.alloc(f32, classes * width);
-    for (0..classes) |c| {
-        const row = out[c * width ..][0..width];
-        @memcpy(row[0..cut], line[c * steps ..][0..cut]);
-        @memcpy(row[cut..], tail[c * extra ..][0..extra]);
-    }
-    return out;
-}
-
-test "the isolated frames follow the separator in every CTC channel" {
-    const a = std.testing.allocator;
-    const data = try join(a, &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9 }, 2, &.{ 10, 11, 12, 13, 14, 15 }, 3);
-    defer a.free(data);
-    try std.testing.expectEqualSlices(f32, &.{ 1, 2, 10, 11, 4, 5, 12, 13, 7, 8, 14, 15 }, data);
 }
