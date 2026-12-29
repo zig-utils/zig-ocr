@@ -16,6 +16,8 @@ const side = 12;
 const input = side * side;
 const Print = Classifier("&#%$*+@?", 128, @embedFile("symbols.f32"));
 const Marks = Classifier(":/-", 64, @embedFile("marks.f32"));
+const Digits = Classifier("0123456789", 128, @embedFile("digits.f32"));
+const Field = Classifier("0123456789", 128, @embedFile("field.f32"));
 
 fn Classifier(comptime symbols: []const u8, comptime hidden: usize, comptime weights: []const u8) type {
     return struct {
@@ -29,7 +31,7 @@ fn Classifier(comptime symbols: []const u8, comptime hidden: usize, comptime wei
             return @bitCast(std.mem.readInt(u32, weights[4 * i ..][0..4], .little));
         }
 
-        fn classify(grid: *const [input]f32) ?Symbol {
+        fn classify(grid: *const [input]f32, minimum: f32) ?Symbol {
             const bias = input * hidden;
             const output = bias + hidden;
             var layer: [hidden]f32 = undefined;
@@ -52,7 +54,7 @@ fn Classifier(comptime symbols: []const u8, comptime hidden: usize, comptime wei
                 s.* = @exp(s.* - peak);
                 sum += s.*;
             }
-            if (1 / sum < 0.999) return null;
+            if (1 / sum < minimum) return null;
             var entropy: f32 = 0;
             for (scores) |s| {
                 const p = s / sum;
@@ -123,10 +125,10 @@ fn compact(box: projection.Bounds) bool {
     return @min(w, h) >= 4 and @max(w, h) <= 2 * @min(w, h);
 }
 
-fn agree(comptime Model: type, runs: projection.Runs, outer: projection.Bounds, inner: projection.Bounds) ?Symbol {
-    const full = Model.classify(&sample(runs, outer)) orelse return null;
+fn agree(comptime Model: type, runs: projection.Runs, outer: projection.Bounds, inner: projection.Bounds, minimum: f32) ?Symbol {
+    const full = Model.classify(&sample(runs, outer), minimum) orelse return null;
     if (std.meta.eql(outer, inner)) return full;
-    const core = Model.classify(&sample(runs, inner)) orelse return null;
+    const core = Model.classify(&sample(runs, inner), minimum) orelse return null;
     if (full.byte != core.byte) return null;
     return if (full.prob < core.prob) full else core;
 }
@@ -173,14 +175,25 @@ fn predict(src: GrayImage) ?Symbol {
     const outer = bounds(runs, 35) orelse return null;
     const inner = bounds(runs, 55) orelse return null;
     if (src.height >= 6 and src.width >= 4 and src.width <= 2 * src.height and compact(outer) and compact(inner)) {
-        if (agree(Print, runs, outer, inner)) |symbol| return symbol;
+        if (agree(Print, runs, outer, inner, 0.999)) |symbol| return symbol;
     }
-    const mark = agree(Marks, runs, outer, inner) orelse return null;
-    const center = bounds(runs, 50) orelse return null;
-    return if (supports(mark.byte, runs, center)) mark else null;
+    if (agree(Marks, runs, outer, inner, 0.999)) |mark| {
+        const center = bounds(runs, 50) orelse return null;
+        return if (supports(mark.byte, runs, center)) mark else null;
+    }
+    // A numeric classifier alone cannot distinguish an isolated
+    // numeral from a similarly shaped letter. Require the classifier
+    // trained on letter negatives to recognize the same character.
+    var parts = runs;
+    const glyph = parts.next() orelse return null;
+    if (glyph.height() < 5 or parts.next() != null) return null;
+    const digit = agree(Digits, runs, outer, inner, 0.99) orelse return null;
+    const field = agree(Field, runs, outer, inner, 0.99) orelse return null;
+    if (digit.byte != field.byte) return null;
+    return if (digit.prob < field.prob) digit else field;
 }
 
-fn span(self: Symbol, codec: Codec, anchor: ctc.CharSpan) ?ctc.CharSpan {
+pub fn span(self: Symbol, codec: Codec, anchor: ctc.CharSpan) ?ctc.CharSpan {
     var result = anchor;
     result.prob = self.prob;
     if (codec.book) |book| {
@@ -318,4 +331,35 @@ test "narrow symbols retain their ink layout after removing crop margins" {
         try std.testing.expect(!supports(mark, runs, bounds(runs, 50).?));
         try std.testing.expect(predict(src) == null or predict(src).?.byte != mark);
     }
+}
+
+/// Keep the polarity of the parent line. Tight crops of heavy print
+/// can have more ink than paper even when the full line does not.
+pub fn readDigit(src: GrayImage, dark: bool, comptime mixed: bool, minimum: f32) ?Symbol {
+    var runs = projection.Runs.init(src) orelse return null;
+    if (runs.dark != dark) {
+        runs.dark = dark;
+        runs.paper = @intCast(runs.mid - runs.paper);
+    }
+    const outer = bounds(runs, 35) orelse return null;
+    const inner = bounds(runs, 55) orelse return null;
+    return agree(if (mixed) Digits else Field, runs, outer, inner, minimum);
+}
+
+test "an isolated numeral needs consistent ink across both digit models" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 12, 14, 240);
+    defer src.deinit(a);
+    for (2..12) |y| {
+        const row = src.rowMut(@intCast(y));
+        @memset(row[5..7], 10);
+        if (y == 3 or y == 4) row[4] = 10;
+        if (y == 4) row[3] = 10;
+    }
+    for (0..2) |_| {
+        try std.testing.expectEqual(@as(u8, '1'), predict(src).?.byte);
+        for (src.pixels) |*v| v.* = 255 - v.*;
+    }
+    src.set(10, 5, 10);
+    try std.testing.expect(predict(src) == null or predict(src).?.byte != '1');
 }
