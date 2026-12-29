@@ -2463,3 +2463,56 @@ that still differ from the reference.
 |---|---:|---:|---:|---:|
 | Kraken | 25,419 → 24,469 | 950 | 395 | 453 / 183 / 0 |
 | Tesseract | 20,175 → 19,652 | 523 | 60 | 270 / 366 / 0 |
+
+## Minus signs at the start of a number
+
+The fast Accelerate build at `959002b` ran 2,701 focused readings
+and then read all 54,234 regions per engine across 636 scans. The
+line models, beam width of one, source crops and 496,768 reference
+characters match `7878cea`.
+
+| Model | Edits | New CER | Exact regions | Better / equal / worse pages |
+|---|---:|---:|---:|---:|
+| Kraken | 135,197 → 135,183 | 27.213% | 29,765 → 29,777 | 6 / 630 / 0 |
+| Tesseract | 128,703 → 128,700 | 25.907% | 34,582 → 34,585 | 3 / 633 / 0 |
+
+A line model can give every digit high confidence while the leading
+bar falls entirely into blank frames. A narrow crop can also cut off
+the blank margin to its left. The reader now checks for a separate
+horizontal stroke at mid-height and aligns the rest of the number
+with its original ink. The same two classifiers used for embedded
+marks must identify the bar as a minus sign.
+
+Of 17 changes, 14 recovered a missing sign. The other 3
+replaced a token that already occupied the sign's position. All digits
+after the sign kept their original labels and frame positions.
+15 readings became exact and 2 still had other errors.
+No region gained edits.
+
+A single worker reproduced all changes and one historical control
+per engine. All 49 checked word boxes stayed inside their crops.
+
+A separate check rendered ten strings in six fonts at four sizes
+with dark and light ink, for 480 samples per engine. Kraken exact
+matches rose from 259 to 271 and Tesseract stayed at 470. Both
+readers preserved every output on the 288 controls per engine,
+including unsigned numbers and the prefixes `+`, `~`, `=` and `_`.
+These samples are excluded from the scan totals.
+
+The remaining mismatch counts were 24,457 for Kraken and 19,649 for Tesseract.
+Against saved Kraken 7.3 baseline and Tesseract 5.5.4 PSM 13 readings,
+the combined reader made 13,981 and 20,143 fewer edits overall. It still made
+more edits on 30 pages against Kraken and 7 against Tesseract.
+These scans guided development. The comparison measures progress
+on this corpus only.
+
+### Cumulative comparison through `959002b`
+
+All 54,234 region keys per engine matched the run at `14c2528`.
+No region gained edits. Partial improvements count only regions
+that still differ from the reference.
+
+| Model | Mismatches | Newly exact | Partially improved | Better / equal / worse pages |
+|---|---:|---:|---:|---:|
+| Kraken | 25,419 → 24,457 | 962 | 397 | 453 / 183 / 0 |
+| Tesseract | 20,175 → 19,649 | 526 | 60 | 270 / 366 / 0 |
