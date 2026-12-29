@@ -2572,3 +2572,59 @@ that still differ from the reference.
 |---|---:|---:|---:|---:|
 | Kraken | 25,419 → 24,448 | 971 | 400 | 454 / 182 / 0 |
 | Tesseract | 20,175 → 19,605 | 570 | 85 | 290 / 346 / 0 |
+
+## Leading labels in line padding
+
+The fast Accelerate build at `1564c55` ran 4,556 focused readings
+and then read all 54,234 regions per engine across 636 scans. The
+line models, beam width of one, source crops and 496,768 reference
+characters match `451952f`.
+
+| Model | Edits | New CER | Exact regions | Better / equal / worse pages |
+|---|---:|---:|---:|---:|
+| Kraken | 135,171 → 135,099 | 27.196% | 29,786 → 29,819 | 50 / 586 / 0 |
+| Tesseract | 128,625 → 128,624 | 25.892% | 34,629 → 34,630 | 1 / 635 / 0 |
+
+A recurrent model can emit its first label at frame zero, entirely
+inside the left padding. Requiring its peak to overlap ink prevented
+the reader from checking even the later symbols. The reader now
+accepts the first ink run in this case only if it ends before the
+next peak. Every other glyph still needs independent alignment.
+This recovered readings such as `B&W` and `31,000`. The original
+frame indices and multi-ID codec mappings stay intact.
+
+The numeric reader now checks the leading sign after aligning a
+decimal point. A unit test covers a misread sign and a missing point
+in the same field, each encoded with two IDs.
+
+Of 63 changes, 34 became exact, 27 improved partially and 2
+kept the same edit count. No region gained edits. On two receipts
+the recovered `&` and `#` are visible in the scans. The references
+end before the ampersand or use different capitalization. Both
+regions still count as mismatches.
+
+A single worker reproduced all changes and one historical control
+per engine. All 152 checked word boxes stayed inside their crops.
+
+Two additional rendering suites covered numbers, punctuation and
+short words in six fonts, four sizes and both polarities. All 1,536
+outputs per engine matched the previous build, including its errors.
+These examples are excluded from the scan totals.
+
+The remaining mismatch counts were 24,415 for Kraken and 19,604 for Tesseract.
+Against saved Kraken 7.3 baseline and Tesseract 5.5.4 PSM 13 readings,
+the combined reader made 14,065 and 20,219 fewer edits overall. It still made
+more edits on 28 pages against Kraken and 7 against Tesseract.
+These scans guided development. The comparison measures progress
+on this corpus only.
+
+### Cumulative comparison through `1564c55`
+
+All 54,234 region keys per engine matched the run at `14c2528`.
+No region gained edits. Partial improvements count only regions
+that still differ from the reference.
+
+| Model | Mismatches | Newly exact | Partially improved | Better / equal / worse pages |
+|---|---:|---:|---:|---:|
+| Kraken | 25,419 → 24,415 | 1,004 | 427 | 458 / 178 / 0 |
+| Tesseract | 20,175 → 19,604 | 571 | 84 | 290 / 346 / 0 |
