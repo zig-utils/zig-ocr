@@ -187,12 +187,12 @@ pub const Conv2dSpec = struct {
     }
 };
 
-/// Row-tiled `im2col` for output rows `[oy0 .. oy0 + tile_oh)`:
-/// writes `[in_c * kh * kw, tile_oh * ow]` into `col` so Conv2D stays L2/L3 cache-resident
-/// instead of allocating and page-faulting 80+ MB full-frame `im2col` matrices!
+/// Expand a range of flattened (channel, kernel y, kernel x) indices
+/// for a band of output rows. Rows of col follow the weight layout.
 fn im2colRows(
     x: []const f32,
-    in_c: usize,
+    k0: usize,
+    k_len: usize,
     in_h: usize,
     in_w: usize,
     spec: Conv2dSpec,
@@ -205,50 +205,47 @@ fn im2colRows(
 ) void {
     const tile_hw = tile_oh * ow;
     const unit_stride = (spec.sx == 1 and spec.dx == 1);
-    var row_idx: usize = 0;
-    for (0..in_c) |c| {
-        const c_base = c * in_h * in_w;
-        for (0..spec.kh) |ky| {
-            for (0..spec.kw) |kx| {
-                const col_row = col[row_idx * tile_hw .. (row_idx + 1) * tile_hw];
-                row_idx += 1;
-                if (unit_stride) {
-                    const kx_off: isize = @as(isize, @intCast(kx)) - @as(isize, @intCast(pl));
-                    const ox_lo: usize = @min(ow, @as(usize, @intCast(@max(@as(isize, 0), -kx_off))));
-                    const ox_hi: usize = @min(ow, @as(usize, @intCast(@max(@as(isize, 0), @as(isize, @intCast(in_w)) - kx_off))));
-                    const ix_lo: usize = if (ox_hi > ox_lo) @intCast(@as(isize, @intCast(ox_lo)) + kx_off) else 0;
-                    const span: usize = if (ox_hi > ox_lo) ox_hi - ox_lo else 0;
+    for (0..k_len) |row_idx| {
+        const k = k0 + row_idx;
+        const kx = k % spec.kw;
+        const ky = (k / spec.kw) % spec.kh;
+        const c_base = (k / spec.kw / spec.kh) * in_h * in_w;
+        const col_row = col[row_idx * tile_hw .. (row_idx + 1) * tile_hw];
+        if (unit_stride) {
+            const kx_off: isize = @as(isize, @intCast(kx)) - @as(isize, @intCast(pl));
+            const ox_lo: usize = @min(ow, @as(usize, @intCast(@max(@as(isize, 0), -kx_off))));
+            const ox_hi: usize = @min(ow, @as(usize, @intCast(@max(@as(isize, 0), @as(isize, @intCast(in_w)) - kx_off))));
+            const ix_lo: usize = if (ox_hi > ox_lo) @intCast(@as(isize, @intCast(ox_lo)) + kx_off) else 0;
+            const span: usize = if (ox_hi > ox_lo) ox_hi - ox_lo else 0;
 
-                    for (0..tile_oh) |ty| {
-                        const oy = oy0 + ty;
-                        const dst = col_row[ty * ow .. (ty + 1) * ow];
-                        const iy_s: isize = @as(isize, @intCast(oy * spec.sy + ky * spec.dy)) - @as(isize, @intCast(pt));
-                        if (iy_s < 0 or iy_s >= @as(isize, @intCast(in_h))) {
-                            @memset(dst, spec.pad_value);
-                            continue;
-                        }
-                        const src_base = c_base + @as(usize, @intCast(iy_s)) * in_w;
-                        if (ox_lo > 0) @memset(dst[0..ox_lo], spec.pad_value);
-                        if (span > 0) @memcpy(dst[ox_lo..ox_hi], x[src_base + ix_lo .. src_base + ix_lo + span]);
-                        if (ox_hi < ow) @memset(dst[ox_hi..ow], spec.pad_value);
-                    }
-                } else {
-                    for (0..tile_oh) |ty| {
-                        const oy = oy0 + ty;
-                        const iy_s: isize = @as(isize, @intCast(oy * spec.sy + ky * spec.dy)) - @as(isize, @intCast(pt));
-                        if (iy_s < 0 or iy_s >= @as(isize, @intCast(in_h))) {
-                            @memset(col_row[ty * ow .. (ty + 1) * ow], spec.pad_value);
-                            continue;
-                        }
-                        const iy: usize = @intCast(iy_s);
-                        for (0..ow) |ox| {
-                            const ix_s: isize = @as(isize, @intCast(ox * spec.sx + kx * spec.dx)) - @as(isize, @intCast(pl));
-                            if (ix_s < 0 or ix_s >= @as(isize, @intCast(in_w))) {
-                                col_row[ty * ow + ox] = spec.pad_value;
-                            } else {
-                                col_row[ty * ow + ox] = x[c_base + iy * in_w + @as(usize, @intCast(ix_s))];
-                            }
-                        }
+            for (0..tile_oh) |ty| {
+                const oy = oy0 + ty;
+                const dst = col_row[ty * ow .. (ty + 1) * ow];
+                const iy_s: isize = @as(isize, @intCast(oy * spec.sy + ky * spec.dy)) - @as(isize, @intCast(pt));
+                if (iy_s < 0 or iy_s >= @as(isize, @intCast(in_h))) {
+                    @memset(dst, spec.pad_value);
+                    continue;
+                }
+                const src_base = c_base + @as(usize, @intCast(iy_s)) * in_w;
+                if (ox_lo > 0) @memset(dst[0..ox_lo], spec.pad_value);
+                if (span > 0) @memcpy(dst[ox_lo..ox_hi], x[src_base + ix_lo .. src_base + ix_lo + span]);
+                if (ox_hi < ow) @memset(dst[ox_hi..ow], spec.pad_value);
+            }
+        } else {
+            for (0..tile_oh) |ty| {
+                const oy = oy0 + ty;
+                const iy_s: isize = @as(isize, @intCast(oy * spec.sy + ky * spec.dy)) - @as(isize, @intCast(pt));
+                if (iy_s < 0 or iy_s >= @as(isize, @intCast(in_h))) {
+                    @memset(col_row[ty * ow .. (ty + 1) * ow], spec.pad_value);
+                    continue;
+                }
+                const iy: usize = @intCast(iy_s);
+                for (0..ow) |ox| {
+                    const ix_s: isize = @as(isize, @intCast(ox * spec.sx + kx * spec.dx)) - @as(isize, @intCast(pl));
+                    if (ix_s < 0 or ix_s >= @as(isize, @intCast(in_w))) {
+                        col_row[ty * ow + ox] = spec.pad_value;
+                    } else {
+                        col_row[ty * ow + ox] = x[c_base + iy * in_w + @as(usize, @intCast(ix_s))];
                     }
                 }
             }
@@ -269,7 +266,7 @@ fn im2col(
     ow: usize,
     col: []f32,
 ) void {
-    im2colRows(x, in_c, in_h, in_w, spec, pt, pl, 0, oh, ow, col);
+    im2colRows(x, 0, in_c * spec.kh * spec.kw, in_h, in_w, spec, pt, pl, 0, oh, ow, col);
 }
 
 fn col2im(
@@ -321,12 +318,14 @@ pub fn conv2dForward(
 
     const k_dim = spec.in_c * spec.kh * spec.kw;
     const out_hw = p.oh * p.ow;
-    // Cap `col` tile buffer to ~2 MB (512K f32s) so large Conv2D layers stay L2/L3-hot
-    // while keeping `tile_oh` large enough for wide BLIS GEMM panels + fused tile bias+act!
+    // Keep the output band fixed while streaming the reduction dimension.
+    // A single expanded row can exceed the cache budget on wide lines.
     const max_col_floats: usize = 512 * 1024;
-    const row_floats = @max(1, k_dim * p.ow);
-    const tile_oh: usize = @min(p.oh, @max(1, max_col_floats / row_floats));
-    const col = try allocator.alloc(f32, k_dim * tile_oh * p.ow);
+    const tile_oh = @min(p.oh, @max(1, max_col_floats / @max(1, k_dim * p.ow)));
+    const tile_hw = tile_oh * p.ow;
+    const tile_k = @min(k_dim, @max(1, max_col_floats / @max(1, tile_hw)));
+    if (k_dim == 0) @memset(out.data, 0);
+    const col = try allocator.alloc(f32, tile_k * tile_hw);
     defer allocator.free(col);
 
     const in_stride = spec.in_c * x.shape.h * x.shape.w;
@@ -342,8 +341,14 @@ pub fn conv2dForward(
         while (oy0 < p.oh) : (oy0 += tile_oh) {
             const cur_oh = @min(tile_oh, p.oh - oy0);
             const cur_hw = cur_oh * p.ow;
-            im2colRows(x_n, spec.in_c, x.shape.h, x.shape.w, spec, p.pt, p.pl, oy0, cur_oh, p.ow, col[0 .. k_dim * cur_hw]);
-            gemm.sgemm(false, false, spec.out_c, cur_hw, k_dim, 1.0, weight, k_dim, col[0 .. k_dim * cur_hw], cur_hw, 0.0, y_n[oy0 * p.ow ..], out_hw);
+            var k0: usize = 0;
+            while (k0 < k_dim) : (k0 += tile_k) {
+                const k = @min(tile_k, k_dim - k0);
+                const panel = col[0 .. k * cur_hw];
+                im2colRows(x_n, k0, k, x.shape.h, x.shape.w, spec, p.pt, p.pl, oy0, cur_oh, p.ow, panel);
+                const beta: f32 = if (k0 == 0) 0 else 1;
+                gemm.sgemm(false, false, spec.out_c, cur_hw, k, 1.0, weight[k0..], k_dim, panel, cur_hw, beta, y_n[oy0 * p.ow ..], out_hw);
+            }
 
             // Fuse bias + elementwise activation right while this output tile is still L1/L2-hot!
             for (0..spec.out_c) |oc| {
@@ -1149,4 +1154,34 @@ test "GroupNorm releases partial training caches on allocation failure" {
             defer result.cache.?.deinit(a);
         }
     }.run, .{});
+}
+
+test "wide convolution streams a partial kernel within two MiB of scratch" {
+    const a = std.testing.allocator;
+    const spec = Conv2dSpec{ .in_c = 29, .out_c = 2, .kh = 3, .kw = 3, .same_pad = false, .act = .linear };
+    const width = 2049;
+    const x = try Tensor.init(a, .{ .c = spec.in_c, .h = 3, .w = width + 2 });
+    defer x.deinit(a);
+    for (x.data, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 13)) - 6;
+    const k = spec.in_c * spec.kh * spec.kw;
+    var weights: [spec.out_c * k]f32 = undefined;
+    for (&weights, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 7)) - 3;
+    const bias = [_]f32{ 7, -5 };
+
+    // At this width only 255 of 261 kernel entries fit in the first panel.
+    const storage = try a.alloc(f32, 512 * 1024 + spec.out_c * width);
+    defer a.free(storage);
+    var fba = std.heap.FixedBufferAllocator.init(std.mem.sliceAsBytes(storage));
+    const y = try conv2dForward(fba.allocator(), x, &weights, &bias, spec);
+    defer y.deinit(fba.allocator());
+    for (0..spec.out_c) |oc| {
+        for (0..width) |ox| {
+            var sum = bias[oc];
+            for (0..k) |i| {
+                const offset = (i / spec.kw) * x.shape.w + ox + i % spec.kw;
+                sum += x.data[offset] * weights[oc * k + i];
+            }
+            try std.testing.expectEqual(sum, y.data[oc * width + ox]);
+        }
+    }
 }
