@@ -17,6 +17,7 @@ const input = side * side;
 const Print = Classifier("&#%$*+@?", 128, @embedFile("symbols.f32"));
 const Stops = Classifier(".,", 64, @embedFile("stops.f32"));
 const Marks = Classifier(":/-", 64, @embedFile("marks.f32"));
+const Counters = Classifier("069", 128, @embedFile("counters.f32"));
 const Digits = Classifier("0123456789", 128, @embedFile("digits.f32"));
 const Inline = Classifier("&#%$*+@?:/-", 160, @embedFile("inline.f32"));
 const Letters = Classifier("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ", 192, @embedFile("letters.f32"));
@@ -536,11 +537,12 @@ fn agreement(src: GrayImage, dark: bool, repeated: bool) ?Symbol {
     return if (specific.prob < check.prob) specific else check;
 }
 
-pub fn readGlyph(src: GrayImage, dark: bool, comptime model: enum { digit, numeric, letter }, minimum: f32) ?Symbol {
+pub fn readGlyph(src: GrayImage, dark: bool, comptime model: enum { digit, numeric, letter, counter }, minimum: f32) ?Symbol {
     const runs = withPolarity(src, dark) orelse return null;
     const outer = bounds(runs, 35) orelse return null;
     const inner = bounds(runs, 55) orelse return null;
     return agree(switch (model) {
+        .counter => Counters,
         .letter => Letters,
         .digit => Digits,
         .numeric => Field,
