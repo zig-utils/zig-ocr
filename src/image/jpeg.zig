@@ -119,38 +119,53 @@ fn extend(v: u16, bits: u5) i32 {
     return iv;
 }
 
-/// Exact 8x8 2D IDCT (separable float reference; fast & exact to +/-1 LSB).
-fn idct8x8(block: *const [64]i32, out: *[64]u8) void {
-    const cos_tbl = comptime blk: {
-        var t: [8][8]f32 = undefined;
-        for (0..8) |u| {
-            const cu: f32 = if (u == 0) @as(f32, 0.3535533905932738) else 0.5;
-            for (0..8) |x| {
-                const angle = @as(f64, @floatFromInt((2 * x + 1) * u)) * std.math.pi / 16.0;
-                t[u][x] = cu * @as(f32, @floatCast(@cos(angle)));
-            }
-        }
-        break :blk t;
-    };
+/// Loeffler 1-D inverse transform, with 13 fractional bits in the
+/// rotation constants. Keep wide intermediates for large quantizers.
+fn inverse1d(x: [8]i64, comptime shift: u6) [8]i64 {
+    const rounding = @as(i64, 1) << (shift - 1);
+    const dc = (x[0] << 13) + rounding;
+    if ((x[1] | x[2] | x[3] | x[4] | x[5] | x[6] | x[7]) == 0)
+        return @splat(dc >> shift);
 
-    var tmp: [64]f32 = undefined;
-    for (0..8) |y| {
-        for (0..8) |x| {
-            var sum: f32 = 0;
-            for (0..8) |u| {
-                sum += @as(f32, @floatFromInt(block[y * 8 + u])) * cos_tbl[u][x];
-            }
-            tmp[y * 8 + x] = sum;
-        }
+    const a = dc + (x[4] << 13);
+    const b = dc - (x[4] << 13);
+    const rotation = (x[2] + x[6]) * 4433;
+    const c = rotation + x[2] * 6270;
+    const d = rotation - x[6] * 15137;
+    const even = [4]i64{ a + c, b + d, b - d, a - c };
+
+    const p = (x[1] + x[7]) * 7373;
+    const q = (x[3] + x[5]) * 20995;
+    const sum = (x[1] + x[3] + x[5] + x[7]) * 9633;
+    const r = sum - (x[3] + x[7]) * 16069;
+    const s = sum - (x[1] + x[5]) * 3196;
+    const odd = [4]i64{
+        12299 * x[1] - p + s,
+        25172 * x[3] - q + r,
+        16819 * x[5] - q + s,
+        2446 * x[7] - p + r,
+    };
+    var result: [8]i64 = undefined;
+    inline for (0..4) |i| {
+        result[i] = (even[i] + odd[i]) >> shift;
+        result[7 - i] = (even[i] - odd[i]) >> shift;
     }
-    for (0..8) |y| {
-        for (0..8) |x| {
-            var sum: f32 = 0;
-            for (0..8) |v| {
-                sum += tmp[v * 8 + x] * cos_tbl[v][y];
-            }
-            out[y * 8 + x] = @intFromFloat(std.math.clamp(@round(sum + 128.0), 0.0, 255.0));
-        }
+    return result;
+}
+
+fn idct8x8(block: *const [64]i32, out: *[64]u8) void {
+    // Round columns first, retaining two fractional bits. The row pass
+    // also removes the factor of eight from the two unnormalized passes.
+    var tmp: [8][8]i64 = undefined;
+    for (0..8) |x| {
+        var column: [8]i64 = undefined;
+        inline for (0..8) |y| column[y] = block[8 * y + x];
+        const values = inverse1d(column, 13 - 2);
+        inline for (0..8) |y| tmp[y][x] = values[y];
+    }
+    for (tmp, 0..) |row, y| {
+        const values = inverse1d(row, 13 + 2 + 3);
+        inline for (0..8) |x| out[y * 8 + x] = @intCast(std.math.clamp(values[x] + 128, 0, 255));
     }
 }
 
@@ -387,4 +402,22 @@ test "JPEG baseline and restart scans require complete entropy and ordered marke
     try std.testing.expectError(error.InvalidImage, decodeGray(a, basic[0 .. basic.len - 10]));
     restarted[std.mem.indexOf(u8, &restarted, &.{ 255, 208 }).? + 1] = 209;
     try std.testing.expectError(error.InvalidImage, decodeGray(a, &restarted));
+}
+
+test "JPEG luminance matches integer reference rounding on both transform passes" {
+    const a = std.testing.allocator;
+    const image = try decodeGray(a, @embedFile("fixtures/baseline.jpg"));
+    defer image.deinit(a);
+    // libjpeg grayscale output, including eight samples where rounding
+    // only at the end of the full two-dimensional transform differs.
+    try std.testing.expectEqual(@as(u32, 0x0c6703a2), std.hash.Crc32.hash(image.pixels));
+
+    // A half step rounds toward positive infinity even for negative DC.
+    var block: [64]i32 = @splat(0);
+    var pixels: [64]u8 = undefined;
+    for ([_]i32{ -1024, -12, -4, 4, 12, 1023 }, [_]u8{ 0, 127, 128, 129, 130, 255 }) |dc, expected| {
+        block[0] = dc;
+        idct8x8(&block, &pixels);
+        for (pixels) |pixel| try std.testing.expectEqual(expected, pixel);
+    }
 }
