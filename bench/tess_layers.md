@@ -212,3 +212,52 @@ The compact prototype took 9.73 s and 15.4 MiB peak RSS on the magazines,
 14.85 s and 38.0 MiB on the historical lines. The corresponding runs
 without compact dot products took 13.19 s and 26.3 MiB, then 22.98 s and
 48.8 MiB. These are single runs on a busy machine.
+
+### Precision of serialized gate scales
+
+A further compact prototype matched **all four recurrent tensors on all
+48 passes**, with zero changed frame winners in 3,295 frames and mean
+probability RMS 2.345e-8 when starting from native pooling. From normalized
+native input, 37 of 39 first-pass pool tensors were exact and all 2,707
+winners matched. From the original image, 136 frame winners still differed.
+
+The residual error in the previous experiment first appeared in the
+summarizing LSTM. For `text.png`, `faces-short-test-5.png` and
+`antiqua-test-17.png`, the first different output columns were 20, 60
+and 2 respectively. Compare every internal step, since a one-byte
+difference can propagate through several steps before the summary.
+
+For a double-serialized integer matrix, native FAST_FLOAT divides the
+stored double by 127 **before** narrowing to float. Reconstructing this
+scale from the largest dequantized weight changed 54 of 192 row scales
+in the first LSTM. The signs and magnitudes of the original signed bytes
+were identical. The changed scales alone produced gate differences up
+to 1.19e-7. To isolate the source, capture the four activated gate vectors,
+cell state and exposed output after `FuncMultiply<HFunc>` in the native
+LSTM forward pass. Using the original scales, fused interpolation and
+a fused input-gate product added to the already rounded forget term
+reproduced every captured gate on these three lines.
+
+The result applies to the experimental implementation. The normal reader
+still uses its existing floating-point gates. The compact candidate and
+shipped compact reader had the following full-image results. Entries
+are character edits, word edits and exact matches.
+
+| Compact path | UNLV | OCR-D JPEG polygons | OCR-D TIFF polygons |
+|---|---:|---:|---:|
+| Existing | 189 / 130 / 2 | 240 / 120 / 19 | 1453 / 1047 / 27 |
+| Serialized scales with integer recurrence and seeded padding | 186 / 130 / 2 | 250 / 120 / 19 | 1407 / 1034 / 30 |
+
+The TIFF run used every annotated polygon on the six historical pages
+(325 lines, 11,641 characters, 2,036 words). Five pages improved in
+character edits. Aepinus regressed from 166 to 171 character edits and
+110 to 112 word edits. On Aventinus character edits fell by two while
+word edits rose from 116 to 121. Arnold accounts for 35 of the 46
+character edits saved. Separate page results matter here.
+
+On those TIFFs the candidate took 269.3 seconds and peaked at 37.8 MiB,
+versus 94.3 seconds and 53.5 MiB for the existing compact implementation.
+The machine was under variable load. For a fair throughput decision,
+benchmark the integer matrix-vector operations in isolation. Keep the
+serialized row scales and measure the cost of per-step conversions before
+considering a change to the compact reader.
