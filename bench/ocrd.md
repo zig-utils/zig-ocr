@@ -185,3 +185,65 @@ both runs. The six TIFFs together now give 233/325 matches at 0.50 and
 138/325 at 0.75. The spanning title is split between columns and small
 side notes are often merged with the body. Preserving headings and
 identifying separate note regions are the next reading-order issues.
+
+## JPEG input fidelity
+
+The default Python evaluation decodes pages with Pillow before cropping.
+That bypasses changes to Zig's JPEG decoder. For this paired experiment
+only, decode the whole JPEG with Zig's `jpeg.decodeGray`, check the width
+and height against PAGE, then use `Image.frombytes("L", size, pixels)`
+before the existing polygon crop. Keep the exact same recognizer, model,
+raw line settings, references and scoring on both runs. For independent
+pixel verification, use Pillow's `draft("L", image.size)` before reading
+pixels so libjpeg emits luminance directly, avoiding an RGB round trip.
+
+On the seven pages above, changing only the inverse transform from
+floating point to the two-pass fixed-point implementation in `1134917`
+removed 688,218 one-level discrepancies in 68,624,582 samples. The four
+annotated pages gave the following transcription results.
+
+| JPEG decoder | Character edits | CER | Word edits | WER | Exact lines |
+|---|---:|---:|---:|---:|---:|
+| Zig floating point | 241 | 10.77% | 120 | 32.88% | 18/65 |
+| Zig fixed point | 233 | 10.41% | 117 | 32.05% | 18/65 |
+
+Gerstner accounted for six of the eight character edits saved. Clauren
+and Herder each improved by one. Laube tied. The fixed-point scores
+match the original Pillow-based results above.
+
+For a second sample, select JPEG index `count // 4` in sorted order
+from each of the four volumes with more than one JPEG in the same
+collection revision. This yields Clauren 0038, Hilbert 0379, Laube 0007
+and Ruempler 0018. Only Clauren and Laube have line annotations, with
+30 lines, 850 characters and 148 words in total. The other two pages
+contribute only to the pixel comparison. All 27,596,912 samples matched
+libjpeg after the change, compared with 196,411 mismatches before.
+
+| Second sample | Character edits | CER | Word edits | WER | Exact lines |
+|---|---:|---:|---:|---:|---:|
+| Zig floating point JPEG | 89 | 10.47% | 59 | 39.86% | 10/30 |
+| Zig fixed point JPEG | 80 | 9.41% | 54 | 36.49% | 11/30 |
+| Native Tesseract SINGLE_LINE | 550 | 64.71% | 111 | 75.00% | 4/30 |
+| Native Tesseract RAW_LINE | 100 | 11.76% | 60 | 40.54% | 5/30 |
+
+All nine character edits saved came from Clauren. Zig read all eight
+Laube lines exactly with both decoders. RAW_LINE still made two fewer
+word edits than Zig on Clauren (52 versus 54). The second sample shares
+volumes with the first, so this tests new pages within known typography.
+Native results use the original Pillow crops. Recognition time for Zig
+was 42.57 and 42.77 seconds with peak child RSS of 37.16 and 35.95 MiB
+respectively. Page decoding occurred before this timer started.
+
+On the original seven JPEGs, the SIMD decoder at `ac9058d` also matched
+every luminance sample. Three alternating runs per version on ARM64 with
+Zig 0.17.1, `-Ofast`, reading each file once and writing the pixels to
+the null device, gave the following medians against `0ea5e3e`.
+
+| Decoder | Instructions | User CPU time | Wall time | Peak RSS |
+|---|---:|---:|---:|---:|
+| Floating point | 2.707 billion | 0.34 s | 0.98 s | 48.1 MiB |
+| SIMD fixed point | 2.190 billion | 0.28 s | 0.93 s | 47.5 MiB |
+
+Wall time varied with system load. The next input comparison should
+isolate the 80 remaining character edits on Clauren using identical
+line crops for native and Zig contrast normalization and frame replay.
