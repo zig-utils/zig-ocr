@@ -21,7 +21,7 @@ const HuffTable = struct {
     max_code: [17]i32 = @splat(-1),
     val_offset: [17]i32 = @splat(0),
 
-    fn build(self: *HuffTable) void {
+    fn build(self: *HuffTable) !void {
         var code: i32 = 0;
         var k: i32 = 0;
         for (1..17) |bits| {
@@ -29,6 +29,8 @@ const HuffTable = struct {
             if (c == 0) {
                 self.max_code[bits] = -1;
             } else {
+                // JPEG reserves the all-ones prefix for padding before a marker.
+                if (code + c >= @as(i32, 1) << @intCast(bits)) return error.InvalidImage;
                 self.val_offset[bits] = k - code;
                 code += c;
                 self.max_code[bits] = code - 1;
@@ -275,7 +277,7 @@ pub fn decodeGray(allocator: std.mem.Allocator, bytes: []const u8) !Image.GrayIm
                     if (total > 256 or s + total > seg.len) return error.InvalidImage;
                     @memcpy(tbl.symbols[0..total], seg[s .. s + total]);
                     s += total;
-                    tbl.build();
+                    try tbl.build();
                 }
             },
             0xDD => { // DRI
@@ -343,9 +345,11 @@ pub fn decodeGray(allocator: std.mem.Allocator, bytes: []const u8) !Image.GrayIm
                                 for (0..comp.h_samp) |bh| {
                                     var coeffs: [64]i32 = @splat(0);
                                     const s_dc = try br.decodeHuff(dct);
-                                    if (s_dc > 15) return error.InvalidImage;
+                                    if (s_dc > 11) return error.InvalidImage;
                                     const diff = extend(try br.readBits(@intCast(s_dc)), @intCast(s_dc));
+                                    // Baseline DC uses signed 11-bit precision before differencing.
                                     comp.dc_pred += diff;
+                                    if (comp.dc_pred < -1024 or comp.dc_pred > 1023) return error.InvalidImage;
                                     coeffs[0] = comp.dc_pred * @as(i32, qt[0]);
 
                                     var k: usize = 1;
@@ -355,14 +359,13 @@ pub fn decodeGray(allocator: std.mem.Allocator, bytes: []const u8) !Image.GrayIm
                                         const run = rs >> 4;
                                         const size = rs & 0x0F;
                                         if (size == 0) {
-                                            if (run == 15) {
-                                                k += 16;
-                                                continue;
-                                            }
-                                            break;
+                                            // Only ZRL can encode a nonempty run without a value.
+                                            if (run != 15 or k + 16 > 64) return error.InvalidImage;
+                                            k += 16;
+                                            continue;
                                         }
                                         k += run;
-                                        if (k >= 64) break;
+                                        if (size > 10 or k >= 64) return error.InvalidImage;
                                         const val = extend(try br.readBits(@intCast(size)), @intCast(size));
                                         const zz = zigzag[k];
                                         coeffs[zz] = val * @as(i32, qt[zz]);
@@ -458,4 +461,40 @@ test "JPEG narrow and wide inverse transforms agree at the coefficient bound" {
     block[1] = std.math.maxInt(i32);
     idct8x8(&block, &pixels);
     for (pixels, 0..) |value, i| try std.testing.expectEqual(@as(u8, if (i % 8 < 4) 255 else 0), value);
+}
+
+test "baseline JPEG bounds difference categories, absolute DC and AC runs" {
+    // One 8x8 component, a unit quantizer, and one one-bit code per table.
+    const header = [_]u8{ 0xff, 0xd8, 0xff, 0xdb, 0, 67, 0 } ++ @as([64]u8, @splat(1)) ++
+        [_]u8{ 0xff, 0xc0, 0, 11, 8, 0, 8, 0, 8, 1, 1, 0x11, 0, 0xff, 0xc4, 0, 38 };
+    const counts = [_]u8{1} ++ @as([15]u8, @splat(0));
+    const scan = [_]u8{ 0xff, 0xda, 0, 8, 1, 1, 0, 0, 63, 0 };
+    const a = std.testing.allocator;
+    var bytes = header ++ [_]u8{0} ++ counts ++ [_]u8{ 0, 0x10 } ++ counts ++ [_]u8{0} ++ scan ++ [_]u8{ 0x3f, 0xff, 0xd9 };
+    const flat = try decodeGray(a, &bytes);
+    defer flat.deinit(a);
+    for (flat.pixels) |pixel| try std.testing.expectEqual(128, pixel);
+    const ac = header.len + 35;
+    for ([_]u8{ 0x10, 0x0b, 0xf0, 0xf1 }) |invalid| {
+        bytes[ac] = invalid;
+        bytes[bytes.len - 3] = 0;
+        try std.testing.expectError(error.InvalidImage, decodeGray(a, &bytes));
+    }
+    bytes[ac] = 0;
+    // Positive 1024 cannot be the first DC predictor, even though a
+    // difference of that size is allowed between two valid predictors.
+    var large = bytes[0 .. bytes.len - 3].* ++ [_]u8{ 0x40, 0x07, 0xff, 0xd9 };
+    large[header.len + 17] = 11;
+    try std.testing.expectError(error.InvalidImage, decodeGray(a, &large));
+    // The most negative absolute DC value is valid.
+    large[large.len - 4] = 0x3f;
+    large[large.len - 3] = 0xf7;
+    const black = try decodeGray(a, &large);
+    defer black.deinit(a);
+    for (black.pixels) |pixel| try std.testing.expectEqual(0, pixel);
+    large[header.len + 17] = 12;
+    try std.testing.expectError(error.InvalidImage, decodeGray(a, &large));
+    var table: HuffTable = .{};
+    table.counts[0] = 2;
+    try std.testing.expectError(error.InvalidImage, table.build());
 }
