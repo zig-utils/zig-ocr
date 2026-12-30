@@ -381,9 +381,9 @@ fn maskDarkPageBorders(allocator: std.mem.Allocator, gray: Image.GrayImage, bin:
     }
 }
 
-/// Remove long thin solid horizontal & vertical ruling lines (including double vertical
-/// dividers on 2-up forms) from the binary mask using an immutable reference snapshot so
-/// erasure never cascades into text!
+const max_h_thickness: u32 = 6;
+
+/// Mark long, thin rules before erasing them to preserve crossing strokes.
 fn suppressFormRules(allocator: std.mem.Allocator, bin: *Image.GrayImage) !void {
     const w = bin.width;
     const h = bin.height;
@@ -393,7 +393,6 @@ fn suppressFormRules(allocator: std.mem.Allocator, bin: *Image.GrayImage) !void 
     // the exact 15-slope Hough detector & eraser in `xyCutRecursive()` so partial erasure
     // never drops them into a gap between straight-rule removal and tilted-divider detection.
     const min_v_run: u32 = @max(80, h / 3);
-    const max_h_thickness: u32 = 6;
     const max_v_thickness: u32 = 12;
 
     // The Sauvola mask has only 0 and 255. Mark rule ink in place so
@@ -665,6 +664,66 @@ fn dividerBounds(votes: []const u16, peak: usize, min_votes: u16) struct { start
     return .{ .start = start, .end = end };
 }
 
+// Follow a mildly sloping horizontal rule across breaks no wider than
+// the gutter. Preserve thick intersections with text and vertical rules.
+fn followRule(bin: *Image.GrayImage, center: u32, seed: u32, limit: u32, gap: u32, erase: bool) u32 {
+    const left = limit < center;
+    var x = center;
+    var y = seed;
+    var missed: u32 = 0;
+    var covered: u32 = 0;
+    while (x != limit and missed <= gap) {
+        const col = if (left) x - 1 else x;
+        x = if (left) col else col + 1;
+        missed += 1;
+        const cy = if (bin.at(col, y) == 0) y else if (y > 0 and bin.at(col, y - 1) == 0)
+            y - 1
+        else if (y + 1 < bin.height and bin.at(col, y + 1) == 0)
+            y + 1
+        else
+            continue;
+        var top = cy;
+        var end = cy + 1;
+        while (top > 0 and end - top <= max_h_thickness and bin.at(col, top - 1) == 0) top -= 1;
+        while (end < bin.height and end - top <= max_h_thickness and bin.at(col, end) == 0) end += 1;
+        if (end - top > max_h_thickness) continue;
+        y = (top + end - 1) / 2;
+        missed = 0;
+        covered += 1;
+        if (erase) {
+            for (top..end) |py| bin.set(col, @intCast(py), 255);
+        }
+    }
+    return covered;
+}
+
+// A horizontal rule above two columns can separate a spanning heading.
+// Require ink near both sides of the proposed cut above the rule. A
+// vertical rule already present above the junction indicates a grid.
+fn aboveDivider(bin: *Image.GrayImage, left: u32, right: u32, top: u32, bottom: u32, center: u32, min_h: u32, gutter: u32) u32 {
+    var hits: u32 = 0;
+    var left_ink = false;
+    var right_ink = false;
+    for (top..bottom) |row| {
+        const y: u32 = @intCast(row);
+        const pixels = bin.row(y);
+        if (pixels[center] == 0) {
+            if (left_ink and right_ink and y - top >= min_h and hits * 2 < y - top and bin.at(center, y - 1) != 0 and
+                followRule(bin, center, y, left, gutter, false) * 2 > center - left and
+                followRule(bin, center, y, right, gutter, false) * 2 > right - center)
+            {
+                _ = followRule(bin, center, y, left, gutter, true);
+                _ = followRule(bin, center, y, right, gutter, true);
+                return y;
+            }
+            hits += 1;
+        }
+        left_ink = left_ink or std.mem.indexOfScalar(u8, pixels[center -| gutter..center], 0) != null;
+        right_ink = right_ink or std.mem.indexOfScalar(u8, pixels[center..@min(right, center + gutter)], 0) != null;
+    }
+    return top;
+}
+
 fn xyCutRecursive(
     allocator: std.mem.Allocator,
     bin: *Image.GrayImage,
@@ -932,10 +991,12 @@ fn xyCutRecursive(
                 }
 
                 if (found_div) {
+                    const body_top = aboveDivider(bin, x0 + rx_lo, x0 + rx_hi, ay0, ay1, @intCast(x0 + lo + best_x_off), opts.min_line_height, min_gutter);
+                    if (body_top > ay0) try extractHorizontalProjectionLines(allocator, bin.*, x0 + rx_lo, x0 + rx_hi, ay0, body_top, opts, out);
                     // Erase thin vertical rule strokes along the exact tilted corridor [bar_lo-4 .. bar_hi+4]
                     // on `bin` so NEITHER child column ever includes residual `|` / `||` bars!
                     const ah_denom: i32 = @intCast(@max(@as(u32, 1), active_h - 1));
-                    for (ay0..ay1) |y_u| {
+                    for (body_top..ay1) |y_u| {
                         const y: u32 = @intCast(y_u);
                         const dy: i32 = @intCast(y - ay0);
                         const shift: i32 = @divTrunc(best_slope * dy, ah_denom);
@@ -966,11 +1027,11 @@ fn xyCutRecursive(
                     const split_rx: u32 = @intCast(@as(i32, @intCast(lo + best_x_off)) + @divTrunc(best_slope, 2));
                     const split_x = x0 + split_rx;
                     if (opts.direction == .horizontal_rl) {
-                        try xyCutRecursive(allocator, bin, split_x, ax1, ay0, ay1, 2, opts, out);
-                        try xyCutRecursive(allocator, bin, ax0, split_x, ay0, ay1, 2, opts, out);
+                        try xyCutRecursive(allocator, bin, split_x, ax1, body_top, ay1, 2, opts, out);
+                        try xyCutRecursive(allocator, bin, ax0, split_x, body_top, ay1, 2, opts, out);
                     } else {
-                        try xyCutRecursive(allocator, bin, ax0, split_x, ay0, ay1, 2, opts, out);
-                        try xyCutRecursive(allocator, bin, split_x, ax1, ay0, ay1, 2, opts, out);
+                        try xyCutRecursive(allocator, bin, ax0, split_x, body_top, ay1, 2, opts, out);
+                        try xyCutRecursive(allocator, bin, split_x, ax1, body_top, ay1, 2, opts, out);
                     }
                     return;
                 }
@@ -1730,4 +1791,51 @@ test "divider bounds exclude nearby text outside a double rule" {
     const bounds = dividerBounds(&votes, 4, 45);
     try std.testing.expectEqual(3, bounds.start);
     try std.testing.expectEqual(9, bounds.end);
+}
+
+test "a broken sloping rule separates a spanning title from divided columns" {
+    const a = std.testing.allocator;
+    var mask = try Image.GrayImage.initFill(a, 600, 260, 255);
+    defer mask.deinit(a);
+    for (12..28) |y| @memset(mask.rowMut(@intCast(y))[160..440], 0);
+    for (40..560) |x| {
+        if (x >= 250 and x < 260) continue;
+        const y: u32 = @intCast(54 - x / 40);
+        mask.set(@intCast(x), y, 0);
+        mask.set(@intCast(x), y + 1, 0);
+    }
+    for (60..240) |y| {
+        const x: u32 = @intCast(300 + (y - 60) / 28);
+        mask.set(x, @intCast(y), 0);
+        mask.set(x + 1, @intCast(y), 0);
+    }
+    for ([_]usize{ 80, 160 }) |start| {
+        for (start..start + 14) |y| {
+            const row = mask.rowMut(@intCast(y));
+            @memset(row[30..250], 0);
+            @memset(row[350..570], 0);
+        }
+    }
+    var lines: std.ArrayList(types.TextLine) = .empty;
+    defer {
+        for (lines.items) |line| line.deinit(a);
+        lines.deinit(a);
+    }
+    try xyCutRecursive(a, &mask, 0, mask.width, 0, mask.height, 0, .{}, &lines);
+    try std.testing.expectEqual(5, lines.items.len);
+    try std.testing.expect(lines.items[0].bbox.w >= 280);
+    try std.testing.expect(lines.items[1].bbox.x < 300);
+    try std.testing.expect(lines.items[3].bbox.x > 300);
+    try std.testing.expectEqual(0, mask.at(300, 20));
+    try std.testing.expectEqual(255, mask.at(221, 49));
+}
+
+test "a crossbar inside an unbroken grid does not create a heading" {
+    const a = std.testing.allocator;
+    var mask = try Image.GrayImage.initFill(a, 200, 150, 255);
+    defer mask.deinit(a);
+    for (0..mask.height) |y| mask.set(100, @intCast(y), 0);
+    @memset(mask.rowMut(45), 0);
+    try std.testing.expectEqual(0, aboveDivider(&mask, 0, 200, 0, 150, 100, 6, 24));
+    try std.testing.expectEqual(0, mask.at(40, 45));
 }
