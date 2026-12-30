@@ -110,3 +110,45 @@ The layer experiment injects native pool outputs. The page experiment uses
 Zig's own crops, resampling, contrast and convolution boundary handling.
 The two experiments answer different questions. Neither uses ground truth
 during inference.
+
+## Isolating input and convolution differences
+
+With the same captures, supply the directory containing the original
+images. Each trace must be named after its image including the extension,
+followed by `.bin`. This compares only the first pass of each image,
+since subsequent passes may use different polarity. Shape mismatches
+stop the comparison so that no frames are silently dropped or realigned.
+
+```sh
+python3 bench/tess_layers.py zig-out/bin/ocr-layers "$TESSDATA/eng.traineddata" \
+  --layers 10 --pool 4 --start 2 --blank 110 --images tests/fixtures/kraken \
+  "$traces"/*.bin
+```
+
+The image run starts with Zig's own decoding, scaling and normalization.
+The replay run injects native record zero into Zig layer zero. Both use
+the original model and compare their final frame winners to native
+softmax. The two pool columns measure RMS against native record four.
+The last row below uses the original pool probe, counting only rows
+ending in `#0` in the pass name.
+
+| Starting point | Mean input RMS | Mean pool RMS | Different winners / frames |
+|---|---:|---:|---:|
+| Original image | 0.16138 | 0.11469 | 170 / 2707 |
+| Native normalized input | 0 | 0.06597 | 86 / 2707 |
+| Native max-pool output | — | 0 | 51 / 2707 |
+
+The 39 fixtures at `f498880` include 14 exact input tensors. Three
+fixtures (book-test-0, clusters-test-112 and faces-short-test-128)
+account for 51 disagreements from the image and two on input replay.
+Logging the first black and white points at the end of native
+`ComputeBlackWhite` gave black levels of 254.015, 254.034 and 254.105
+and white levels of 255.738, 255.750 and 255.750. The resulting contrast
+window is under two grayscale levels wide in each case. Matching these
+values is a poor objective for reading dark strokes on white paper.
+
+Even with identical input, convolution differs at the boundary. Native
+`Convolve::Forward` randomizes out-of-bounds patch entries and Zig pads
+with zero. Quantization also affects interior samples. The counts are
+paired diagnostics, not additive estimates of each layer's error or a
+measurement of transcription accuracy.
