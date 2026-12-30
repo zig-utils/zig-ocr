@@ -1,4 +1,4 @@
-//! Pure-Zig multi-page TIFF decoder (uncompressed, PackBits, Deflate; 1/8/24-bit).
+//! Pure-Zig multi-page TIFF decoder for raw, Group 4, PackBits, LZW and Deflate strips.
 const std = @import("std");
 const luma = @import("luma.zig");
 const Image = @import("Image.zig");
@@ -77,6 +77,8 @@ fn decodeAt(allocator: std.mem.Allocator, bytes: []const u8, endian: std.builtin
     defer depths.deinit(allocator);
     var planar: u32 = 1;
     var compression: u32 = 1;
+    var fill_order: u32 = 1;
+    var group4_options: u32 = 0;
     var photometric: u32 = 1; // 0=WhiteIsZero, 1=BlackIsZero, 2=RGB
     var spp: u32 = 1;
     var extra: ?ExtraSample = null;
@@ -101,6 +103,8 @@ fn decodeAt(allocator: std.mem.Allocator, bytes: []const u8, endian: std.builtin
             284 => planar = val,
             259 => compression = val,
             262 => photometric = val,
+            266 => fill_order = val,
+            293 => group4_options = val,
             273 => try readTagArray(allocator, bytes, entry, ftype, fcount, endian, &strip_offsets),
             277 => spp = val,
             278 => rows_per_strip = val,
@@ -138,6 +142,8 @@ fn decodeAt(allocator: std.mem.Allocator, bytes: []const u8, endian: std.builtin
     if (strip_offsets.items.len != 1 + (height - 1) / rows_per_strip) return error.InvalidImage;
     if (bps != 1 and bps != 8) return error.UnsupportedFormat;
 
+    if (compression == 4 and (bps != 1 or group4_options != 0 or (fill_order != 1 and fill_order != 2))) return error.UnsupportedFormat;
+
     var out = try Image.GrayImage.initFill(allocator, width, height, 255);
     errdefer out.deinit(allocator);
 
@@ -158,6 +164,12 @@ fn decodeAt(allocator: std.mem.Allocator, bytes: []const u8, endian: std.builtin
             1 => { // Uncompressed
                 if (compressed.len < needed) return error.InvalidImage;
                 decoded_buf = @constCast(compressed[0..needed]);
+            },
+            4 => {
+                const start = @as(usize, y_cursor) * width;
+                try @import("group4.zig").decode(allocator, compressed, out.pixels[start..][0 .. rows_in_strip * width], width, photometric == 0, fill_order == 2);
+                y_cursor += rows_in_strip;
+                continue;
             },
             32773 => { // PackBits
                 decoded_buf = try decodePackBits(allocator, compressed, needed);
@@ -472,4 +484,32 @@ test "TIFF composites declared alpha over paper and preserves unspecified extra 
     const inverted = try decodeGrayPage(a, &file, 0);
     defer inverted.deinit(a);
     try std.testing.expectEqualSlices(u8, &.{ 255, 223 }, inverted.pixels);
+}
+
+test "Group 4 TIFF resets reference line at each strip and honors FillOrder" {
+    // Two single-row strips in one IFD. SHORT pairs fit inside the entry.
+    const tags = [_][3]u16{
+        .{ 256, 8, 0 }, .{ 257, 2, 0 }, .{ 258, 1, 0 },     .{ 259, 4, 0 },
+        .{ 262, 0, 0 }, .{ 266, 2, 0 }, .{ 273, 122, 124 }, .{ 278, 1, 0 },
+        .{ 279, 2, 1 },
+    };
+    var bytes: [125]u8 = @splat(0);
+    @memcpy(bytes[0..10], &[_]u8{ 'I', 'I', 42, 0, 8, 0, 0, 0, tags.len, 0 });
+    for (tags, 0..) |tag, i| {
+        const entry = bytes[10 + i * 12 ..][0..12];
+        std.mem.writeInt(u16, entry[0..2], tag[0], .little);
+        entry[2] = 3;
+        entry[4] = if (tag[2] == 0) 1 else 2;
+        std.mem.writeInt(u16, entry[8..10], tag[1], .little);
+        std.mem.writeInt(u16, entry[10..12], tag[2], .little);
+    }
+    // H(white 2, black 3) V0, then V0 against a fresh all-white line.
+    @memcpy(bytes[122..], &[_]u8{ 0xf4, 0x02, 0x01 });
+    const a = std.testing.allocator;
+    const im = try decodeGrayPage(a, &bytes, 0);
+    defer im.deinit(a);
+    try std.testing.expectEqualSlices(u8, &.{ 255, 255, 0, 0, 0, 255, 255, 255 }, im.row(0));
+    for (im.row(1)) |pixel| try std.testing.expectEqual(255, pixel);
+    bytes[124] = 0;
+    try std.testing.expectError(error.InvalidImage, decodeGrayPage(a, &bytes, 0));
 }
