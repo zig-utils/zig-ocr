@@ -1,0 +1,67 @@
+# Inference and image fidelity backlog
+
+This work uses independent scans and tensor comparisons. Keep the
+[636-scan evaluation](scans.md) separate. Use the same image files, model,
+settings and references on both sides of each comparison.
+
+## Priorities after the input decoder changes
+
+1. **Line geometry and reading order.** On the [six OCR-D TIFFs](ocrd.md#independent-geometry-check)
+   only 233/325 reference lines have a detection at IoU 0.50, with 138 at
+   0.75. Inspect spanning titles, side notes and diagram labels separately.
+   Check both overlap thresholds and score the resulting text in page order.
+2. **Recognition after cropping.** On annotated TIFF polygons Arnold alone
+   contributed 771/1431 character edits and 584/1033 word edits. Compare
+   the native and Zig inputs on matched crops before changing the decoder.
+   Keep raw greedy scores separate from retries and lexical decoding.
+3. **Compact inference.** [Native-input replay](tess_layers.md) gives
+   exact recurrent outputs on English and Fraktur in an experimental
+   implementation. On the Fraktur page, 462/4904 frame winners still
+   differ when starting from the original image. Replaying native inputs
+   increased greedy character edits. Keep the prototype out of the
+   default reader pending stronger page results and lower conversion cost.
+4. **Resampling cost.** After streaming the intermediate rows, 364 real
+   line resizes had identical output hashes and used about 23% fewer
+   instructions. On four large synthetic resizes median peak RSS fell
+   from about 100 MiB to 18 MiB, with roughly 6% more instructions.
+   Recheck source-row conversion overhead when the strip width shrinks.
+
+## TIFF and RGB checks
+
+Use the first image of each of the 60 TIFF files in the Leptonica
+1.87.0 `prog` directory. Decode the original bytes with
+`image.detect.loadGrayFromBytes`. Compare all pixels against the following
+independent references, preserving page dimensions and polarity.
+
+| Files | Reference |
+|---:|---|
+| 55 Group 4 | Pillow with libtiff, converted to L |
+| 1 gray with alpha | Composite over opaque white and convert to L |
+| 1 unsigned 16-bit grayscale | High byte of each decoded sample |
+| 1 16-bit RGB | Pillow RGB converted to L |
+| 1 grayscale with JPEG tables | Pillow with libtiff, converted to L |
+| 1 YCbCr with embedded JPEG | Decode the original JPEG strip directly to L with libjpeg |
+
+All 60 matched. The Group 4 subset covers 210,294,758 pixels, both TIFF
+photometric interpretations and 55 previously unsupported files. The
+decoder implements the two-dimensional modes from [ITU-T T.6](https://www.itu.int/rec/T-REC-T.6-198811-I/en).
+Optional uncompressed extensions, tiled TIFFs and planar RGB remain
+unsupported. The fixtures have no text annotations.
+
+For the RGB check, enumerate all 16,777,216 RGB triples in ascending
+packed RGB order in a 4096 by 4096 raster. Save as PNG, BMP, PPM and
+raw TIFF and compare each Zig result with Pillow's RGB-to-L conversion.
+The old formula differed on 9,040 triples. All four new outputs were exact.
+
+On the six historical TIFFs the previous decoder differed from Pillow by
+one level on 56,075 of 29,717,354 samples, touching 284 of 325 polygons.
+The new decoder matched Pillow across all six pages. Holding the same
+Fraktur reader fixed, the two inputs both yielded 1,431/11,641 character
+edits (12.29% CER) and 28 exact lines. Word edits fell from 1,034 to 1,033
+out of 2,036 (50.79% to 50.74% WER). Arnold improved by one word edit
+and the other five pages tied. The new pixels were verified against the
+Pillow input used for the second recognition run. The recognizer took
+82.7 and 206.4 seconds at 48.5 and 47.8 MiB peak RSS under varying load.
+Decoding was outside those timers. In three alternating runs reading
+and decoding the six TIFFs to the null device, median instruction count
+fell from 602 to 312 million, with about 71 MiB peak RSS for both.
