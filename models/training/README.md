@@ -476,3 +476,39 @@ Of 12,000 held-out samples, 4,887 contained an apostrophe. At a
 minimum score of 0.95 on both views, the classifier alone accepted
 4,083 samples with 17 errors. The reader also checks the adjoining
 letters, the height and density of the stroke, and the gaps beside it.
+
+### Slashed zeros and the loops of six and nine
+
+A thermal printer can produce a six with a diagonal lead-in, a shape
+that a line model can confuse with a four. A slashed zero has ink in
+the middle where ordinary zeros have paper. The classifier in
+`counters.py` learns these shapes from 96,000 synthetic examples.
+It renders printer dots and scanning blur at separate resolutions.
+Plain ovals, ordinary zeros, at signs, other characters and joined
+pairs provide rejection examples. No scan crops enter training.
+
+Using the same environment and fonts as the isolated symbol models,
+run the following commands from the repository root.
+
+```sh
+VECLIB_MAXIMUM_THREADS=1 python3.11 models/training/counters.py "$work/counters.f32"
+cmp "$work/counters.f32" src/recognize/counters.f32
+```
+
+The little-endian float32 arrays contain a 144 × 128 input kernel,
+128 biases, a 128 × 4 output kernel and four biases. The outputs are
+rejection, slashed zero, six and nine in that order. The SHA-256 of
+`counters.f32` is
+`4328d0e0eaeaf6ced83e20fb52b7534c4ee0c141d77c1471f5804514f491b568`.
+
+At a minimum probability of 0.999 for the same class on both crops,
+the classifier gave the following results on 16,000 separate synthetic
+samples. The validation generator uses a new seed and held-out faces
+for the font examples. The geometric examples use the same drawing
+rules as training. These counts measure the classifier alone.
+
+| Glyph | Positives | Accepted | Incorrect among accepted |
+|---|---:|---:|---:|
+| Slashed zero | 1,634 | 1,530 | 0 |
+| Six | 2,465 | 2,343 | 0 |
+| Nine | 2,366 | 2,244 | 0 |
