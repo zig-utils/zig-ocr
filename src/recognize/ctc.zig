@@ -574,27 +574,34 @@ inline fn logAddExp(a: f32, b: f32) f32 {
 // Write log probabilities in place and probabilities to a second row.
 // A large codebook can contain thousands of probabilities below a single
 // float32 ulp at the winning class. Keep their mass in both sums.
-fn normalizeFrame(row: []f32, probs: []f32, max_v: f32) f64 {
+fn normalizeFrame(row: []f32, probs: []f32, max_v: f32, inv_temp: f32) !f64 {
+    if (!std.math.isFinite(max_v)) return error.InvalidLogits;
+    // Subtract before scaling. Multiplying a large shared offset by the
+    // inverse temperature can round distinct logits to the same value.
     const VL = gemm.VecLen;
     const Vec = gemm.Vec;
     const mv: Vec = @splat(max_v);
+    const scale: Vec = @splat(inv_temp);
     var sums: @Vector(VL, f64) = @splat(0);
     var i: usize = 0;
     while (i + VL <= row.len) : (i += VL) {
-        const e = gemm.fastExpVec(@as(Vec, row[i..][0..VL].*) - mv);
+        const centered = (@as(Vec, row[i..][0..VL].*) - mv) * scale;
+        row[i..][0..VL].* = centered;
+        const e = gemm.fastExpVec(centered);
         probs[i..][0..VL].* = e;
         sums += @floatCast(e);
     }
     var sum = @reduce(.Add, sums);
     while (i < row.len) : (i += 1) {
-        probs[i] = @exp(row[i] - max_v);
+        row[i] = (row[i] - max_v) * inv_temp;
+        probs[i] = @exp(row[i]);
         sum += probs[i];
     }
     const log_sum: f32 = @floatCast(@log(sum));
     const inv_sum: f32 = @floatCast(1.0 / sum);
     var entropy: f64 = 0;
     for (row, probs) |*lp, *p| {
-        lp.* = (lp.* - max_v) - log_sum;
+        lp.* -= log_sum;
         p.* *= inv_sum;
         if (p.* > 0) entropy -= @as(f64, p.*) * lp.*;
     }
@@ -603,6 +610,8 @@ fn normalizeFrame(row: []f32, probs: []f32, max_v: f32) f64 {
 
 /// Decode raw logits `[C, T]` (channel-major: `logits[c * T + t]`) into text,
 /// character spans, calibrated confidence (0..100), and normalized entropy.
+/// Negative infinity masks individual classes. Each frame needs at least
+/// one finite logit. NaN, positive infinity and short buffers are invalid.
 pub fn decode(
     allocator: std.mem.Allocator,
     logits: []const f32,
@@ -621,6 +630,8 @@ pub fn decode(
     }
 
     if (num_classes != codec.numClasses()) return error.InvalidCodec;
+    if (num_classes > logits.len / seq_len or seq_len - 1 > std.math.maxInt(u32) or
+        !std.math.isFinite(opts.temperature)) return error.InvalidLogits;
     const inv_temp = 1.0 / @max(0.05, opts.temperature);
     const max_ent = @log(@as(f32, @floatFromInt(@max(2, num_classes))));
 
@@ -630,7 +641,7 @@ pub fn decode(
         var row_stack: [256]f32 = undefined;
         const row_heap = if (num_classes > row_stack.len) try allocator.alloc(f32, num_classes) else null;
         defer if (row_heap) |rh| allocator.free(rh);
-        const scaled = if (row_heap) |rh| rh else row_stack[0..num_classes];
+        const row = if (row_heap) |rh| rh else row_stack[0..num_classes];
 
         var exp_stack: [256]f32 = undefined;
         const exp_heap = if (num_classes > exp_stack.len) try allocator.alloc(f32, num_classes) else null;
@@ -651,14 +662,15 @@ pub fn decode(
             var best_c: u32 = 0;
             var max_v: f32 = -std.math.inf(f32);
             for (0..num_classes) |c| {
-                const v = logits[c * seq_len + t] * inv_temp;
-                scaled[c] = v;
+                const v = logits[c * seq_len + t];
+                if (!(v < std.math.inf(f32))) return error.InvalidLogits;
+                row[c] = v;
                 // Keep the physical head distribution for confidence, but
                 // choose a label only from classes the model can emit.
                 max_v = @max(max_v, v);
-                if (v > scaled[best_c] and (codec.book == null or codec.book.?.used[c])) best_c = @intCast(c);
+                if (v > row[best_c] and (codec.book == null or codec.book.?.used[c])) best_c = @intCast(c);
             }
-            ent_sum += normalizeFrame(scaled, exps, max_v) / max_ent;
+            ent_sum += (try normalizeFrame(row, exps, max_v, inv_temp)) / max_ent;
             const best_p = exps[best_c];
             if (best_c == prev_lbl) {
                 if (best_c != 0 and best_p > span_max_p) span_max_p = best_p;
@@ -743,10 +755,11 @@ fn decodePrefixBeam(
     for (0..seq_len) |t| {
         var max_v: f32 = -std.math.inf(f32);
         for (row, 0..) |*value, c| {
-            value.* = logits[c * seq_len + t] * inv_temp;
+            value.* = logits[c * seq_len + t];
+            if (!(value.* < std.math.inf(f32))) return error.InvalidLogits;
             max_v = @max(max_v, value.*);
         }
-        ent_sum += normalizeFrame(row, exps, max_v) / max_ent;
+        ent_sum += (try normalizeFrame(row, exps, max_v, inv_temp)) / max_ent;
         const t_u32: u32 = @intCast(t);
 
         // Even mostly blank frames can change the winning collapsed path.
@@ -1456,4 +1469,42 @@ test "beam span history survives pruning, repetition and blank-separated duplica
     for (0..8) |i| try std.testing.expectEqualStrings("aabc", beam.text[i * 4 ..][0..4]);
     try std.testing.expectEqualDeep(greedy.spans, beam.spans);
     try std.testing.expectEqual(greedy.confidence, beam.confidence);
+}
+
+test "temperature scaling preserves relative evidence at large offsets" {
+    const a = std.testing.allocator;
+    const codec = try Codec.initFromCorpus(a, &.{"abcdefgh"}, .nfc);
+    defer codec.deinit(a);
+    for ([_]u32{ 1, 4 }) |width| {
+        for ([_]f32{ 0, 1e8, -1e8 }) |offset| {
+            var row: [9]f32 = @splat(offset - 1024);
+            row[1] = offset - 8;
+            row[8] = offset;
+            const result = try decode(a, &row, 9, 1, codec, .{ .beam_width = width, .temperature = 6 });
+            defer result.deinit(a);
+            try std.testing.expectEqualStrings("h", result.text);
+            const p: f32 = 1.0 / (1.0 + @exp(-8.0 / 6.0));
+            try std.testing.expectApproxEqAbs(p, result.spans[0].prob, 1e-6);
+        }
+    }
+}
+
+test "CTC rejects truncated or undefined frames but accepts masked classes" {
+    const a = std.testing.allocator;
+    const codec = try Codec.initFromCorpus(a, &.{"a"}, .nfc);
+    defer codec.deinit(a);
+    const inf = std.math.inf(f32);
+    for ([_]u32{ 1, 4 }) |width| {
+        const opts = DecodeOptions{ .beam_width = width };
+        try std.testing.expectError(error.InvalidLogits, decode(a, &.{0}, 2, 1, codec, opts));
+        try std.testing.expectError(error.InvalidLogits, decode(a, &.{ 0, 1 }, 2, 1, codec, .{ .beam_width = width, .temperature = inf }));
+        try std.testing.expectError(error.InvalidLogits, decode(a, &.{ 0, 1 }, 2, std.math.maxInt(usize), codec, opts));
+        try std.testing.expectError(error.InvalidLogits, decode(a, &.{ -inf, -inf }, 2, 1, codec, opts));
+        try std.testing.expectError(error.InvalidLogits, decode(a, &.{ 0, inf }, 2, 1, codec, opts));
+        try std.testing.expectError(error.InvalidLogits, decode(a, &.{ std.math.nan(f32), 0 }, 2, 1, codec, opts));
+        const result = try decode(a, &.{ -inf, 0 }, 2, 1, codec, opts);
+        defer result.deinit(a);
+        try std.testing.expectEqualStrings("a", result.text);
+        try std.testing.expectEqual(100, result.confidence);
+    }
 }
