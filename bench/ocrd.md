@@ -10,8 +10,11 @@ same crops. No transcription is used to select a line, crop, language or model.
 ## Reproduce
 
 Use Python 3.11 with Pillow, rapidfuzz and tesserocr. The German Fraktur
-fast model used here has SHA-256
+fast model recorded for the original runs has SHA-256
 `b1cf0bbacbe65bb07ba6bcfc944733202ba1ea30c84f37824312d73fa5918bc8`.
+The upstream model has since changed. The commands below pin the
+[version used for the binding-shadow comparison](#binding-shadows).
+Use the original file for direct comparisons to historical scores.
 
 ```sh
 data=$(mktemp -d)
@@ -24,7 +27,7 @@ for page in clauren_mimil_1815_0041 gerstner_mechaniktafeln01_1831_0019 \
     curl -fsSL "$base/${page%_*}/GT-PAGE/$page.$ext" -o "$data/$page.$ext" || exit 1
   done
 done
-curl -fsSL https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/deu_latf.traineddata \
+curl -fsSL https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/2a9d6efdcaf27824c24a87d5b6309e9c250ff868/deu_latf.traineddata \
   -o "$data/deu_latf.traineddata"
 zig build -j1 -Doptimize=small
 python3 bench/ocrd.py "$data" --model "$data/deu_latf.traineddata"
@@ -299,3 +302,74 @@ PNG loading, took 1.89 s before and 2.05 s after with a combined peak of
 31 MiB. Individual timings varied substantially on this shared machine.
 This was a geometry-only comparison. The right binding edge on Basilius
 extended even short lines to nearly the edge of the scan.
+
+### Binding shadows
+
+On Basilius a curved binding shadow in the outer two threshold windows
+occupied 2,040 of 2,349 rows. Even its darkest column only contributed
+1,016 rows, so straight-rule detection missed it. Testing the strip for
+persistent ink separated from the interior by a quiet gap improved line
+bounds. The other five pages above had identical box lists in both runs.
+
+| Basilius | Before | After |
+|---|---:|---:|
+| Detected lines | 36 | 36 |
+| Matched at 0.50 | 27 | 34 |
+| Matched at 0.75 | 1 | 12 |
+| Character edits / 1,667 | 579 | 472 |
+| CER | 34.73% | 28.31% |
+| Word edits / 272 | 251 | 245 |
+| WER | 92.28% | 90.07% |
+| Exact pages | 0 | 0 |
+| Reading time | 35.66 s | 31.77 s |
+| Peak child RSS | 39.6 MiB | 36.9 MiB |
+
+These are paired full-page scores using all detected lines, with the
+same raw reader on both sides. The Fraktur download on the main branch
+changed. For this comparison use the [pinned model](https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/2a9d6efdcaf27824c24a87d5b6309e9c250ff868/deu_latf.traineddata)
+with SHA-256 `7cd1b541e9d3884b9546a7d292c4f349cdb45ff646b4b43166dfc5099a8ad1a1`.
+Its hash differs from the one recorded for the earlier evaluations.
+Geometry on the six scans took 1.83 and 1.98 seconds in one paired run,
+with a combined peak of 30.7 MiB. Timing variation precludes a speed claim.
+
+The next six volume positions (13 through 18) provided five more
+annotated middle TIFFs. The selected `clauren_mimil_1815_0041_B.tif`
+has no same-stem PAGE file and was left unscored. All 120 detections
+were identical before and after shadow masking. Matches at 0.50 and
+0.75 were unchanged at 73 and 15 of 133 reference lines.
+
+| Page | Reference | Detected | IoU ≥ 0.50 | IoU ≥ 0.75 |
+|---|---:|---:|---:|---:|
+| bohse_helicon_1696_0021 | 27 | 24 | 19 | 5 |
+| brenz_abentmal_1550_0046 | 27 | 20 | 16 | 5 |
+| buerger_gedichte_1778_0066 | 15 | 14 | 5 | 0 |
+| calvi_beutelschneider01_1627_0013 | 30 | 23 | 10 | 0 |
+| dannhauer_catechismus10_1673_0113 | 34 | 39 | 23 | 5 |
+
+### Skew and wide images
+
+A minimum preview height of 32 for a 512-pixel width changes the
+apparent slope on wide images. Measuring the projection in source
+coordinates reduced mean absolute error from 0.550° to 0.030° across
+148 synthetic strips. The maximum fell from 2.029° to 0.105°.
+Each strip was 128 pixels tall, width 1024, 2048, 3072, 4096, 6144
+or 8192. The ink was 11 pixels high with 30 filled columns in every
+37. Rise varied from −96 to +96 pixels in steps of 8 within the ±5°
+search range. The eleven annotated scans above retained the same
+angle estimates at the estimator's 0.1° resolution.
+
+The following separate comparison tests the **existing** opt-in
+`--deskew` flag on full grayscale PNGs with `read --mode auto --threads 1`
+and the pinned model. The page score uses the JSON text field against
+all PAGE lines joined by newlines. Only two of those eleven scans
+exceeded the rotation threshold. On Boeschenstain (1.0°), rotation
+increased matches from 6 to 28 at 0.50 and 2 to 14 at 0.75. The reader
+returned 39 lines instead of 16. CER fell from 86.90% to 31.51%
+(2,799 to 1,015 edits). WER fell from 97.16% to 81.61% (581 to 488).
+Elapsed time rose from 7.61 to 12.19 seconds and peak child memory
+from 47.7 to 59.8 MiB.
+
+On Buerger (−0.4°), both runs produced 71 character and 22 word
+edits (31.70% CER and 59.46% WER). Neither scan was exact in either
+mode. Two rotated pages are insufficient evidence to enable deskew
+by default.

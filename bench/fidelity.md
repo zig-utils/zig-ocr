@@ -8,7 +8,9 @@ settings and references on both sides of each comparison.
 
 1. **Line geometry and reading order.** On the [six OCR-D TIFFs](ocrd.md#independent-geometry-check)
    only 235/325 reference lines have a detection at IoU 0.50, with 140 at
-   0.75. Inspect spanning titles, side notes and diagram labels separately.
+   0.75. The [next eleven annotated TIFFs](ocrd.md#second-independent-geometry-check)
+   give 238/349 at 0.50 and 122/349 at 0.75 after binding suppression.
+   Prioritize skewed paragraphs, marginal notes and diagram labels.
    Check both overlap thresholds and score the resulting text in page order.
 2. **Recognition after cropping.** On annotated TIFF polygons Arnold alone
    contributed 771/1431 character edits and 584/1033 word edits. Compare
