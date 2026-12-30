@@ -20,14 +20,16 @@ pub fn estimateSkewDegrees(allocator: std.mem.Allocator, img: Image.GrayImage, m
     const bg = work.percentile(85.0);
     const thresh: u8 = @intFromFloat(@max(20.0, bg - 35.0));
 
-    // Collect foreground coordinates (strided if very dense).
+    // Subsample columns only. Skipping alternate rows leaves every second
+    // projection bin empty at zero tilt, artificially doubling its energy
+    // compared with any angle that spreads samples across adjacent bins.
     var xs: std.ArrayList(f32) = .empty;
     defer xs.deinit(allocator);
     var ys: std.ArrayList(f32) = .empty;
     defer ys.deinit(allocator);
-    const step: u32 = if (work.pixels.len > 200_000) 2 else 1;
+    const step: u32 = if (work.pixels.len > 200_000) 4 else 1;
     var y: u32 = 0;
-    while (y < work.height) : (y += step) {
+    while (y < work.height) : (y += 1) {
         const srow = work.row(y);
         var x: u32 = 0;
         while (x < work.width) : (x += step) {
@@ -285,5 +287,27 @@ test "a binary line is straightened on its own grid for either slope and polarit
         try std.testing.expect(try straightenLine(a, result.image) == null);
         @memset(img.rowMut(0), ink);
         try std.testing.expect(try straightenLine(a, img) == null);
+    }
+}
+
+test "skew estimation retains row resolution on large pages" {
+    const a = std.testing.allocator;
+    var page = try Image.GrayImage.initFill(a, 500, 720, 255);
+    defer page.deinit(a);
+    // Simulate rows of closely spaced glyphs without using the rotation
+    // routine to generate the expected angle. Alternate the tilt direction.
+    for ([_]i32{ -1, 1 }) |sign| {
+        @memset(page.pixels, 255);
+        for (0..27) |line| {
+            for (30..470) |x| {
+                if (x % 12 >= 8) continue;
+                const rise = @divTrunc((@as(i32, @intCast(x)) - 250) * sign, 25);
+                const y: usize = @intCast(30 + @as(i32, @intCast(line)) * 25 + rise);
+                for (y..y + 12) |row| page.set(@intCast(x), @intCast(row), 0);
+            }
+        }
+        const expected = std.math.radiansToDegrees(std.math.atan(@as(f32, @floatFromInt(sign)) / 25));
+        const estimated = try estimateSkewDegrees(a, page, 5);
+        try std.testing.expectApproxEqAbs(expected, estimated, 0.3);
     }
 }
