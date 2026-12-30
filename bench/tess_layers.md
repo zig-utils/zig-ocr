@@ -288,3 +288,42 @@ two pages improved in character edits, three regressed and one tied.
 The earlier TIFF gain did not survive removal of seeded padding.
 Before enabling this path, compare the native input pixels and border
 activations on the regressing pages and profile the remaining conversions.
+
+### German Fraktur replay
+
+Use the 22 [Clauren 0038 polygons](ocrd.md#jpeg-input-fidelity) in PAGE
+order with the German Fraktur fast model. Use `--psm 13 -l deu_latf`
+during capture and `--layers 10 --pool 4 --start 2 --blank 98` during
+replay. The model has 48 input rows and 99 output classes. Each line
+produced one native pass, for 4,904 frames in total.
+
+| Starting point | Default changed frames | Experimental integer changed frames |
+|---|---:|---:|
+| PNG | 470 | 462 |
+| Native normalized input | 262 | 0 |
+| Native pool | 83 | 0 |
+
+The default pool replay had recurrent RMS errors of 0.003181,
+0.003239, 0.004290 and 0.006176 in layer order. With the experimental
+integer implementation, all four recurrent outputs matched exactly
+and mean probability RMS was 1.89e-8. The two initial input tensors
+from PNG differed by 0.0540 RMS on average.
+
+For an isolated greedy comparison, collapse adjacent equal argmax
+classes, remove blank, then concatenate the model's single-ID labels.
+Use the same operation on the native classifier and on each replay.
+Keep all 761 reference characters and 134 words. This bypasses the
+production reader's retries, spacing rules and word decoder.
+
+| Greedy classifier | Character edits | Word edits | Exact lines |
+|---|---:|---:|---:|
+| Native | 96 | 57 | 2 |
+| Default from PNG | 87 | 58 | 2 |
+| Default from native normalized input | 90 | 61 | 2 |
+| Default from native pool | 97 | 56 | 2 |
+| Experimental integer from PNG | 86 | 55 | 2 |
+
+Of 462 changed experimental frame winners, the resulting strings
+differed from the native greedy output on 14 lines, with 41 character
+edits between the two sets of predictions. Exact native replay on
+this model does not justify replacing the current preprocessing.
