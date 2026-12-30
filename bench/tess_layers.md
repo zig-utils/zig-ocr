@@ -152,3 +152,63 @@ Even with identical input, convolution differs at the boundary. Native
 with zero. Quantization also affects interior samples. The counts are
 paired diagnostics, not additive estimates of each layer's error or a
 measurement of transcription accuracy.
+
+### Convolution boundary experiment
+
+Starting from identical input, the one-pixel perimeter accounted for
+99.74% of summed squared convolution error and 99.91% of summed squared
+pool error across the 39 images. The pooled interior RMS over all scalar
+samples was 0.00218 versus 0.15112 on the perimeter. These are pooled
+sample statistics, unlike the per-image averages above.
+
+The native recognizer initializes its generator from the model's
+`sample_iteration_` times `0x10000001` and consumes one draw before the
+first image. Convolution fills missing samples in destination row order,
+then kernel column, kernel row and input channel order. This differs
+from the weight order in Zig. Advancing the sequence in matrix storage
+order, or restarting it for each tile, gives different patches.
+
+A pure-Zig prototype replayed this sequence for the first convolution.
+The following are diagnostic results with the same traces and model.
+
+| Prototype | Pool RMS on native input | Changed with native input | Changed from image |
+|---|---:|---:|---:|
+| Seeded padding | 0.0021972 | 50 | 139 |
+| Also byte activations and native interpolation | 0.00000517 | 12 | 134 |
+| Also shared-scale compact dot products | 0.00000517 | 5 | 136 |
+
+All counts are out of 2,707 first-pass frames. Two images still differed
+at the pool output with byte activations. These two images had no
+classifier disagreements on replay.
+
+Fusing the interpolation and cell multiply-adds in the compact prototype
+left four disagreements on native input and 138 on images. Replaying
+the native pool, the four disagreements occurred in just two lines,
+`faces-short-test-5.png` and `text.png`. Trace the first differing hidden
+byte in each before changing the recurrence again.
+
+### Recognition cross-check
+
+The next comparison uses each reader's own inputs, with no replay. The
+magazine runs use the [20 UNLV zones](unlv.md) without deskew. The
+historical runs use all [65 OCR-D line polygons](ocrd.md) and deu_latf.
+The entries are character edits, word edits and exact zones or lines.
+
+| Reader | Magazine | Historical |
+|---|---:|---:|
+| Default | 190 / 132 / 2 | 233 / 117 / 18 |
+| Seeded padding | 183 / 128 / 2 | 248 / 119 / 19 |
+| Also byte activations and native interpolation | 186 / 130 / 2 | 247 / 120 / 19 |
+| Also shared-scale compact dot products | 186 / 130 / 2 | 244 / 118 / 19 |
+
+Padding alone reduced magazine character edits on both pages, from 88
+to 84 and 102 to 99. With deskew at −2°, edits increased from 206 to
+210. On the four historical pages, character edits went from 80, 13,
+120 and 20 to 86, 16, 127 and 19. The historical losses persisted
+across both integer variants. These experiments remain outside the
+shipped reader.
+
+The compact prototype took 9.73 s and 15.4 MiB peak RSS on the magazines,
+14.85 s and 38.0 MiB on the historical lines. The corresponding runs
+without compact dot products took 13.19 s and 26.3 MiB, then 22.98 s and
+48.8 MiB. These are single runs on a busy machine.
