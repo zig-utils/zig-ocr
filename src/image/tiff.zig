@@ -81,6 +81,7 @@ fn decodeAt(allocator: std.mem.Allocator, bytes: []const u8, endian: std.builtin
     var compression: u32 = 1;
     var fill_order: u32 = 1;
     var group4_options: u32 = 0;
+    var jpeg_tables: ?[]const u8 = null;
     var photometric: u32 = 1; // 0=WhiteIsZero, 1=BlackIsZero, 2=RGB
     var spp: u32 = 1;
     var extra: ?ExtraSample = null;
@@ -107,6 +108,12 @@ fn decodeAt(allocator: std.mem.Allocator, bytes: []const u8, endian: std.builtin
             262 => photometric = val,
             266 => fill_order = val,
             293 => group4_options = val,
+            347 => {
+                if (ftype != 7 or jpeg_tables != null or fcount <= 4) return error.InvalidImage;
+                const offset: usize = val;
+                if (offset > bytes.len or fcount > bytes.len - offset) return error.InvalidImage;
+                jpeg_tables = bytes[offset..][0..fcount];
+            },
             273 => try readTagArray(allocator, bytes, entry, ftype, fcount, endian, &strip_offsets),
             277 => spp = val,
             278 => rows_per_strip = val,
@@ -132,7 +139,8 @@ fn decodeAt(allocator: std.mem.Allocator, bytes: []const u8, endian: std.builtin
     if (planar != 1 or (predictor != 1 and predictor != 2)) return error.UnsupportedFormat;
     const channels: u32 = switch (photometric) {
         0, 1 => 1,
-        2 => 3,
+        2 => if (compression == 7) return error.UnsupportedFormat else 3,
+        6 => if (compression == 7) 3 else return error.UnsupportedFormat,
         else => return error.UnsupportedFormat,
     };
     if (spp == channels) {
@@ -147,6 +155,7 @@ fn decodeAt(allocator: std.mem.Allocator, bytes: []const u8, endian: std.builtin
     if (formats.items.len != 0 and formats.items.len != spp) return error.InvalidImage;
     for (formats.items) |format| if (format != 1) return error.UnsupportedFormat;
 
+    if (compression == 7 and (bps != 8 or predictor != 1 or spp != channels or fill_order != 1)) return error.UnsupportedFormat;
     if (compression == 4 and (bps != 1 or group4_options != 0 or (fill_order != 1 and fill_order != 2))) return error.UnsupportedFormat;
 
     // Strip count and dimensions guarantee full coverage on success.
@@ -170,6 +179,16 @@ fn decodeAt(allocator: std.mem.Allocator, bytes: []const u8, endian: std.builtin
             4 => {
                 const start = @as(usize, y_cursor) * width;
                 try @import("group4.zig").decode(allocator, compressed, out.pixels[start..][0 .. rows_in_strip * width], width, photometric == 0, fill_order == 2);
+                y_cursor += rows_in_strip;
+                continue;
+            },
+            7 => {
+                const start = @as(usize, y_cursor) * width;
+                const pixels = out.pixels[start..][0 .. rows_in_strip * width];
+                try @import("jpeg.zig").decodeStrip(.{ .pixels = pixels, .width = width, .height = rows_in_strip }, channels, compressed, jpeg_tables);
+                if (photometric == 0) for (pixels) |*v| {
+                    v.* = 255 - v.*;
+                };
                 y_cursor += rows_in_strip;
                 continue;
             },
@@ -571,4 +590,48 @@ test "16-bit TIFF horizontal prediction carries low bytes independently per samp
         reduce16(&raw, &dst, 3, endian, true);
         try std.testing.expectEqualSlices(u8, &.{ 255, 18, 128, 0, 19, 127 }, &dst);
     }
+}
+
+test "JPEG TIFF accepts full and abbreviated strips only at the declared dimensions" {
+    const a = std.testing.allocator;
+    const jpeg = @import("jpeg.zig");
+    const source = @embedFile("fixtures/baseline.jpg");
+    const expected = try jpeg.decodeGray(a, source);
+    defer expected.deinit(a);
+
+    // Split the fixture's quantization and Huffman segments into JPEGTables.
+    const tables = source[0..2].* ++ source[20..89].* ++ source[102..318].* ++ [_]u8{ 0xff, 0xd9 };
+    const strip = source[0..2].* ++ source[89..102].* ++ source[318..source.len].*;
+    const head = 8 + 2 + 8 * 12 + 4;
+    var bytes: [head + tables.len + source.len]u8 = @splat(0);
+    @memcpy(bytes[0..10], &[_]u8{ 'I', 'I', 42, 0, 8, 0, 0, 0, 8, 0 });
+    const tags = [_][4]u32{
+        .{ 256, 4, 1, 64 }, .{ 257, 4, 1, 16 },                .{ 258, 3, 1, 8 },         .{ 259, 3, 1, 7 },
+        .{ 262, 3, 1, 1 },  .{ 273, 4, 1, head + tables.len }, .{ 279, 4, 1, strip.len }, .{ 347, 7, tables.len, head },
+    };
+    for (tags, 0..) |t, i| {
+        const entry = bytes[10 + 12 * i ..][0..12];
+        std.mem.writeInt(u16, entry[0..2], @intCast(t[0]), .little);
+        std.mem.writeInt(u16, entry[2..4], @intCast(t[1]), .little);
+        std.mem.writeInt(u32, entry[4..8], t[2], .little);
+        std.mem.writeInt(u32, entry[8..12], t[3], .little);
+    }
+    @memcpy(bytes[head..][0..tables.len], &tables);
+    @memcpy(bytes[head + tables.len ..][0..strip.len], &strip);
+    const abbreviated = try decodeGrayPage(a, &bytes, 0);
+    defer abbreviated.deinit(a);
+    try std.testing.expectEqualSlices(u8, expected.pixels, abbreviated.pixels);
+    bytes[head + tables.len - 1] = 0;
+    try std.testing.expectError(error.InvalidImage, decodeGrayPage(a, &bytes, 0));
+
+    // Omit the table tag and supply a complete JPEG stream instead.
+    @memset(bytes[10 + 7 * 12 .. head], 0);
+    bytes[8] = 7;
+    std.mem.writeInt(u32, bytes[10 + 6 * 12 + 8 ..][0..4], source.len, .little);
+    @memcpy(bytes[head + tables.len ..], source);
+    const full = try decodeGrayPage(a, &bytes, 0);
+    defer full.deinit(a);
+    try std.testing.expectEqualSlices(u8, expected.pixels, full.pixels);
+    bytes[18] = 63;
+    try std.testing.expectError(error.InvalidImage, decodeGrayPage(a, &bytes, 0));
 }

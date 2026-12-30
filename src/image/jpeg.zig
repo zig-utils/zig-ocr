@@ -187,7 +187,27 @@ fn transform(comptime T: type, block: *const [64]i32, out: *[64]u8) void {
 }
 
 pub fn decodeGray(allocator: std.mem.Allocator, bytes: []const u8) !Image.GrayImage {
-    if (bytes.len < 4 or bytes[0] != 0xFF or bytes[1] != 0xD8) return error.InvalidImage;
+    return decode(.{ .owned = allocator }, bytes, null);
+}
+
+/// TIFF strips may omit tables held in a separate tables-only JPEG stream.
+/// Write into the caller's page after checking the strip frame dimensions.
+pub fn decodeStrip(dst: Image.GrayImage, components: u32, data: []const u8, tables: ?[]const u8) !void {
+    if (dst.pixels.len != try Image.validateDimensions(dst.width, dst.height)) return error.InvalidDimensions;
+    _ = try decode(.{ .strip = .{ .image = dst, .components = components } }, data, tables);
+}
+
+const Destination = union(enum) {
+    owned: std.mem.Allocator,
+    strip: struct { image: Image.GrayImage, components: u32 },
+};
+
+fn decode(dst: Destination, data: []const u8, tables: ?[]const u8) !Image.GrayImage {
+    const soi = &[_]u8{ 0xff, 0xd8 };
+    if (!std.mem.startsWith(u8, data, soi)) return error.InvalidImage;
+    var in_tables = tables != null;
+    var bytes = tables orelse data;
+    if (!std.mem.startsWith(u8, bytes, soi)) return error.InvalidImage;
 
     var qtables: [4][64]u16 = @splat(@splat(1));
     var qdefined: [4]bool = @splat(false);
@@ -210,7 +230,15 @@ pub fn decodeGray(allocator: std.mem.Allocator, bytes: []const u8) !Image.GrayIm
         const marker = bytes[pos];
         pos += 1;
 
-        if (marker == 0xD9) break; // EOI
+        if (marker == 0xD9) {
+            if (!in_tables or pos != bytes.len) return error.InvalidImage;
+            in_tables = false;
+            bytes = data;
+            pos = 2;
+            continue;
+        }
+        if (in_tables and marker != 0xdb and marker != 0xc4 and marker != 0xfe and
+            !(marker >= 0xe0 and marker <= 0xef)) return error.InvalidImage;
         if (marker == 0x01 or (marker >= 0xD0 and marker <= 0xD7)) continue;
         if (pos + 2 > bytes.len) return error.InvalidImage;
         const seg_len = std.mem.readInt(u16, bytes[pos..][0..2], .big);
@@ -300,6 +328,7 @@ pub fn decodeGray(allocator: std.mem.Allocator, bytes: []const u8) !Image.GrayIm
                             comps[c].dc_id = td_ta >> 4;
                             comps[c].ac_id = td_ta & 0x0F;
                             if (comps[c].dc_id >= 4 or comps[c].ac_id >= 4) return error.InvalidImage;
+                            if (std.mem.indexOfScalar(usize, scan_map[0..si], c) != null) return error.InvalidImage;
                             scan_map[si] = c;
                             found = true;
                             break;
@@ -319,8 +348,16 @@ pub fn decodeGray(allocator: std.mem.Allocator, bytes: []const u8) !Image.GrayIm
                 const mcus_x = (width + mcu_w - 1) / mcu_w;
                 const mcus_y = (height + mcu_h - 1) / mcu_h;
 
-                var out = try Image.GrayImage.initFill(allocator, width, height, 255);
-                errdefer out.deinit(allocator);
+                if (comps[0].h_samp != max_h or comps[0].v_samp != max_v) return error.UnsupportedFormat;
+                var out = switch (dst) {
+                    .owned => |allocator| try Image.GrayImage.init(allocator, width, height),
+                    .strip => |strip| blk: {
+                        if (strip.image.width != width or strip.image.height != height or strip.components != num_comps)
+                            return error.InvalidImage;
+                        break :blk strip.image;
+                    },
+                };
+                errdefer if (dst == .owned) out.deinit(dst.owned);
 
                 var br = BitReader{ .data = bytes, .pos = pos };
                 var mcu_idx: u32 = 0;
