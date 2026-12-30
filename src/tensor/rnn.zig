@@ -156,7 +156,24 @@ pub fn lstm1dForward(
     reverse: bool,
     need_cache: bool,
 ) !struct { h_out: []f32, cache: ?LstmStepCache } {
-    const out = try allocator.alloc(f32, b_seq * seq_len * w.hidden_size);
+    const result = try forwardSequences(allocator, x_seq, b_seq, seq_len, w, reverse, need_cache, false);
+    return .{ .h_out = result.h_out, .cache = result.cache };
+}
+
+fn forwardSequences(
+    allocator: std.mem.Allocator,
+    x_seq: []const f32,
+    b_seq: usize,
+    seq_len: usize,
+    w: LstmWeights,
+    reverse: bool,
+    need_cache: bool,
+    summarize: bool,
+) !struct { h_out: []f32, cache: ?LstmStepCache } {
+    // In traversal order the last write is the requested summary in either
+    // direction. Training still records each timestep separately in the cache.
+    const output_stride = if (summarize) w.hidden_size else seq_len * w.hidden_size;
+    const out = try allocator.alloc(f32, b_seq * output_stride);
     errdefer allocator.free(out);
 
     // Sequences are independent. Limit their combined input projection
@@ -167,7 +184,7 @@ pub fn lstm1dForward(
     const budget = 2 * 1024 * 1024 / (4 * @sizeOf(f32));
     const tile = @max(8, std.mem.alignBackward(usize, budget / @max(1, step_size), 8));
     if (need_cache or b_seq < tile + 8) {
-        const cache = try runLstmBatch(allocator, x_seq, b_seq, seq_len, w, reverse, need_cache, out);
+        const cache = try runLstmBatch(allocator, x_seq, b_seq, seq_len, w, reverse, need_cache, summarize, out);
         return .{ .h_out = out, .cache = cache };
     }
 
@@ -177,7 +194,7 @@ pub fn lstm1dForward(
         const count = if (left < tile + 8) left else tile;
         const end = first + count;
         const stride = seq_len * w.input_size;
-        _ = try runLstmBatch(allocator, x_seq[first * stride .. end * stride], count, seq_len, w, reverse, false, out[first * step_size .. end * step_size]);
+        _ = try runLstmBatch(allocator, x_seq[first * stride .. end * stride], count, seq_len, w, reverse, false, summarize, out[first * output_stride .. end * output_stride]);
         first = end;
     }
     return .{ .h_out = out, .cache = null };
@@ -191,6 +208,7 @@ fn runLstmBatch(
     w: LstmWeights,
     reverse: bool,
     need_cache: bool,
+    summarize: bool,
     h_out: []f32,
 ) !?LstmStepCache {
     const H = w.hidden_size;
@@ -277,7 +295,8 @@ fn runLstmBatch(
                 const rec_b = rec_batch[b * g4 .. (b + 1) * g4];
                 const cp_b = c_batch[b * H .. (b + 1) * H];
                 const hp_b = h_batch[b * H .. (b + 1) * H];
-                const h_dst = h_out[flat_t * H .. (flat_t + 1) * H];
+                const dst = if (summarize) b else flat_t;
+                const h_dst = h_out[dst * H ..][0..H];
 
                 inferenceStep(x_proj, rec_b, cp_b, hp_b, h_dst);
             }
@@ -319,7 +338,8 @@ fn runLstmBatch(
             }
 
             const x_proj = pre[flat_t * g4 .. (flat_t + 1) * g4];
-            const h_dst = h_out[flat_t * H .. (flat_t + 1) * H];
+            const dst = if (summarize) b else flat_t;
+            const h_dst = h_out[dst * H ..][0..H];
 
             if (!need_cache) {
                 inferenceStep(x_proj, rec, c_prev, h_prev, h_dst);
@@ -526,6 +546,7 @@ pub fn vgslLstmForwardWithOptions(
 
     const hid = fwd_w.hidden_size;
     const out_c = if (dir == .bidirectional) 2 * hid else hid;
+    const output_steps = if (summarize) 1 else seq_len;
     const out_h = if (axis == .y and summarize) 1 else H;
     const out_w = if (axis == .x and summarize) 1 else W;
 
@@ -537,10 +558,10 @@ pub fn vgslLstmForwardWithOptions(
     switch (dir) {
         .forward, .reverse => {
             const rev = dir == .reverse;
-            const res = try lstm1dForward(allocator, x_seq, b_seq, seq_len, fwd_w, rev, need_cache);
+            const res = try forwardSequences(allocator, x_seq, b_seq, seq_len, fwd_w, rev, need_cache, summarize);
             defer allocator.free(res.h_out);
             if (cache) |*ca| ca.fwd = res.cache;
-            unpackSeqToNchw(res.h_out, b_seq, seq_len, hid, 0, N, other_dim, axis, summarize, rev, &out);
+            unpackSeqToNchw(res.h_out, output_steps, hid, 0, N, other_dim, axis, &out);
         },
         .bidirectional => {
             // Run forward & reverse passes concurrently on 2 cores for single-line OCR inference!
@@ -554,11 +575,12 @@ pub fn vgslLstmForwardWithOptions(
                     b_seq: usize,
                     seq_len: usize,
                     w: LstmWeights,
+                    summary: bool,
                     h_out: ?[]f32 = null,
                     failed: bool = false,
 
                     fn run(self: *@This()) void {
-                        const res = lstm1dForward(self.alloc, self.x_seq, self.b_seq, self.seq_len, self.w, true, false) catch {
+                        const res = forwardSequences(self.alloc, self.x_seq, self.b_seq, self.seq_len, self.w, true, false, self.summary) catch {
                             self.failed = true;
                             return;
                         };
@@ -571,9 +593,10 @@ pub fn vgslLstmForwardWithOptions(
                     .b_seq = b_seq,
                     .seq_len = seq_len,
                     .w = bwd_w.?,
+                    .summary = summarize,
                 };
                 if (std.Thread.spawn(.{}, BwdTask.run, .{&task})) |th| {
-                    const f_res = lstm1dForward(allocator, x_seq, b_seq, seq_len, fwd_w, false, false) catch |err| {
+                    const f_res = forwardSequences(allocator, x_seq, b_seq, seq_len, fwd_w, false, false, summarize) catch |err| {
                         th.join();
                         if (task.h_out) |ho| worker_alloc.free(ho);
                         return err;
@@ -583,24 +606,24 @@ pub fn vgslLstmForwardWithOptions(
                     defer if (task.h_out) |ho| worker_alloc.free(ho);
                     if (task.failed or task.h_out == null) return error.OutOfMemory;
 
-                    unpackSeqToNchw(f_res.h_out, b_seq, seq_len, hid, 0, N, other_dim, axis, summarize, false, &out);
-                    unpackSeqToNchw(task.h_out.?, b_seq, seq_len, hid, hid, N, other_dim, axis, summarize, true, &out);
+                    unpackSeqToNchw(f_res.h_out, output_steps, hid, 0, N, other_dim, axis, &out);
+                    unpackSeqToNchw(task.h_out.?, output_steps, hid, hid, N, other_dim, axis, &out);
                     return .{ .out = out, .cache = null };
                 } else |_| {
                     // Thread spawn failed (resource limits): fall through seamlessly to sequential path.
                 }
             }
 
-            const f_res = try lstm1dForward(allocator, x_seq, b_seq, seq_len, fwd_w, false, need_cache);
+            const f_res = try forwardSequences(allocator, x_seq, b_seq, seq_len, fwd_w, false, need_cache, summarize);
             defer allocator.free(f_res.h_out);
             if (cache) |*ca| ca.fwd = f_res.cache;
 
-            const b_res = try lstm1dForward(allocator, x_seq, b_seq, seq_len, bwd_w.?, true, need_cache);
+            const b_res = try forwardSequences(allocator, x_seq, b_seq, seq_len, bwd_w.?, true, need_cache, summarize);
             defer allocator.free(b_res.h_out);
             if (cache) |*ca| ca.bwd = b_res.cache;
 
-            unpackSeqToNchw(f_res.h_out, b_seq, seq_len, hid, 0, N, other_dim, axis, summarize, false, &out);
-            unpackSeqToNchw(b_res.h_out, b_seq, seq_len, hid, hid, N, other_dim, axis, summarize, true, &out);
+            unpackSeqToNchw(f_res.h_out, output_steps, hid, 0, N, other_dim, axis, &out);
+            unpackSeqToNchw(b_res.h_out, output_steps, hid, hid, N, other_dim, axis, &out);
         },
     }
 
@@ -609,19 +632,15 @@ pub fn vgslLstmForwardWithOptions(
 
 fn unpackSeqToNchw(
     h_seq: []const f32,
-    b_seq: usize,
     seq_len: usize,
     hid: usize,
     c_offset: usize,
     N: usize,
     other_dim: usize,
     axis: Axis,
-    summarize: bool,
-    reverse: bool,
     out: *Tensor,
 ) void {
-    _ = b_seq;
-    if (N == 1 and other_dim == 1 and axis == .x and !summarize) {
+    if (N == 1 and other_dim == 1 and axis == .x) {
         const W = seq_len;
         for (0..hid) |c| {
             const dst_row = out.data[(c_offset + c) * W .. (c_offset + c + 1) * W];
@@ -632,19 +651,11 @@ fn unpackSeqToNchw(
     for (0..N) |n| {
         for (0..other_dim) |o| {
             const b_idx = n * other_dim + o;
-            if (summarize) {
-                const pick_t = if (reverse) 0 else (seq_len - 1);
-                const src = h_seq[(b_idx * seq_len + pick_t) * hid ..][0..hid];
-                const h_i = if (axis == .x) o else 0;
-                const w_i = if (axis == .x) 0 else o;
+            for (0..seq_len) |t| {
+                const src = h_seq[(b_idx * seq_len + t) * hid ..][0..hid];
+                const h_i = if (axis == .x) o else t;
+                const w_i = if (axis == .x) t else o;
                 for (0..hid) |c| out.ptr(n, c_offset + c, h_i, w_i).* = src[c];
-            } else {
-                for (0..seq_len) |t| {
-                    const src = h_seq[(b_idx * seq_len + t) * hid ..][0..hid];
-                    const h_i = if (axis == .x) o else t;
-                    const w_i = if (axis == .x) t else o;
-                    for (0..hid) |c| out.ptr(n, c_offset + c, h_i, w_i).* = src[c];
-                }
             }
         }
     }
@@ -879,7 +890,7 @@ test "wide LSTM batches fit bounded scratch and retain every reverse step" {
     }
     const expected = try a.alloc(f32, x.len * hidden);
     defer a.free(expected);
-    _ = try runLstmBatch(a, x, sequences, steps, w, true, false, expected);
+    _ = try runLstmBatch(a, x, sequences, steps, w, true, false, false, expected);
 
     // The original 399 x 64 x 32 projection alone needs over 3 MiB.
     // This budget must also accommodate all 399 output sequences.
@@ -890,4 +901,45 @@ test "wide LSTM batches fit bounded scratch and retain every reverse step" {
     defer fba.allocator().free(result.h_out);
     try std.testing.expect(result.cache == null);
     for (expected, result.h_out) |want, got| try std.testing.expectApproxEqAbs(want, got, 1e-6);
+}
+
+test "bidirectional summaries retain each direction's final state and full training history" {
+    const a = std.testing.allocator;
+    const hidden = 8;
+    var w = try LstmWeights.init(a, 1, hidden);
+    defer w.deinit(a);
+    const x = try Tensor.init(a, .{ .n = 2, .c = 1, .h = 9, .w = 32 });
+    defer x.deinit(a);
+    var prng = std.Random.DefaultPrng.init(598);
+    const random = prng.random();
+    for ([_][]f32{ w.w_ih, w.w_hh, w.b_ih, w.b_hh, x.data }) |buf| {
+        for (buf) |*v| v.* = random.float(f32) - 0.5;
+    }
+
+    for ([_]Axis{ .x, .y }) |axis| {
+        for ([_]bool{ false, true }) |training| {
+            const full = try vgslLstmForward(a, x, w, w, .bidirectional, axis, false, training);
+            defer full.out.deinit(a);
+            defer if (full.cache) |cache| cache.deinit(a);
+            const summary = try vgslLstmForwardWithOptions(a, x, w, w, .bidirectional, axis, true, training, true);
+            defer summary.out.deinit(a);
+            defer if (summary.cache) |cache| cache.deinit(a);
+            if (training) {
+                try std.testing.expectEqualSlices(f32, full.cache.?.fwd.?.h_all, summary.cache.?.fwd.?.h_all);
+                try std.testing.expectEqualSlices(f32, full.cache.?.bwd.?.h_all, summary.cache.?.bwd.?.h_all);
+            }
+            const shape = summary.out.shape;
+            for (0..shape.n) |n| {
+                for (0..shape.c) |c| {
+                    for (0..shape.h) |h| {
+                        for (0..shape.w) |col| {
+                            const y = if (axis == .y and c < hidden) x.shape.h - 1 else h;
+                            const xpos = if (axis == .x and c < hidden) x.shape.w - 1 else col;
+                            try std.testing.expectEqual(full.out.at(n, c, y, xpos), summary.out.at(n, c, h, col));
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
