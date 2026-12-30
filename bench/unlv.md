@@ -99,16 +99,17 @@ and applies a clockwise bilinear rotation with Pillow. The engine receives
 only the resulting image. These are transformations of the same 20 zones.
 The zero-tilt control uses the original pixels. The references and scoring
 are unchanged. The Zig runs below enable the optional deskewer in both
-versions. The default remains off.
+versions. The default remains off. The prior rows use ea26ceb to isolate
+the estimator from the preceding segmentation changes.
 
 | Tilt | Model and deskewer | Edits on 8071 | Edits on 8087 | CER | Word edits | WER | Exact |
 |---|---|---:|---:|---:|---:|---:|---:|
 | 0° | English, prior | 119 | 103 | 2.78% | 160 | 11.64% | 2 |
 | 0° | English, every row | 112 | 103 | 2.69% | 157 | 11.43% | 2 |
-| +2° | English, prior | 815 | 145 | 12.02% | 335 | 24.38% | 2 |
+| +2° | English, prior | 815 | 143 | 12.00% | 334 | 24.31% | 2 |
 | +2° | English, every row | 109 | 105 | 2.68% | 155 | 11.28% | 2 |
 | +2° | Native Tesseract 5.5.4 | 108 | 103 | 2.64% | 132 | 9.61% | 2 |
-| −2° | English, prior | 184 | 145 | 4.12% | 255 | 18.56% | 2 |
+| −2° | English, prior | 167 | 143 | 3.88% | 243 | 17.69% | 2 |
 | −2° | English, every row | 121 | 103 | 2.81% | 165 | 12.01% | 2 |
 
 On large pages, sampling every other row and column concentrates the
@@ -130,13 +131,18 @@ wide scans. Reproduce with the same deskew commands above. Use
 |---|---|---:|---:|---:|---:|---:|---:|
 | 0° | English, pixel centers | 106 | 103 | 2.62% | 156 | 11.35% | 2 |
 | +2° | English, pixel centers | 101 | 105 | 2.58% | 155 | 11.28% | 2 |
-| −2° | English, pixel centers | 120 | 103 | 2.79% | 166 | 12.08% | 2 |
+| −2° | English, pixel centers | 120 | 101 | 2.77% | 165 | 12.01% | 2 |
 | −2° | Native Tesseract 5.5.4 | 98 | 98 | 2.45% | 124 | 9.02% | 2 |
 
-At −2° the rotation change alone improved the net character count by
-one but added one word error on 8071. The reader joined “by the” in one
-column. At +2° Zig has five fewer character edits than native Tesseract
+At −2° the rebuilt CLI reported three fewer character edits and the
+same total word edits as the previous rotation. On 8071, joining “by the”
+added one word error. On 8087, dropping a spurious standalone hyphen
+removed one. At +2° Zig has five fewer character edits than native Tesseract
 and 23 more word edits. Word boundaries remain a priority across angles.
 With Zig fast optimization, eight rotations of a 2048 × 1600 test image
 took a median 0.09 user CPU seconds over five runs, previously 0.07.
 The peak RSS was approximately 8 MiB in both cases.
+
+The optimized small CLI took 2.74, 2.99 and 2.68 seconds at 0°, +2° and
+−2° respectively. Peak RSS ranged from 21.2 to 21.9 MiB. Host load varied during
+these single runs, limiting runtime comparisons.
