@@ -711,6 +711,26 @@ const Beam = struct {
     }
 };
 
+const max_beam_width = 32;
+const RankedBeam = struct { index: usize, score: f32 };
+
+/// Rank each merged prefix once. Keep only the strongest indices, leaving
+/// the candidate histories in place. Equal scores retain insertion order.
+fn selectBeams(candidates: []const Beam, lm_weight: f32, buf: []RankedBeam) []const RankedBeam {
+    var n: usize = 0;
+    for (candidates, 0..) |candidate, index| {
+        const score = candidate.totalScore(lm_weight);
+        if (n == buf.len and score <= buf[n - 1].score) continue;
+        var pos = @min(n, buf.len - 1);
+        while (pos > 0 and score > buf[pos - 1].score) : (pos -= 1) {
+            buf[pos] = buf[pos - 1];
+        }
+        buf[pos] = .{ .index = index, .score = score };
+        n = @min(n + 1, buf.len);
+    }
+    return buf[0..n];
+}
+
 fn decodePrefixBeam(
     allocator: std.mem.Allocator,
     logits: []const f32,
@@ -729,7 +749,7 @@ fn decodePrefixBeam(
     defer arena.deinit();
     const sa = arena.allocator();
 
-    const beam_w: usize = @min(@as(usize, opts.beam_width), 32);
+    const beam_w: usize = @min(@as(usize, opts.beam_width), max_beam_width);
     const top_k: usize = @min(num_classes, @max(beam_w * 2, 8));
 
     var beams: std.ArrayList(Beam) = .empty;
@@ -814,23 +834,16 @@ fn decodePrefixBeam(
             }
         }
 
-        const Ctx = struct { lm_w: f32 };
-        std.mem.sort(Beam, next_beams.items, Ctx{ .lm_w = opts.lexicon_weight }, struct {
-            fn gt(ctx: Ctx, a: Beam, b: Beam) bool {
-                return a.totalScore(ctx.lm_w) > b.totalScore(ctx.lm_w);
-            }
-        }.gt);
-
-        if (next_beams.items.len > beam_w) {
-            next_beams.shrinkRetainingCapacity(beam_w);
-        }
+        var ranked: [max_beam_width]RankedBeam = undefined;
+        const selected = selectBeams(next_beams.items, opts.lexicon_weight, ranked[0..beam_w]);
         // A blank or repeated symbol can borrow the previous live prefix.
         // Copy survivors before releasing that storage.
         var survivors = std.heap.ArenaAllocator.init(allocator);
         errdefer survivors.deinit();
         const keep = survivors.allocator();
         beams = .empty;
-        for (next_beams.items) |candidate| {
+        for (selected) |item| {
+            const candidate = next_beams.items[item.index];
             var b = candidate;
             if (book != null) b.states = try keep.dupe(u32, candidate.states);
             b.ids = try keep.dupe(u32, candidate.ids);
@@ -1538,4 +1551,36 @@ test "sparse beam shortlists preserve dense class order, ties and repeated compo
     try std.testing.expectEqualSlices(TopEntry, &.{ .{ .c = 2, .lp = 2 }, .{ .c = 7, .lp = 2 } }, tied);
     const extended = topClasses(&row, &buf, null, book, &.{state}, 1, 5, true);
     try std.testing.expectEqualSlices(TopEntry, &.{ .{ .c = 5, .lp = 8 }, .{ .c = 4, .lp = 4 } }, extended);
+}
+
+test "bounded beam selection matches stable ranking across ties and pruning widths" {
+    const Reference = struct {
+        index: usize,
+        score: f32,
+        fn greater(_: void, x: @This(), y: @This()) bool {
+            return x.score > y.score;
+        }
+    };
+    var candidates: [131]Beam = undefined;
+    var reference: [candidates.len]Reference = undefined;
+    for (&candidates, &reference, 0..) |*candidate, *ref, i| {
+        candidate.* = .{
+            .ids = &.{},
+            .spans = &.{},
+            .p_blank = -@as(f32, @floatFromInt(i % 5)),
+            .p_non_blank = if (i % 3 == 0) -std.math.inf(f32) else -2,
+            .lm_score = @floatFromInt(i % 4),
+        };
+        ref.* = .{ .index = i, .score = candidate.totalScore(0.35) };
+    }
+    std.mem.sort(Reference, &reference, {}, Reference.greater);
+    var buf: [max_beam_width]RankedBeam = undefined;
+    for (1..buf.len + 1) |width| {
+        const result = selectBeams(&candidates, 0.35, buf[0..width]);
+        try std.testing.expectEqual(width, result.len);
+        for (result, reference[0..width]) |actual, expected| {
+            try std.testing.expectEqual(expected.index, actual.index);
+            try std.testing.expectEqual(expected.score, actual.score);
+        }
+    }
 }
