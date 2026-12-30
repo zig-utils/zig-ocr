@@ -112,6 +112,39 @@ pub const LstmStepCache = struct {
     }
 };
 
+// Input projections already include both biases. Batched and single-line
+// inference differ only in how they compute the recurrent projection.
+fn inferenceStep(x_proj: []const f32, rec: []const f32, c_prev: []f32, h_prev: []f32, h_dst: []f32) void {
+    const H = c_prev.len;
+    const Vec = gemm.Vec;
+    const VL = gemm.VecLen;
+    var j: usize = 0;
+    while (j + VL <= H) : (j += VL) {
+        const i_g = gemm.sigmoidVec(@as(Vec, x_proj[0 * H + j ..][0..VL].*) + @as(Vec, rec[0 * H + j ..][0..VL].*));
+        const f_g = gemm.sigmoidVec(@as(Vec, x_proj[1 * H + j ..][0..VL].*) + @as(Vec, rec[1 * H + j ..][0..VL].*));
+        const g_g = gemm.tanhVec(@as(Vec, x_proj[2 * H + j ..][0..VL].*) + @as(Vec, rec[2 * H + j ..][0..VL].*));
+        const o_g = gemm.sigmoidVec(@as(Vec, x_proj[3 * H + j ..][0..VL].*) + @as(Vec, rec[3 * H + j ..][0..VL].*));
+
+        const cp: Vec = c_prev[j..][0..VL].*;
+        const c_t = gemm.fma(Vec, f_g, cp, i_g * g_g);
+        const h_t = o_g * gemm.tanhVec(c_t);
+        c_prev[j..][0..VL].* = c_t;
+        h_prev[j..][0..VL].* = h_t;
+        h_dst[j..][0..VL].* = h_t;
+    }
+    while (j < H) : (j += 1) {
+        const i_g = ops.sigmoidScalar(x_proj[0 * H + j] + rec[0 * H + j]);
+        const f_g = ops.sigmoidScalar(x_proj[1 * H + j] + rec[1 * H + j]);
+        const g_g = std.math.tanh(x_proj[2 * H + j] + rec[2 * H + j]);
+        const o_g = ops.sigmoidScalar(x_proj[3 * H + j] + rec[3 * H + j]);
+        const c_t = f_g * c_prev[j] + i_g * g_g;
+        const h_t = o_g * std.math.tanh(c_t);
+        c_prev[j] = c_t;
+        h_prev[j] = h_t;
+        h_dst[j] = h_t;
+    }
+}
+
 /// Run a single-direction LSTM over packed sequences `x_seq[B_seq, T, I]` -> `h_out[B_seq, T, H]`.
 /// If `reverse`, iterates `t = T-1 .. 0` and writes output in original `0 .. T-1` indexing.
 pub fn lstm1dForward(
@@ -180,8 +213,6 @@ pub fn lstm1dForward(
 
     errdefer if (cache) |saved| saved.deinit(allocator);
     const use_q8_hh = !need_cache and w.w_hh_q8 != null;
-    const Vec = gemm.Vec;
-    const VL = gemm.VecLen;
 
     // Fast time-major batched recurrence when `b_seq >= 2` (e.g. vertical `Lfys48` across 75-200 columns!):
     // Replaces `b_seq * seq_len` separate GEMVs with `seq_len - 1` batched GEMMs (up to 75x less W_hh cache traffic!).
@@ -214,31 +245,7 @@ pub fn lstm1dForward(
                 const hp_b = h_batch[b * H .. (b + 1) * H];
                 const h_dst = h_out[flat_t * H .. (flat_t + 1) * H];
 
-                var j: usize = 0;
-                while (j + VL <= H) : (j += VL) {
-                    const i_g = gemm.sigmoidVec(@as(Vec, x_proj[0 * H + j ..][0..VL].*) + @as(Vec, rec_b[0 * H + j ..][0..VL].*));
-                    const f_g = gemm.sigmoidVec(@as(Vec, x_proj[1 * H + j ..][0..VL].*) + @as(Vec, rec_b[1 * H + j ..][0..VL].*));
-                    const g_g = gemm.tanhVec(@as(Vec, x_proj[2 * H + j ..][0..VL].*) + @as(Vec, rec_b[2 * H + j ..][0..VL].*));
-                    const o_g = gemm.sigmoidVec(@as(Vec, x_proj[3 * H + j ..][0..VL].*) + @as(Vec, rec_b[3 * H + j ..][0..VL].*));
-
-                    const cp: Vec = cp_b[j..][0..VL].*;
-                    const c_t = gemm.fma(Vec, f_g, cp, i_g * g_g);
-                    const h_t = o_g * gemm.tanhVec(c_t);
-                    cp_b[j..][0..VL].* = c_t;
-                    hp_b[j..][0..VL].* = h_t;
-                    h_dst[j..][0..VL].* = h_t;
-                }
-                while (j < H) : (j += 1) {
-                    const i_g = ops.sigmoidScalar(x_proj[0 * H + j] + rec_b[0 * H + j]);
-                    const f_g = ops.sigmoidScalar(x_proj[1 * H + j] + rec_b[1 * H + j]);
-                    const g_g = std.math.tanh(x_proj[2 * H + j] + rec_b[2 * H + j]);
-                    const o_g = ops.sigmoidScalar(x_proj[3 * H + j] + rec_b[3 * H + j]);
-                    const c_t = f_g * cp_b[j] + i_g * g_g;
-                    const h_t = o_g * std.math.tanh(c_t);
-                    cp_b[j] = c_t;
-                    hp_b[j] = h_t;
-                    h_dst[j] = h_t;
-                }
+                inferenceStep(x_proj, rec_b, cp_b, hp_b, h_dst);
             }
         }
         return .{ .h_out = h_out, .cache = null };
@@ -281,32 +288,7 @@ pub fn lstm1dForward(
             const h_dst = h_out[flat_t * H .. (flat_t + 1) * H];
 
             if (!need_cache) {
-                // Fast SIMD inference gate loop (`bias_sum` already fused into `x_proj`!).
-                var j: usize = 0;
-                while (j + VL <= H) : (j += VL) {
-                    const i_g = gemm.sigmoidVec(@as(Vec, x_proj[0 * H + j ..][0..VL].*) + @as(Vec, rec[0 * H + j ..][0..VL].*));
-                    const f_g = gemm.sigmoidVec(@as(Vec, x_proj[1 * H + j ..][0..VL].*) + @as(Vec, rec[1 * H + j ..][0..VL].*));
-                    const g_g = gemm.tanhVec(@as(Vec, x_proj[2 * H + j ..][0..VL].*) + @as(Vec, rec[2 * H + j ..][0..VL].*));
-                    const o_g = gemm.sigmoidVec(@as(Vec, x_proj[3 * H + j ..][0..VL].*) + @as(Vec, rec[3 * H + j ..][0..VL].*));
-
-                    const cp: Vec = c_prev[j..][0..VL].*;
-                    const c_t = gemm.fma(Vec, f_g, cp, i_g * g_g);
-                    const h_t = o_g * gemm.tanhVec(c_t);
-                    c_prev[j..][0..VL].* = c_t;
-                    h_prev[j..][0..VL].* = h_t;
-                    h_dst[j..][0..VL].* = h_t;
-                }
-                while (j < H) : (j += 1) {
-                    const i_g = ops.sigmoidScalar(x_proj[0 * H + j] + rec[0 * H + j]);
-                    const f_g = ops.sigmoidScalar(x_proj[1 * H + j] + rec[1 * H + j]);
-                    const g_g = std.math.tanh(x_proj[2 * H + j] + rec[2 * H + j]);
-                    const o_g = ops.sigmoidScalar(x_proj[3 * H + j] + rec[3 * H + j]);
-                    const c_t = f_g * c_prev[j] + i_g * g_g;
-                    const h_t = o_g * std.math.tanh(c_t);
-                    c_prev[j] = c_t;
-                    h_prev[j] = h_t;
-                    h_dst[j] = h_t;
-                }
+                inferenceStep(x_proj, rec, c_prev, h_prev, h_dst);
             } else {
                 const ca = &cache.?;
                 for (0..H) |j| {
@@ -821,4 +803,28 @@ test "LSTM releases partial weights and activation caches on allocation failure"
             defer out.cache.?.deinit(a);
         }
     }.run, .{});
+}
+
+test "batched and individual LSTM inference agree across vector and scalar lanes" {
+    const a = std.testing.allocator;
+    const H = gemm.VecLen + 1;
+    var w = try LstmWeights.init(a, 1, H);
+    defer w.deinit(a);
+    w.zero();
+    for (0..4 * H) |j| {
+        w.w_ih[j] = @as(f32, @floatFromInt(j + 1)) / 64;
+        w.w_hh[j * H + (j % H)] = 0.5;
+        w.b_ih[j] = 0.25;
+        w.b_hh[j] = -0.125;
+    }
+    const x = [_]f32{ -1, 0, 0.5, 1, 0.5, -1 };
+    for ([_]bool{ false, true }) |reverse| {
+        const batch = try lstm1dForward(a, &x, 2, 3, w, reverse, false);
+        defer a.free(batch.h_out);
+        for (0..2) |b| {
+            const one = try lstm1dForward(a, x[b * 3 ..][0..3], 1, 3, w, reverse, false);
+            defer a.free(one.h_out);
+            try std.testing.expectEqualSlices(f32, one.h_out, batch.h_out[b * 3 * H ..][0 .. 3 * H]);
+        }
+    }
 }
