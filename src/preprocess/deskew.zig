@@ -17,6 +17,12 @@ pub fn estimateSkewDegrees(allocator: std.mem.Allocator, img: Image.GrayImage, m
     const cx: f32 = @as(f32, @floatFromInt(w)) * 0.5;
     const cy: f32 = @as(f32, @floatFromInt(h)) * 0.5;
 
+    // Measure horizontal distances in units of one working-image row.
+    // The minimum preview height and rounding can make the two scales
+    // unequal. Projecting preview pixels as squares magnifies the tilt.
+    const x_scale = (@as(f32, @floatFromInt(img.width)) / @as(f32, @floatFromInt(work.width))) *
+        (@as(f32, @floatFromInt(work.height)) / @as(f32, @floatFromInt(img.height)));
+
     const bg = work.percentile(85.0);
     const thresh: u8 = @intFromFloat(@max(20.0, bg - 35.0));
 
@@ -34,7 +40,7 @@ pub fn estimateSkewDegrees(allocator: std.mem.Allocator, img: Image.GrayImage, m
         var x: u32 = 0;
         while (x < work.width) : (x += step) {
             if (srow[x] < thresh) {
-                try xs.append(allocator, @as(f32, @floatFromInt(x)) - cx);
+                try xs.append(allocator, (@as(f32, @floatFromInt(x)) - cx) * x_scale);
                 try ys.append(allocator, @as(f32, @floatFromInt(y)) - cy);
             }
         }
@@ -347,5 +353,26 @@ test "rotation does not accumulate subpixel drift across a wide row" {
         const sx = (@as(f64, @floatFromInt(x)) - 4095.5) * @cos(angle) + 0.5 * @sin(angle) + 4095.5;
         const expected = 255 * (1 - @abs(@mod(sx, 2) - 1));
         try std.testing.expectApproxEqAbs(expected, @as(f64, @floatFromInt(pixel)), 0.501);
+    }
+}
+
+test "wide previews measure tilt in the source pixel grid" {
+    const a = std.testing.allocator;
+    for ([_]u32{ 4096, 8192 }) |width| {
+        var img = try Image.GrayImage.initFill(a, width, 128, 255);
+        defer img.deinit(a);
+        // Both previews are 512 by 32. The same rise in source rows
+        // represents two different physical angles.
+        for ([_]bool{ false, true }) |reverse| {
+            @memset(img.pixels, 255);
+            for (0..width) |x| {
+                const offset = if (reverse) width - 1 - x else x;
+                const y = 30 + offset * 64 / width;
+                for (y..y + 10) |row| img.set(@intCast(x), @intCast(row), 0);
+            }
+            const slope = @as(f32, if (reverse) -64 else 64) / @as(f32, @floatFromInt(width));
+            const expected = std.math.radiansToDegrees(std.math.atan(slope));
+            try std.testing.expectApproxEqAbs(expected, try estimateSkewDegrees(a, img, 5), 0.1);
+        }
     }
 }
