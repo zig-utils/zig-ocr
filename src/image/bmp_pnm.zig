@@ -1,5 +1,6 @@
 //! Pure-Zig BMP and Netpbm (PBM/PGM/PPM: P1-P6) decoders & PGM encoder.
 const std = @import("std");
+const luma = @import("luma.zig");
 const Image = @import("Image.zig");
 
 pub fn decodePnmGray(allocator: std.mem.Allocator, bytes: []const u8) !Image.GrayImage {
@@ -27,14 +28,16 @@ pub fn decodePnmGray(allocator: std.mem.Allocator, bytes: []const u8) !Image.Gra
             if (data.len < out.pixels.len * bytes_per * channels) return error.InvalidImage;
             if (magic == '5' and maxval == 255) {
                 @memcpy(out.pixels, data[0..out.pixels.len]);
+            } else if (magic == '6' and maxval == 255) {
+                luma.rgbRow(data, out.pixels);
             } else for (out.pixels, 0..) |*pixel, i| {
-                var rgb: [3]u32 = undefined;
+                var rgb: [3]u8 = undefined;
                 for (0..channels) |c| {
                     const off = (i * channels + c) * bytes_per;
                     const raw: u32 = if (bytes_per == 2) std.mem.readInt(u16, data[off..][0..2], .big) else data[off];
                     rgb[c] = try scale(raw, maxval);
                 }
-                pixel.* = if (channels == 1) @intCast(rgb[0]) else gray(rgb);
+                pixel.* = if (channels == 1) rgb[0] else luma.rgb(rgb[0], rgb[1], rgb[2]);
             }
         },
         '4' => { // Binary PBM
@@ -55,7 +58,11 @@ pub fn decodePnmGray(allocator: std.mem.Allocator, bytes: []const u8) !Image.Gra
         '2', '3' => {
             for (out.pixels) |*pixel| {
                 const v = try scale(try readPnmInt(bytes, &cursor), maxval);
-                pixel.* = if (magic == '2') @intCast(v) else gray(.{ v, try scale(try readPnmInt(bytes, &cursor), maxval), try scale(try readPnmInt(bytes, &cursor), maxval) });
+                pixel.* = if (magic == '2') v else luma.rgb(
+                    v,
+                    try scale(try readPnmInt(bytes, &cursor), maxval),
+                    try scale(try readPnmInt(bytes, &cursor), maxval),
+                );
             }
         },
         '1' => { // ASCII PBM
@@ -129,10 +136,10 @@ pub fn decodeBmpGray(allocator: std.mem.Allocator, bytes: []const u8) !Image.Gra
                 for (0..w) |x| {
                     const idx: usize = srow[x];
                     if (palette_start + (idx + 1) * 4 <= pixel_offset) {
-                        const b: u32 = bytes[palette_start + idx * 4];
-                        const g: u32 = bytes[palette_start + idx * 4 + 1];
-                        const r: u32 = bytes[palette_start + idx * 4 + 2];
-                        drow[x] = @intCast((r * 299 + g * 587 + b * 114 + 500) / 1000);
+                        const b = bytes[palette_start + idx * 4];
+                        const g = bytes[palette_start + idx * 4 + 1];
+                        const r = bytes[palette_start + idx * 4 + 2];
+                        drow[x] = luma.rgb(r, g, b);
                     } else {
                         drow[x] = srow[x];
                     }
@@ -140,10 +147,10 @@ pub fn decodeBmpGray(allocator: std.mem.Allocator, bytes: []const u8) !Image.Gra
             },
             24, 32 => {
                 for (0..w) |x| {
-                    const b: u32 = srow[x * bytes_per_pixel];
-                    const g: u32 = srow[x * bytes_per_pixel + 1];
-                    const r: u32 = srow[x * bytes_per_pixel + 2];
-                    drow[x] = @intCast((r * 299 + g * 587 + b * 114 + 500) / 1000);
+                    const b = srow[x * bytes_per_pixel];
+                    const g = srow[x * bytes_per_pixel + 1];
+                    const r = srow[x * bytes_per_pixel + 2];
+                    drow[x] = luma.rgb(r, g, b);
                 }
             },
             else => unreachable,
@@ -164,13 +171,11 @@ test "PGM encode and decode round-trip" {
     try std.testing.expectEqualSlices(u8, img.pixels, dec.pixels);
 }
 
-fn scale(raw: u32, maxval: u32) !u32 {
+fn scale(raw: u32, maxval: u32) !u8 {
     if (raw > maxval) return error.InvalidImage;
-    return (raw * 255 + maxval / 2) / maxval;
+    return @intCast((raw * 255 + maxval / 2) / maxval);
 }
-fn gray(rgb: [3]u32) u8 {
-    return @intCast((rgb[0] * 299 + rgb[1] * 587 + rgb[2] * 114 + 500) / 1000);
-}
+
 test "ASCII and binary PPM samples use full precision" {
     const a = std.testing.allocator;
     for ([_][]const u8{ "P3\n1 1\n15\n15 15 15", "P6\n1 1\n15\n\x0f\x0f\x0f", "P6\n1 1\n1023\n\x03\xff\x03\xff\x03\xff", "P6\n1 1\n255\n\xff\xff\xff" }) |bytes| {

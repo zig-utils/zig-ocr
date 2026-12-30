@@ -1,6 +1,7 @@
 //! Core image buffers, bounds enforcement, cropping, padding, and high-quality
 //! separable Lanczos-3 / bilinear resampling for OCR & HTR pipelines.
 const std = @import("std");
+const luma = @import("luma.zig");
 
 pub const max_image_dim: u32 = 32_768;
 pub const max_image_pixels: u64 = 64_000_000;
@@ -357,15 +358,8 @@ pub const RgbImage = struct {
 
     /// ITU-R BT.601 luma conversion matching Pillow `Image.convert("L")`.
     pub fn toGray(self: RgbImage, allocator: std.mem.Allocator) !GrayImage {
-        var out = try GrayImage.init(allocator, self.width, self.height);
-        const n = out.pixels.len;
-        for (0..n) |i| {
-            const r: u32 = self.pixels[i * 3];
-            const g: u32 = self.pixels[i * 3 + 1];
-            const b: u32 = self.pixels[i * 3 + 2];
-            // (299*R + 587*G + 114*B + 500) / 1000 matches PIL's integer luminance closely.
-            out.pixels[i] = @intCast((r * 299 + g * 587 + b * 114 + 500) / 1000);
-        }
+        const out = try GrayImage.init(allocator, self.width, self.height);
+        luma.rgbRow(self.pixels, out.pixels);
         return out;
     }
 };

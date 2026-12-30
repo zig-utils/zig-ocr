@@ -1,5 +1,6 @@
 //! Pure-Zig multi-page TIFF decoder (uncompressed, PackBits, Deflate; 1/8/24-bit).
 const std = @import("std");
+const luma = @import("luma.zig");
 const Image = @import("Image.zig");
 
 /// Each directory offset is validated and followed once, including for multipage OCR.
@@ -169,12 +170,14 @@ fn decodeAt(allocator: std.mem.Allocator, bytes: []const u8, endian: std.builtin
                 for (0..width) |x| {
                     drow[x] = if (photometric == 0) 255 - srow[x] else srow[x];
                 }
+            } else if (spp == 3) {
+                luma.rgbRow(srow, drow);
             } else {
                 for (0..width) |x| {
-                    const r: u32 = srow[x * spp];
-                    const g: u32 = srow[x * spp + 1];
-                    const b: u32 = srow[x * spp + 2];
-                    drow[x] = @intCast((r * 299 + g * 587 + b * 114 + 500) / 1000);
+                    const r = srow[x * spp];
+                    const g = srow[x * spp + 1];
+                    const b = srow[x * spp + 2];
+                    drow[x] = luma.rgb(r, g, b);
                 }
             }
         }

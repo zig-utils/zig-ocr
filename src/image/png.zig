@@ -1,6 +1,7 @@
 //! Pure-Zig PNG decoder & encoder supporting grayscale, RGB, RGBA, palette,
 //! grayscale+alpha, 1/2/4/8/16-bit depths, all 5 scanline filters, and Adam7.
 const std = @import("std");
+const luma = @import("luma.zig");
 const Image = @import("Image.zig");
 
 const png_sig = [8]u8{ 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A };
@@ -439,10 +440,6 @@ fn unfilterRow(filter: u8, src: []const u8, prev: []const u8, dst: []u8, bpp: us
     }
 }
 
-fn rgbToGray(r: u8, g: u8, b: u8) u8 {
-    return @intCast((@as(u32, r) * 299 + @as(u32, g) * 587 + @as(u32, b) * 114 + 500) / 1000);
-}
-
 fn decodeScanlineToGray(src: []const u8, width: u32, color_type: u8, bit_depth: u8, palette: []const u8, trns: []const u8, dst: []u8) !void {
     switch (color_type) {
         0 => { // Grayscale
@@ -476,30 +473,11 @@ fn decodeScanlineToGray(src: []const u8, width: u32, color_type: u8, bit_depth: 
         },
         2 => { // RGB
             if (bit_depth == 8) {
-                const w: usize = width;
-                var x: usize = 0;
-                const wr: @Vector(8, u32) = @splat(299);
-                const wg: @Vector(8, u32) = @splat(587);
-                const wb: @Vector(8, u32) = @splat(114);
-                const w500: @Vector(8, u32) = @splat(500);
-                const w1000: @Vector(8, u32) = @splat(1000);
-                while (x + 8 <= w) : (x += 8) {
-                    const p = src[x * 3 ..][0..24];
-                    const rv: @Vector(8, u32) = .{ p[0], p[3], p[6], p[9], p[12], p[15], p[18], p[21] };
-                    const gv: @Vector(8, u32) = .{ p[1], p[4], p[7], p[10], p[13], p[16], p[19], p[22] };
-                    const bv: @Vector(8, u32) = .{ p[2], p[5], p[8], p[11], p[14], p[17], p[20], p[23] };
-                    const num = rv * wr + gv * wg + bv * wb + w500;
-                    const out_u8: @Vector(8, u8) = @truncate(num / w1000);
-                    dst[x..][0..8].* = out_u8;
-                }
-                while (x < w) : (x += 1) {
-                    const i = x * 3;
-                    dst[x] = rgbToGray(src[i], src[i + 1], src[i + 2]);
-                }
+                luma.rgbRow(src, dst[0..width]);
             } else {
                 for (0..width) |x| {
                     const i = x * 6;
-                    dst[x] = rgbToGray(src[i], src[i + 2], src[i + 4]);
+                    dst[x] = luma.rgb(src[i], src[i + 2], src[i + 4]);
                 }
             }
         },
@@ -514,7 +492,7 @@ fn decodeScanlineToGray(src: []const u8, width: u32, color_type: u8, bit_depth: 
                     else => 0,
                 };
                 if (idx < num_colors) {
-                    const g: u32 = rgbToGray(palette[idx * 3], palette[idx * 3 + 1], palette[idx * 3 + 2]);
+                    const g: u32 = luma.rgb(palette[idx * 3], palette[idx * 3 + 1], palette[idx * 3 + 2]);
                     const alpha: u32 = if (idx < trns.len) trns[idx] else 255;
                     dst[x] = @intCast((g * alpha + 255 * (255 - alpha) + 127) / 255);
                 } else {
@@ -536,7 +514,7 @@ fn decodeScanlineToGray(src: []const u8, width: u32, color_type: u8, bit_depth: 
             const c_off: usize = if (bit_depth == 16) 2 else 1;
             for (0..width) |x| {
                 const i = x * step;
-                const g: u32 = rgbToGray(src[i], src[i + c_off], src[i + c_off * 2]);
+                const g: u32 = luma.rgb(src[i], src[i + c_off], src[i + c_off * 2]);
                 const a: u32 = src[i + c_off * 3];
                 dst[x] = @intCast((g * a + 255 * (255 - a) + 127) / 255);
             }
