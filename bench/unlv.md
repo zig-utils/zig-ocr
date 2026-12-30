@@ -117,3 +117,26 @@ counts at zero, even for skewed pages. Sampling every fourth column on
 every row retains the sample budget and removes the bias. Both pages
 improved at each applied tilt. The +2° case still trails native Tesseract
 by three character edits and 23 word edits.
+
+### Pixel-center rotation
+
+The next comparison keeps the estimator fixed and rotates about the
+center of the pixel grid, interpolating the background at the boundary.
+Coordinates accumulate in double precision to avoid phase drift across
+wide scans. Reproduce with the same deskew commands above. Use
+`--engine tesseract --tilt -2` for the additional native comparison.
+
+| Tilt | Reader | Edits on 8071 | Edits on 8087 | CER | Word edits | WER | Exact |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 0° | English, pixel centers | 106 | 103 | 2.62% | 156 | 11.35% | 2 |
+| +2° | English, pixel centers | 101 | 105 | 2.58% | 155 | 11.28% | 2 |
+| −2° | English, pixel centers | 120 | 103 | 2.79% | 166 | 12.08% | 2 |
+| −2° | Native Tesseract 5.5.4 | 98 | 98 | 2.45% | 124 | 9.02% | 2 |
+
+At −2° the rotation change alone improved the net character count by
+one but added one word error on 8071. The reader joined “by the” in one
+column. At +2° Zig has five fewer character edits than native Tesseract
+and 23 more word edits. Word boundaries remain a priority across angles.
+With Zig fast optimization, eight rotations of a 2048 × 1600 test image
+took a median 0.09 user CPU seconds over five runs, previously 0.07.
+The peak RSS was approximately 8 MiB in both cases.

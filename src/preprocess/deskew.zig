@@ -102,21 +102,28 @@ fn scoreAngle(xs: []const f32, ys: []const f32, cy: f32, h: i32, angle_deg: f32,
     return @floatFromInt(sum_sq);
 }
 
+inline fn sample(img: Image.GrayImage, x: i32, y: i32, fill: u8) f32 {
+    if (x < 0 or y < 0 or x >= img.width or y >= img.height) return @floatFromInt(fill);
+    return @floatFromInt(img.at(@intCast(x), @intCast(y)));
+}
+
 /// Rotate grayscale image around its center by `angle_deg` (filling exposed corners with `bg_fill`).
 pub fn rotateDegrees(allocator: std.mem.Allocator, img: Image.GrayImage, angle_deg: f32, bg_fill: u8) !Image.GrayImage {
     if (@abs(angle_deg) < 0.05) return img.clone(allocator);
 
     var out = try Image.GrayImage.initFill(allocator, img.width, img.height, bg_fill);
-    const rad = -angle_deg * (std.math.pi / 180.0);
+    // Pixel indices denote centers. The rectangle [0,w) has center w/2
+    // in edge coordinates, or (w-1)/2 in this sampling grid.
+    const rad = -@as(f64, angle_deg) * (std.math.pi / 180.0);
     const s = @sin(rad);
     const c = @cos(rad);
-    const cx: f32 = @as(f32, @floatFromInt(img.width)) * 0.5;
-    const cy: f32 = @as(f32, @floatFromInt(img.height)) * 0.5;
-    const max_x: f32 = @floatFromInt(img.width - 1);
-    const max_y: f32 = @floatFromInt(img.height - 1);
+    const cx = @as(f64, @floatFromInt(img.width - 1)) * 0.5;
+    const cy = @as(f64, @floatFromInt(img.height - 1)) * 0.5;
+    const w: f64 = @floatFromInt(img.width);
+    const h: f64 = @floatFromInt(img.height);
 
     for (0..img.height) |dy| {
-        const fy = @as(f32, @floatFromInt(dy)) - cy;
+        const fy = @as(f64, @floatFromInt(dy)) - cy;
         const drow = out.rowMut(@intCast(dy));
         var sx = -cx * c - fy * s + cx;
         var sy = -cx * s + fy * c + cy;
@@ -125,18 +132,15 @@ pub fn rotateDegrees(allocator: std.mem.Allocator, img: Image.GrayImage, angle_d
                 sx += c;
                 sy += s;
             }
-            if (sx < 0 or sy < 0 or sx >= max_x or sy >= max_y) continue;
-            const x0: u32 = @intFromFloat(sx);
-            const y0: u32 = @intFromFloat(sy);
-            const wx = sx - @as(f32, @floatFromInt(x0));
-            const wy = sy - @as(f32, @floatFromInt(y0));
-
-            const r0 = img.row(y0);
-            const r1 = img.row(y0 + 1);
-            const p00: f32 = @floatFromInt(r0[x0]);
-            const p01: f32 = @floatFromInt(r0[x0 + 1]);
-            const p10: f32 = @floatFromInt(r1[x0]);
-            const p11: f32 = @floatFromInt(r1[x0 + 1]);
+            if (sx <= -1 or sy <= -1 or sx >= w or sy >= h) continue;
+            const x0: i32 = @intFromFloat(@floor(sx));
+            const y0: i32 = @intFromFloat(@floor(sy));
+            const wx: f32 = @floatCast(sx - @floor(sx));
+            const wy: f32 = @floatCast(sy - @floor(sy));
+            const p00 = sample(img, x0, y0, bg_fill);
+            const p01 = sample(img, x0 + 1, y0, bg_fill);
+            const p10 = sample(img, x0, y0 + 1, bg_fill);
+            const p11 = sample(img, x0 + 1, y0 + 1, bg_fill);
             const top = p00 + wx * (p01 - p00);
             const bot = p10 + wx * (p11 - p10);
             const val = top + wy * (bot - top);
@@ -309,5 +313,39 @@ test "skew estimation retains row resolution on large pages" {
         const expected = std.math.radiansToDegrees(std.math.atan(@as(f32, @floatFromInt(sign)) / 25));
         const estimated = try estimateSkewDegrees(a, page, 5);
         try std.testing.expectApproxEqAbs(expected, estimated, 0.3);
+    }
+}
+
+test "rotation preserves pixel centers and blends against the background at edges" {
+    const a = std.testing.allocator;
+    var im = try Image.GrayImage.init(a, 3, 3);
+    defer im.deinit(a);
+    @memcpy(im.pixels, &[_]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 9 });
+    const turn = try rotateDegrees(a, im, 90, 255);
+    defer turn.deinit(a);
+    try std.testing.expectEqualSlices(u8, &.{ 7, 4, 1, 8, 5, 2, 9, 6, 3 }, turn.pixels);
+    @memset(im.pixels, 0);
+    const diagonal = try rotateDegrees(a, im, 45, 255);
+    defer diagonal.deinit(a);
+    // A corner maps sqrt(2)-1 pixels beyond the outermost center.
+    try std.testing.expectEqualSlices(u8, &.{ 106, 0, 106, 0, 0, 0, 106, 0, 106 }, diagonal.pixels);
+}
+
+test "rotation does not accumulate subpixel drift across a wide row" {
+    const a = std.testing.allocator;
+    var im = try Image.GrayImage.init(a, 8192, 120);
+    defer im.deinit(a);
+    for (0..im.height) |y| {
+        for (im.rowMut(@intCast(y)), 0..) |*pixel, x| pixel.* = if (x % 2 == 0) 0 else 255;
+    }
+    const turned = try rotateDegrees(a, im, 0.5, 255);
+    defer turned.deinit(a);
+    // A vertical stripe pattern depends only on inverse-mapped x. Compute
+    // its phase directly, independently of the incremental scanline walk.
+    const angle = std.math.pi / 360.0;
+    for (turned.row(60)[1 .. im.width - 1], 1..) |pixel, x| {
+        const sx = (@as(f64, @floatFromInt(x)) - 4095.5) * @cos(angle) + 0.5 * @sin(angle) + 4095.5;
+        const expected = 255 * (1 - @abs(@mod(sx, 2) - 1));
+        try std.testing.expectApproxEqAbs(expected, @as(f64, @floatFromInt(pixel)), 0.501);
     }
 }
