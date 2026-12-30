@@ -7,7 +7,7 @@ settings and references on both sides of each comparison.
 ## Priorities after the input decoder changes
 
 1. **Line geometry and reading order.** On the [six OCR-D TIFFs](ocrd.md#independent-geometry-check)
-   only 233/325 reference lines have a detection at IoU 0.50, with 138 at
+   only 235/325 reference lines have a detection at IoU 0.50, with 140 at
    0.75. Inspect spanning titles, side notes and diagram labels separately.
    Check both overlap thresholds and score the resulting text in page order.
 2. **Recognition after cropping.** On annotated TIFF polygons Arnold alone

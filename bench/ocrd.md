@@ -247,3 +247,55 @@ the null device, gave the following medians against `0ea5e3e`.
 Wall time varied with system load. The next input comparison should
 isolate the 80 remaining character edits on Clauren using identical
 line crops for native and Zig contrast normalization and frame replay.
+
+### Spanning headings above divided columns
+
+The tilted column divider on Arnold begins below a sloping horizontal
+rule. Extending the divider through the title split the first line and
+made the line reader transcribe part of the horizontal rule as text.
+The revised segmenter traces the crossbar in both directions before
+processing the heading as a single region above the columns.
+
+| Arnold | Before | After |
+|---|---:|---:|
+| Detected lines | 142 | 141 |
+| Matched at 0.50 | 137 | 139 |
+| Matched at 0.75 | 113 | 115 |
+| Character edits | 2517 | 2374 |
+| CER | 42.20% | 39.80% |
+| Word edits | 801 | 790 |
+| WER | 74.24% | 73.22% |
+
+Neither page transcription was exact. This comparison scores every
+crop in reading order against all 5,965 characters and 1,079 words.
+Both layouts used one fixed raw Fraktur reader. The second run reused
+predictions only for identical source rectangles on the same page,
+and decoded the three new rectangles. The heading now includes the
+page number, which PAGE annotates separately. A merged body line also
+split after the preliminary regions changed. The other eleven annotated
+pages across the two JPEG samples and the first TIFF sample had
+byte-identical box lists. All 287 boxes on the 20 UNLV zones also stayed
+identical under automatic segmentation.
+
+### Second independent geometry check
+
+After implementing the spanning heading change, take the middle TIFF in
+each of the next six volumes (positions 7 through 12 using the same
+selection and revision). All six have annotated lines. The bounding
+boxes and their order were identical before and after this change.
+
+| Page | Reference | Detected | IoU ≥ 0.50 | IoU ≥ 0.75 |
+|---|---:|---:|---:|---:|
+| basilius_legendi_1515_0008 | 36 | 36 | 27 | 1 |
+| bebel_frau_1879_0176 | 51 | 52 | 51 | 45 |
+| benner_herrnhuterey04_1748_0015 | 34 | 31 | 29 | 23 |
+| bernd_lebensbeschreibung_1738_0021 | 21 | 22 | 18 | 7 |
+| blumenbach_anatomie_1805_0048 | 29 | 28 | 27 | 18 |
+| boeschenstain_gedicht_1520_0002 | 45 | 16 | 6 | 2 |
+| Total | 216 | 185 | 158 | 96 |
+
+One interleaved run of the standalone small-build segmenter, including
+PNG loading, took 1.89 s before and 2.05 s after with a combined peak of
+31 MiB. Individual timings varied substantially on this shared machine.
+This was a geometry-only comparison. The right binding edge on Basilius
+extended even short lines to nearly the edge of the scan.
