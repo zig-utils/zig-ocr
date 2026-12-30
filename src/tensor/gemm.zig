@@ -534,6 +534,53 @@ inline fn sdot4(acc: @Vector(4, i32), a: @Vector(16, i8), b: @Vector(16, i8)) @V
     return res;
 }
 
+// Multiply consecutive weight rows by one signed byte vector. Keep the
+// accumulators in registers and reuse each input load across all rows.
+inline fn dotRows(comptime n: usize, x: []const i8, w: []const i8) [n]i32 {
+    const Acc = @Vector(if (has_arm_dotprod) 4 else 8, i32);
+    var acc: [n]Acc = @splat(@splat(0));
+    var p: usize = 0;
+    while (p + 16 <= x.len) : (p += 16) {
+        const xv: @Vector(16, i8) = x[p..][0..16].*;
+        inline for (0..n) |i| {
+            const y: @Vector(16, i8) = w[i * x.len + p ..][0..16].*;
+            if (has_arm_dotprod) {
+                acc[i] = sdot4(acc[i], xv, y);
+            } else if (has_x86_avx2) {
+                acc[i] = avx2Dot16I8(acc[i], xv, y);
+            } else {
+                const prod = @as(@Vector(16, i16), xv) * @as(@Vector(16, i16), y);
+                inline for (0..8) |k| acc[i][k] += @as(i32, prod[k]) + prod[k + 8];
+            }
+        }
+    }
+    var sums: [n]i32 = undefined;
+    inline for (0..n) |i| sums[i] = @reduce(.Add, acc[i]);
+    while (p < x.len) : (p += 1) {
+        inline for (0..n) |i| sums[i] += @as(i32, x[p]) * w[i * x.len + p];
+    }
+    return sums;
+}
+
+fn quantizedMatVec(x: []const i8, x_scale: f32, weights: []const i8, scales: []const f32, bias: ?[]const f32, y: []f32) void {
+    var j: usize = 0;
+    while (j + 8 <= y.len) : (j += 8) {
+        const sums = dotRows(8, x, weights[j * x.len ..]);
+        inline for (0..8 / VecLen) |v| {
+            const offset = v * VecLen;
+            const col = j + offset;
+            const total: @Vector(VecLen, i32) = sums[offset..][0..VecLen].*;
+            const sc: Vec = scales[col..][0..VecLen].*;
+            const bv: Vec = if (bias) |b| b[col..][0..VecLen].* else @splat(0);
+            y[col..][0..VecLen].* = @as(Vec, @floatFromInt(total)) * (sc * @as(Vec, @splat(x_scale))) + bv;
+        }
+    }
+    while (j < y.len) : (j += 1) {
+        const sum = dotRows(1, x, weights[j * x.len ..])[0];
+        y[j] = @as(f32, @floatFromInt(sum)) * (x_scale * scales[j]) + (if (bias) |b| b[j] else 0.0);
+    }
+}
+
 /// True integer-SIMD dynamic INT8 matmul:
 /// - ARMv8.2+ (`aarch64_dotprod`): hardware `SDOT` 16-wide i8*i8->i32 (4x4 GEMM + 8-row GEMV)
 /// - Portable fallback (x86_64 / ARMv8.0): 16-wide i8*i8->i16->i32 (2x4 GEMM + 8-row GEMV)
@@ -747,76 +794,7 @@ pub fn matmulInt8NT(
                     continue;
                 };
 
-                var j: usize = 0;
-                while (j + 8 <= n) : (j += 8) {
-                    const w0 = w_int8[(j + 0) * k .. (j + 0) * k + k];
-                    const w1 = w_int8[(j + 1) * k .. (j + 1) * k + k];
-                    const w2 = w_int8[(j + 2) * k .. (j + 2) * k + k];
-                    const w3 = w_int8[(j + 3) * k .. (j + 3) * k + k];
-                    const w4 = w_int8[(j + 4) * k .. (j + 4) * k + k];
-                    const w5 = w_int8[(j + 5) * k .. (j + 5) * k + k];
-                    const w6 = w_int8[(j + 6) * k .. (j + 6) * k + k];
-                    const w7 = w_int8[(j + 7) * k .. (j + 7) * k + k];
-
-                    var acc0: V4i32 = @splat(0);
-                    var acc1: V4i32 = @splat(0);
-                    var acc2: V4i32 = @splat(0);
-                    var acc3: V4i32 = @splat(0);
-                    var acc4: V4i32 = @splat(0);
-                    var acc5: V4i32 = @splat(0);
-                    var acc6: V4i32 = @splat(0);
-                    var acc7: V4i32 = @splat(0);
-
-                    var p: usize = 0;
-                    while (p + 16 <= k) : (p += 16) {
-                        const xv: V16i8 = xq0[p..][0..16].*;
-                        acc0 = sdot4(acc0, xv, w0[p..][0..16].*);
-                        acc1 = sdot4(acc1, xv, w1[p..][0..16].*);
-                        acc2 = sdot4(acc2, xv, w2[p..][0..16].*);
-                        acc3 = sdot4(acc3, xv, w3[p..][0..16].*);
-                        acc4 = sdot4(acc4, xv, w4[p..][0..16].*);
-                        acc5 = sdot4(acc5, xv, w5[p..][0..16].*);
-                        acc6 = sdot4(acc6, xv, w6[p..][0..16].*);
-                        acc7 = sdot4(acc7, xv, w7[p..][0..16].*);
-                    }
-                    var s0: i32 = @reduce(.Add, acc0);
-                    var s1: i32 = @reduce(.Add, acc1);
-                    var s2: i32 = @reduce(.Add, acc2);
-                    var s3: i32 = @reduce(.Add, acc3);
-                    var s4: i32 = @reduce(.Add, acc4);
-                    var s5: i32 = @reduce(.Add, acc5);
-                    var s6: i32 = @reduce(.Add, acc6);
-                    var s7: i32 = @reduce(.Add, acc7);
-                    while (p < k) : (p += 1) {
-                        const xv: i32 = xq0[p];
-                        s0 += xv * @as(i32, w0[p]);
-                        s1 += xv * @as(i32, w1[p]);
-                        s2 += xv * @as(i32, w2[p]);
-                        s3 += xv * @as(i32, w3[p]);
-                        s4 += xv * @as(i32, w4[p]);
-                        s5 += xv * @as(i32, w5[p]);
-                        s6 += xv * @as(i32, w6[p]);
-                        s7 += xv * @as(i32, w7[p]);
-                    }
-                    const xsv: @Vector(4, f32) = @splat(x_scale);
-                    const sc0: @Vector(4, f32) = scales[j..][0..4].*;
-                    const sc1: @Vector(4, f32) = scales[j + 4 ..][0..4].*;
-                    const b0v: @Vector(4, f32) = if (bias) |b| b[j..][0..4].* else @splat(0.0);
-                    const b1v: @Vector(4, f32) = if (bias) |b| b[j + 4 ..][0..4].* else @splat(0.0);
-                    yrow[j..][0..4].* = @as(@Vector(4, f32), @floatFromInt(@Vector(4, i32){ s0, s1, s2, s3 })) * (sc0 * xsv) + b0v;
-                    yrow[j + 4 ..][0..4].* = @as(@Vector(4, f32), @floatFromInt(@Vector(4, i32){ s4, s5, s6, s7 })) * (sc1 * xsv) + b1v;
-                }
-                while (j < n) : (j += 1) {
-                    const wrow = w_int8[j * k .. (j + 1) * k];
-                    var acc: V4i32 = @splat(0);
-                    var p: usize = 0;
-                    while (p + 16 <= k) : (p += 16) {
-                        acc = sdot4(acc, xq0[p..][0..16].*, wrow[p..][0..16].*);
-                    }
-                    var sum: i32 = @reduce(.Add, acc);
-                    while (p < k) : (p += 1) sum += @as(i32, xq0[p]) * @as(i32, wrow[p]);
-                    yrow[j] = @as(f32, @floatFromInt(sum)) * (x_scale * scales[j]) + (if (bias) |b| b[j] else 0.0);
-                }
+                quantizedMatVec(xq0, x_scale, w_int8, scales, bias, yrow);
             }
             return;
         }
@@ -959,72 +937,7 @@ pub fn matmulInt8NT(
                     continue;
                 };
 
-                var j: usize = 0;
-                while (j + 8 <= n) : (j += 8) {
-                    const w0 = w_int8[(j + 0) * k .. (j + 0) * k + k];
-                    const w1 = w_int8[(j + 1) * k .. (j + 1) * k + k];
-                    const w2 = w_int8[(j + 2) * k .. (j + 2) * k + k];
-                    const w3 = w_int8[(j + 3) * k .. (j + 3) * k + k];
-                    const w4 = w_int8[(j + 4) * k .. (j + 4) * k + k];
-                    const w5 = w_int8[(j + 5) * k .. (j + 5) * k + k];
-                    const w6 = w_int8[(j + 6) * k .. (j + 6) * k + k];
-                    const w7 = w_int8[(j + 7) * k .. (j + 7) * k + k];
-
-                    var acc0: V8i32 = @splat(0);
-                    var acc1: V8i32 = @splat(0);
-                    var acc2: V8i32 = @splat(0);
-                    var acc3: V8i32 = @splat(0);
-                    var acc4: V8i32 = @splat(0);
-                    var acc5: V8i32 = @splat(0);
-                    var acc6: V8i32 = @splat(0);
-                    var acc7: V8i32 = @splat(0);
-                    var p: usize = 0;
-                    while (p + 16 <= k) : (p += 16) {
-                        const xv: V16i8 = xq0[p..][0..16].*;
-                        acc0 = avx2Dot16I8(acc0, xv, w0[p..][0..16].*);
-                        acc1 = avx2Dot16I8(acc1, xv, w1[p..][0..16].*);
-                        acc2 = avx2Dot16I8(acc2, xv, w2[p..][0..16].*);
-                        acc3 = avx2Dot16I8(acc3, xv, w3[p..][0..16].*);
-                        acc4 = avx2Dot16I8(acc4, xv, w4[p..][0..16].*);
-                        acc5 = avx2Dot16I8(acc5, xv, w5[p..][0..16].*);
-                        acc6 = avx2Dot16I8(acc6, xv, w6[p..][0..16].*);
-                        acc7 = avx2Dot16I8(acc7, xv, w7[p..][0..16].*);
-                    }
-                    var s0: i32 = @reduce(.Add, acc0);
-                    var s1: i32 = @reduce(.Add, acc1);
-                    var s2: i32 = @reduce(.Add, acc2);
-                    var s3: i32 = @reduce(.Add, acc3);
-                    var s4: i32 = @reduce(.Add, acc4);
-                    var s5: i32 = @reduce(.Add, acc5);
-                    var s6: i32 = @reduce(.Add, acc6);
-                    var s7: i32 = @reduce(.Add, acc7);
-                    while (p < k) : (p += 1) {
-                        const xv: i32 = xq0[p];
-                        s0 += xv * @as(i32, w0[p]);
-                        s1 += xv * @as(i32, w1[p]);
-                        s2 += xv * @as(i32, w2[p]);
-                        s3 += xv * @as(i32, w3[p]);
-                        s4 += xv * @as(i32, w4[p]);
-                        s5 += xv * @as(i32, w5[p]);
-                        s6 += xv * @as(i32, w6[p]);
-                        s7 += xv * @as(i32, w7[p]);
-                    }
-                    const xsv: @Vector(8, f32) = @splat(x_scale);
-                    const sc: @Vector(8, f32) = scales[j..][0..8].*;
-                    const bv: @Vector(8, f32) = if (bias) |b| b[j..][0..8].* else @splat(0.0);
-                    yrow[j..][0..8].* = @as(@Vector(8, f32), @floatFromInt(@Vector(8, i32){ s0, s1, s2, s3, s4, s5, s6, s7 })) * (sc * xsv) + bv;
-                }
-                while (j < n) : (j += 1) {
-                    const wrow = w_int8[j * k .. (j + 1) * k];
-                    var acc: V8i32 = @splat(0);
-                    var p: usize = 0;
-                    while (p + 16 <= k) : (p += 16) {
-                        acc = avx2Dot16I8(acc, xq0[p..][0..16].*, wrow[p..][0..16].*);
-                    }
-                    var sum: i32 = @reduce(.Add, acc);
-                    while (p < k) : (p += 1) sum += @as(i32, xq0[p]) * @as(i32, wrow[p]);
-                    yrow[j] = @as(f32, @floatFromInt(sum)) * (x_scale * scales[j]) + (if (bias) |b| b[j] else 0.0);
-                }
+                quantizedMatVec(xq0, x_scale, w_int8, scales, bias, yrow);
             }
             return;
         }
@@ -1176,85 +1089,7 @@ pub fn matmulInt8NT(
                 continue;
             };
 
-            var j: usize = 0;
-            while (j + 8 <= n) : (j += 8) {
-                const w0 = w_int8[(j + 0) * k .. (j + 0) * k + k];
-                const w1 = w_int8[(j + 1) * k .. (j + 1) * k + k];
-                const w2 = w_int8[(j + 2) * k .. (j + 2) * k + k];
-                const w3 = w_int8[(j + 3) * k .. (j + 3) * k + k];
-                const w4 = w_int8[(j + 4) * k .. (j + 4) * k + k];
-                const w5 = w_int8[(j + 5) * k .. (j + 5) * k + k];
-                const w6 = w_int8[(j + 6) * k .. (j + 6) * k + k];
-                const w7 = w_int8[(j + 7) * k .. (j + 7) * k + k];
-
-                var acc0: V8i32 = @splat(0);
-                var acc1: V8i32 = @splat(0);
-                var acc2: V8i32 = @splat(0);
-                var acc3: V8i32 = @splat(0);
-                var acc4: V8i32 = @splat(0);
-                var acc5: V8i32 = @splat(0);
-                var acc6: V8i32 = @splat(0);
-                var acc7: V8i32 = @splat(0);
-                var p: usize = 0;
-                while (p + 16 <= k) : (p += 16) {
-                    const xa: V8i16 = @as(V8i8, xq0[p..][0..8].*);
-                    const xb: V8i16 = @as(V8i8, xq0[p + 8 ..][0..8].*);
-                    acc0 += @as(V8i32, xa * @as(V8i16, @as(V8i8, w0[p..][0..8].*))) + @as(V8i32, xb * @as(V8i16, @as(V8i8, w0[p + 8 ..][0..8].*)));
-                    acc1 += @as(V8i32, xa * @as(V8i16, @as(V8i8, w1[p..][0..8].*))) + @as(V8i32, xb * @as(V8i16, @as(V8i8, w1[p + 8 ..][0..8].*)));
-                    acc2 += @as(V8i32, xa * @as(V8i16, @as(V8i8, w2[p..][0..8].*))) + @as(V8i32, xb * @as(V8i16, @as(V8i8, w2[p + 8 ..][0..8].*)));
-                    acc3 += @as(V8i32, xa * @as(V8i16, @as(V8i8, w3[p..][0..8].*))) + @as(V8i32, xb * @as(V8i16, @as(V8i8, w3[p + 8 ..][0..8].*)));
-                    acc4 += @as(V8i32, xa * @as(V8i16, @as(V8i8, w4[p..][0..8].*))) + @as(V8i32, xb * @as(V8i16, @as(V8i8, w4[p + 8 ..][0..8].*)));
-                    acc5 += @as(V8i32, xa * @as(V8i16, @as(V8i8, w5[p..][0..8].*))) + @as(V8i32, xb * @as(V8i16, @as(V8i8, w5[p + 8 ..][0..8].*)));
-                    acc6 += @as(V8i32, xa * @as(V8i16, @as(V8i8, w6[p..][0..8].*))) + @as(V8i32, xb * @as(V8i16, @as(V8i8, w6[p + 8 ..][0..8].*)));
-                    acc7 += @as(V8i32, xa * @as(V8i16, @as(V8i8, w7[p..][0..8].*))) + @as(V8i32, xb * @as(V8i16, @as(V8i8, w7[p + 8 ..][0..8].*)));
-                }
-                while (p + 8 <= k) : (p += 8) {
-                    const xa: V8i16 = @as(V8i8, xq0[p..][0..8].*);
-                    acc0 += @as(V8i32, xa * @as(V8i16, @as(V8i8, w0[p..][0..8].*)));
-                    acc1 += @as(V8i32, xa * @as(V8i16, @as(V8i8, w1[p..][0..8].*)));
-                    acc2 += @as(V8i32, xa * @as(V8i16, @as(V8i8, w2[p..][0..8].*)));
-                    acc3 += @as(V8i32, xa * @as(V8i16, @as(V8i8, w3[p..][0..8].*)));
-                    acc4 += @as(V8i32, xa * @as(V8i16, @as(V8i8, w4[p..][0..8].*)));
-                    acc5 += @as(V8i32, xa * @as(V8i16, @as(V8i8, w5[p..][0..8].*)));
-                    acc6 += @as(V8i32, xa * @as(V8i16, @as(V8i8, w6[p..][0..8].*)));
-                    acc7 += @as(V8i32, xa * @as(V8i16, @as(V8i8, w7[p..][0..8].*)));
-                }
-                var s0: i32 = @reduce(.Add, acc0);
-                var s1: i32 = @reduce(.Add, acc1);
-                var s2: i32 = @reduce(.Add, acc2);
-                var s3: i32 = @reduce(.Add, acc3);
-                var s4: i32 = @reduce(.Add, acc4);
-                var s5: i32 = @reduce(.Add, acc5);
-                var s6: i32 = @reduce(.Add, acc6);
-                var s7: i32 = @reduce(.Add, acc7);
-                while (p < k) : (p += 1) {
-                    const xv: i32 = xq0[p];
-                    s0 += xv * @as(i32, w0[p]);
-                    s1 += xv * @as(i32, w1[p]);
-                    s2 += xv * @as(i32, w2[p]);
-                    s3 += xv * @as(i32, w3[p]);
-                    s4 += xv * @as(i32, w4[p]);
-                    s5 += xv * @as(i32, w5[p]);
-                    s6 += xv * @as(i32, w6[p]);
-                    s7 += xv * @as(i32, w7[p]);
-                }
-                const sums = [8]i32{ s0, s1, s2, s3, s4, s5, s6, s7 };
-                inline for (0..8) |r| {
-                    yrow[j + r] = @as(f32, @floatFromInt(sums[r])) * (x_scale * scales[j + r]) + (if (bias) |b| b[j + r] else 0.0);
-                }
-            }
-            while (j < n) : (j += 1) {
-                const wrow = w_int8[j * k .. (j + 1) * k];
-                var acc: V8i32 = @splat(0);
-                var p: usize = 0;
-                while (p + 8 <= k) : (p += 8) {
-                    const xa: V8i16 = @as(V8i8, xq0[p..][0..8].*);
-                    acc += @as(V8i32, xa * @as(V8i16, @as(V8i8, wrow[p..][0..8].*)));
-                }
-                var sum: i32 = @reduce(.Add, acc);
-                while (p < k) : (p += 1) sum += @as(i32, xq0[p]) * @as(i32, wrow[p]);
-                yrow[j] = @as(f32, @floatFromInt(sum)) * (x_scale * scales[j]) + (if (bias) |b| b[j] else 0.0);
-            }
+            quantizedMatVec(xq0, x_scale, w_int8, scales, bias, yrow);
         }
         return;
     }
@@ -1526,6 +1361,33 @@ test "packed matrix panels preserve strides, partial sums and odd tails" {
                 try std.testing.expectEqual(expected, c[i * ldc + j]);
             }
             try std.testing.expectEqualSlices(f32, &.{ 3, 3 }, c[i * ldc + n ..][0..2]);
+        }
+    }
+}
+
+test "signed byte matrix-vector products match integer sums through row and column tails" {
+    const n = 13;
+    var x: [2048]i8 = undefined;
+    var w: [n * x.len]i8 = undefined;
+    var rng = std.Random.DefaultPrng.init(92);
+    rng.random().bytes(std.mem.sliceAsBytes(&x));
+    rng.random().bytes(std.mem.sliceAsBytes(&w));
+    // Two (-128) * (-128) products already exceed a signed 16-bit sum.
+    @memset(x[0..16], -128);
+    @memset(w[0..16], -128);
+    var scales: [n]f32 = undefined;
+    for (&scales, 0..) |*s, i| s.* = @as(f32, @floatFromInt(i + 1)) / 64;
+    const b: [n]f32 = @splat(-2.5);
+    for ([_]usize{ 16, 17, 31, 48, 63, 97, 2048 }) |k| {
+        for ([_]?[]const f32{ null, &b }) |bias| {
+            var y: [n]f32 = undefined;
+            quantizedMatVec(x[0..k], 0.25, w[0 .. n * k], &scales, bias, &y);
+            for (y, 0..) |v, j| {
+                var sum: i32 = 0;
+                for (x[0..k], w[j * k ..][0..k]) |a1, a2| sum += @as(i32, a1) * a2;
+                const expected = @as(f32, @floatFromInt(sum)) * (0.25 * scales[j]) + (if (bias) |bb| bb[j] else 0);
+                try std.testing.expectEqual(expected, v);
+            }
         }
     }
 }
