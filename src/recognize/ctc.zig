@@ -942,11 +942,19 @@ fn topClasses(row: []const f32, buf: []TopEntry, used: ?[]const bool, book: ?*co
     if (buf.len == 0) return buf;
     var n: usize = 0;
     var weakest: usize = 0;
-    for (row[1..], 1..) |lp, c| {
+    const edges = if (book != null and states.len == 1) book.?.outgoing(states[0]) else null;
+    const count = if (edges) |list| list.len else row.len - 1;
+    for (0..count) |i| {
+        const c = if (edges) |list| list[i].id else i + 1;
+        const lp = row[c];
         if (c == last_id and !can_repeat) continue;
         if (n == buf.len and lp <= buf[weakest].lp) continue;
         if (used) |mapped| if (!mapped[c]) continue;
-        if (book) |b| if (!b.canExtend(states, @intCast(c), remaining)) continue;
+        if (book) |b| {
+            if (edges) |list| {
+                if (!b.fits(list[i], remaining)) continue;
+            } else if (!b.canExtend(states, @intCast(c), remaining)) continue;
+        }
         const entry = TopEntry{ .c = @intCast(c), .lp = lp };
         if (n < buf.len) {
             buf[n] = entry;
@@ -1507,4 +1515,27 @@ test "CTC rejects truncated or undefined frames but accepts masked classes" {
         try std.testing.expectEqualStrings("a", result.text);
         try std.testing.expectEqual(100, result.confidence);
     }
+}
+
+test "sparse beam shortlists preserve dense class order, ties and repeated components" {
+    const a = std.testing.allocator;
+    // Deliberately out of order. At node 5, class 5 needs a separating
+    // blank and class 4 needs another frame for the last component.
+    const codec = try Codec.initFromMappings(a, &.{
+        .{ .text = "z", .ids = &.{ 5, 9 } },
+        .{ .text = "y", .ids = &.{ 5, 5 } },
+        .{ .text = "x", .ids = &.{ 5, 4, 3 } },
+        .{ .text = "w", .ids = &.{ 5, 2 } },
+        .{ .text = "v", .ids = &.{ 5, 7 } },
+        .{ .text = "u", .ids = &.{2} },
+    }, 12, .nfc, .tesseract);
+    defer codec.deinit(a);
+    const book = codec.book.?;
+    const row = [_]f32{ 0, 80, 2, 90, 4, 8, 90, 2, 80, 2, 60, 70 };
+    const state = book.child(0, 5).?;
+    var buf: [2]TopEntry = undefined;
+    const tied = topClasses(&row, &buf, null, book, &.{state}, 0, 5, false);
+    try std.testing.expectEqualSlices(TopEntry, &.{ .{ .c = 2, .lp = 2 }, .{ .c = 7, .lp = 2 } }, tied);
+    const extended = topClasses(&row, &buf, null, book, &.{state}, 1, 5, true);
+    try std.testing.expectEqualSlices(TopEntry, &.{ .{ .c = 5, .lp = 8 }, .{ .c = 4, .lp = 4 } }, extended);
 }

@@ -12,7 +12,8 @@ pub const Kind = enum { kraken, tesseract };
 
 const Node = struct {
     terminal: ?u32 = null,
-    branches: bool = false,
+    first: u32 = 0,
+    count: u32 = 0,
     // Minimum remaining frames, accounting for CTC's mandatory blank
     // between consecutive identical components.
     tail: usize = std.math.maxInt(usize),
@@ -29,8 +30,18 @@ pub const Book = struct {
     by_text: std.StringHashMapUnmanaged(u32) = .empty,
     max_bytes: usize = 0,
     nodes: std.ArrayList(Node) = .empty,
-    edges: std.AutoHashMapUnmanaged([2]u32, u32) = .empty,
+    edges: []Edge = &.{},
+
     multi: bool = false,
+
+    pub const Edge = struct {
+        id: u32,
+        child: u32,
+
+        fn lessThan(_: void, a: Edge, b: Edge) bool {
+            return a.id < b.id;
+        }
+    };
 
     pub fn init(allocator: Allocator, entries: []const Mapping, classes: usize, form: unicode.Form, kind: Kind) !*Book {
         if (classes == 0 or classes > 65536) return error.InvalidCodec;
@@ -48,6 +59,8 @@ pub const Book = struct {
         @memset(self.used, false);
         self.used[0] = true;
         try self.nodes.append(a, .{}); // root
+        var edges = std.AutoHashMap([2]u32, u32).init(allocator);
+        defer edges.deinit();
         var seen = std.StringHashMap(void).init(allocator);
         defer seen.deinit();
         for (entries, 0..) |entry, i| {
@@ -73,9 +86,9 @@ pub const Book = struct {
                 if (id == 0 or id >= classes) return error.InvalidCodec;
                 self.used[id] = true;
                 if (kind == .kraken and self.nodes.items[node].terminal != null) return error.InvalidCodec;
-                self.nodes.items[node].branches = true;
-                const edge = try self.edges.getOrPut(a, .{ node, id });
+                const edge = try edges.getOrPut(.{ node, id });
                 if (!edge.found_existing) {
+                    self.nodes.items[node].count += 1;
                     edge.value_ptr.* = @intCast(self.nodes.items.len);
                     try self.nodes.append(a, .{});
                 }
@@ -88,10 +101,30 @@ pub const Book = struct {
                 n.after_blank = @min(n.after_blank, remaining - @as(usize, @intFromBool(repeat)));
             }
             const end = &self.nodes.items[node];
-            if (kind == .kraken and (end.branches or end.terminal != null)) return error.InvalidCodec;
+            if (kind == .kraken and (end.count != 0 or end.terminal != null)) return error.InvalidCodec;
             // Tesseract's decoder uses the last unichar for identical codes.
             end.terminal = @intCast(i);
             if (entry.ids.len == 1) self.singles[entry.ids[0]] = text else self.multi = true;
+        }
+        // Freeze the construction map into sorted adjacency lists. Ascending
+        // class order preserves the beam's tie handling without probing the
+        // entire alphabet for every partial character.
+        self.edges = try a.alloc(Edge, edges.count());
+        var offset: u32 = 0;
+        for (self.nodes.items) |*node| {
+            node.first = offset;
+            offset += node.count;
+            node.count = 0;
+        }
+        var it = edges.iterator();
+        while (it.next()) |edge| {
+            const parent, const id = edge.key_ptr.*;
+            const node = &self.nodes.items[parent];
+            self.edges[node.first + node.count] = .{ .id = id, .child = edge.value_ptr.* };
+            node.count += 1;
+        }
+        for (self.nodes.items) |node| {
+            if (node.count > 1) std.mem.sort(Edge, self.edges[node.first..][0..node.count], {}, Edge.lessThan);
         }
         self.storage = arena.state;
         return self;
@@ -110,7 +143,22 @@ pub const Book = struct {
     }
 
     pub fn child(self: *const Book, node: u32, id: u32) ?u32 {
-        return self.edges.get(.{ node, id });
+        var edges = self.outgoing(node);
+        while (edges.len != 0) {
+            const mid = edges.len / 2;
+            if (edges[mid].id == id) return edges[mid].child;
+            edges = if (edges[mid].id < id) edges[mid + 1 ..] else edges[0..mid];
+        }
+        return null;
+    }
+
+    pub fn outgoing(self: *const Book, node: u32) []const Edge {
+        const n = self.nodes.items[node];
+        return self.edges[n.first..][0..n.count];
+    }
+
+    pub fn fits(self: *const Book, edge: Edge, frames: usize) bool {
+        return self.nodes.items[edge.child].tail <= frames;
     }
 
     pub fn terminal(self: *const Book, node: u32) ?u32 {
@@ -154,7 +202,7 @@ pub const Book = struct {
     }
 
     pub fn branches(self: *const Book, node: u32) bool {
-        return self.nodes.items[node].branches;
+        return self.nodes.items[node].count != 0;
     }
 
     pub const Step = struct {
