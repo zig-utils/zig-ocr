@@ -107,6 +107,9 @@ fn segmentAligned(allocator: std.mem.Allocator, img: Image.GrayImage, opts: Segm
     // dividers and card borders never glue columns or lines together!
     if (opts.suppress_rules and bin.width >= 120 and bin.height >= 80) {
         try suppressFormRules(allocator, &bin);
+        const window = 2 * sauvola_rad + 1;
+        maskBindingShadow(&bin, window, true);
+        maskBindingShadow(&bin, window, false);
     }
 
     var lines: std.ArrayList(types.TextLine) = .empty;
@@ -152,6 +155,33 @@ fn segmentAligned(allocator: std.mem.Allocator, img: Image.GrayImage, opts: Segm
         .direction = opts.direction,
         .lines = try lines.toOwnedSlice(allocator),
     };
+}
+
+/// A broken or wandering binding shadow has no single dense column.
+/// Require isolated ink on at least three quarters of the scan rows
+/// within two local threshold windows of the edge. An adjacent quiet
+/// window separates this strip from continuous page content.
+fn maskBindingShadow(bin: *Image.GrayImage, window: u32, left: bool) void {
+    const band = 2 * window;
+    if (band > bin.width / 4) return;
+    const edge = if (left) 0 else bin.width - band;
+    const gap = if (left) band else edge - window;
+    var missed: u32 = 0;
+    for (0..bin.height) |y| {
+        const row = bin.row(@intCast(y));
+        if (std.mem.indexOfScalar(u8, row[edge..][0..band], 0) == null or
+            std.mem.indexOfScalar(u8, row[gap..][0..window], 0) != null)
+        {
+            missed += 1;
+            if (missed > bin.height / 4) return;
+        }
+    }
+    for (0..bin.height) |y| {
+        const row = bin.rowMut(@intCast(y));
+        // Never cut through ink crossing the boundary.
+        const boundary = if (left) band else edge;
+        if (row[boundary - 1] != 0 or row[boundary] != 0) @memset(row[edge..][0..band], 255);
+    }
 }
 
 /// Detect and erase solid dark scanner / microfilm borders surrounding a bright page
@@ -1838,4 +1868,40 @@ test "a crossbar inside an unbroken grid does not create a heading" {
     @memset(mask.rowMut(45), 0);
     try std.testing.expectEqual(0, aboveDivider(&mask, 0, 200, 0, 150, 100, 6, 24));
     try std.testing.expectEqual(0, mask.at(40, 45));
+}
+
+test "isolated broken binding shadows on either edge do not stretch text lines" {
+    const a = std.testing.allocator;
+    var mask = try Image.GrayImage.initFill(a, 400, 200, 255);
+    defer mask.deinit(a);
+    for (0..200) |y| {
+        if (y % 5 == 0) continue;
+        const x: u32 = @intCast(10 + y / 8);
+        mask.set(x, @intCast(y), 0);
+        mask.set(399 - x, @intCast(y), 0);
+    }
+    @memset(mask.rowMut(60)[100..300], 0);
+    @memset(mask.rowMut(90)[40..150], 0);
+    maskBindingShadow(&mask, 31, true);
+    maskBindingShadow(&mask, 31, false);
+    try std.testing.expectEqual(255, mask.at(17, 61));
+    try std.testing.expectEqual(255, mask.at(382, 61));
+    try std.testing.expectEqual(0, mask.at(100, 60));
+    try std.testing.expectEqual(0, mask.at(40, 90));
+}
+
+test "a narrow text column and a dense edge without a gutter survive shadow masking" {
+    const a = std.testing.allocator;
+    var mask = try Image.GrayImage.initFill(a, 400, 200, 255);
+    defer mask.deinit(a);
+    for (0..200) |y| {
+        const row = mask.rowMut(@intCast(y));
+        if (y % 20 < 13) @memset(row[20..55], 0);
+        @memset(row[350..380], 0);
+        @memset(row[310..330], 0);
+    }
+    maskBindingShadow(&mask, 31, true);
+    maskBindingShadow(&mask, 31, false);
+    try std.testing.expectEqual(0, mask.at(25, 60));
+    try std.testing.expectEqual(0, mask.at(360, 80));
 }
