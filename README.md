@@ -203,6 +203,12 @@ the decoded positions still map to the source. On high-resolution
 bilevel print, unusually broad strokes can close the openings in letters.
 Tesseract can also compare a reading with lighter stroke edges.
 
+When widening a line changes just one character, the reader checks
+whether both predictions align with the same isolated glyph. A closed
+loop in the original ink can rule out an open letter, even if the wider
+reading scores higher. The reader follows the light interior out to
+the rim so even a diagonal opening keeps the loop from counting.
+
 When a grayscale strip needs at least 2× vertical enlargement,
 Tesseract can compare a second reading of uncertain small print.
 For dense ink it lightens stroke edges. For a stem cut off at the side

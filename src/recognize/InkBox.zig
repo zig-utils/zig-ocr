@@ -390,3 +390,39 @@ pub fn flatFive(self: Core) bool {
     }
     return 10 * opening >= h and 10 * bowl >= h;
 }
+
+// Look for a real counter around the center of a small printed glyph.
+// Follow connected paper to the rim so an open U or a diagonal gap
+// cannot count as a hole. Require a clear 2 by 2 patch inside the rim.
+pub fn enclosedCenter(self: Core) bool {
+    if (self.w < 4 or self.h < 4 or self.w > 64 or self.h > 64) return false;
+    var seen: [64 * 64]bool = @splat(false);
+    var stack: [64 * 64]u16 = undefined;
+    const center = self.h / 2 * self.w + self.w / 2;
+    if (4 * self.ink(self.w / 2, self.h / 2) > self.range) return false;
+    seen[center] = true;
+    stack[0] = @intCast(center);
+    var count: usize = 1;
+    var clear = false;
+    while (count > 0) {
+        count -= 1;
+        const at = stack[count];
+        const x = at % self.w;
+        const y = at / self.w;
+        if (x == 0 or y == 0 or x + 1 == self.w or y + 1 == self.h) return false;
+        if (!clear) {
+            const depth = @max(self.ink(x, y), self.ink(x + 1, y), self.ink(x, y + 1), self.ink(x + 1, y + 1));
+            clear = 4 * depth <= self.range;
+        }
+        for (y - 1..y + 2) |row| {
+            for (x - 1..x + 2) |col| {
+                const next = row * self.w + col;
+                if (seen[next] or 2 * self.ink(@intCast(col), @intCast(row)) > self.range) continue;
+                seen[next] = true;
+                stack[count] = @intCast(next);
+                count += 1;
+            }
+        }
+    }
+    return clear;
+}

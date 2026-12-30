@@ -3473,6 +3473,95 @@ fn predictInk(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Network,
     return initial;
 }
 
+// A wider sampling grid can turn a loop into an apparently stronger
+// open letter. Compare the source ink only when the two model readings
+// differ at a single token and both align it with the same isolated run.
+fn losesCounter(codec: @import("../model/codec.zig").Codec, before: Prediction, after: Prediction) bool {
+    const i = substitutionIndex(before.dec.spans, after.dec.spans) orelse return false;
+    const old = before.dec.spans[i];
+    const next = after.dec.spans[i];
+    const left = old.text(codec);
+    const right = next.text(codec);
+    if (left.len != 1 or right.len != 1 or
+        std.mem.indexOfScalar(u8, "ABDOPQRabdegopq0689", left[0]) == null or
+        std.mem.indexOfScalar(u8, "CEFHIKLMNSTUVWXYZcfhijklmnrstuvwxyz", right[0]) == null) return false;
+    const src = before.source orelse return false;
+    const other = after.source orelse return false;
+    if (src.pixels.ptr != other.pixels.ptr or src.width != other.width or src.height != other.height) return false;
+    const projection = @import("projection.zig");
+    var runs = projection.Runs.init(src) orelse return false;
+    while (runs.next()) |glyph| {
+        for ([_]Prediction{ before, after }) |reading| {
+            const span = reading.dec.spans[i];
+            const frames = projection.frames(src.width, glyph, reading.steps, reading.scaled_w, reading.pad_px, reading.steps) orelse break;
+            if (span.end_t < frames.start or span.start_t >= frames.end) break;
+            if (i > 0 and reading.dec.spans[i - 1].end_t >= frames.start) break;
+            if (i + 1 < reading.dec.spans.len and reading.dec.spans[i + 1].start_t < frames.end) break;
+        } else return @import("InkBox.zig").fromRun(runs, glyph).enclosedCenter();
+    }
+    return false;
+}
+
+test "a wider grid cannot dismiss an isolated closed counter under an aligned multi-ID peak" {
+    const a = std.testing.allocator;
+    const codec = try @import("../model/codec.zig").Codec.initFromMappings(a, &.{
+        .{ .text = "p", .ids = &.{ 1, 2 } },
+        .{ .text = "v", .ids = &.{ 1, 3 } },
+        .{ .text = "o", .ids = &.{4} },
+    }, 5, .nfc, .tesseract);
+    defer codec.deinit(a);
+    var img = try Image.GrayImage.initFill(a, 18, 12, 245);
+    defer img.deinit(a);
+    for (2..10) |y| {
+        const row = img.rowMut(@intCast(y));
+        row[5] = 10;
+        row[12] = 10;
+        if (y == 2 or y == 9) @memset(row[5..13], 10);
+    }
+    var before = [_]ctc.CharSpan{.{ .label = 1, .mapping = 0, .start_t = 5, .end_t = 6, .prob = 0.5 }};
+    var after = [_]ctc.CharSpan{.{ .label = 1, .mapping = 1, .start_t = 9, .end_t = 9, .prob = 0.9 }};
+    var old = "p".*;
+    var alt = "v".*;
+    const normal = Prediction{
+        .source = img,
+        .steps = 12,
+        .scaled_w = 36,
+        .pad_px = 0,
+        .dec = .{ .text = &old, .spans = &before, .entropy = 0.2, .confidence = 50 },
+    };
+    const wide = Prediction{
+        .source = img,
+        .steps = 18,
+        .scaled_w = 54,
+        .pad_px = 0,
+        .dec = .{ .text = &alt, .spans = &after, .entropy = 0.1, .confidence = 90 },
+    };
+    for (0..2) |_| {
+        try std.testing.expect(losesCounter(codec, normal, wide));
+        after[0].mapping = 2;
+        after[0].label = 4;
+        alt[0] = 'o';
+        try std.testing.expect(!losesCounter(codec, normal, wide));
+        after[0].mapping = 1;
+        after[0].label = 1;
+        alt[0] = 'v';
+        after[0].start_t = 15;
+        after[0].end_t = 15;
+        try std.testing.expect(!losesCounter(codec, normal, wide));
+        after[0].start_t = 9;
+        after[0].end_t = 9;
+        const pen = img.at(5, 2);
+        // A one-pixel diagonal path to the exterior opens the loop.
+        img.rowMut(2)[5] = img.at(0, 0);
+        try std.testing.expect(!losesCounter(codec, normal, wide));
+        img.rowMut(2)[5] = pen;
+        img.rowMut(2)[9] = img.at(0, 0);
+        try std.testing.expect(!losesCounter(codec, normal, wide));
+        img.rowMut(2)[9] = pen;
+        for (img.pixels) |*value| value.* = 255 - value.*;
+    }
+}
+
 fn predictPrint(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Network, src: Image.GrayImage, box: seg_types.BBox, opts: ReadOptions) !LinePrediction {
     const view = try recognitionView(tmp, net, src, box);
     const initial = try predictStrokes(a, tmp, net, src, box, view, opts);
@@ -3518,6 +3607,10 @@ fn predictPrint(a: std.mem.Allocator, tmp: std.mem.Allocator, net: *const Networ
         else => return err,
     };
     if (alt.dec.text.len != 0 and readingScore(alt.dec.confidence, alt.dec.entropy) > score + 3) {
+        if (net.norm_mode == .tesseract_signed and losesCounter(net.codec, initial.prediction, alt)) {
+            alt.dec.deinit(a);
+            return initial;
+        }
         dec.deinit(a);
         return .{ .prediction = alt, .box = mapped };
     }
