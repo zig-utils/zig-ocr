@@ -144,10 +144,13 @@ fn decodeAt(allocator: std.mem.Allocator, bytes: []const u8, endian: std.builtin
 
     if (compression == 4 and (bps != 1 or group4_options != 0 or (fill_order != 1 and fill_order != 2))) return error.UnsupportedFormat;
 
-    var out = try Image.GrayImage.initFill(allocator, width, height, 255);
+    // Strip count and dimensions guarantee full coverage on success.
+    var out = try Image.GrayImage.init(allocator, width, height);
     errdefer out.deinit(allocator);
 
     const row_bytes: usize = if (bps == 1) (@as(usize, width) + 7) / 8 else @as(usize, width) * spp;
+    const scratch = try allocator.alloc(u8, if (predictor == 2) row_bytes else 0);
+    defer allocator.free(scratch);
     var y_cursor: u32 = 0;
 
     for (strip_offsets.items, strip_counts.items) |off, cnt| {
@@ -156,57 +159,38 @@ fn decodeAt(allocator: std.mem.Allocator, bytes: []const u8, endian: std.builtin
         const rows_in_strip = @min(rows_per_strip, height - y_cursor);
         const needed = @as(usize, rows_in_strip) * row_bytes;
 
-        var decoded_buf: []u8 = &.{};
-        var owns_buf = false;
-        defer if (owns_buf) allocator.free(decoded_buf);
-
-        switch (compression) {
-            1 => { // Uncompressed
-                if (compressed.len < needed) return error.InvalidImage;
-                decoded_buf = @constCast(compressed[0..needed]);
-            },
+        const decoded: []const u8 = switch (compression) {
+            1 => if (compressed.len >= needed) compressed[0..needed] else return error.InvalidImage,
             4 => {
                 const start = @as(usize, y_cursor) * width;
                 try @import("group4.zig").decode(allocator, compressed, out.pixels[start..][0 .. rows_in_strip * width], width, photometric == 0, fill_order == 2);
                 y_cursor += rows_in_strip;
                 continue;
             },
-            32773 => { // PackBits
-                decoded_buf = try decodePackBits(allocator, compressed, needed);
-                owns_buf = true;
-            },
-            5 => { // LZW (TIFF 6.0 MSB-first variable-width 9..12-bit codes)
-                decoded_buf = try decodeLzw(allocator, compressed, needed);
-                owns_buf = true;
-            },
-            8, 32946 => { // Deflate
-                decoded_buf = try allocator.alloc(u8, needed);
-                owns_buf = true;
+            32773 => try decodePackBits(allocator, compressed, needed),
+            5 => try decodeLzw(allocator, compressed, needed),
+            8, 32946 => blk: {
+                const buffer = try allocator.alloc(u8, needed);
+                errdefer allocator.free(buffer);
                 var input: std.Io.Reader = .fixed(compressed);
                 var window: [std.compress.flate.max_window_len]u8 = undefined;
                 var decomp: std.compress.flate.Decompress = .init(&input, .zlib, &window);
-                decomp.reader.readSliceAll(decoded_buf) catch return error.InvalidImage;
+                decomp.reader.readSliceAll(buffer) catch return error.InvalidImage;
+                break :blk buffer;
             },
             else => return error.UnsupportedFormat,
-        }
-
-        // Undo TIFF Horizontal Differencing Predictor (tag 317 == 2) when present.
-        if (predictor == 2 and bps == 8) {
-            if (!owns_buf) {
-                decoded_buf = try allocator.dupe(u8, decoded_buf);
-                owns_buf = true;
-            }
-            for (0..rows_in_strip) |ry| {
-                const srow = decoded_buf[ry * row_bytes ..][0..row_bytes];
-                var x: usize = spp;
-                while (x < row_bytes) : (x += 1) {
-                    srow[x] = srow[x] +% srow[x - spp];
-                }
-            }
-        }
+        };
+        defer if (compression != 1) allocator.free(decoded);
 
         for (0..rows_in_strip) |ry| {
-            const srow = decoded_buf[ry * row_bytes ..][0..row_bytes];
+            const raw = decoded[ry * row_bytes ..][0..row_bytes];
+            const srow = if (predictor == 2) blk: {
+                // Restore horizontal differences per channel without modifying
+                // the caller's input or copying an entire uncompressed strip.
+                @memcpy(scratch[0..spp], raw[0..spp]);
+                for (spp..row_bytes) |x| scratch[x] = raw[x] +% scratch[x - spp];
+                break :blk scratch;
+            } else raw;
             const drow = out.rowMut(y_cursor + @as(u32, @intCast(ry)));
             if (bps == 1) {
                 for (0..width) |x| {
@@ -512,4 +496,28 @@ test "Group 4 TIFF resets reference line at each strip and honors FillOrder" {
     for (im.row(1)) |pixel| try std.testing.expectEqual(255, pixel);
     bytes[124] = 0;
     try std.testing.expectError(error.InvalidImage, decodeGrayPage(a, &bytes, 0));
+}
+
+test "TIFF horizontal predictor restores each RGB row without copying the strip" {
+    const height = 256;
+    const header = 128;
+    var bytes: [header + 6 * height]u8 = undefined;
+    @memcpy(bytes[0..header], @embedFile("fixtures/rgb-le.tif")[0..header]);
+    const tags = 10;
+    inline for (.{ 1, 7 }) |i| std.mem.writeInt(u32, bytes[tags + i * 12 + 8 ..][0..4], height, .little);
+    std.mem.writeInt(u32, bytes[tags + 8 * 12 + 8 ..][0..4], height * 6, .little);
+    // Replace the optional default compression field with Predictor=2.
+    std.mem.writeInt(u16, bytes[tags + 3 * 12 ..][0..2], 317, .little);
+    bytes[tags + 3 * 12 + 8] = 2;
+    for (0..height) |y| {
+        @memcpy(bytes[header + 6 * y ..][0..6], &[_]u8{ 255, 0, 0, 1, 255, 0 });
+    }
+    var storage: [1024]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&storage);
+    const img = try decodeGrayPage(fixed.allocator(), &bytes, 0);
+    defer img.deinit(fixed.allocator());
+    for (0..height) |y| {
+        try std.testing.expectEqualSlices(u8, &.{ 76, 150 }, img.row(@intCast(y)));
+        try std.testing.expectEqual(1, bytes[header + 6 * y + 3]);
+    }
 }
