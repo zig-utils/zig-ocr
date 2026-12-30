@@ -173,16 +173,46 @@ pub const GrayImage = struct {
         _ = try validateDimensions(dst_w, dst_h);
         if (dst_w == self.width and dst_h == self.height) return self.clone(allocator);
 
-        // Pass 1: Horizontal resize (self.width -> dst_w), stored as f32 [self.height, dst_w].
-        const tmp = try allocator.alloc(f32, @as(usize, self.height) * @as(usize, dst_w));
-        defer allocator.free(tmp);
-
-        try resampleAxisHorizontal(allocator, self.pixels, self.width, self.height, tmp, dst_w);
-
-        // Pass 2: Vertical resize (self.height -> dst_h), written into u8 GrayImage.
         var out = try GrayImage.init(allocator, dst_w, dst_h);
         errdefer out.deinit(allocator);
-        try resampleAxisVertical(allocator, tmp, dst_w, self.height, out.pixels, dst_h);
+        const horizontal = try TapTable.build(allocator, self.width, dst_w);
+        defer horizontal.deinit(allocator);
+        const vertical = try TapTable.build(allocator, self.height, dst_h);
+        defer vertical.deinit(allocator);
+
+        // Successive vertical filters move monotonically down the source.
+        // Retain only their live rows and split wide reductions into strips
+        // so even a tall-to-wide resize uses at most 2 MiB for these rows.
+        const rows = @min(self.height, vertical.stride);
+        const strip = @min(dst_w, (2 * 1024 * 1024 / @sizeOf(f32)) / rows);
+        const ring = try allocator.alloc(f32, rows * strip);
+        defer allocator.free(ring);
+        const frow = try allocator.alloc(f32, self.width);
+        defer allocator.free(frow);
+        const sums = try allocator.alloc(f32, strip);
+        defer allocator.free(sums);
+
+        var left: usize = 0;
+        while (left < dst_w) : (left += strip) {
+            const width = @min(strip, dst_w - left);
+            var next: usize = 0;
+            for (0..dst_h) |y| {
+                const start = vertical.starts[y];
+                const count = vertical.counts[y];
+                @memset(sums[0..width], 0);
+                for (0..count) |t| {
+                    const sy = start + t;
+                    const filtered = ring[(sy % rows) * strip ..][0..width];
+                    if (sy >= next) {
+                        resampleRow(horizontal, self.row(@intCast(sy)), frow, left, filtered);
+                        next = sy + 1;
+                    }
+                    accumulateRow(sums[0..width], filtered, vertical.weights[y * vertical.stride + t]);
+                }
+                const dest = out.rowMut(@intCast(y))[left..][0..width];
+                for (dest, sums[0..width]) |*px, value| px.* = @intFromFloat(std.math.clamp(@round(value), 0.0, 255.0));
+            }
+        }
         return out;
     }
 
@@ -391,74 +421,44 @@ const TapTable = struct {
     }
 };
 
-fn resampleAxisHorizontal(allocator: std.mem.Allocator, src: []const u8, src_w: u32, h: u32, dst: []f32, dst_w: u32) !void {
-    const table = try TapTable.build(allocator, src_w, dst_w);
-    defer table.deinit(allocator);
+fn resampleRow(table: TapTable, src: []const u8, frow: []f32, left: usize, dst: []f32) void {
+    for (src, frow) |px, *fv| fv.* = @floatFromInt(px);
+    for (dst, left..) |*pixel, x| {
+        const start = table.starts[x];
+        const count = table.counts[x];
+        const wbase = x * table.stride;
+        const s_slice = frow[start .. start + count];
+        const w_slice = table.weights[wbase .. wbase + count];
 
-    const frow = try allocator.alloc(f32, src_w);
-    defer allocator.free(frow);
-
-    for (0..h) |y| {
-        const srow = src[y * @as(usize, src_w) .. (y + 1) * @as(usize, src_w)];
-        for (srow, frow) |px, *fv| fv.* = @floatFromInt(px);
-
-        const drow = dst[y * @as(usize, dst_w) .. (y + 1) * @as(usize, dst_w)];
-        for (0..dst_w) |x| {
-            const start = table.starts[x];
-            const count = table.counts[x];
-            const wbase = x * table.stride;
-            const s_slice = frow[start .. start + count];
-            const w_slice = table.weights[wbase .. wbase + count];
-
-            var t: usize = 0;
-            var acc: f32 = 0.0;
-            if (count >= 8) {
-                var vacc: @Vector(8, f32) = @splat(0.0);
-                while (t + 8 <= count) : (t += 8) {
-                    const sv: @Vector(8, f32) = s_slice[t..][0..8].*;
-                    const wv: @Vector(8, f32) = w_slice[t..][0..8].*;
-                    vacc += sv * wv;
-                }
-                acc = @reduce(.Add, vacc);
+        var t: usize = 0;
+        var acc: f32 = 0.0;
+        if (count >= 8) {
+            var vacc: @Vector(8, f32) = @splat(0.0);
+            while (t + 8 <= count) : (t += 8) {
+                const sv: @Vector(8, f32) = s_slice[t..][0..8].*;
+                const wv: @Vector(8, f32) = w_slice[t..][0..8].*;
+                vacc += sv * wv;
             }
-            while (t < count) : (t += 1) {
-                acc += s_slice[t] * w_slice[t];
-            }
-            drow[x] = acc;
+            acc = @reduce(.Add, vacc);
         }
+        while (t < count) : (t += 1) {
+            acc += s_slice[t] * w_slice[t];
+        }
+        pixel.* = acc;
     }
 }
 
-fn resampleAxisVertical(allocator: std.mem.Allocator, src: []const f32, w: u32, src_h: u32, dst: []u8, dst_h: u32) !void {
-    const table = try TapTable.build(allocator, src_h, dst_h);
-    defer table.deinit(allocator);
-
-    const acc_row = try allocator.alloc(f32, w);
-    defer allocator.free(acc_row);
-
-    for (0..dst_h) |y| {
-        @memset(acc_row, 0.0);
-        const start = table.starts[y];
-        const count = table.counts[y];
-        const wbase = y * table.stride;
-        for (0..count) |t| {
-            const weight = table.weights[wbase + t];
-            const srow = src[@as(usize, start + @as(u32, @intCast(t))) * @as(usize, w) ..][0..w];
-            var x: usize = 0;
-            const wv: @Vector(8, f32) = @splat(weight);
-            while (x + 8 <= w) : (x += 8) {
-                const sv: @Vector(8, f32) = srow[x..][0..8].*;
-                const av: @Vector(8, f32) = acc_row[x..][0..8].*;
-                acc_row[x..][0..8].* = sv * wv + av;
-            }
-            while (x < w) : (x += 1) {
-                acc_row[x] += srow[x] * weight;
-            }
-        }
-        const drow = dst[y * @as(usize, w) ..][0..w];
-        for (0..w) |x| {
-            drow[x] = @intFromFloat(std.math.clamp(@round(acc_row[x]), 0.0, 255.0));
-        }
+fn accumulateRow(acc_row: []f32, srow: []const f32, weight: f32) void {
+    const w = acc_row.len;
+    var x: usize = 0;
+    const wv: @Vector(8, f32) = @splat(weight);
+    while (x + 8 <= w) : (x += 8) {
+        const sv: @Vector(8, f32) = srow[x..][0..8].*;
+        const av: @Vector(8, f32) = acc_row[x..][0..8].*;
+        acc_row[x..][0..8].* = sv * wv + av;
+    }
+    while (x < w) : (x += 1) {
+        acc_row[x] += srow[x] * weight;
     }
 }
 
@@ -593,4 +593,40 @@ test "area reduction releases the destination when row allocation fails" {
             try std.testing.expectEqual(@as(u8, 128), out.pixels[0]);
         }
     }.run, .{});
+}
+
+test "Lanczos uses bounded intermediate strips and preserves vertical filter order" {
+    const a = std.testing.allocator;
+    const src = try GrayImage.init(a, 11, 1025);
+    defer src.deinit(a);
+    var rng = std.Random.DefaultPrng.init(8104);
+    rng.random().bytes(src.pixels);
+    const w = 1027;
+    const h = 7;
+
+    // A full 1025 x 1027 float intermediate would exceed 4 MiB.
+    const storage = try a.alloc(u8, 3 * 1024 * 1024);
+    defer a.free(storage);
+    var fixed = std.heap.FixedBufferAllocator.init(storage);
+    const image = try src.resizeLanczos3(fixed.allocator(), w, h);
+    defer image.deinit(fixed.allocator());
+
+    // Compute the same separable convolution without row reuse or strips.
+    const horizontal = try TapTable.build(a, src.width, w);
+    defer horizontal.deinit(a);
+    const vertical = try TapTable.build(a, src.height, h);
+    defer vertical.deinit(a);
+    const full = try a.alloc([w]f32, src.height);
+    defer a.free(full);
+    var scratch: [11]f32 = undefined;
+    for (full, 0..) |*dest, y| resampleRow(horizontal, src.row(@intCast(y)), &scratch, 0, dest);
+    for (0..h) |y| {
+        var sums: [w]f32 = @splat(0);
+        for (0..vertical.counts[y]) |t| {
+            accumulateRow(&sums, &full[vertical.starts[y] + t], vertical.weights[y * vertical.stride + t]);
+        }
+        for (image.row(@intCast(y)), sums) |pixel, sum| {
+            try std.testing.expectEqual(@as(u8, @intFromFloat(std.math.clamp(@round(sum), 0, 255))), pixel);
+        }
+    }
 }
