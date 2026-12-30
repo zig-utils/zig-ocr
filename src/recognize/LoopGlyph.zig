@@ -106,9 +106,48 @@ fn bowl(box: InkBox, reverse: bool) bool {
     return opening >= @max(1, h / 10);
 }
 
+// A horizontal projection can combine the figure and a fragment
+// of a different line in the same columns. These glyphs have no
+// detached marks. Allow one missing printer row, but require ink
+// somewhere in each pair of rows at the faint outline threshold.
+fn continuous(box: InkBox) bool {
+    var gap = false;
+    for (0..box.h) |row| {
+        const empty = for (0..box.w) |col| {
+            if (4 * box.ink(@intCast(col), @intCast(row)) >= box.range) break false;
+        } else true;
+        if (gap and empty) return false;
+        gap = empty;
+    }
+    return true;
+}
+
+test "a detached fragment cannot supply the tail of a figure" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 14, 20, 240);
+    defer src.deinit(a);
+    for (6..19) |y| {
+        const row = src.rowMut(@intCast(y));
+        @memset(row[2..4], 15);
+        @memset(row[10..12], 15);
+        if (y == 6 or y == 18) @memset(row[2..12], 15);
+    }
+    @memset(src.rowMut(1)[5..9], 15);
+    for (0..2) |_| {
+        var runs = projection.Runs.init(src).?;
+        const box = InkBox.fromRun(runs, runs.next().?);
+        try std.testing.expect(!continuous(box));
+        try std.testing.expect((try classify(a, runs, .{ .start = 2, .end = 12, .top = 1, .bottom = 19 }, false, '0')) == null);
+        for (2..5) |j| src.rowMut(@intCast(j))[5] = if (runs.dark) 160 else 95;
+        try std.testing.expect(continuous(box));
+        for (2..5) |j| src.rowMut(@intCast(j))[5] = runs.paper;
+        for (src.pixels) |*v| v.* = 255 - v.*;
+    }
+}
+
 fn classify(tmp: std.mem.Allocator, runs: projection.Runs, ink: projection.Bounds, word: bool, prior: u8) !?Symbol {
     const box = InkBox.fromRun(runs, ink);
-    if (word and !stem(box)) return null;
+    if (!continuous(box) or (word and !stem(box))) return null;
     const patch = try runs.src.crop(tmp, box.x, box.y, box.w, box.h);
     defer patch.deinit(tmp);
     if (word) {
