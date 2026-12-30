@@ -2803,3 +2803,79 @@ that still differ from the reference.
 |---|---:|---:|---:|---:|
 | Kraken | 25,419 → 24,358 | 1,061 | 501 | 466 / 170 / 0 |
 | Tesseract | 20,175 → 19,581 | 594 | 98 | 301 / 335 / 0 |
+
+## Isolated checkboxes, raised apostrophes and enclosed letters
+
+The fast Accelerate build at `0925252` read all 54,234 regions per
+model across 636 scans. The input crops, text models, beam width of
+one and 496,768 reference characters match `2e7c9ac`. The comparison
+includes intervening changes to the main branch.
+
+| Model | Edits | New CER | Exact regions | Better / equal / worse pages |
+|---|---:|---:|---:|---:|
+| Kraken | 134,905 → 134,869 | 27.149% | 29,876 → 29,894 | 28 / 608 / 0 |
+| Tesseract | 128,569 → 128,471 | 25.861% | 34,653 → 34,736 | 18 / 618 / 0 |
+
+The English Tesseract alphabet lacks both checkbox symbols. A
+classifier reads the frame and the ink inside it, with its own
+confidence and word rectangle. Requiring an outline that spans every
+column prevents a small pair of digits from looking like a frame.
+
+For a detached apostrophe, the reader checks the height above the
+baseline, the adjacent characters and the vacant frame between them.
+An early full pass mistook a faint arm of the T in `True` for an
+apostrophe. Following the ink at lower contrast now detects that
+connection even when the other neighbor is shorter. Kraken still
+reads `Trne` on this crop.
+
+A separate Tesseract run measured the effect of rounding intensities
+on anisotropic enlargement. Two raw readings changed. The correction
+recovered `RECEIVED` but a wider grid changed `Philip` to `Philiv`.
+Both grids place the last token on a glyph with a closed loop. Checking
+for a path from the light interior to the rim now preserves the
+original reading. The final run recovered both words.
+
+Of 120 changed readings, 101 became exact and 15 improved partially.
+Three changed from `o` to `☐` against empty references. One gained a
+straight apostrophe where the reference has a curly one. All four
+still count as mismatches. No region gained edits. Single-worker
+replay of the changes and three controls reproduced 123 readings.
+All 217 checked word rectangles stayed inside their crops.
+
+The final focused check covered 1,795 readings. A separate synthetic
+comparison against `f7ce6bf` used 38 text samples in six fonts,
+empty and marked boxes with six stroke widths, four heights and both
+polarities. Across 1,920 readings per model, exact matches rose from
+1,199 to 1,317 for Kraken and from 1,622 to 1,718 for Tesseract. None
+gained edits. These examples are excluded from scan totals.
+
+After the LSTM and integer kernel changes, `8f1db83` reproduced the
+text, confidence and entropy of all 1,795 focused readings. These
+included every changed reading. The synthetic outputs also matched.
+
+| Model | Remaining mismatches | Case only | Empty reference | Other |
+|---|---:|---:|---:|---:|
+| Kraken | 24,340 | 2,968 | 960 | 20,412 |
+| Tesseract | 19,498 | 4,530 | 962 | 14,006 |
+
+Case-only differences include both recognition errors and annotation
+conventions. For example, the first crop on receipt `X00016469670`
+shows lowercase letters. Both readers preserved the printed case,
+while the reference uses capitals. All scores retain the original
+case and include insertions against empty references.
+
+Against saved Kraken 7.3 baseline and Tesseract 5.5.4 PSM 13 readings,
+the reader made 14,295 and 20,372 fewer edits overall. It still made
+more edits on 26 pages against Kraken and 7 against Tesseract.
+These scans guided development. The results measure this corpus only.
+
+### Cumulative comparison through `0925252`
+
+All 54,234 region keys per engine matched `14c2528`. No region
+gained edits. Partial improvements count only readings that still
+differ from the reference.
+
+| Model | Mismatches | Newly exact | Partially improved | Better / equal / worse pages |
+|---|---:|---:|---:|---:|
+| Kraken | 25,419 → 24,340 | 1,079 | 516 | 470 / 166 / 0 |
+| Tesseract | 20,175 → 19,498 | 677 | 98 | 313 / 323 / 0 |
