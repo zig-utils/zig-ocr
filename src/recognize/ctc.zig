@@ -701,6 +701,8 @@ const Beam = struct {
     // the last span, an extension appends one, and a blank has no tail.
     spans: []CharSpan,
     tail: ?CharSpan = null,
+    // Unique extensions can borrow the parent IDs until they survive pruning.
+    pending_id: ?u32 = null,
     p_blank: f32,
     p_non_blank: f32,
     lm_score: f32,
@@ -730,6 +732,39 @@ fn selectBeams(candidates: []const Beam, lm_weight: f32, buf: []RankedBeam) []co
     }
     return buf[0..n];
 }
+
+// An extension P + c is unique among extensions: removing its last
+// class recovers P. It can only collide with a blank or repeat from
+// an already live prefix P + c. Link these pairs once per frame.
+const PrefixIndex = struct {
+    first: [max_beam_width]?usize = @splat(null),
+    next: [max_beam_width]?usize = @splat(null),
+    slots: [max_beam_width]?usize = @splat(null),
+
+    fn init(beams: []const Beam) PrefixIndex {
+        var self: PrefixIndex = .{};
+        for (beams, 0..) |longer, i| {
+            if (longer.ids.len == 0) continue;
+            const prefix = longer.ids[0 .. longer.ids.len - 1];
+            for (beams, 0..) |parent, j| {
+                if (!std.mem.eql(u32, parent.ids, prefix)) continue;
+                self.next[i] = self.first[j];
+                self.first[j] = i;
+                break;
+            }
+        }
+        return self;
+    }
+
+    fn child(self: *const PrefixIndex, beams: []const Beam, parent: usize, id: u32) ?usize {
+        var cursor = self.first[parent];
+        while (cursor) |i| : (cursor = self.next[i]) {
+            const ids = beams[i].ids;
+            if (ids[ids.len - 1] == id) return i;
+        }
+        return null;
+    }
+};
 
 fn decodePrefixBeam(
     allocator: std.mem.Allocator,
@@ -787,14 +822,17 @@ fn decodePrefixBeam(
         const remaining = seq_len - t - 1;
         const common = if (book == null) topClasses(row, top_buf, if (codec.book) |b| b.used else null, null, &.{}, remaining, 0, true) else &.{};
         _ = arena.reset(.retain_capacity);
-        var index = std.StringHashMap(usize).init(sa);
+        var index = PrefixIndex.init(beams.items);
         var next_beams: std.ArrayList(Beam) = .empty;
 
-        for (beams.items) |beam| {
+        for (beams.items, 0..) |beam, bi| {
             const p_total = logAddExp(beam.p_blank, beam.p_non_blank);
             const last_id: u32 = if (beam.ids.len > 0) beam.ids[beam.ids.len - 1] else 0;
             if (book == null or book.?.canFinish(beam.states, remaining, true)) {
-                try mergeBeam(sa, &index, &next_beams, beam.ids, beam.spans, null, p_total + row[0], -std.math.inf(f32), beam.lm_score, beam.states);
+                var blank = beam;
+                blank.p_blank = p_total + row[0];
+                blank.p_non_blank = -std.math.inf(f32);
+                try mergeBeam(sa, &index.slots[bi], &next_beams, blank);
             }
             // Repeating a frame does not advance the code, even when the
             // next component of the token has the same class.
@@ -805,7 +843,12 @@ fn decodePrefixBeam(
                 var last = beam.spans[n];
                 last.end_t = t_u32;
                 last.prob = @max(last.prob, exps[last_id]);
-                try mergeBeam(sa, &index, &next_beams, beam.ids, beam.spans[0..n], last, -std.math.inf(f32), beam.p_non_blank + row[last_id], beam.lm_score, beam.states);
+                var repeated = beam;
+                repeated.spans = beam.spans[0..n];
+                repeated.tail = last;
+                repeated.p_blank = -std.math.inf(f32);
+                repeated.p_non_blank += row[last_id];
+                try mergeBeam(sa, &index.slots[bi], &next_beams, repeated);
             }
             // Rank *legal* extensions per prefix. An invalid class must not
             // displace the only possible continuation from the shortlist.
@@ -814,7 +857,13 @@ fn decodePrefixBeam(
                 const source = if (cand.c == last_id) beam.p_blank else p_total;
                 if (source == -std.math.inf(f32)) continue;
                 const states = if (book) |b| try b.advance(sa, beam.states, cand.c) else beam.states;
-                const ext = try appendId(sa, beam.ids, cand.c);
+                const match = index.child(beams.items, bi, cand.c);
+                // Only the lexicon needs a new prefix before pruning. A
+                // matching prefix already owns the complete class sequence.
+                const ext = if (match) |i| beams.items[i].ids else if (opts.lexicon != null)
+                    try appendId(sa, beam.ids, cand.c)
+                else
+                    beam.ids;
                 const tail = CharSpan{ .label = cand.c, .start_t = t_u32, .end_t = t_u32, .prob = exps[cand.c] };
                 var lm = beam.lm_score;
                 if (opts.lexicon) |lex| {
@@ -822,7 +871,21 @@ fn decodePrefixBeam(
                         if (states[0] == 0) lm = try scoreTokens(sa, lex, b, ext, false);
                     } else lm += try scoreLexiconExtension(sa, lex, codec, ext, cand.c);
                 }
-                try mergeBeam(sa, &index, &next_beams, ext, beam.spans, tail, -std.math.inf(f32), source + cand.lp, lm, states);
+                const extension: Beam = .{
+                    .ids = ext,
+                    .spans = beam.spans,
+                    .tail = tail,
+                    .pending_id = if (match == null and opts.lexicon == null) cand.c else null,
+                    .p_blank = -std.math.inf(f32),
+                    .p_non_blank = source + cand.lp,
+                    .lm_score = lm,
+                    .states = states,
+                };
+                if (match) |i| {
+                    try mergeBeam(sa, &index.slots[i], &next_beams, extension);
+                } else {
+                    try next_beams.append(sa, extension);
+                }
             }
         }
 
@@ -846,12 +909,16 @@ fn decodePrefixBeam(
             const candidate = next_beams.items[item.index];
             var b = candidate;
             if (book != null) b.states = try keep.dupe(u32, candidate.states);
-            b.ids = try keep.dupe(u32, candidate.ids);
+            b.ids = if (candidate.pending_id) |id|
+                try appendId(keep, candidate.ids, id)
+            else
+                try keep.dupe(u32, candidate.ids);
             b.spans = if (candidate.tail) |tail|
                 try appendSpan(keep, candidate.spans, tail)
             else
                 try keep.dupe(CharSpan, candidate.spans);
             b.tail = null;
+            b.pending_id = null;
             std.debug.assert(b.spans.len == b.ids.len);
             try beams.append(keep, b);
         }
@@ -910,42 +977,22 @@ fn appendSpan(allocator: std.mem.Allocator, spans: []const CharSpan, next_sp: Ch
     return out;
 }
 
-fn mergeBeam(
-    allocator: std.mem.Allocator,
-    index: *std.StringHashMap(usize),
-    list: *std.ArrayList(Beam),
-    ids: []u32,
-    spans: []CharSpan,
-    tail: ?CharSpan,
-    p_b: f32,
-    p_nb: f32,
-    lm: f32,
-    states: []const u32,
-) !void {
-    const new_total = logAddExp(p_b, p_nb);
-    const slot = try index.getOrPut(std.mem.sliceAsBytes(ids));
-    if (slot.found_existing) {
-        const existing = &list.items[slot.value_ptr.*];
+fn mergeBeam(allocator: std.mem.Allocator, slot: *?usize, list: *std.ArrayList(Beam), incoming: Beam) !void {
+    if (slot.*) |i| {
+        const existing = &list.items[i];
         const old_total = logAddExp(existing.p_blank, existing.p_non_blank);
-        existing.p_blank = logAddExp(existing.p_blank, p_b);
-        existing.p_non_blank = logAddExp(existing.p_non_blank, p_nb);
+        const new_total = logAddExp(incoming.p_blank, incoming.p_non_blank);
+        existing.p_blank = logAddExp(existing.p_blank, incoming.p_blank);
+        existing.p_non_blank = logAddExp(existing.p_non_blank, incoming.p_non_blank);
         if (new_total > old_total) {
-            existing.lm_score = lm;
-            existing.spans = spans;
-            existing.tail = tail;
+            existing.lm_score = incoming.lm_score;
+            existing.spans = incoming.spans;
+            existing.tail = incoming.tail;
         }
         return;
     }
-    slot.value_ptr.* = list.items.len;
-    try list.append(allocator, .{
-        .ids = ids,
-        .spans = spans,
-        .tail = tail,
-        .p_blank = p_b,
-        .p_non_blank = p_nb,
-        .lm_score = lm,
-        .states = states,
-    });
+    slot.* = list.items.len;
+    try list.append(allocator, incoming);
 }
 
 const Book = @import("../model/codebook.zig").Book;
@@ -1581,6 +1628,25 @@ test "bounded beam selection matches stable ranking across ties and pruning widt
         for (result, reference[0..width]) |actual, expected| {
             try std.testing.expectEqual(expected.index, actual.index);
             try std.testing.expectEqual(expected.score, actual.score);
+        }
+    }
+}
+
+test "live prefix links distinguish equal suffixes and allow children before parents" {
+    var ids = [_]u32{ 3, 7, 5, 7, 3, 3, 4, 6 };
+    var beams: [7]Beam = undefined;
+    for (&beams, [_][]u32{ ids[0..2], ids[2..4], ids[4..6], ids[0..1], ids[2..3], ids[0..0], ids[6..8] }) |*beam, seq| {
+        beam.* = .{ .ids = seq, .spans = &.{}, .p_blank = 0, .p_non_blank = 0, .lm_score = 0 };
+    }
+    const index = PrefixIndex.init(&beams);
+    for (beams, 0..) |parent, i| {
+        for (1..9) |id| {
+            var expected: ?usize = null;
+            for (beams, 0..) |other, j| {
+                if (other.ids.len == parent.ids.len + 1 and other.ids[parent.ids.len] == id and
+                    std.mem.eql(u32, parent.ids, other.ids[0..parent.ids.len])) expected = j;
+            }
+            try std.testing.expectEqual(expected, index.child(&beams, i, @intCast(id)));
         }
     }
 }
