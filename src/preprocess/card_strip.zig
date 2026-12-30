@@ -1245,6 +1245,13 @@ fn clearClippedLine(a: std.mem.Allocator, img: *Image.GrayImage, comptime bottom
     }
 }
 
+// Optional context must fit the same dimension and pixel limits as the source.
+// Limit only the margin, keeping all of the ink and the recorded offsets.
+fn boundedMargin(length: u32, span: u32, requested: u32) u32 {
+    const limit: u32 = @intCast(@min(Image.max_image_dim, Image.max_image_pixels / span));
+    return @min(requested, (limit -| length) / 2);
+}
+
 pub fn cleanSegmentedPageLineDetailed(allocator: std.mem.Allocator, src: Image.GrayImage) !?CleanedLine {
     if (src.width < 12 or src.height < 8) return .{ .image = try src.clone(allocator) };
 
@@ -1256,7 +1263,8 @@ pub fn cleanSegmentedPageLineDetailed(allocator: std.mem.Allocator, src: Image.G
     if (bg >= 110.0) eraseEdgeVerticalDividers(&work, bg);
 
     // Pad top/bottom with background so edge-adjacent dotted rules have full vertical probe room.
-    const padded_work = try work.pad(allocator, 0, 8, 0, 8, bg_u8);
+    const probe = boundedMargin(work.height, work.width, 8);
+    const padded_work = try work.pad(allocator, 0, probe, 0, probe, bg_u8);
     work.deinit(allocator);
     work = padded_work;
 
@@ -1328,9 +1336,9 @@ pub fn cleanSegmentedPageLineDetailed(allocator: std.mem.Allocator, src: Image.G
     const cropped = try work.crop(allocator, min_x, min_y, ink_w, ink_h);
     defer cropped.deinit(allocator);
 
-    const pad_y: u32 = @max(6, (ink_h * 22) / 100);
-    const pad_x: u32 = @max(10, (ink_h * 20) / 100);
-    return .{ .image = try cropped.pad(allocator, pad_x, pad_y, pad_x, pad_y, 255), .origin_x = min_x, .origin_y = min_y -| 8, .pad_x = pad_x, .pad_y = pad_y };
+    const pad_x = boundedMargin(ink_w, ink_h, @max(10, (ink_h * 20) / 100));
+    const pad_y = boundedMargin(ink_h, ink_w + 2 * pad_x, @max(6, (ink_h * 22) / 100));
+    return .{ .image = try cropped.pad(allocator, pad_x, pad_y, pad_x, pad_y, 255), .origin_x = min_x, .origin_y = min_y -| probe, .pad_x = pad_x, .pad_y = pad_y };
 }
 
 /// Identify the printed colon at the end of a clipped form heading.
@@ -1831,4 +1839,30 @@ test "segmented page line removes clipped letters across a blank row but keeps s
     defer line.image.deinit(a);
     try std.testing.expectEqual(9, line.origin_y);
     try std.testing.expectEqual(27, line.image.height - 2 * line.pad_y);
+}
+
+test "segmented line margins respect the image dimension budget" {
+    const a = std.testing.allocator;
+    var img = try Image.GrayImage.initFill(a, Image.max_image_dim, 32, 255);
+    defer img.deinit(a);
+    for (6..26) |y| @memset(img.pixels[y * img.width ..][2 .. img.width - 2], 0);
+    const line = (try cleanSegmentedPageLineDetailed(a, img)).?;
+    defer line.image.deinit(a);
+    try std.testing.expectEqual(2, line.origin_x);
+    try std.testing.expectEqual(img.width - 4, line.image.width - 2 * line.pad_x);
+    try std.testing.expectEqual(6, line.origin_y);
+    try std.testing.expectEqual(20, line.image.height - 2 * line.pad_y);
+}
+
+test "segmented line margins share the pixel budget across axes" {
+    const w = 15000;
+    const h = 3200;
+    const x = boundedMargin(w, h, 640);
+    const y = boundedMargin(h, w + 2 * x, 704);
+    try std.testing.expectEqual(640, x);
+    try std.testing.expect(y > 0 and y < 704);
+    _ = try Image.validateDimensions(w + 2 * x, h + 2 * y);
+    try std.testing.expectError(error.ImageTooLarge, Image.validateDimensions(w + 2 * x, h + 2 * (y + 1)));
+    try std.testing.expectEqual(0, boundedMargin(8000, 8000, 8));
+    try std.testing.expectEqual(8, boundedMargin(120, 400, 8));
 }
