@@ -67,3 +67,68 @@ Pillow input used for the second recognition run. The recognizer took
 Decoding was outside those timers. In three alternating runs reading
 and decoding the six TIFFs to the null device, median instruction count
 fell from 602 to 312 million, with about 71 MiB peak RSS for both.
+
+## Multi-ID decoding
+
+The decoder now traverses sorted outgoing edges for a single active
+codec state. When multiple token boundaries are legal it checks all
+active states. Every frame retains the strongest merged prefixes in
+stable order. A new extension can coincide only with a blank or a repeat
+of an existing sequence. Linking those sequences before expansion lets
+the decoder defer copying other histories until they survive pruning.
+Lexicon scoring still has access to the complete sequence.
+
+To compare two source trees, compile [ctc_probe.zig](ctc_probe.zig)
+against each tree's `src/lib.zig`. The fast models used below are from
+[tessdata_fast at 2a9d6ef](https://github.com/tesseract-ocr/tessdata_fast/tree/2a9d6efdcaf27824c24a87d5b6309e9c250ff868).
+Run the same model files in the same order and compare stderr byte for
+byte. Synthetic logits include ties, noise, strong token sequences and
+ambiguous components. These measure decoder equivalence and cost.
+
+```sh
+d=$(mktemp -d)
+echo 'pub const version="0.0.0"; pub const use_accelerate=false;' > "$d/opts.zig"
+zig build-exe -Ofast --dep ocr -Mroot=bench/ctc_probe.zig \
+  --dep build_options -Mocr=src/lib.zig -Mbuild_options="$d/opts.zig" \
+  -femit-bin="$d/probe"
+"$d/probe" chi_sim.traineddata jpn.traineddata kor.traineddata 2>"$d/results"
+```
+
+Comparing ce4ebfe with 8e16168 gave identical transcripts, confidence,
+entropy and recorded spans for 108 decodes (12 inputs of 160 frames per
+language at widths 1, 4 and 12). Median of five interleaved runs per
+revision on Apple silicon, including loading and printing results:
+
+| Measure | Before | After |
+|---|---:|---:|
+| Instructions retired | 4.83 billion | 1.81 billion |
+| User CPU time | 0.53 s | 0.27 s |
+| Elapsed | 0.60 s | 0.35 s |
+| Peak RSS | 19.0 MiB | 18.9 MiB |
+
+### Korean line images
+
+Use the first 24 embedded PNGs in file order from the
+[Tesseract Korean Arial Unicode fixture](https://github.com/tesseract-ocr/test/blob/232ff181c66516116ec0e84c4963f70de15050fd/testdata/kor.Arial_Unicode_MS.exp0.lstmf)
+and the matching UTF-8 transcriptions. These are synthetic training
+examples, so this is a decoder check with no claim of generalization.
+Use the pinned Korean model above, a single worker and the unchanged
+`bench.unlv.score` on all 392 characters and 96 words.
+
+| Reader | CER | WER | Exact lines |
+|---|---:|---:|---:|
+| Zig raw line, each width 1, 4, 12 | 2.30% | 9.38% | 18/24 |
+| Native Tesseract 5.5.4 RAW_LINE | 2.04% | 6.25% | 20/24 |
+| Native Tesseract 5.5.4 SINGLE_LINE | 2.04% | 6.25% | 20/24 |
+
+All 72 JSON results stayed byte-identical. For width 12 the median
+small-build CLI time across three paired runs fell from 1.40 to 0.63 s,
+instructions from 10.19 to 5.44 billion and peak RSS from 20.0 to 18.6
+MiB. The baseline CLI predates the layout changes and used line mode
+with no page segmentation. Times varied under concurrent load.
+
+Four reference syllables are missing from the Korean model's codebook.
+Neither reader reproduced those syllables. Zig also lost a space before
+an apostrophe and misread a syllable that native Tesseract got right.
+Those two errors persisted through width 12. Compare their native and
+Zig inputs and class trajectories before adjusting beam search.
