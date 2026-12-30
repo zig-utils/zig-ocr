@@ -22,9 +22,9 @@ fn bodyFor(left: Bounds, mark: Bounds, right: Bounds) ?Bounds {
     return body;
 }
 
-// A single pale column can split off the arm of a capital. Look
-// for at least two columns of paper on each side at lower contrast.
-fn separateAtCap(runs: projection.Runs, left: Bounds, mark: Bounds, right: Bounds, h: u32) bool {
+// Check both gaps at lower contrast. A pale horizontal stroke can
+// join the mark to a capital even beside a much shorter letter.
+fn separateOutline(runs: projection.Runs, left: Bounds, mark: Bounds, right: Bounds, h: u32, min_gap: u32) bool {
     var outline = runs;
     outline.x = left.end - 1;
     const before = outline.nextOutline() orelse return false;
@@ -32,7 +32,7 @@ fn separateAtCap(runs: projection.Runs, left: Bounds, mark: Bounds, right: Bound
     const after = outline.nextOutline() orelse return false;
     return elevated.start <= mark.start and elevated.end >= mark.end and
         elevated.bottom <= mark.bottom + h / 8 and after.start <= right.start and
-        elevated.start - before.end >= 2 and after.start - elevated.end >= 2;
+        elevated.start - before.end >= min_gap and after.start - elevated.end >= min_gap;
 }
 
 const Insertion = struct {
@@ -91,11 +91,13 @@ pub fn recognize(a: std.mem.Allocator, tmp: std.mem.Allocator, src: GrayImage, c
         // serif can look identical, so require two full-height letters
         // and gaps that persist when their antialiased rims are included.
         const rise = @max(left.top, right.top) -| mark.top;
-        if (rise < 2 or 6 * rise < h) {
+        const clears_shorter = rise >= 2 and 6 * rise >= h;
+        if (!clears_shorter) {
             if (std.ascii.isLower(text[i - 1]) or std.ascii.isLower(text[i]) or
                 6 * gap < h) continue;
-            if (!separateAtCap(runs, left, mark, right, h)) continue;
         } else if (10 * gap < h) continue;
+        const clears_both = mark.top + 2 <= body.top and 6 * (body.top - mark.top) >= h;
+        if (!clears_both and !separateOutline(runs, left, mark, right, h, if (clears_shorter) 1 else 2)) continue;
         // Sparse, disconnected specks are poor evidence even if their
         // tight crop has the proportions of a printed apostrophe.
         var mass: u32 = 0;
@@ -184,14 +186,39 @@ test "a faint arm of a capital is not a separate raised stroke" {
         const left = runs.next().?;
         const mark = runs.next().?;
         const right = runs.next().?;
-        try std.testing.expect(separateAtCap(runs, left, mark, right, 12));
+        try std.testing.expect(separateOutline(runs, left, mark, right, 12, 2));
         src.rowMut(2)[13] = projection.shade(runs.paper, runs.dark, 90);
         runs = projection.Runs.init(src).?;
         try std.testing.expectEqual(left, runs.next().?);
         try std.testing.expectEqual(mark, runs.next().?);
         try std.testing.expectEqual(right, runs.next().?);
-        try std.testing.expect(!separateAtCap(runs, left, mark, right, 12));
+        try std.testing.expect(!separateOutline(runs, left, mark, right, 12, 2));
         src.rowMut(2)[13] = runs.paper;
         for (src.pixels) |*v| v.* = 255 - v.*;
     }
+}
+
+test "a capital arm still joins the stem beside a shorter letter" {
+    const a = std.testing.allocator;
+    var src = try GrayImage.initFill(a, 20, 10, 240);
+    defer src.deinit(a);
+    for (1..9) |y| {
+        const row = src.rowMut(@intCast(y));
+        row[5] = 10;
+        if (y == 1) @memset(row[2..7], 10);
+        if (y < 5) row[9] = 10;
+        if (y >= 3) @memset(row[12..17], 10);
+    }
+    var runs = projection.Runs.init(src).?;
+    const left = runs.next().?;
+    const mark = runs.next().?;
+    const right = runs.next().?;
+    const body = bodyFor(left, mark, right).?;
+    try std.testing.expect(separateOutline(runs, left, mark, right, body.height(), 1));
+    @memset(src.rowMut(1)[7..9], 140);
+    runs = projection.Runs.init(src).?;
+    try std.testing.expectEqual(left, runs.next().?);
+    try std.testing.expectEqual(mark, runs.next().?);
+    try std.testing.expectEqual(right, runs.next().?);
+    try std.testing.expect(!separateOutline(runs, left, mark, right, body.height(), 1));
 }
