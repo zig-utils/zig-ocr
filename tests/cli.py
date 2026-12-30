@@ -417,6 +417,19 @@ with tempfile.TemporaryDirectory() as tmp:
     cli(*training, "-o", folder / "run", "--schedule", "unknown", ok=False)
     cli(*training, "-o", folder / "run", "--threads", "2")
     assert (folder / "run_best.safetensors").exists()
+    # A second filename and a different PGM header still give identical model input.
+    held = folder / "validation.lst"
+    held.write_text("source.files/alternate.pgm\n")
+    other = corpus / "alternate.pgm"
+    (corpus / "alternate.gt.txt").write_text("a")
+    raster = Path(img).read_bytes().replace(b"P5\n", b"P5 \n", 1)
+    other.write_bytes(raster)
+    paired = [*training, "-e", held, "-o", folder / "paired"]
+    cli(*paired, ok=False)
+    assert not (folder / "paired_best.safetensors").exists()
+    other.write_bytes(raster[:-1] + bytes([raster[-1] ^ 1]))
+    cli(*paired)
+    assert (folder / "paired_best.safetensors").exists()
     manifest.write_text("source.files/missing\n")
     cli("eval", "-m", model, "-e", manifest, "--manifest-relative", ok=False)
     archive = folder / 'Müller & "A".tif'

@@ -711,6 +711,7 @@ fn cmdTrain(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, 
         allocator.free(val_samples);
     }
 
+    try ocr.train.Trainer.checkManifestSplit(allocator, train_samples, val_samples);
     try out.print("zig-ocr train: {d} train pairs, {d} eval pairs, {d} epochs\n", .{ train_samples.len, val_samples.len, cfg.epochs });
     try out.flush();
 

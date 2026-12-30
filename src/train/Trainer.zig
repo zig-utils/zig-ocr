@@ -21,14 +21,28 @@ const optim = @import("optim.zig");
 const augment = @import("augment.zig");
 const eval = @import("../eval.zig");
 
+// Hash the raster the model sees, independent of container and metadata.
+fn pixelDigest(image: Image.GrayImage) [32]u8 {
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    var shape: [8]u8 = undefined;
+    std.mem.writeInt(u32, shape[0..4], image.width, .little);
+    std.mem.writeInt(u32, shape[4..8], image.height, .little);
+    hash.update(&shape);
+    hash.update(image.pixels);
+    return hash.finalResult();
+}
+
 pub const Sample = struct {
     image: Image.GrayImage,
     text: []u8,
-    file: ?struct { path: []u8, io: std.Io } = null,
+    file: ?struct { path: []u8, io: std.Io, digest: [32]u8 } = null,
 
     fn acquire(self: Sample, a: std.mem.Allocator) !Image.GrayImage {
-        if (self.file) |f| return detect.loadGrayFromFile(a, f.io, f.path);
-        return self.image;
+        const f = self.file orelse return self.image;
+        const image = try detect.loadGrayFromFile(a, f.io, f.path);
+        errdefer image.deinit(a);
+        if (!std.mem.eql(u8, &f.digest, &pixelDigest(image))) return error.SampleImageChanged;
+        return image;
     }
 
     pub fn deinit(self: Sample, allocator: std.mem.Allocator) void {
@@ -145,7 +159,7 @@ pub fn loadManifest(allocator: std.mem.Allocator, io: std.Io, manifest_path: []c
         const transcript = try allocator.dupe(u8, trimmed);
         errdefer allocator.free(transcript);
         if (opts.lazy) {
-            try samples.append(allocator, .{ .image = .{ .width = img.width, .height = img.height, .pixels = &.{} }, .text = transcript, .file = .{ .path = img_path, .io = io } });
+            try samples.append(allocator, .{ .image = .{ .width = img.width, .height = img.height, .pixels = &.{} }, .text = transcript, .file = .{ .path = img_path, .io = io, .digest = pixelDigest(img) } });
             retained = true;
             img.deinit(allocator);
         } else try samples.append(allocator, .{ .image = img, .text = transcript });
@@ -153,6 +167,22 @@ pub fn loadManifest(allocator: std.mem.Allocator, io: std.Io, manifest_path: []c
     if (rejected > 0) std.debug.print("{s} — rejected {d} pairs, accepted {d}\n", .{ manifest_path, rejected, samples.items.len });
     if (samples.items.len == 0) return error.EmptyDataset;
     return try samples.toOwnedSlice(allocator);
+}
+
+/// The CLI loads lazy manifests. Compare the already decoded samples without
+/// reading files again. Repetition within one split is allowed for weighting.
+pub fn checkManifestSplit(allocator: std.mem.Allocator, training: []const Sample, validation: []const Sample) !void {
+    if (validation.len == 0) return;
+    var held: std.AutoHashMapUnmanaged([32]u8, void) = .empty;
+    defer held.deinit(allocator);
+    for (validation) |sample| {
+        const digest = if (sample.file) |f| f.digest else pixelDigest(sample.image);
+        try held.put(allocator, digest, {});
+    }
+    for (training) |sample| {
+        const digest = if (sample.file) |f| f.digest else pixelDigest(sample.image);
+        if (held.contains(digest)) return error.OverlappingManifestImages;
+    }
 }
 
 /// Train or fine-tune a CRNN+CTC recognition model on `train_samples` and evaluate
@@ -599,4 +629,31 @@ test "validation-only symbols cannot resize the head and returned weights match 
     try std.testing.expectEqual(1, run.best_epoch);
     try std.testing.expectEqualSlices(f32, first.model.layers[0].linear.weight, run.model.layers[0].linear.weight);
     try std.testing.expectEqualSlices(f32, first.model.layers[0].linear.bias, run.model.layers[0].linear.bias);
+}
+
+test "lazy manifest keeps labels bound to the original pixels" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "strip.pgm", .data = "P5\n3 1\n255\nabc" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "strip.gt.txt", .data = "A" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "training.lst", .data = "strip.pgm\n" });
+    const path = try tmp.dir.realPathFileAlloc(io, "training.lst", a);
+    defer a.free(path);
+    const samples = try loadManifest(a, io, path, .{ .lazy = true, .relative_to_manifest = true });
+    defer {
+        for (samples) |s| s.deinit(a);
+        a.free(samples);
+    }
+    const initial = try samples[0].acquire(a);
+    defer initial.deinit(a);
+    try std.testing.expectEqualStrings("abc", initial.pixels);
+    for ([_][]const u8{ "P5\n3 1\n255\nabd", "P5\n1 3\n255\nabc" }) |replacement| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "strip.pgm", .data = replacement });
+        if (samples[0].acquire(a)) |image| {
+            image.deinit(a);
+            return error.AcceptedChangedSample;
+        } else |err| try std.testing.expectEqual(error.SampleImageChanged, err);
+    }
 }

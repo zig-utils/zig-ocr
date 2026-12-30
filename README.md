@@ -379,7 +379,13 @@ When fine-tuning, `--resize union` keeps the base codes and adds unseen tokens. 
 
 ### Training
 
-Training requires `-o PREFIX` and saves `PREFIX_best.safetensors`. Both the returned network and the checkpoint contain the parameters that earned the best validation CER, including EMA when enabled. Validation labels never extend the training vocabulary. Use `--manifest-relative` on `train` and `eval` to resolve image paths from the manifest directory. The default base is the working directory. A sibling `.gt.txt` file supplies the transcription. The CLI caches targets and loads pixels as workers need them.
+Training requires `-o PREFIX` and saves `PREFIX_best.safetensors`. Both the returned network and the checkpoint contain the parameters that earned the best validation CER, including EMA when enabled. Validation labels never extend the training vocabulary. Use `--manifest-relative` on `train` and `eval` to resolve image paths from the manifest directory. The default base is the working directory. A sibling `.gt.txt` file supplies the transcription. The CLI caches targets and loads pixels as workers need them. Each reload checks
+the dimensions and SHA-256 of the decoded grayscale pixels against the initial
+read. Changed pixels stop training or evaluation with `SampleImageChanged`.
+When `-e` is supplied, training rejects identical images across the manifests
+with `OverlappingManifestImages`, even under different names or encodings.
+Group related scans and crops by original document before splitting. This
+check cannot detect different views of the same source.
 
 ## Validation and measurements
 
