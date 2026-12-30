@@ -121,51 +121,66 @@ fn extend(v: u16, bits: u5) i32 {
 
 /// Loeffler 1-D inverse transform, with 13 fractional bits in the
 /// rotation constants. Keep wide intermediates for large quantizers.
-fn inverse1d(x: [8]i64, comptime shift: u6) [8]i64 {
-    const rounding = @as(i64, 1) << (shift - 1);
-    const dc = (x[0] << 13) + rounding;
-    if ((x[1] | x[2] | x[3] | x[4] | x[5] | x[6] | x[7]) == 0)
-        return @splat(dc >> shift);
+fn inverse1d(comptime T: type, x: [8]@Vector(8, T), comptime shift: comptime_int) [8]@Vector(8, T) {
+    const Lane = @Vector(8, T);
+    const rounding: Lane = @splat(@as(T, 1) << (shift - 1));
+    const dc = (x[0] << @splat(13)) + rounding;
+    if (@reduce(.Or, x[1] | x[2] | x[3] | x[4] | x[5] | x[6] | x[7]) == 0)
+        return @splat(dc >> @splat(shift));
 
-    const a = dc + (x[4] << 13);
-    const b = dc - (x[4] << 13);
-    const rotation = (x[2] + x[6]) * 4433;
-    const c = rotation + x[2] * 6270;
-    const d = rotation - x[6] * 15137;
-    const even = [4]i64{ a + c, b + d, b - d, a - c };
+    const a = dc + (x[4] << @splat(13));
+    const b = dc - (x[4] << @splat(13));
+    const rotation = (x[2] + x[6]) * @as(Lane, @splat(4433));
+    const c = rotation + x[2] * @as(Lane, @splat(6270));
+    const d = rotation - x[6] * @as(Lane, @splat(15137));
+    const even = [4]Lane{ a + c, b + d, b - d, a - c };
 
-    const p = (x[1] + x[7]) * 7373;
-    const q = (x[3] + x[5]) * 20995;
-    const sum = (x[1] + x[3] + x[5] + x[7]) * 9633;
-    const r = sum - (x[3] + x[7]) * 16069;
-    const s = sum - (x[1] + x[5]) * 3196;
-    const odd = [4]i64{
-        12299 * x[1] - p + s,
-        25172 * x[3] - q + r,
-        16819 * x[5] - q + s,
-        2446 * x[7] - p + r,
+    const p = (x[1] + x[7]) * @as(Lane, @splat(7373));
+    const q = (x[3] + x[5]) * @as(Lane, @splat(20995));
+    const sum = (x[1] + x[3] + x[5] + x[7]) * @as(Lane, @splat(9633));
+    const r = sum - (x[3] + x[7]) * @as(Lane, @splat(16069));
+    const s = sum - (x[1] + x[5]) * @as(Lane, @splat(3196));
+    const odd = [4]Lane{
+        @as(Lane, @splat(12299)) * x[1] - p + s,
+        @as(Lane, @splat(25172)) * x[3] - q + r,
+        @as(Lane, @splat(16819)) * x[5] - q + s,
+        @as(Lane, @splat(2446)) * x[7] - p + r,
     };
-    var result: [8]i64 = undefined;
+    var result: [8]Lane = undefined;
     inline for (0..4) |i| {
-        result[i] = (even[i] + odd[i]) >> shift;
-        result[7 - i] = (even[i] - odd[i]) >> shift;
+        result[i] = (even[i] + odd[i]) >> @splat(shift);
+        result[7 - i] = (even[i] - odd[i]) >> @splat(shift);
     }
     return result;
 }
 
 fn idct8x8(block: *const [64]i32, out: *[64]u8) void {
-    // Round columns first, retaining two fractional bits. The row pass
-    // also removes the factor of eight from the two unnormalized passes.
-    var tmp: [8][8]i64 = undefined;
-    for (0..8) |x| {
-        var column: [8]i64 = undefined;
-        inline for (0..8) |y| column[y] = block[8 * y + x];
-        const values = inverse1d(column, 13 - 2);
-        inline for (0..8) |y| tmp[y][x] = values[y];
+    // Each intermediate in inverse1d has absolute coefficient sum below
+    // 63,488. With inputs up to 1,024, the rounded column pass produces
+    // at most 31,744, leaving room for the row pass and its rounding bias.
+    var largest: @Vector(8, u32) = @splat(0);
+    inline for (0..8) |i| largest = @max(largest, @abs(@as(@Vector(8, i32), block[i * 8 ..][0..8].*)));
+    if (@reduce(.Max, largest) <= 1024) {
+        transform(i32, block, out);
+    } else {
+        transform(i64, block, out);
     }
-    for (tmp, 0..) |row, y| {
-        const values = inverse1d(row, 13 + 2 + 3);
-        inline for (0..8) |x| out[y * 8 + x] = @intCast(std.math.clamp(values[x] + 128, 0, 255));
+}
+
+fn transform(comptime T: type, block: *const [64]i32, out: *[64]u8) void {
+    const Lane = @Vector(8, T);
+    // The first pass rounds columns with two fractional bits. Transpose
+    // so the same eight-lane kernel can remove the factor of eight on rows.
+    var rows: [8]Lane = undefined;
+    inline for (0..8) |i| rows[i] = @intCast(@as(@Vector(8, i32), block[i * 8 ..][0..8].*));
+    const first = inverse1d(T, rows, 13 - 2);
+    var cols: [8]Lane = undefined;
+    inline for (0..8) |i| {
+        inline for (0..8) |j| cols[i][j] = first[j][i];
+    }
+    const second = inverse1d(T, cols, 13 + 2 + 3);
+    inline for (0..8) |i| {
+        inline for (0..8) |j| out[i * 8 + j] = @intCast(std.math.clamp(second[j][i] + 128, 0, 255));
     }
 }
 
@@ -357,7 +372,13 @@ pub fn decodeGray(allocator: std.mem.Allocator, bytes: []const u8) !Image.GrayIm
                                     // Component 0 is luminance (Y) in both grayscale and YCbCr JPEGs!
                                     if (cidx == 0) {
                                         var px8: [64]u8 = undefined;
-                                        idct8x8(&coeffs, &px8);
+                                        if (k == 1) {
+                                            // EOB immediately after DC means a constant block.
+                                            const dc = (@as(i64, coeffs[0]) + 4) >> 3;
+                                            @memset(&px8, @intCast(std.math.clamp(dc + 128, 0, 255)));
+                                        } else {
+                                            idct8x8(&coeffs, &px8);
+                                        }
                                         const bx = @as(u32, @intCast(mx)) * mcu_w + @as(u32, @intCast(bh)) * 8;
                                         const by = @as(u32, @intCast(my)) * mcu_h + @as(u32, @intCast(bv)) * 8;
                                         for (0..8) |py| {
@@ -420,4 +441,21 @@ test "JPEG luminance matches integer reference rounding on both transform passes
         idct8x8(&block, &pixels);
         for (pixels) |pixel| try std.testing.expectEqual(expected, pixel);
     }
+}
+
+test "JPEG narrow and wide inverse transforms agree at the coefficient bound" {
+    var rng = std.Random.DefaultPrng.init(7419);
+    var block: [64]i32 = undefined;
+    var pixels: [64]u8 = undefined;
+    var wide: [64]u8 = undefined;
+    for (0..64) |i| {
+        for (&block) |*v| v.* = if (i < 32) (if (rng.random().boolean()) 1024 else -1024) else rng.random().intRangeAtMost(i32, -1024, 1024);
+        idct8x8(&block, &pixels);
+        transform(i64, &block, &wide);
+        try std.testing.expectEqualSlices(u8, &wide, &pixels);
+    }
+    @memset(&block, 0);
+    block[1] = std.math.maxInt(i32);
+    idct8x8(&block, &pixels);
+    for (pixels, 0..) |value, i| try std.testing.expectEqual(@as(u8, if (i % 8 < 4) 255 else 0), value);
 }
