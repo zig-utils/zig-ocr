@@ -261,3 +261,30 @@ The machine was under variable load. For a fair throughput decision,
 benchmark the integer matrix-vector operations in isolation. Keep the
 serialized row scales and measure the cost of per-step conversions before
 considering a change to the compact reader.
+
+### Integer recurrence cost and padding control
+
+On an ARM64 host, the English compact model produced 339 input columns
+for UNLV crop `3-10.png`. Each run loaded and prepared the model once,
+then ran each layer once to derive the next input and 35 more times
+on that same input. Median process instruction counts across three
+interleaved runs with Zig 0.17.1 and `-Osmall` were
+
+| Implementation | Billions of instructions |
+|---|---:|
+| Existing compact reader | 1.049 |
+| Experimental integer recurrence | 3.012 |
+| Integer recurrence with shared signed dot products and precomputed bias contributions | 1.980 |
+
+The two experimental implementations produced identical hashes at all
+seven layer outputs on this crop. The optimized version still used
+about 89% more instructions than the shipped reader. This comparison
+includes setup and layer dispatch. It does not measure page throughput.
+
+With zero convolution padding the optimized integer prototype produced
+191 / 133 / 2 on UNLV, 242 / 121 / 18 on the JPEGs and 1458 / 1056 / 27
+on the TIFFs, using the same units and inputs as above. On the TIFFs,
+two pages improved in character edits, three regressed and one tied.
+The earlier TIFF gain did not survive removal of seeded padding.
+Before enabling this path, compare the native input pixels and border
+activations on the regressing pages and profile the remaining conversions.
