@@ -1,7 +1,7 @@
 //! Fused SIMD LSTM / BiLSTM & GRU / BiGRU (1D along X or Y axis, optional summarize).
 //!
 //! Performance design:
-//! 1. All timesteps `T` input projection `X @ W_ih^T + b_ih` runs as ONE batched SGEMM.
+//! 1. All timesteps `T` input projection `X @ W_ih^T + b_ih` runs as one GEMM per sequence batch.
 //! 2. Recurrence step `h_{t-1} @ W_hh^T + b_hh` + fused gate activations `[i, f, g, o]`
 //!    stays resident in L1 cache.
 //! 3. Full exact BPTT (Backpropagation Through Time) verified against finite differences!
@@ -156,6 +156,43 @@ pub fn lstm1dForward(
     reverse: bool,
     need_cache: bool,
 ) !struct { h_out: []f32, cache: ?LstmStepCache } {
+    const out = try allocator.alloc(f32, b_seq * seq_len * w.hidden_size);
+    errdefer allocator.free(out);
+
+    // Sequences are independent. Limit their combined input projection
+    // to about 2 MiB while keeping all timesteps of each sequence together.
+    // Multiples of eight preserve SIMD row groups. Leave at least eight
+    // sequences in the last batch to avoid switching to small-matrix dots.
+    const step_size = seq_len * w.hidden_size;
+    const budget = 2 * 1024 * 1024 / (4 * @sizeOf(f32));
+    const tile = @max(8, std.mem.alignBackward(usize, budget / @max(1, step_size), 8));
+    if (need_cache or b_seq < tile + 8) {
+        const cache = try runLstmBatch(allocator, x_seq, b_seq, seq_len, w, reverse, need_cache, out);
+        return .{ .h_out = out, .cache = cache };
+    }
+
+    var first: usize = 0;
+    while (first < b_seq) {
+        const left = b_seq - first;
+        const count = if (left < tile + 8) left else tile;
+        const end = first + count;
+        const stride = seq_len * w.input_size;
+        _ = try runLstmBatch(allocator, x_seq[first * stride .. end * stride], count, seq_len, w, reverse, false, out[first * step_size .. end * step_size]);
+        first = end;
+    }
+    return .{ .h_out = out, .cache = null };
+}
+
+fn runLstmBatch(
+    allocator: std.mem.Allocator,
+    x_seq: []const f32,
+    b_seq: usize,
+    seq_len: usize,
+    w: LstmWeights,
+    reverse: bool,
+    need_cache: bool,
+    h_out: []f32,
+) !?LstmStepCache {
     const H = w.hidden_size;
     const I = w.input_size;
     const g4 = 4 * H;
@@ -187,9 +224,6 @@ pub fn lstm1dForward(
             while (bi < g4) : (bi += 1) prow[bi] += bias_sum[bi];
         }
     }
-
-    const h_out = try allocator.alloc(f32, total_steps * H);
-    errdefer allocator.free(h_out);
 
     var cache: ?LstmStepCache = null;
     if (need_cache) {
@@ -248,7 +282,7 @@ pub fn lstm1dForward(
                 inferenceStep(x_proj, rec_b, cp_b, hp_b, h_dst);
             }
         }
-        return .{ .h_out = h_out, .cache = null };
+        return null;
     }
 
     var c_stack: [256]f32 = undefined;
@@ -314,7 +348,7 @@ pub fn lstm1dForward(
         }
     }
 
-    return .{ .h_out = h_out, .cache = cache };
+    return cache;
 }
 
 /// Exact analytical BPTT for a single-direction LSTM.
@@ -827,4 +861,33 @@ test "batched and individual LSTM inference agree across vector and scalar lanes
             try std.testing.expectEqualSlices(f32, one.h_out, batch.h_out[b * 3 * H ..][0 .. 3 * H]);
         }
     }
+}
+
+test "wide LSTM batches fit bounded scratch and retain every reverse step" {
+    const a = std.testing.allocator;
+    const sequences = 399;
+    const steps = 64;
+    const hidden = 8;
+    var w = try LstmWeights.init(a, 1, hidden);
+    defer w.deinit(a);
+    var prng = std.Random.DefaultPrng.init(1197);
+    const random = prng.random();
+    const x = try a.alloc(f32, sequences * steps);
+    defer a.free(x);
+    for ([_][]f32{ w.w_ih, w.w_hh, w.b_ih, w.b_hh, x }) |buf| {
+        for (buf) |*v| v.* = random.float(f32) - 0.5;
+    }
+    const expected = try a.alloc(f32, x.len * hidden);
+    defer a.free(expected);
+    _ = try runLstmBatch(a, x, sequences, steps, w, true, false, expected);
+
+    // The original 399 x 64 x 32 projection alone needs over 3 MiB.
+    // This budget must also accommodate all 399 output sequences.
+    const storage = try a.alloc(f32, 3 * 1024 * 1024 / @sizeOf(f32));
+    defer a.free(storage);
+    var fba = std.heap.FixedBufferAllocator.init(std.mem.sliceAsBytes(storage));
+    const result = try lstm1dForward(fba.allocator(), x, sequences, steps, w, true, false);
+    defer fba.allocator().free(result.h_out);
+    try std.testing.expect(result.cache == null);
+    for (expected, result.h_out) |want, got| try std.testing.expectApproxEqAbs(want, got, 1e-6);
 }
