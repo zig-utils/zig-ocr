@@ -487,6 +487,64 @@ fn deserializeTessNetwork(allocator: std.mem.Allocator, fp: *TFile, info: *TessI
     }
 }
 
+const Mapping = @import("codec.zig").Mapping;
+
+const hangul_base = 0xac00;
+const hangul_count = 19 * 21 * 28;
+
+fn hangulIndex(text: []const u8) ?u21 {
+    if (text.len != 3 or text[0] & 0xf0 != 0xe0) return null;
+    const cp = std.unicode.utf8Decode(text) catch return null;
+    return if (cp >= hangul_base and cp < hangul_base + hangul_count) cp - hangul_base else null;
+}
+
+// Tesseract UnicharCompress encodes a Hangul syllable as independent
+// leading, vowel and trailing classes. DefragmentCodeValues removes
+// unused classes, so a constant offset cannot recover the trailing jamo.
+// Infer each component from the model and verify the ordered, disjoint
+// class ranges before allowing new combinations of observed components.
+fn completeHangul(a: std.mem.Allocator, entries: *std.ArrayList(Mapping)) !void {
+    var seen: std.StaticBitSet(hangul_count) = .empty;
+    var leading: [19]u32 = @splat(0);
+    var vowels: [21]u32 = @splat(0);
+    var trailing: [28]u32 = @splat(0);
+    for (entries.items) |entry| {
+        const index = hangulIndex(entry.text) orelse continue;
+        if (entry.ids.len != 3) return;
+        seen.set(index);
+        const slots = [_]*u32{ &leading[index / 588], &vowels[index / 28 % 21], &trailing[index % 28] };
+        for (slots, entry.ids) |slot, id| {
+            if (slot.* != 0 and slot.* != id) return;
+            slot.* = id;
+        }
+    }
+    if (seen.count() == 0) return;
+    var first: u32 = 0;
+    var last: u32 = 0;
+    for (leading ++ vowels ++ trailing) |id| {
+        if (id == 0) continue;
+        if (first == 0) first = id else if (id != last + 1) return;
+        last = id;
+    }
+    for (entries.items) |entry| {
+        if (hangulIndex(entry.text) != null) continue;
+        for (entry.ids) |id| if (id >= first and id <= last) return;
+    }
+    for (leading, 0..) |l, li| {
+        if (l == 0) continue;
+        for (vowels, 0..) |v, vi| {
+            if (v == 0) continue;
+            for (trailing, 0..) |t, ti| {
+                const index = (li * 21 + vi) * 28 + ti;
+                if (t == 0 or seen.isSet(index)) continue;
+                const text = try a.alloc(u8, 3);
+                _ = try std.unicode.utf8Encode(@intCast(hangul_base + index), text);
+                try entries.append(a, .{ .text = text, .ids = try a.dupe(u32, &.{ l, v, t }) });
+            }
+        }
+    }
+}
+
 /// Build an output-class Codec using `TESSDATA_LSTM_UNICHARSET` + optional `TESSDATA_LSTM_RECODER`
 /// and normalize `null_char_` to class index `0` (swapping row `0` and row `null_char_` in the
 /// output linear layer so CTC blank is universally index `0`!).
@@ -506,7 +564,7 @@ fn buildRecodedCodecAndSwapBlank(
     var temp = std.heap.ArenaAllocator.init(allocator);
     defer temp.deinit();
     const a = temp.allocator();
-    var entries: std.ArrayList(@import("codec.zig").Mapping) = .empty;
+    var entries: std.ArrayList(Mapping) = .empty;
     var reader = TFile{ .buf = recoder_blob orelse &.{} };
     const count = if (recoder_blob != null) try reader.readU32() else raw_uc.labels.len;
     // Older unicharsets can have one extra encoder entry for the null.
@@ -532,6 +590,7 @@ fn buildRecodedCodecAndSwapBlank(
         if (text.len > 0) try entries.append(a, .{ .text = text, .ids = ids });
     }
     if (reader.pos != reader.buf.len) return error.InvalidCodec;
+    if (recoder_blob != null) try completeHangul(a, &entries);
     const codec = try Codec.initFromMappings(allocator, entries.items, num_outputs, .nfc, .tesseract);
     errdefer codec.deinit(allocator);
     if (null_char != 0) {
@@ -808,4 +867,49 @@ test "Tesseract layer import releases partial weight and name allocations" {
             try std.testing.expectEqual(fp.buf.len, fp.pos);
         }
     }.run, .{});
+}
+
+test "compressed Hangul recombines only components present in the recoder" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    var entries: std.ArrayList(Mapping) = .empty;
+    // Two initials, two vowels, and the nonadjacent finals empty and rieul.
+    try entries.appendSlice(tmp, &.{
+        .{ .text = "가", .ids = &.{ 1, 3, 5 } },
+        .{ .text = "널", .ids = &.{ 2, 4, 6 } },
+        .{ .text = "abc", .ids = &.{7} },
+    });
+    try completeHangul(tmp, &entries);
+    try std.testing.expectEqual(9, entries.items.len);
+    const codec = try Codec.initFromMappings(a, entries.items, 8, .nfc, .tesseract);
+    defer codec.deinit(a);
+    const ids = try codec.encode(a, "걸나각");
+    defer a.free(ids);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 4, 6, 2, 3, 5 }, ids);
+    const text = try codec.decode(a, ids, .nfc);
+    defer a.free(text);
+    try std.testing.expectEqualStrings("걸나", text);
+}
+
+test "shared or inconsistent Hangul classes leave the explicit vocabulary intact" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    for ([_]Mapping{
+        .{ .text = "가", .ids = &.{ 1, 3, 7 } },
+        .{ .text = "x", .ids = &.{5} },
+        .{ .text = "거", .ids = &.{ 2, 4, 5 } },
+        .{ .text = "나", .ids = &.{7} },
+    }) |extra| {
+        var entries: std.ArrayList(Mapping) = .empty;
+        try entries.appendSlice(tmp, &.{
+            .{ .text = "가", .ids = &.{ 1, 3, 5 } },
+            .{ .text = "널", .ids = &.{ 2, 4, 6 } },
+            extra,
+        });
+        try completeHangul(tmp, &entries);
+        try std.testing.expectEqual(3, entries.items.len);
+    }
 }
