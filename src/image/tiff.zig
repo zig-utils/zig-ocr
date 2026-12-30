@@ -47,6 +47,26 @@ pub fn decodeGrayPage(a: std.mem.Allocator, bytes: []const u8, page_index: usize
     for (0..page_index) |_| _ = try it.advance() orelse return error.InvalidImage;
     return try it.next(a) orelse error.InvalidImage;
 }
+const ExtraSample = enum {
+    unspecified,
+    associated,
+    unassociated,
+
+    // Flatten onto white paper, as for PNG. Associated samples already
+    // include the opacity factor, so only add the background contribution.
+    fn onWhite(self: ExtraSample, gray: u8, alpha: u8, white_is_zero: bool) u8 {
+        const ink: u16 = if (white_is_zero) gray else switch (self) {
+            .associated => alpha -| gray,
+            else => 255 - gray,
+        };
+        return switch (self) {
+            .unspecified => @intCast(255 - ink),
+            .associated => @intCast(255 - @min(ink, alpha)),
+            .unassociated => @intCast(255 - (ink * alpha + 127) / 255),
+        };
+    }
+};
+
 fn decodeAt(allocator: std.mem.Allocator, bytes: []const u8, endian: std.builtin.Endian, ifd_off: usize) !Image.GrayImage {
     const num_entries = readU16(bytes[ifd_off..][0..2], endian);
     if (ifd_off + 2 + @as(usize, num_entries) * 12 > bytes.len) return error.InvalidImage;
@@ -59,6 +79,7 @@ fn decodeAt(allocator: std.mem.Allocator, bytes: []const u8, endian: std.builtin
     var compression: u32 = 1;
     var photometric: u32 = 1; // 0=WhiteIsZero, 1=BlackIsZero, 2=RGB
     var spp: u32 = 1;
+    var extra: ?ExtraSample = null;
     var predictor: u32 = 1; // 1=None, 2=Horizontal differencing
     var rows_per_strip: u32 = 0;
     var strip_offsets: std.ArrayList(u32) = .empty;
@@ -85,6 +106,15 @@ fn decodeAt(allocator: std.mem.Allocator, bytes: []const u8, endian: std.builtin
             278 => rows_per_strip = val,
             279 => try readTagArray(allocator, bytes, entry, ftype, fcount, endian, &strip_counts),
             317 => predictor = val,
+            338 => {
+                if (extra != null or ftype != 3 or fcount != 1) return error.UnsupportedFormat;
+                extra = switch (val) {
+                    0 => .unspecified,
+                    1 => .associated,
+                    2 => .unassociated,
+                    else => return error.UnsupportedFormat,
+                };
+            },
             else => {},
         }
     }
@@ -93,14 +123,20 @@ fn decodeAt(allocator: std.mem.Allocator, bytes: []const u8, endian: std.builtin
     if (rows_per_strip == 0) rows_per_strip = height;
     if (strip_offsets.items.len == 0 or strip_offsets.items.len != strip_counts.items.len) return error.InvalidImage;
     if (planar != 1 or (predictor != 1 and predictor != 2)) return error.UnsupportedFormat;
-    if ((spp == 1 and photometric > 1) or (spp != 1 and photometric != 2)) return error.UnsupportedFormat;
+    const channels: u32 = switch (photometric) {
+        0, 1 => 1,
+        2 => 3,
+        else => return error.UnsupportedFormat,
+    };
+    if (spp == channels) {
+        if (extra != null) return error.InvalidImage;
+    } else if (spp != channels + 1 or (channels == 1 and extra == null)) return error.UnsupportedFormat;
     const bps = if (depths.items.len == 0) 1 else depths.items[0];
     if (depths.items.len != 0 and depths.items.len != spp) return error.InvalidImage;
     for (depths.items) |bits| if (bits != bps) return error.UnsupportedFormat;
     if (bps == 1 and (spp != 1 or predictor != 1)) return error.UnsupportedFormat;
     if (strip_offsets.items.len != 1 + (height - 1) / rows_per_strip) return error.InvalidImage;
     if (bps != 1 and bps != 8) return error.UnsupportedFormat;
-    if (spp != 1 and spp != 3 and spp != 4) return error.UnsupportedFormat;
 
     var out = try Image.GrayImage.initFill(allocator, width, height, 255);
     errdefer out.deinit(allocator);
@@ -174,10 +210,10 @@ fn decodeAt(allocator: std.mem.Allocator, bytes: []const u8, endian: std.builtin
                 luma.rgbRow(srow, drow);
             } else {
                 for (0..width) |x| {
-                    const r = srow[x * spp];
-                    const g = srow[x * spp + 1];
-                    const b = srow[x * spp + 2];
-                    drow[x] = luma.rgb(r, g, b);
+                    const pixel = srow[x * spp ..][0..spp];
+                    const gray = if (channels == 1) pixel[0] else luma.rgb(pixel[0], pixel[1], pixel[2]);
+                    const kind = extra orelse ExtraSample.unspecified;
+                    drow[x] = kind.onWhite(gray, pixel[channels], photometric == 0);
                 }
             }
         }
@@ -405,4 +441,35 @@ test "TIFF directory iterator visits a thousand offsets exactly once" {
     @memcpy(bytes[0..8], "II\x2a\x00\x08\x00\x00\x00");
     for (0..999) |i| std.mem.writeInt(u32, bytes[10 + i * 6 ..][0..4], @intCast(14 + i * 6), .little);
     try std.testing.expectEqual(@as(usize, 1000), try pageCount(&bytes));
+}
+
+test "TIFF composites declared alpha over paper and preserves unspecified extra data" {
+    const a = std.testing.allocator;
+    var file = @embedFile("fixtures/rgba-le.tif").*;
+    // Replace the optional Compression=1 entry with one SHORT ExtraSamples.
+    const tag = 10 + 3 * 12;
+    std.mem.writeInt(u16, file[tag..][0..2], 338, .little);
+    @memcpy(file[130..], &[_]u8{ 0, 0, 0, 0, 64, 64, 64, 128 });
+    for ([_][2]u8{ .{ 0, 64 }, .{ 255, 191 }, .{ 255, 159 } }, 0..) |expected, mode| {
+        file[tag + 8] = @intCast(mode);
+        const image = try decodeGrayPage(a, &file, 0);
+        defer image.deinit(a);
+        try std.testing.expectEqualSlices(u8, &expected, image.pixels);
+    }
+
+    // Switch to two inline 8-bit samples, gray and straight alpha.
+    const bits = 10 + 2 * 12;
+    file[bits + 4] = 2;
+    @memcpy(file[bits + 8 ..][0..4], &[_]u8{ 8, 0, 8, 0 });
+    file[10 + 4 * 12 + 8] = 1;
+    file[10 + 6 * 12 + 8] = 2;
+    file[10 + 8 * 12 + 8] = 4;
+    @memcpy(file[130..134], &[_]u8{ 0, 0, 64, 128 });
+    const gray = try decodeGrayPage(a, &file, 0);
+    defer gray.deinit(a);
+    try std.testing.expectEqualSlices(u8, &.{ 255, 159 }, gray.pixels);
+    file[10 + 4 * 12 + 8] = 0;
+    const inverted = try decodeGrayPage(a, &file, 0);
+    defer inverted.deinit(a);
+    try std.testing.expectEqualSlices(u8, &.{ 255, 223 }, inverted.pixels);
 }
