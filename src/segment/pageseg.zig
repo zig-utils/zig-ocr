@@ -640,6 +640,31 @@ fn splitMergedDoubleLines(
     }
 }
 
+// Expand through the shoulders of each peak, but require separate
+// bars of a double/triple rule to have independent divider support.
+// Otherwise the text on either side can be mistaken for extra bars.
+fn dividerBounds(votes: []const u16, peak: usize, min_votes: u16) struct { start: usize, end: usize } {
+    const shoulder = @as(u32, votes[peak]) * 40 / 100;
+    const lo = peak -| 20;
+    const hi = @min(votes.len, peak + 21);
+    var start = peak;
+    var end = peak;
+    var i = lo;
+    while (i < hi) {
+        if (votes[i] < shoulder) {
+            i += 1;
+            continue;
+        }
+        const left = i;
+        var high: u16 = 0;
+        while (i < hi and votes[i] >= shoulder) : (i += 1) high = @max(high, votes[i]);
+        if (high < min_votes) continue;
+        start = @min(start, left);
+        end = @max(end, i - 1);
+    }
+    return .{ .start = start, .end = end };
+}
+
 fn xyCutRecursive(
     allocator: std.mem.Allocator,
     bin: *Image.GrayImage,
@@ -831,7 +856,7 @@ fn xyCutRecursive(
                 const max_tilt: i32 = @intCast(@min(@as(u32, 28), active_w / 24));
                 const denom: i32 = @intCast(@max(@as(usize, 1), n_s - 1));
 
-                var best_votes: u16 = 0;
+                const min_votes: u16 = @intCast((n_s * 45 + 99) / 100);
                 var best_x_off: usize = 0;
                 var best_slope: i32 = 0;
                 var best_bar_lo: usize = 0;
@@ -862,24 +887,11 @@ fn xyCutRecursive(
                             pk_x = xt;
                         }
                     }
-                    if (@as(usize, pk_v) * 100 < n_s * 45) continue;
+                    if (pk_v < min_votes) continue;
 
-                    // Expand [bar_lo..bar_hi] to cover both/all parallel bars of `||` / `|||` dividers.
-                    const bar_thresh: u16 = @intCast((@as(u32, pk_v) * 40) / 100);
-                    var bar_lo = pk_x;
-                    var bar_hi = pk_x;
-                    const search_lo = if (pk_x > 20) pk_x - 20 else 0;
-                    const search_hi = @min(span - 1, pk_x + 20);
-                    var k = pk_x;
-                    while (k > search_lo) {
-                        k -= 1;
-                        if (votes[k] >= bar_thresh) bar_lo = k;
-                    }
-                    k = pk_x;
-                    while (k < search_hi) {
-                        k += 1;
-                        if (votes[k] >= bar_thresh) bar_hi = k;
-                    }
+                    const bars = dividerBounds(votes, pk_x, min_votes);
+                    const bar_lo = bars.start;
+                    const bar_hi = bars.end;
                     if (bar_hi - bar_lo > 32) continue;
 
                     // Flanking contrast check: real vertical dividers stand out cleanly against
@@ -912,7 +924,6 @@ fn xyCutRecursive(
                     if (!found_div or sc > best_div_sc) {
                         found_div = true;
                         best_div_sc = sc;
-                        best_votes = pk_v;
                         best_x_off = mid_top;
                         best_slope = slope;
                         best_bar_lo = bar_lo;
@@ -1710,4 +1721,13 @@ test "pageseg drops isolated sloping rules but keeps underlined text" {
     try std.testing.expectEqual(2, try padDetectedLines(a, mask, .{ .suppress_rules = false }, &unfiltered));
     try std.testing.expectEqual(1, try padDetectedLines(a, mask, .{}, &lines));
     try std.testing.expectEqual(1, lines[0].id);
+}
+
+test "divider bounds exclude nearby text outside a double rule" {
+    // The outer peaks exceed the shoulder threshold but are too sparse
+    // to be dividers. Both bars have weak edges and a strong core.
+    const votes = [_]u16{ 37, 34, 0, 27, 60, 26, 0, 25, 45, 30, 0, 39, 42 };
+    const bounds = dividerBounds(&votes, 4, 45);
+    try std.testing.expectEqual(3, bounds.start);
+    try std.testing.expectEqual(9, bounds.end);
 }
