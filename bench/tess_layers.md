@@ -152,3 +152,139 @@ Even with identical input, convolution differs at the boundary. Native
 with zero. Quantization also affects interior samples. The counts are
 paired diagnostics, not additive estimates of each layer's error or a
 measurement of transcription accuracy.
+
+### Convolution boundary experiment
+
+Starting from identical input, the one-pixel perimeter accounted for
+99.74% of summed squared convolution error and 99.91% of summed squared
+pool error across the 39 images. The pooled interior RMS over all scalar
+samples was 0.00218 versus 0.15112 on the perimeter. These are pooled
+sample statistics, unlike the per-image averages above.
+
+The native recognizer initializes its generator from the model's
+`sample_iteration_` times `0x10000001` and consumes one draw before the
+first image. Convolution fills missing samples in destination row order,
+then kernel column, kernel row and input channel order. This differs
+from the weight order in Zig. Advancing the sequence in matrix storage
+order, or restarting it for each tile, gives different patches.
+
+A pure-Zig prototype replayed this sequence for the first convolution.
+The following are diagnostic results with the same traces and model.
+
+| Prototype | Pool RMS on native input | Changed with native input | Changed from image |
+|---|---:|---:|---:|
+| Seeded padding | 0.0021972 | 50 | 139 |
+| Also byte activations and native interpolation | 0.00000517 | 12 | 134 |
+| Also shared-scale compact dot products | 0.00000517 | 5 | 136 |
+
+All counts are out of 2,707 first-pass frames. Two images still differed
+at the pool output with byte activations. These two images had no
+classifier disagreements on replay.
+
+Fusing the interpolation and cell multiply-adds in the compact prototype
+left four disagreements on native input and 138 on images. Replaying
+the native pool, the four disagreements occurred in just two lines,
+`faces-short-test-5.png` and `text.png`. Trace the first differing hidden
+byte in each before changing the recurrence again.
+
+### Recognition cross-check
+
+The next comparison uses each reader's own inputs, with no replay. The
+magazine runs use the [20 UNLV zones](unlv.md) without deskew. The
+historical runs use all [65 OCR-D line polygons](ocrd.md) and deu_latf.
+The entries are character edits, word edits and exact zones or lines.
+
+| Reader | Magazine | Historical |
+|---|---:|---:|
+| Default | 190 / 132 / 2 | 233 / 117 / 18 |
+| Seeded padding | 183 / 128 / 2 | 248 / 119 / 19 |
+| Also byte activations and native interpolation | 186 / 130 / 2 | 247 / 120 / 19 |
+| Also shared-scale compact dot products | 186 / 130 / 2 | 244 / 118 / 19 |
+
+Padding alone reduced magazine character edits on both pages, from 88
+to 84 and 102 to 99. With deskew at −2°, edits increased from 206 to
+210. On the four historical pages, character edits went from 80, 13,
+120 and 20 to 86, 16, 127 and 19. The historical losses persisted
+across both integer variants. These experiments remain outside the
+shipped reader.
+
+The compact prototype took 9.73 s and 15.4 MiB peak RSS on the magazines,
+14.85 s and 38.0 MiB on the historical lines. The corresponding runs
+without compact dot products took 13.19 s and 26.3 MiB, then 22.98 s and
+48.8 MiB. These are single runs on a busy machine.
+
+### Precision of serialized gate scales
+
+A further compact prototype matched **all four recurrent tensors on all
+48 passes**, with zero changed frame winners in 3,295 frames and mean
+probability RMS 2.345e-8 when starting from native pooling. From normalized
+native input, 37 of 39 first-pass pool tensors were exact and all 2,707
+winners matched. From the original image, 136 frame winners still differed.
+
+The residual error in the previous experiment first appeared in the
+summarizing LSTM. For `text.png`, `faces-short-test-5.png` and
+`antiqua-test-17.png`, the first different output columns were 20, 60
+and 2 respectively. Compare every internal step, since a one-byte
+difference can propagate through several steps before the summary.
+
+For a double-serialized integer matrix, native FAST_FLOAT divides the
+stored double by 127 **before** narrowing to float. Reconstructing this
+scale from the largest dequantized weight changed 54 of 192 row scales
+in the first LSTM. The signs and magnitudes of the original signed bytes
+were identical. The changed scales alone produced gate differences up
+to 1.19e-7. To isolate the source, capture the four activated gate vectors,
+cell state and exposed output after `FuncMultiply<HFunc>` in the native
+LSTM forward pass. Using the original scales, fused interpolation and
+a fused input-gate product added to the already rounded forget term
+reproduced every captured gate on these three lines.
+
+The result applies to the experimental implementation. The normal reader
+still uses its existing floating-point gates. The compact candidate and
+shipped compact reader had the following full-image results. Entries
+are character edits, word edits and exact matches.
+
+| Compact path | UNLV | OCR-D JPEG polygons | OCR-D TIFF polygons |
+|---|---:|---:|---:|
+| Existing | 189 / 130 / 2 | 240 / 120 / 19 | 1453 / 1047 / 27 |
+| Serialized scales with integer recurrence and seeded padding | 186 / 130 / 2 | 250 / 120 / 19 | 1407 / 1034 / 30 |
+
+The TIFF run used every annotated polygon on the six historical pages
+(325 lines, 11,641 characters, 2,036 words). Five pages improved in
+character edits. Aepinus regressed from 166 to 171 character edits and
+110 to 112 word edits. On Aventinus character edits fell by two while
+word edits rose from 116 to 121. Arnold accounts for 35 of the 46
+character edits saved. Separate page results matter here.
+
+On those TIFFs the candidate took 269.3 seconds and peaked at 37.8 MiB,
+versus 94.3 seconds and 53.5 MiB for the existing compact implementation.
+The machine was under variable load. For a fair throughput decision,
+benchmark the integer matrix-vector operations in isolation. Keep the
+serialized row scales and measure the cost of per-step conversions before
+considering a change to the compact reader.
+
+### Integer recurrence cost and padding control
+
+On an ARM64 host, the English compact model produced 339 input columns
+for UNLV crop `3-10.png`. Each run loaded and prepared the model once,
+then ran each layer once to derive the next input and 35 more times
+on that same input. Median process instruction counts across three
+interleaved runs with Zig 0.17.1 and `-Osmall` were
+
+| Implementation | Billions of instructions |
+|---|---:|
+| Existing compact reader | 1.049 |
+| Experimental integer recurrence | 3.012 |
+| Integer recurrence with shared signed dot products and precomputed bias contributions | 1.980 |
+
+The two experimental implementations produced identical hashes at all
+seven layer outputs on this crop. The optimized version still used
+about 89% more instructions than the shipped reader. This comparison
+includes setup and layer dispatch. It does not measure page throughput.
+
+With zero convolution padding the optimized integer prototype produced
+191 / 133 / 2 on UNLV, 242 / 121 / 18 on the JPEGs and 1458 / 1056 / 27
+on the TIFFs, using the same units and inputs as above. On the TIFFs,
+two pages improved in character edits, three regressed and one tied.
+The earlier TIFF gain did not survive removal of seeded padding.
+Before enabling this path, compare the native input pixels and border
+activations on the regressing pages and profile the remaining conversions.

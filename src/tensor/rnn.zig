@@ -1,7 +1,7 @@
 //! Fused SIMD LSTM / BiLSTM & GRU / BiGRU (1D along X or Y axis, optional summarize).
 //!
 //! Performance design:
-//! 1. All timesteps `T` input projection `X @ W_ih^T + b_ih` runs as ONE batched SGEMM.
+//! 1. All timesteps `T` input projection `X @ W_ih^T + b_ih` runs as one GEMM per sequence batch.
 //! 2. Recurrence step `h_{t-1} @ W_hh^T + b_hh` + fused gate activations `[i, f, g, o]`
 //!    stays resident in L1 cache.
 //! 3. Full exact BPTT (Backpropagation Through Time) verified against finite differences!
@@ -112,6 +112,39 @@ pub const LstmStepCache = struct {
     }
 };
 
+// Input projections already include both biases. Batched and single-line
+// inference differ only in how they compute the recurrent projection.
+fn inferenceStep(x_proj: []const f32, rec: []const f32, c_prev: []f32, h_prev: []f32, h_dst: []f32) void {
+    const H = c_prev.len;
+    const Vec = gemm.Vec;
+    const VL = gemm.VecLen;
+    var j: usize = 0;
+    while (j + VL <= H) : (j += VL) {
+        const i_g = gemm.sigmoidVec(@as(Vec, x_proj[0 * H + j ..][0..VL].*) + @as(Vec, rec[0 * H + j ..][0..VL].*));
+        const f_g = gemm.sigmoidVec(@as(Vec, x_proj[1 * H + j ..][0..VL].*) + @as(Vec, rec[1 * H + j ..][0..VL].*));
+        const g_g = gemm.tanhVec(@as(Vec, x_proj[2 * H + j ..][0..VL].*) + @as(Vec, rec[2 * H + j ..][0..VL].*));
+        const o_g = gemm.sigmoidVec(@as(Vec, x_proj[3 * H + j ..][0..VL].*) + @as(Vec, rec[3 * H + j ..][0..VL].*));
+
+        const cp: Vec = c_prev[j..][0..VL].*;
+        const c_t = gemm.fma(Vec, f_g, cp, i_g * g_g);
+        const h_t = o_g * gemm.tanhVec(c_t);
+        c_prev[j..][0..VL].* = c_t;
+        h_prev[j..][0..VL].* = h_t;
+        h_dst[j..][0..VL].* = h_t;
+    }
+    while (j < H) : (j += 1) {
+        const i_g = ops.sigmoidScalar(x_proj[0 * H + j] + rec[0 * H + j]);
+        const f_g = ops.sigmoidScalar(x_proj[1 * H + j] + rec[1 * H + j]);
+        const g_g = std.math.tanh(x_proj[2 * H + j] + rec[2 * H + j]);
+        const o_g = ops.sigmoidScalar(x_proj[3 * H + j] + rec[3 * H + j]);
+        const c_t = f_g * c_prev[j] + i_g * g_g;
+        const h_t = o_g * std.math.tanh(c_t);
+        c_prev[j] = c_t;
+        h_prev[j] = h_t;
+        h_dst[j] = h_t;
+    }
+}
+
 /// Run a single-direction LSTM over packed sequences `x_seq[B_seq, T, I]` -> `h_out[B_seq, T, H]`.
 /// If `reverse`, iterates `t = T-1 .. 0` and writes output in original `0 .. T-1` indexing.
 pub fn lstm1dForward(
@@ -123,6 +156,61 @@ pub fn lstm1dForward(
     reverse: bool,
     need_cache: bool,
 ) !struct { h_out: []f32, cache: ?LstmStepCache } {
+    const result = try forwardSequences(allocator, x_seq, b_seq, seq_len, w, reverse, need_cache, false);
+    return .{ .h_out = result.h_out, .cache = result.cache };
+}
+
+fn forwardSequences(
+    allocator: std.mem.Allocator,
+    x_seq: []const f32,
+    b_seq: usize,
+    seq_len: usize,
+    w: LstmWeights,
+    reverse: bool,
+    need_cache: bool,
+    summarize: bool,
+) !struct { h_out: []f32, cache: ?LstmStepCache } {
+    // In traversal order the last write is the requested summary in either
+    // direction. Training still records each timestep separately in the cache.
+    const output_stride = if (summarize) w.hidden_size else seq_len * w.hidden_size;
+    const out = try allocator.alloc(f32, b_seq * output_stride);
+    errdefer allocator.free(out);
+
+    // Sequences are independent. Limit their combined input projection
+    // to about 2 MiB while keeping all timesteps of each sequence together.
+    // Multiples of eight preserve SIMD row groups. Leave at least eight
+    // sequences in the last batch to avoid switching to small-matrix dots.
+    const step_size = seq_len * w.hidden_size;
+    const budget = 2 * 1024 * 1024 / (4 * @sizeOf(f32));
+    const tile = @max(8, std.mem.alignBackward(usize, budget / @max(1, step_size), 8));
+    if (need_cache or b_seq < tile + 8) {
+        const cache = try runLstmBatch(allocator, x_seq, b_seq, seq_len, w, reverse, need_cache, summarize, out);
+        return .{ .h_out = out, .cache = cache };
+    }
+
+    var first: usize = 0;
+    while (first < b_seq) {
+        const left = b_seq - first;
+        const count = if (left < tile + 8) left else tile;
+        const end = first + count;
+        const stride = seq_len * w.input_size;
+        _ = try runLstmBatch(allocator, x_seq[first * stride .. end * stride], count, seq_len, w, reverse, false, summarize, out[first * output_stride .. end * output_stride]);
+        first = end;
+    }
+    return .{ .h_out = out, .cache = null };
+}
+
+fn runLstmBatch(
+    allocator: std.mem.Allocator,
+    x_seq: []const f32,
+    b_seq: usize,
+    seq_len: usize,
+    w: LstmWeights,
+    reverse: bool,
+    need_cache: bool,
+    summarize: bool,
+    h_out: []f32,
+) !?LstmStepCache {
     const H = w.hidden_size;
     const I = w.input_size;
     const g4 = 4 * H;
@@ -155,9 +243,6 @@ pub fn lstm1dForward(
         }
     }
 
-    const h_out = try allocator.alloc(f32, total_steps * H);
-    errdefer allocator.free(h_out);
-
     var cache: ?LstmStepCache = null;
     if (need_cache) {
         const saved_x = try allocator.dupe(f32, x_seq);
@@ -180,8 +265,6 @@ pub fn lstm1dForward(
 
     errdefer if (cache) |saved| saved.deinit(allocator);
     const use_q8_hh = !need_cache and w.w_hh_q8 != null;
-    const Vec = gemm.Vec;
-    const VL = gemm.VecLen;
 
     // Fast time-major batched recurrence when `b_seq >= 2` (e.g. vertical `Lfys48` across 75-200 columns!):
     // Replaces `b_seq * seq_len` separate GEMVs with `seq_len - 1` batched GEMMs (up to 75x less W_hh cache traffic!).
@@ -212,36 +295,13 @@ pub fn lstm1dForward(
                 const rec_b = rec_batch[b * g4 .. (b + 1) * g4];
                 const cp_b = c_batch[b * H .. (b + 1) * H];
                 const hp_b = h_batch[b * H .. (b + 1) * H];
-                const h_dst = h_out[flat_t * H .. (flat_t + 1) * H];
+                const dst = if (summarize) b else flat_t;
+                const h_dst = h_out[dst * H ..][0..H];
 
-                var j: usize = 0;
-                while (j + VL <= H) : (j += VL) {
-                    const i_g = gemm.sigmoidVec(@as(Vec, x_proj[0 * H + j ..][0..VL].*) + @as(Vec, rec_b[0 * H + j ..][0..VL].*));
-                    const f_g = gemm.sigmoidVec(@as(Vec, x_proj[1 * H + j ..][0..VL].*) + @as(Vec, rec_b[1 * H + j ..][0..VL].*));
-                    const g_g = gemm.tanhVec(@as(Vec, x_proj[2 * H + j ..][0..VL].*) + @as(Vec, rec_b[2 * H + j ..][0..VL].*));
-                    const o_g = gemm.sigmoidVec(@as(Vec, x_proj[3 * H + j ..][0..VL].*) + @as(Vec, rec_b[3 * H + j ..][0..VL].*));
-
-                    const cp: Vec = cp_b[j..][0..VL].*;
-                    const c_t = gemm.fma(Vec, f_g, cp, i_g * g_g);
-                    const h_t = o_g * gemm.tanhVec(c_t);
-                    cp_b[j..][0..VL].* = c_t;
-                    hp_b[j..][0..VL].* = h_t;
-                    h_dst[j..][0..VL].* = h_t;
-                }
-                while (j < H) : (j += 1) {
-                    const i_g = ops.sigmoidScalar(x_proj[0 * H + j] + rec_b[0 * H + j]);
-                    const f_g = ops.sigmoidScalar(x_proj[1 * H + j] + rec_b[1 * H + j]);
-                    const g_g = std.math.tanh(x_proj[2 * H + j] + rec_b[2 * H + j]);
-                    const o_g = ops.sigmoidScalar(x_proj[3 * H + j] + rec_b[3 * H + j]);
-                    const c_t = f_g * cp_b[j] + i_g * g_g;
-                    const h_t = o_g * std.math.tanh(c_t);
-                    cp_b[j] = c_t;
-                    hp_b[j] = h_t;
-                    h_dst[j] = h_t;
-                }
+                inferenceStep(x_proj, rec_b, cp_b, hp_b, h_dst);
             }
         }
-        return .{ .h_out = h_out, .cache = null };
+        return null;
     }
 
     var c_stack: [256]f32 = undefined;
@@ -278,35 +338,11 @@ pub fn lstm1dForward(
             }
 
             const x_proj = pre[flat_t * g4 .. (flat_t + 1) * g4];
-            const h_dst = h_out[flat_t * H .. (flat_t + 1) * H];
+            const dst = if (summarize) b else flat_t;
+            const h_dst = h_out[dst * H ..][0..H];
 
             if (!need_cache) {
-                // Fast SIMD inference gate loop (`bias_sum` already fused into `x_proj`!).
-                var j: usize = 0;
-                while (j + VL <= H) : (j += VL) {
-                    const i_g = gemm.sigmoidVec(@as(Vec, x_proj[0 * H + j ..][0..VL].*) + @as(Vec, rec[0 * H + j ..][0..VL].*));
-                    const f_g = gemm.sigmoidVec(@as(Vec, x_proj[1 * H + j ..][0..VL].*) + @as(Vec, rec[1 * H + j ..][0..VL].*));
-                    const g_g = gemm.tanhVec(@as(Vec, x_proj[2 * H + j ..][0..VL].*) + @as(Vec, rec[2 * H + j ..][0..VL].*));
-                    const o_g = gemm.sigmoidVec(@as(Vec, x_proj[3 * H + j ..][0..VL].*) + @as(Vec, rec[3 * H + j ..][0..VL].*));
-
-                    const cp: Vec = c_prev[j..][0..VL].*;
-                    const c_t = gemm.fma(Vec, f_g, cp, i_g * g_g);
-                    const h_t = o_g * gemm.tanhVec(c_t);
-                    c_prev[j..][0..VL].* = c_t;
-                    h_prev[j..][0..VL].* = h_t;
-                    h_dst[j..][0..VL].* = h_t;
-                }
-                while (j < H) : (j += 1) {
-                    const i_g = ops.sigmoidScalar(x_proj[0 * H + j] + rec[0 * H + j]);
-                    const f_g = ops.sigmoidScalar(x_proj[1 * H + j] + rec[1 * H + j]);
-                    const g_g = std.math.tanh(x_proj[2 * H + j] + rec[2 * H + j]);
-                    const o_g = ops.sigmoidScalar(x_proj[3 * H + j] + rec[3 * H + j]);
-                    const c_t = f_g * c_prev[j] + i_g * g_g;
-                    const h_t = o_g * std.math.tanh(c_t);
-                    c_prev[j] = c_t;
-                    h_prev[j] = h_t;
-                    h_dst[j] = h_t;
-                }
+                inferenceStep(x_proj, rec, c_prev, h_prev, h_dst);
             } else {
                 const ca = &cache.?;
                 for (0..H) |j| {
@@ -332,7 +368,7 @@ pub fn lstm1dForward(
         }
     }
 
-    return .{ .h_out = h_out, .cache = cache };
+    return cache;
 }
 
 /// Exact analytical BPTT for a single-direction LSTM.
@@ -510,6 +546,7 @@ pub fn vgslLstmForwardWithOptions(
 
     const hid = fwd_w.hidden_size;
     const out_c = if (dir == .bidirectional) 2 * hid else hid;
+    const output_steps = if (summarize) 1 else seq_len;
     const out_h = if (axis == .y and summarize) 1 else H;
     const out_w = if (axis == .x and summarize) 1 else W;
 
@@ -521,10 +558,10 @@ pub fn vgslLstmForwardWithOptions(
     switch (dir) {
         .forward, .reverse => {
             const rev = dir == .reverse;
-            const res = try lstm1dForward(allocator, x_seq, b_seq, seq_len, fwd_w, rev, need_cache);
+            const res = try forwardSequences(allocator, x_seq, b_seq, seq_len, fwd_w, rev, need_cache, summarize);
             defer allocator.free(res.h_out);
             if (cache) |*ca| ca.fwd = res.cache;
-            unpackSeqToNchw(res.h_out, b_seq, seq_len, hid, 0, N, other_dim, axis, summarize, rev, &out);
+            unpackSeqToNchw(res.h_out, output_steps, hid, 0, N, other_dim, axis, &out);
         },
         .bidirectional => {
             // Run forward & reverse passes concurrently on 2 cores for single-line OCR inference!
@@ -538,11 +575,12 @@ pub fn vgslLstmForwardWithOptions(
                     b_seq: usize,
                     seq_len: usize,
                     w: LstmWeights,
+                    summary: bool,
                     h_out: ?[]f32 = null,
                     failed: bool = false,
 
                     fn run(self: *@This()) void {
-                        const res = lstm1dForward(self.alloc, self.x_seq, self.b_seq, self.seq_len, self.w, true, false) catch {
+                        const res = forwardSequences(self.alloc, self.x_seq, self.b_seq, self.seq_len, self.w, true, false, self.summary) catch {
                             self.failed = true;
                             return;
                         };
@@ -555,9 +593,10 @@ pub fn vgslLstmForwardWithOptions(
                     .b_seq = b_seq,
                     .seq_len = seq_len,
                     .w = bwd_w.?,
+                    .summary = summarize,
                 };
                 if (std.Thread.spawn(.{}, BwdTask.run, .{&task})) |th| {
-                    const f_res = lstm1dForward(allocator, x_seq, b_seq, seq_len, fwd_w, false, false) catch |err| {
+                    const f_res = forwardSequences(allocator, x_seq, b_seq, seq_len, fwd_w, false, false, summarize) catch |err| {
                         th.join();
                         if (task.h_out) |ho| worker_alloc.free(ho);
                         return err;
@@ -567,24 +606,24 @@ pub fn vgslLstmForwardWithOptions(
                     defer if (task.h_out) |ho| worker_alloc.free(ho);
                     if (task.failed or task.h_out == null) return error.OutOfMemory;
 
-                    unpackSeqToNchw(f_res.h_out, b_seq, seq_len, hid, 0, N, other_dim, axis, summarize, false, &out);
-                    unpackSeqToNchw(task.h_out.?, b_seq, seq_len, hid, hid, N, other_dim, axis, summarize, true, &out);
+                    unpackSeqToNchw(f_res.h_out, output_steps, hid, 0, N, other_dim, axis, &out);
+                    unpackSeqToNchw(task.h_out.?, output_steps, hid, hid, N, other_dim, axis, &out);
                     return .{ .out = out, .cache = null };
                 } else |_| {
                     // Thread spawn failed (resource limits): fall through seamlessly to sequential path.
                 }
             }
 
-            const f_res = try lstm1dForward(allocator, x_seq, b_seq, seq_len, fwd_w, false, need_cache);
+            const f_res = try forwardSequences(allocator, x_seq, b_seq, seq_len, fwd_w, false, need_cache, summarize);
             defer allocator.free(f_res.h_out);
             if (cache) |*ca| ca.fwd = f_res.cache;
 
-            const b_res = try lstm1dForward(allocator, x_seq, b_seq, seq_len, bwd_w.?, true, need_cache);
+            const b_res = try forwardSequences(allocator, x_seq, b_seq, seq_len, bwd_w.?, true, need_cache, summarize);
             defer allocator.free(b_res.h_out);
             if (cache) |*ca| ca.bwd = b_res.cache;
 
-            unpackSeqToNchw(f_res.h_out, b_seq, seq_len, hid, 0, N, other_dim, axis, summarize, false, &out);
-            unpackSeqToNchw(b_res.h_out, b_seq, seq_len, hid, hid, N, other_dim, axis, summarize, true, &out);
+            unpackSeqToNchw(f_res.h_out, output_steps, hid, 0, N, other_dim, axis, &out);
+            unpackSeqToNchw(b_res.h_out, output_steps, hid, hid, N, other_dim, axis, &out);
         },
     }
 
@@ -593,19 +632,15 @@ pub fn vgslLstmForwardWithOptions(
 
 fn unpackSeqToNchw(
     h_seq: []const f32,
-    b_seq: usize,
     seq_len: usize,
     hid: usize,
     c_offset: usize,
     N: usize,
     other_dim: usize,
     axis: Axis,
-    summarize: bool,
-    reverse: bool,
     out: *Tensor,
 ) void {
-    _ = b_seq;
-    if (N == 1 and other_dim == 1 and axis == .x and !summarize) {
+    if (N == 1 and other_dim == 1 and axis == .x) {
         const W = seq_len;
         for (0..hid) |c| {
             const dst_row = out.data[(c_offset + c) * W .. (c_offset + c + 1) * W];
@@ -616,19 +651,11 @@ fn unpackSeqToNchw(
     for (0..N) |n| {
         for (0..other_dim) |o| {
             const b_idx = n * other_dim + o;
-            if (summarize) {
-                const pick_t = if (reverse) 0 else (seq_len - 1);
-                const src = h_seq[(b_idx * seq_len + pick_t) * hid ..][0..hid];
-                const h_i = if (axis == .x) o else 0;
-                const w_i = if (axis == .x) 0 else o;
+            for (0..seq_len) |t| {
+                const src = h_seq[(b_idx * seq_len + t) * hid ..][0..hid];
+                const h_i = if (axis == .x) o else t;
+                const w_i = if (axis == .x) t else o;
                 for (0..hid) |c| out.ptr(n, c_offset + c, h_i, w_i).* = src[c];
-            } else {
-                for (0..seq_len) |t| {
-                    const src = h_seq[(b_idx * seq_len + t) * hid ..][0..hid];
-                    const h_i = if (axis == .x) o else t;
-                    const w_i = if (axis == .x) t else o;
-                    for (0..hid) |c| out.ptr(n, c_offset + c, h_i, w_i).* = src[c];
-                }
             }
         }
     }
@@ -821,4 +848,98 @@ test "LSTM releases partial weights and activation caches on allocation failure"
             defer out.cache.?.deinit(a);
         }
     }.run, .{});
+}
+
+test "batched and individual LSTM inference agree across vector and scalar lanes" {
+    const a = std.testing.allocator;
+    const H = gemm.VecLen + 1;
+    var w = try LstmWeights.init(a, 1, H);
+    defer w.deinit(a);
+    w.zero();
+    for (0..4 * H) |j| {
+        w.w_ih[j] = @as(f32, @floatFromInt(j + 1)) / 64;
+        w.w_hh[j * H + (j % H)] = 0.5;
+        w.b_ih[j] = 0.25;
+        w.b_hh[j] = -0.125;
+    }
+    const x = [_]f32{ -1, 0, 0.5, 1, 0.5, -1 };
+    for ([_]bool{ false, true }) |reverse| {
+        const batch = try lstm1dForward(a, &x, 2, 3, w, reverse, false);
+        defer a.free(batch.h_out);
+        for (0..2) |b| {
+            const one = try lstm1dForward(a, x[b * 3 ..][0..3], 1, 3, w, reverse, false);
+            defer a.free(one.h_out);
+            try std.testing.expectEqualSlices(f32, one.h_out, batch.h_out[b * 3 * H ..][0 .. 3 * H]);
+        }
+    }
+}
+
+test "wide LSTM batches fit bounded scratch and retain every reverse step" {
+    const a = std.testing.allocator;
+    const sequences = 399;
+    const steps = 64;
+    const hidden = 8;
+    var w = try LstmWeights.init(a, 1, hidden);
+    defer w.deinit(a);
+    var prng = std.Random.DefaultPrng.init(1197);
+    const random = prng.random();
+    const x = try a.alloc(f32, sequences * steps);
+    defer a.free(x);
+    for ([_][]f32{ w.w_ih, w.w_hh, w.b_ih, w.b_hh, x }) |buf| {
+        for (buf) |*v| v.* = random.float(f32) - 0.5;
+    }
+    const expected = try a.alloc(f32, x.len * hidden);
+    defer a.free(expected);
+    _ = try runLstmBatch(a, x, sequences, steps, w, true, false, false, expected);
+
+    // The original 399 x 64 x 32 projection alone needs over 3 MiB.
+    // This budget must also accommodate all 399 output sequences.
+    const storage = try a.alloc(f32, 3 * 1024 * 1024 / @sizeOf(f32));
+    defer a.free(storage);
+    var fba = std.heap.FixedBufferAllocator.init(std.mem.sliceAsBytes(storage));
+    const result = try lstm1dForward(fba.allocator(), x, sequences, steps, w, true, false);
+    defer fba.allocator().free(result.h_out);
+    try std.testing.expect(result.cache == null);
+    for (expected, result.h_out) |want, got| try std.testing.expectApproxEqAbs(want, got, 1e-6);
+}
+
+test "bidirectional summaries retain each direction's final state and full training history" {
+    const a = std.testing.allocator;
+    const hidden = 8;
+    var w = try LstmWeights.init(a, 1, hidden);
+    defer w.deinit(a);
+    const x = try Tensor.init(a, .{ .n = 2, .c = 1, .h = 9, .w = 32 });
+    defer x.deinit(a);
+    var prng = std.Random.DefaultPrng.init(598);
+    const random = prng.random();
+    for ([_][]f32{ w.w_ih, w.w_hh, w.b_ih, w.b_hh, x.data }) |buf| {
+        for (buf) |*v| v.* = random.float(f32) - 0.5;
+    }
+
+    for ([_]Axis{ .x, .y }) |axis| {
+        for ([_]bool{ false, true }) |training| {
+            const full = try vgslLstmForward(a, x, w, w, .bidirectional, axis, false, training);
+            defer full.out.deinit(a);
+            defer if (full.cache) |cache| cache.deinit(a);
+            const summary = try vgslLstmForwardWithOptions(a, x, w, w, .bidirectional, axis, true, training, true);
+            defer summary.out.deinit(a);
+            defer if (summary.cache) |cache| cache.deinit(a);
+            if (training) {
+                try std.testing.expectEqualSlices(f32, full.cache.?.fwd.?.h_all, summary.cache.?.fwd.?.h_all);
+                try std.testing.expectEqualSlices(f32, full.cache.?.bwd.?.h_all, summary.cache.?.bwd.?.h_all);
+            }
+            const shape = summary.out.shape;
+            for (0..shape.n) |n| {
+                for (0..shape.c) |c| {
+                    for (0..shape.h) |h| {
+                        for (0..shape.w) |col| {
+                            const y = if (axis == .y and c < hidden) x.shape.h - 1 else h;
+                            const xpos = if (axis == .x and c < hidden) x.shape.w - 1 else col;
+                            try std.testing.expectEqual(full.out.at(n, c, y, xpos), summary.out.at(n, c, h, col));
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
