@@ -161,3 +161,27 @@ No page lost matches at either threshold. Geometry-only peak memory fell
 from 37.3 to 28.4 MiB and elapsed time was 2.21 and 2.25 seconds respectively
 on a busy host. The largest misses are Arnold (3/159 at 0.50, two tightly
 set columns with marginalia) and Aventinus (2/49, a branching diagram).
+
+### Divider sensitivity
+
+The first TIFF run above exposed a second failure. Arnold's divider had
+125 votes out of 200 sampled rows, above the 90-vote threshold. The
+detector expanded through whitespace to neighboring text peaks with fewer
+than 90 votes, then rejected the apparent width of the combined bars.
+Requiring each disjoint bar to qualify independently changed only Arnold
+among the ten annotated scans. This is now a development result.
+
+| Arnold | Before | After |
+|---|---:|---:|
+| Detected lines | 67 | 142 |
+| Matched at 0.50 | 3 | 137 |
+| Matched at 0.75 | 1 | 113 |
+| CER | 4338/5965 (72.72%) | 2517/5965 (42.20%) |
+| WER | 1014/1079 (93.98%) | 801/1079 (74.24%) |
+
+Neither result was exact. The same raw line reader processed the two sets
+of crops in 73 and 99 seconds on a loaded host, with a 57.7 MiB peak in
+both runs. The six TIFFs together now give 233/325 matches at 0.50 and
+138/325 at 0.75. The spanning title is split between columns and small
+side notes are often merged with the body. Preserving headings and
+identifying separate note regions are the next reading-order issues.
