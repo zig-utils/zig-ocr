@@ -84,3 +84,36 @@ newline removed, and use the same block settings as above.
 3. Profile modern-print on long columns. Its updated run still has 168 more
    character edits than the English model. Collect additional scripts and
    layouts before drawing broader accuracy conclusions.
+
+## Skew sensitivity
+
+```sh
+python3 bench/unlv.py "$data" --model eng.traineddata --deskew
+python3 bench/unlv.py "$data" --model eng.traineddata --deskew --tilt 2
+python3 bench/unlv.py "$data" --model eng.traineddata --deskew --tilt -2
+OMP_THREAD_LIMIT=1 python3 bench/unlv.py "$data" --model eng.traineddata --engine tesseract --tilt 2
+```
+
+A nonzero tilt adds white margins of at least 50 pixels to avoid clipping
+and applies a clockwise bilinear rotation with Pillow. The engine receives
+only the resulting image. These are transformations of the same 20 zones.
+The zero-tilt control uses the original pixels. The references and scoring
+are unchanged. The Zig runs below enable the optional deskewer in both
+versions. The default remains off.
+
+| Tilt | Model and deskewer | Edits on 8071 | Edits on 8087 | CER | Word edits | WER | Exact |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 0° | English, prior | 119 | 103 | 2.78% | 160 | 11.64% | 2 |
+| 0° | English, every row | 112 | 103 | 2.69% | 157 | 11.43% | 2 |
+| +2° | English, prior | 815 | 145 | 12.02% | 335 | 24.38% | 2 |
+| +2° | English, every row | 109 | 105 | 2.68% | 155 | 11.28% | 2 |
+| +2° | Native Tesseract 5.5.4 | 108 | 103 | 2.64% | 132 | 9.61% | 2 |
+| −2° | English, prior | 184 | 145 | 4.12% | 255 | 18.56% | 2 |
+| −2° | English, every row | 121 | 103 | 2.81% | 165 | 12.01% | 2 |
+
+On large pages, sampling every other row and column concentrates the
+zero-angle projection into half the bins. This inflates the sum of squared
+counts at zero, even for skewed pages. Sampling every fourth column on
+every row retains the sample budget and removes the bias. Both pages
+improved at each applied tilt. The +2° case still trails native Tesseract
+by three character edits and 23 word edits.

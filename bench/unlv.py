@@ -1,6 +1,7 @@
 """Score entire UNLV zones, including line segmentation within each zone."""
 import argparse
 import json
+import math
 from pathlib import Path
 import resource
 import subprocess
@@ -8,7 +9,7 @@ import sys
 import tempfile
 import time
 
-from PIL import Image
+from PIL import Image, ImageOps
 from rapidfuzz.distance import Levenshtein
 
 
@@ -25,6 +26,15 @@ def zones(root):
                 if min(x, y) < 0 or min(w, h) <= 0 or x + w > page.width or y + h > page.height:
                     raise ValueError(f"{path}: invalid zone {box}")
                 yield path.stem, text, page.crop((x, y, x + w, y + h)).convert("L")
+
+
+def tilt(image, degrees):
+    """Apply a known clockwise rotation with white margins to avoid clipping."""
+    if degrees == 0:
+        return image
+    extra = max(image.size) * abs(math.sin(math.radians(degrees)))
+    padded = ImageOps.expand(image, max(50, math.ceil(extra / 2)), 255)
+    return padded.rotate(-degrees, resample=Image.Resampling.BILINEAR, fillcolor=255)
 
 
 def native(model, images):
@@ -53,7 +63,7 @@ def recognize(args, folder, images):
     start = time.perf_counter()
     output = subprocess.check_output([
         args.ocr, "read", "--batch", jobs, "--mode", "block", "--threads", "1",
-        "--beam-width", "1", "-m", args.model,
+        "--beam-width", "1", "-m", args.model, *(["--deskew"] if args.deskew else []),
     ])
     elapsed = time.perf_counter() - start
     peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
@@ -83,11 +93,17 @@ def main():
     p.add_argument("--ocr", default="zig-out/bin/ocr")
     p.add_argument("--model", required=True)
     p.add_argument("--engine", choices=("zig", "tesseract"), default="zig")
+    p.add_argument("--deskew", action="store_true", help="enable the Zig page deskewer")
+    p.add_argument("--tilt", type=float, default=0, help="rotate each zone clockwise in degrees")
     args = p.parse_args()
+    if args.deskew and args.engine != "zig":
+        p.error("--deskew is a Zig option")
+    if not math.isfinite(args.tilt):
+        p.error("--tilt must be finite")
     rows = list(zones(args.data))
     if not rows:
         p.error("no UNLV zones found")
-    images = [image for _, _, image in rows]
+    images = [tilt(image, args.tilt) for _, _, image in rows]
     if args.engine == "tesseract":
         texts, elapsed, peak = native(args.model, images)
     else:
@@ -97,9 +113,12 @@ def main():
     pages = {}
     for (page, truth, _), text in zip(rows, texts, strict=True):
         pages.setdefault(page, []).append((truth, text))
-    print(json.dumps(dict(total=score([pair for page in pages.values() for pair in page]),
-                          by_page={k: score(v) for k, v in pages.items()},
-                          seconds=elapsed, peak_mib=peak), indent=2))
+    result = dict(total=score([pair for page in pages.values() for pair in page]),
+                  by_page={k: score(v) for k, v in pages.items()},
+                  seconds=elapsed, peak_mib=peak)
+    if args.tilt or args.deskew:
+        result.update(tilt=args.tilt, deskew=args.deskew)
+    print(json.dumps(result, indent=2))
 
 
 if __name__ == "__main__":
