@@ -21,7 +21,7 @@ const HuffTable = struct {
     max_code: [17]i32 = @splat(-1),
     val_offset: [17]i32 = @splat(0),
 
-    fn build(self: *HuffTable) void {
+    fn build(self: *HuffTable) !void {
         var code: i32 = 0;
         var k: i32 = 0;
         for (1..17) |bits| {
@@ -29,6 +29,8 @@ const HuffTable = struct {
             if (c == 0) {
                 self.max_code[bits] = -1;
             } else {
+                // JPEG reserves the all-ones prefix for padding before a marker.
+                if (code + c >= @as(i32, 1) << @intCast(bits)) return error.InvalidImage;
                 self.val_offset[bits] = k - code;
                 code += c;
                 self.max_code[bits] = code - 1;
@@ -119,38 +121,68 @@ fn extend(v: u16, bits: u5) i32 {
     return iv;
 }
 
-/// Exact 8x8 2D IDCT (separable float reference; fast & exact to +/-1 LSB).
-fn idct8x8(block: *const [64]i32, out: *[64]u8) void {
-    const cos_tbl = comptime blk: {
-        var t: [8][8]f32 = undefined;
-        for (0..8) |u| {
-            const cu: f32 = if (u == 0) @as(f32, 0.3535533905932738) else 0.5;
-            for (0..8) |x| {
-                const angle = @as(f64, @floatFromInt((2 * x + 1) * u)) * std.math.pi / 16.0;
-                t[u][x] = cu * @as(f32, @floatCast(@cos(angle)));
-            }
-        }
-        break :blk t;
-    };
+/// Loeffler 1-D inverse transform, with 13 fractional bits in the
+/// rotation constants. Keep wide intermediates for large quantizers.
+fn inverse1d(comptime T: type, x: [8]@Vector(8, T), comptime shift: comptime_int) [8]@Vector(8, T) {
+    const Lane = @Vector(8, T);
+    const rounding: Lane = @splat(@as(T, 1) << (shift - 1));
+    const dc = (x[0] << @splat(13)) + rounding;
+    if (@reduce(.Or, x[1] | x[2] | x[3] | x[4] | x[5] | x[6] | x[7]) == 0)
+        return @splat(dc >> @splat(shift));
 
-    var tmp: [64]f32 = undefined;
-    for (0..8) |y| {
-        for (0..8) |x| {
-            var sum: f32 = 0;
-            for (0..8) |u| {
-                sum += @as(f32, @floatFromInt(block[y * 8 + u])) * cos_tbl[u][x];
-            }
-            tmp[y * 8 + x] = sum;
-        }
+    const a = dc + (x[4] << @splat(13));
+    const b = dc - (x[4] << @splat(13));
+    const rotation = (x[2] + x[6]) * @as(Lane, @splat(4433));
+    const c = rotation + x[2] * @as(Lane, @splat(6270));
+    const d = rotation - x[6] * @as(Lane, @splat(15137));
+    const even = [4]Lane{ a + c, b + d, b - d, a - c };
+
+    const p = (x[1] + x[7]) * @as(Lane, @splat(7373));
+    const q = (x[3] + x[5]) * @as(Lane, @splat(20995));
+    const sum = (x[1] + x[3] + x[5] + x[7]) * @as(Lane, @splat(9633));
+    const r = sum - (x[3] + x[7]) * @as(Lane, @splat(16069));
+    const s = sum - (x[1] + x[5]) * @as(Lane, @splat(3196));
+    const odd = [4]Lane{
+        @as(Lane, @splat(12299)) * x[1] - p + s,
+        @as(Lane, @splat(25172)) * x[3] - q + r,
+        @as(Lane, @splat(16819)) * x[5] - q + s,
+        @as(Lane, @splat(2446)) * x[7] - p + r,
+    };
+    var result: [8]Lane = undefined;
+    inline for (0..4) |i| {
+        result[i] = (even[i] + odd[i]) >> @splat(shift);
+        result[7 - i] = (even[i] - odd[i]) >> @splat(shift);
     }
-    for (0..8) |y| {
-        for (0..8) |x| {
-            var sum: f32 = 0;
-            for (0..8) |v| {
-                sum += tmp[v * 8 + x] * cos_tbl[v][y];
-            }
-            out[y * 8 + x] = @intFromFloat(std.math.clamp(@round(sum + 128.0), 0.0, 255.0));
-        }
+    return result;
+}
+
+fn idct8x8(block: *const [64]i32, out: *[64]u8) void {
+    // Each intermediate in inverse1d has absolute coefficient sum below
+    // 63,488. With inputs up to 1,024, the rounded column pass produces
+    // at most 31,744, leaving room for the row pass and its rounding bias.
+    var largest: @Vector(8, u32) = @splat(0);
+    inline for (0..8) |i| largest = @max(largest, @abs(@as(@Vector(8, i32), block[i * 8 ..][0..8].*)));
+    if (@reduce(.Max, largest) <= 1024) {
+        transform(i32, block, out);
+    } else {
+        transform(i64, block, out);
+    }
+}
+
+fn transform(comptime T: type, block: *const [64]i32, out: *[64]u8) void {
+    const Lane = @Vector(8, T);
+    // The first pass rounds columns with two fractional bits. Transpose
+    // so the same eight-lane kernel can remove the factor of eight on rows.
+    var rows: [8]Lane = undefined;
+    inline for (0..8) |i| rows[i] = @intCast(@as(@Vector(8, i32), block[i * 8 ..][0..8].*));
+    const first = inverse1d(T, rows, 13 - 2);
+    var cols: [8]Lane = undefined;
+    inline for (0..8) |i| {
+        inline for (0..8) |j| cols[i][j] = first[j][i];
+    }
+    const second = inverse1d(T, cols, 13 + 2 + 3);
+    inline for (0..8) |i| {
+        inline for (0..8) |j| out[i * 8 + j] = @intCast(std.math.clamp(second[j][i] + 128, 0, 255));
     }
 }
 
@@ -245,7 +277,7 @@ pub fn decodeGray(allocator: std.mem.Allocator, bytes: []const u8) !Image.GrayIm
                     if (total > 256 or s + total > seg.len) return error.InvalidImage;
                     @memcpy(tbl.symbols[0..total], seg[s .. s + total]);
                     s += total;
-                    tbl.build();
+                    try tbl.build();
                 }
             },
             0xDD => { // DRI
@@ -313,9 +345,11 @@ pub fn decodeGray(allocator: std.mem.Allocator, bytes: []const u8) !Image.GrayIm
                                 for (0..comp.h_samp) |bh| {
                                     var coeffs: [64]i32 = @splat(0);
                                     const s_dc = try br.decodeHuff(dct);
-                                    if (s_dc > 15) return error.InvalidImage;
+                                    if (s_dc > 11) return error.InvalidImage;
                                     const diff = extend(try br.readBits(@intCast(s_dc)), @intCast(s_dc));
+                                    // Baseline DC uses signed 11-bit precision before differencing.
                                     comp.dc_pred += diff;
+                                    if (comp.dc_pred < -1024 or comp.dc_pred > 1023) return error.InvalidImage;
                                     coeffs[0] = comp.dc_pred * @as(i32, qt[0]);
 
                                     var k: usize = 1;
@@ -325,14 +359,13 @@ pub fn decodeGray(allocator: std.mem.Allocator, bytes: []const u8) !Image.GrayIm
                                         const run = rs >> 4;
                                         const size = rs & 0x0F;
                                         if (size == 0) {
-                                            if (run == 15) {
-                                                k += 16;
-                                                continue;
-                                            }
-                                            break;
+                                            // Only ZRL can encode a nonempty run without a value.
+                                            if (run != 15 or k + 16 > 64) return error.InvalidImage;
+                                            k += 16;
+                                            continue;
                                         }
                                         k += run;
-                                        if (k >= 64) break;
+                                        if (size > 10 or k >= 64) return error.InvalidImage;
                                         const val = extend(try br.readBits(@intCast(size)), @intCast(size));
                                         const zz = zigzag[k];
                                         coeffs[zz] = val * @as(i32, qt[zz]);
@@ -342,7 +375,13 @@ pub fn decodeGray(allocator: std.mem.Allocator, bytes: []const u8) !Image.GrayIm
                                     // Component 0 is luminance (Y) in both grayscale and YCbCr JPEGs!
                                     if (cidx == 0) {
                                         var px8: [64]u8 = undefined;
-                                        idct8x8(&coeffs, &px8);
+                                        if (k == 1) {
+                                            // EOB immediately after DC means a constant block.
+                                            const dc = (@as(i64, coeffs[0]) + 4) >> 3;
+                                            @memset(&px8, @intCast(std.math.clamp(dc + 128, 0, 255)));
+                                        } else {
+                                            idct8x8(&coeffs, &px8);
+                                        }
                                         const bx = @as(u32, @intCast(mx)) * mcu_w + @as(u32, @intCast(bh)) * 8;
                                         const by = @as(u32, @intCast(my)) * mcu_h + @as(u32, @intCast(bv)) * 8;
                                         for (0..8) |py| {
@@ -387,4 +426,75 @@ test "JPEG baseline and restart scans require complete entropy and ordered marke
     try std.testing.expectError(error.InvalidImage, decodeGray(a, basic[0 .. basic.len - 10]));
     restarted[std.mem.indexOf(u8, &restarted, &.{ 255, 208 }).? + 1] = 209;
     try std.testing.expectError(error.InvalidImage, decodeGray(a, &restarted));
+}
+
+test "JPEG luminance matches integer reference rounding on both transform passes" {
+    const a = std.testing.allocator;
+    const image = try decodeGray(a, @embedFile("fixtures/baseline.jpg"));
+    defer image.deinit(a);
+    // libjpeg grayscale output, including eight samples where rounding
+    // only at the end of the full two-dimensional transform differs.
+    try std.testing.expectEqual(@as(u32, 0x0c6703a2), std.hash.Crc32.hash(image.pixels));
+
+    // A half step rounds toward positive infinity even for negative DC.
+    var block: [64]i32 = @splat(0);
+    var pixels: [64]u8 = undefined;
+    for ([_]i32{ -1024, -12, -4, 4, 12, 1023 }, [_]u8{ 0, 127, 128, 129, 130, 255 }) |dc, expected| {
+        block[0] = dc;
+        idct8x8(&block, &pixels);
+        for (pixels) |pixel| try std.testing.expectEqual(expected, pixel);
+    }
+}
+
+test "JPEG narrow and wide inverse transforms agree at the coefficient bound" {
+    var rng = std.Random.DefaultPrng.init(7419);
+    var block: [64]i32 = undefined;
+    var pixels: [64]u8 = undefined;
+    var wide: [64]u8 = undefined;
+    for (0..64) |i| {
+        for (&block) |*v| v.* = if (i < 32) (if (rng.random().boolean()) 1024 else -1024) else rng.random().intRangeAtMost(i32, -1024, 1024);
+        idct8x8(&block, &pixels);
+        transform(i64, &block, &wide);
+        try std.testing.expectEqualSlices(u8, &wide, &pixels);
+    }
+    @memset(&block, 0);
+    block[1] = std.math.maxInt(i32);
+    idct8x8(&block, &pixels);
+    for (pixels, 0..) |value, i| try std.testing.expectEqual(@as(u8, if (i % 8 < 4) 255 else 0), value);
+}
+
+test "baseline JPEG bounds difference categories, absolute DC and AC runs" {
+    // One 8x8 component, a unit quantizer, and one one-bit code per table.
+    const header = [_]u8{ 0xff, 0xd8, 0xff, 0xdb, 0, 67, 0 } ++ @as([64]u8, @splat(1)) ++
+        [_]u8{ 0xff, 0xc0, 0, 11, 8, 0, 8, 0, 8, 1, 1, 0x11, 0, 0xff, 0xc4, 0, 38 };
+    const counts = [_]u8{1} ++ @as([15]u8, @splat(0));
+    const scan = [_]u8{ 0xff, 0xda, 0, 8, 1, 1, 0, 0, 63, 0 };
+    const a = std.testing.allocator;
+    var bytes = header ++ [_]u8{0} ++ counts ++ [_]u8{ 0, 0x10 } ++ counts ++ [_]u8{0} ++ scan ++ [_]u8{ 0x3f, 0xff, 0xd9 };
+    const flat = try decodeGray(a, &bytes);
+    defer flat.deinit(a);
+    for (flat.pixels) |pixel| try std.testing.expectEqual(128, pixel);
+    const ac = header.len + 35;
+    for ([_]u8{ 0x10, 0x0b, 0xf0, 0xf1 }) |invalid| {
+        bytes[ac] = invalid;
+        bytes[bytes.len - 3] = 0;
+        try std.testing.expectError(error.InvalidImage, decodeGray(a, &bytes));
+    }
+    bytes[ac] = 0;
+    // Positive 1024 cannot be the first DC predictor, even though a
+    // difference of that size is allowed between two valid predictors.
+    var large = bytes[0 .. bytes.len - 3].* ++ [_]u8{ 0x40, 0x07, 0xff, 0xd9 };
+    large[header.len + 17] = 11;
+    try std.testing.expectError(error.InvalidImage, decodeGray(a, &large));
+    // The most negative absolute DC value is valid.
+    large[large.len - 4] = 0x3f;
+    large[large.len - 3] = 0xf7;
+    const black = try decodeGray(a, &large);
+    defer black.deinit(a);
+    for (black.pixels) |pixel| try std.testing.expectEqual(0, pixel);
+    large[header.len + 17] = 12;
+    try std.testing.expectError(error.InvalidImage, decodeGray(a, &large));
+    var table: HuffTable = .{};
+    table.counts[0] = 2;
+    try std.testing.expectError(error.InvalidImage, table.build());
 }
