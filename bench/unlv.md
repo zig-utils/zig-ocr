@@ -146,3 +146,49 @@ The peak RSS was approximately 8 MiB in both cases.
 The optimized small CLI took 2.74, 2.99 and 2.68 seconds at 0°, +2° and
 −2° respectively. Peak RSS ranged from 21.2 to 21.9 MiB. Host load varied during
 these single runs, limiting runtime comparisons.
+
+## Removing fragments of neighboring lines
+
+The padding around a detected line can include ink from adjacent lines.
+Counting that ink in the tight crop shrinks the target text at model input.
+In `f2e425e` the page cleaner looks for a projection valley near a clipped
+edge and follows a continuous path through paper. A path cannot split an
+eight-connected stroke. If no path exists the edge stays intact. This
+changes neither the public segmentation boxes nor standalone line mode.
+
+The baseline is `3bc00a4`. The English CLI used the commands above. For
+modern-print, the comparison replays the segmented and cleaned line PNGs
+in greedy line mode, caching identical inputs and joining lines in order.
+The original replay matched the earlier block results. All rows have two
+exact zones out of 20.
+
+| Reader | Edits on 8071 | Edits on 8087 | CER | Word edits | WER |
+|---|---:|---:|---:|---:|---:|
+| English before | 117 | 103 | 2.76% | 162 | 11.79% |
+| English after | 88 | 102 | 2.38% | 132 | 9.61% |
+| Modern-print before | 266 | 122 | 4.86% | 255 | 18.56% |
+| Modern-print after | 104 | 113 | 2.72% | 150 | 10.92% |
+| English after, deskew 0° | 95 | 102 | 2.47% | 137 | 9.97% |
+| English after, deskew +2° | 92 | 104 | 2.45% | 142 | 10.33% |
+| English after, deskew −2° | 106 | 100 | 2.58% | 146 | 10.63% |
+
+Without deskew, six English zones improved in character distance and
+14 were unchanged. With deskew, 8087 gained one character error at +2°.
+Native Tesseract still leads on the unrotated zones by five character and
+15 word edits. Across three interleaved runs per version of segmentation,
+cleaning and PNG export stages, median user CPU time went from 0.40 to
+0.41 seconds and maximum RSS from 8.3 to 8.7 MiB. Full CLI runs with
+second-stage optimization disabled took 9.7–12.8 seconds and peaked at
+18.9–24.7 MiB. These timings use different compiler settings from the
+preceding section.
+
+On the [OCR-D historical pages](ocrd.md), replaying all detected lines in
+automatic segmentation order with deu_latf reduced character edits from
+5015 to 4874 and word edits from 1483 to 1430 on the six TIFFs. On the four
+JPEGs with line annotations, edits went from 1726 to 1724 and word edits
+from 401 to 402. No page was exact. Aventinus gained five character errors
+and Clauren one word error. This diagnostic includes reading order,
+marginalia and unannotated figure labels. Gerstner alone accounts for
+1139 edits against a reference containing only a heading and plate number.
+Preserving diagram labels while separating illustrations from text and
+resolving side notes on Arnold take priority for historical layout.
