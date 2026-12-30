@@ -75,6 +75,8 @@ fn decodeAt(allocator: std.mem.Allocator, bytes: []const u8, endian: std.builtin
     var height: u32 = 0;
     var depths: std.ArrayList(u32) = .empty;
     defer depths.deinit(allocator);
+    var formats: std.ArrayList(u32) = .empty;
+    defer formats.deinit(allocator);
     var planar: u32 = 1;
     var compression: u32 = 1;
     var fill_order: u32 = 1;
@@ -110,6 +112,7 @@ fn decodeAt(allocator: std.mem.Allocator, bytes: []const u8, endian: std.builtin
             278 => rows_per_strip = val,
             279 => try readTagArray(allocator, bytes, entry, ftype, fcount, endian, &strip_counts),
             317 => predictor = val,
+            339 => try readTagArray(allocator, bytes, entry, ftype, fcount, endian, &formats),
             338 => {
                 if (extra != null or ftype != 3 or fcount != 1) return error.UnsupportedFormat;
                 extra = switch (val) {
@@ -140,7 +143,9 @@ fn decodeAt(allocator: std.mem.Allocator, bytes: []const u8, endian: std.builtin
     for (depths.items) |bits| if (bits != bps) return error.UnsupportedFormat;
     if (bps == 1 and (spp != 1 or predictor != 1)) return error.UnsupportedFormat;
     if (strip_offsets.items.len != 1 + (height - 1) / rows_per_strip) return error.InvalidImage;
-    if (bps != 1 and bps != 8) return error.UnsupportedFormat;
+    if (bps != 1 and bps != 8 and bps != 16) return error.UnsupportedFormat;
+    if (formats.items.len != 0 and formats.items.len != spp) return error.InvalidImage;
+    for (formats.items) |format| if (format != 1) return error.UnsupportedFormat;
 
     if (compression == 4 and (bps != 1 or group4_options != 0 or (fill_order != 1 and fill_order != 2))) return error.UnsupportedFormat;
 
@@ -148,8 +153,9 @@ fn decodeAt(allocator: std.mem.Allocator, bytes: []const u8, endian: std.builtin
     var out = try Image.GrayImage.init(allocator, width, height);
     errdefer out.deinit(allocator);
 
-    const row_bytes: usize = if (bps == 1) (@as(usize, width) + 7) / 8 else @as(usize, width) * spp;
-    const scratch = try allocator.alloc(u8, if (predictor == 2) row_bytes else 0);
+    const samples: usize = @as(usize, width) * spp;
+    const row_bytes = (samples * bps + 7) / 8;
+    const scratch = try allocator.alloc(u8, if (predictor == 2 or bps == 16) samples else 0);
     defer allocator.free(scratch);
     var y_cursor: u32 = 0;
 
@@ -184,7 +190,10 @@ fn decodeAt(allocator: std.mem.Allocator, bytes: []const u8, endian: std.builtin
 
         for (0..rows_in_strip) |ry| {
             const raw = decoded[ry * row_bytes ..][0..row_bytes];
-            const srow = if (predictor == 2) blk: {
+            const srow = if (bps == 16) blk: {
+                reduce16(raw, scratch, spp, endian, predictor == 2);
+                break :blk scratch;
+            } else if (predictor == 2) blk: {
                 // Restore horizontal differences per channel without modifying
                 // the caller's input or copying an entire uncompressed strip.
                 @memcpy(scratch[0..spp], raw[0..spp]);
@@ -219,6 +228,25 @@ fn decodeAt(allocator: std.mem.Allocator, bytes: []const u8, endian: std.builtin
 
     if (y_cursor != height) return error.InvalidImage;
     return out;
+}
+
+// Keep the high byte as for 16-bit PNG. Differences must be accumulated
+// at full precision first because the low byte can carry into the high byte.
+fn reduce16(raw: []const u8, dst: []u8, spp: usize, endian: std.builtin.Endian, predict: bool) void {
+    if (!predict) {
+        const high: usize = if (endian == .little) 1 else 0;
+        for (dst, 0..) |*value, i| value.* = raw[2 * i + high];
+        return;
+    }
+    var previous: [4]u16 = @splat(0);
+    var i: usize = 0;
+    while (i < dst.len) : (i += spp) {
+        for (0..spp) |channel| {
+            const index = i + channel;
+            previous[channel] +%= readU16(raw[2 * index ..][0..2], endian);
+            dst[index] = @truncate(previous[channel] >> 8);
+        }
+    }
 }
 
 fn decodePackBits(allocator: std.mem.Allocator, src: []const u8, expected: usize) ![]u8 {
@@ -414,6 +442,15 @@ test "TIFF decoder handles synthetic uncompressed grayscale TIFF" {
     try std.testing.expectEqual(@as(u32, 4), img.width);
     try std.testing.expectEqual(@as(u32, 2), img.height);
     try std.testing.expectEqual(@as(u8, 80), img.at(3, 1));
+
+    // Reinterpret the same eight bytes as a single 16-bit grayscale row.
+    buf.items[10 + 12 + 8] = 1;
+    buf.items[10 + 2 * 12 + 8] = 16;
+    const high = try decodeGrayPage(a, buf.items, 0);
+    defer high.deinit(a);
+    try std.testing.expectEqualSlices(u8, &.{ 20, 40, 60, 80 }, high.pixels);
+    buf.items[10 + 12 + 8] = 2;
+    try std.testing.expectError(error.InvalidImage, decodeGrayPage(a, buf.items, 0));
 }
 
 test "TIFF RGB depths, planar layout and missing strips" {
@@ -519,5 +556,19 @@ test "TIFF horizontal predictor restores each RGB row without copying the strip"
     for (0..height) |y| {
         try std.testing.expectEqualSlices(u8, &.{ 76, 150 }, img.row(@intCast(y)));
         try std.testing.expectEqual(1, bytes[header + 6 * y + 3]);
+    }
+}
+
+test "16-bit TIFF horizontal prediction carries low bytes independently per sample" {
+    // Two RGB pixels. The second pixel wraps red and carries into green.
+    const samples = [_]u16{ 0xffff, 0x12ff, 0x80aa, 1, 2, 0xff00 };
+    for ([_]std.builtin.Endian{ .little, .big }) |endian| {
+        var raw: [12]u8 = undefined;
+        for (samples, 0..) |sample, i| std.mem.writeInt(u16, raw[2 * i ..][0..2], sample, endian);
+        var dst: [6]u8 = undefined;
+        reduce16(&raw, &dst, 3, endian, false);
+        try std.testing.expectEqualSlices(u8, &.{ 255, 18, 128, 0, 0, 255 }, &dst);
+        reduce16(&raw, &dst, 3, endian, true);
+        try std.testing.expectEqualSlices(u8, &.{ 255, 18, 128, 0, 19, 127 }, &dst);
     }
 }
