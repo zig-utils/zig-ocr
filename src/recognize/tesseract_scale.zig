@@ -24,7 +24,9 @@ pub fn linear(a: std.mem.Allocator, image: GrayImage, w: u32, h: u32) !GrayImage
     const xs = Axis.init(image.width, w);
     const ys = Axis.init(image.height, h);
     // The dedicated 2x and 4x paths use shifts with no rounding bias.
-    const bias: u32 = if (h == 2 * image.height or h == 4 * image.height) 0 else 128;
+    const double = h == 2 * image.height and w == 2 * image.width;
+    const quadruple = h == 4 * image.height and w == 4 * image.width;
+    const bias: u32 = if (double or quadruple) 0 else 128;
     for (0..h) |y| {
         const y0, const y1, const fy = ys.at(y);
         const top = image.row(y0);
@@ -233,4 +235,22 @@ test "stroke weight distinguishes heavy stems from a rule and fine type" {
         }
         try std.testing.expectEqual(ink == 0, heavyInk(src).?);
     }
+}
+
+test "anisotropic scaling rounds even at double or quadruple height" {
+    const a = std.testing.allocator;
+    var pixels = [_]u8{ 0, 1, 2, 3, 3, 2, 1, 0 };
+    const src: GrayImage = .{ .width = 4, .height = 2, .pixels = &pixels };
+    // Leptonica pixScaleGrayLI uses a truncated mean only when both
+    // axes select the same specialized integer enlargement.
+    const wide = try linear(a, src, 12, 4);
+    defer wide.deinit(a);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 3 }, wide.row(0));
+    try std.testing.expectEqualSlices(u8, &@as([12]u8, @splat(2)), wide.row(1));
+    const tall = try linear(a, src, 8, 8);
+    defer tall.deinit(a);
+    try std.testing.expectEqual(1, tall.row(1)[0]);
+    const uniform = try linear(a, src, 16, 8);
+    defer uniform.deinit(a);
+    try std.testing.expectEqual(0, uniform.row(1)[0]);
 }
