@@ -1165,6 +1165,86 @@ pub const CleanedLine = struct {
     pad_y: u32 = 0,
 };
 
+// A projection valley marks the approximate separator. Follow a path
+// through the paper to avoid cutting ascenders or descenders that extend
+// beyond it. Each step moves at most one row up or down.
+fn clearClippedLine(a: std.mem.Allocator, img: *Image.GrayImage, comptime bottom: bool) !void {
+    const limit = img.height / 3;
+    const edge = if (bottom) img.height - 1 else 0;
+    const edge_row = img.row(edge);
+    var coverage: u32 = 0;
+    var runs: u32 = 0;
+    var ink = false;
+    for (edge_row) |px| {
+        coverage += @intFromBool(px < 200);
+        runs += @intFromBool(px < 200 and !ink);
+        ink = px < 200;
+    }
+    // Require a band of clipped text. Spare isolated punctuation,
+    // sparse noise and single rules. Look for a fourfold fall in ink
+    // within the outer third, keeping the center for the target line.
+    if (runs < 3 or coverage * 32 < img.width) return;
+    var low: u32 = 0;
+    var minimum = coverage;
+    for (1..limit) |depth| {
+        const d: u32 = @intCast(depth);
+        const row = img.row(if (bottom) edge - d else d);
+        var count: u32 = 0;
+        for (row) |pixel| count += @intFromBool(pixel < 200);
+        if (count < minimum) {
+            minimum = count;
+            low = d;
+            if (minimum == 0) break;
+        }
+    }
+    if (4 * minimum > coverage) return;
+    if (minimum == 0) {
+        const y = if (bottom) img.height - low else 0;
+        @memset(img.pixels[y * img.width ..][0 .. low * img.width], 255);
+        return;
+    }
+
+    // An unreachable pixel blocks the path. Every finite cost is bounded
+    // by width * limit, at most one third of the image pixel count.
+    const blocked = std.math.maxInt(u32);
+    const costs = try a.alloc(u32, limit * 2);
+    defer a.free(costs);
+    const from = try a.alloc(i8, limit * img.width);
+    defer a.free(from);
+    var prev = costs[0..limit];
+    var next = costs[limit..];
+    @memset(prev, 0);
+    for (0..img.width) |x| {
+        var reachable = false;
+        for (0..limit) |d| {
+            const row: u32 = @intCast(d);
+            next[d] = blocked;
+            if (img.row(if (bottom) edge - row else row)[x] < 200) continue;
+            // A diagonal step must also pass through paper at one of the
+            // two corners, or it would split an 8-connected stroke.
+            var best = d;
+            if (d > 0 and prev[d - 1] < prev[best] and
+                (prev[d] != blocked or img.row(if (bottom) edge - (row - 1) else row - 1)[x] >= 200)) best = d - 1;
+            if (d + 1 < limit and prev[d + 1] < prev[best] and
+                (prev[d] != blocked or img.row(if (bottom) edge - (row + 1) else row + 1)[x] >= 200)) best = d + 1;
+            if (prev[best] == blocked) continue;
+            reachable = true;
+            next[d] = prev[best] + @max(row, low) - @min(row, low);
+            from[x * limit + d] = if (best == d) 0 else if (best < d) -1 else 1;
+        }
+        if (!reachable) return;
+        std.mem.swap([]u32, &prev, &next);
+    }
+    var depth = std.mem.indexOfMin(u32, prev);
+    var x = img.width;
+    while (x > 0) {
+        x -= 1;
+        for (0..depth) |d| img.rowMut(if (bottom) edge - @as(u32, @intCast(d)) else @intCast(d))[x] = 255;
+        const step = from[x * limit + depth];
+        if (step < 0) depth -= 1 else if (step > 0) depth += 1;
+    }
+}
+
 pub fn cleanSegmentedPageLineDetailed(allocator: std.mem.Allocator, src: Image.GrayImage) !?CleanedLine {
     if (src.width < 12 or src.height < 8) return .{ .image = try src.clone(allocator) };
 
@@ -1199,6 +1279,16 @@ pub fn cleanSegmentedPageLineDetailed(allocator: std.mem.Allocator, src: Image.G
         lut[i] = if (t >= 0.85) 255 else @intFromFloat(std.math.clamp(@round(t * (245.0 / 0.85)), 0.0, 255.0));
     }
     for (work.pixels) |*px| px.* = lut[px.*];
+
+    if (bg >= 110 and src.width >= src.height) {
+        var line = Image.GrayImage{
+            .width = src.width,
+            .height = src.height,
+            .pixels = work.pixels[8 * src.width ..][0..src.pixels.len],
+        };
+        try clearClippedLine(allocator, &line, false);
+        try clearClippedLine(allocator, &line, true);
+    }
 
     // Tight vertical & horizontal crop around real dark text ink (< 200).
     var min_y: u32 = work.height;
@@ -1682,4 +1772,63 @@ test "segmented line tracks asymmetric trim and replacement padding" {
     try std.testing.expectEqual(37, line.origin_x);
     try std.testing.expectEqual(7, line.origin_y);
     try std.testing.expectEqual(50, line.image.width - 2 * line.pad_x);
+}
+
+test "page line separator follows paper between overlapping ascenders and descenders" {
+    const a = std.testing.allocator;
+    inline for (.{ false, true }) |bottom| {
+        var img = try Image.GrayImage.initFill(a, 48, 30, 255);
+        defer img.deinit(a);
+        for (0..img.height) |d| {
+            const row = img.rowMut(@intCast(if (bottom) img.height - 1 - d else d));
+            if (d < 3) for (0..3) |i| {
+                @memset(row[i * 12 + 2 ..][0..6], 0);
+            };
+            if (d <= 5) @memset(row[3..5], 0);
+            if (d >= 4 and d < 16) @memset(row[21..23], 0);
+            if (d >= 12 and d < 20) @memset(row[2..40], 0);
+            if (d == 4) @memset(row[39..41], 0); // Detached mark on the target side.
+        }
+        try clearClippedLine(a, &img, bottom);
+        for (0..img.height) |d| {
+            const row = img.row(@intCast(if (bottom) img.height - 1 - d else d));
+            for (row, 0..) |px, x| {
+                const keep = (d >= 4 and d < 16 and x >= 21 and x < 23) or
+                    (d >= 12 and d < 20 and x >= 2 and x < 40) or
+                    (d == 4 and x >= 39 and x < 41);
+                try std.testing.expectEqual(@as(u8, if (keep) 0 else 255), px);
+            }
+        }
+    }
+}
+
+test "page line separator preserves diagonal strokes and isolated edge marks" {
+    const a = std.testing.allocator;
+    var img = try Image.GrayImage.initFill(a, 48, 30, 255);
+    defer img.deinit(a);
+    @memset(img.rowMut(0)[4..7], 0);
+    @memset(img.rowMut(0)[24..27], 0);
+    try clearClippedLine(a, &img, false);
+    try std.testing.expectEqual(0, img.row(0)[5]);
+    for (0..16) |y| img.rowMut(@intCast(y))[10 + y] = 0;
+    const before = try img.clone(a);
+    defer before.deinit(a);
+    try clearClippedLine(a, &img, false);
+    try std.testing.expectEqualSlices(u8, before.pixels, img.pixels);
+}
+
+test "segmented page line removes clipped letters across a blank row but keeps sparse marks" {
+    const a = std.testing.allocator;
+    var img = try Image.GrayImage.initFill(a, 240, 36, 255);
+    defer img.deinit(a);
+    for (0..3) |i| {
+        const x = 40 * i + 16;
+        for (0..4) |y| @memset(img.rowMut(@intCast(y))[x..][0..8], 0);
+        for (9..26) |y| @memset(img.rowMut(@intCast(y))[x..][0..12], 0);
+        img.rowMut(35)[x] = 0;
+    }
+    const line = (try cleanSegmentedPageLineDetailed(a, img)).?;
+    defer line.image.deinit(a);
+    try std.testing.expectEqual(9, line.origin_y);
+    try std.testing.expectEqual(27, line.image.height - 2 * line.pad_y);
 }
