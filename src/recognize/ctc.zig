@@ -685,7 +685,10 @@ pub fn decode(
 
 const Beam = struct {
     ids: []u32,
+    // Candidates borrow a live prefix until pruning. A repeat replaces
+    // the last span, an extension appends one, and a blank has no tail.
     spans: []CharSpan,
+    tail: ?CharSpan = null,
     p_blank: f32,
     p_non_blank: f32,
     lm_score: f32,
@@ -758,18 +761,18 @@ fn decodePrefixBeam(
             const p_total = logAddExp(beam.p_blank, beam.p_non_blank);
             const last_id: u32 = if (beam.ids.len > 0) beam.ids[beam.ids.len - 1] else 0;
             if (book == null or book.?.canFinish(beam.states, remaining, true)) {
-                try mergeBeam(sa, &index, &next_beams, beam.ids, beam.spans, p_total + row[0], -std.math.inf(f32), beam.lm_score, beam.states);
+                try mergeBeam(sa, &index, &next_beams, beam.ids, beam.spans, null, p_total + row[0], -std.math.inf(f32), beam.lm_score, beam.states);
             }
             // Repeating a frame does not advance the code, even when the
             // next component of the token has the same class.
             if (last_id != 0 and beam.p_non_blank > -std.math.inf(f32) and
                 (book == null or book.?.canFinish(beam.states, remaining, false)))
             {
-                const same = try sa.dupe(CharSpan, beam.spans);
-                const last = &same[same.len - 1];
+                const n = beam.spans.len - 1;
+                var last = beam.spans[n];
                 last.end_t = t_u32;
                 last.prob = @max(last.prob, exps[last_id]);
-                try mergeBeam(sa, &index, &next_beams, beam.ids, same, -std.math.inf(f32), beam.p_non_blank + row[last_id], beam.lm_score, beam.states);
+                try mergeBeam(sa, &index, &next_beams, beam.ids, beam.spans[0..n], last, -std.math.inf(f32), beam.p_non_blank + row[last_id], beam.lm_score, beam.states);
             }
             // Rank *legal* extensions per prefix. An invalid class must not
             // displace the only possible continuation from the shortlist.
@@ -779,14 +782,14 @@ fn decodePrefixBeam(
                 if (source == -std.math.inf(f32)) continue;
                 const states = if (book) |b| try b.advance(sa, beam.states, cand.c) else beam.states;
                 const ext = try appendId(sa, beam.ids, cand.c);
-                const ext_sp = try appendSpan(sa, beam.spans, .{ .label = cand.c, .start_t = t_u32, .end_t = t_u32, .prob = exps[cand.c] });
+                const tail = CharSpan{ .label = cand.c, .start_t = t_u32, .end_t = t_u32, .prob = exps[cand.c] };
                 var lm = beam.lm_score;
                 if (opts.lexicon) |lex| {
                     if (book) |b| {
                         if (states[0] == 0) lm = try scoreTokens(sa, lex, b, ext, false);
                     } else lm += try scoreLexiconExtension(sa, lex, codec, ext, cand.c);
                 }
-                try mergeBeam(sa, &index, &next_beams, ext, ext_sp, -std.math.inf(f32), source + cand.lp, lm, states);
+                try mergeBeam(sa, &index, &next_beams, ext, beam.spans, tail, -std.math.inf(f32), source + cand.lp, lm, states);
             }
         }
 
@@ -818,7 +821,12 @@ fn decodePrefixBeam(
             var b = candidate;
             if (book != null) b.states = try keep.dupe(u32, candidate.states);
             b.ids = try keep.dupe(u32, candidate.ids);
-            b.spans = try keep.dupe(CharSpan, candidate.spans);
+            b.spans = if (candidate.tail) |tail|
+                try appendSpan(keep, candidate.spans, tail)
+            else
+                try keep.dupe(CharSpan, candidate.spans);
+            b.tail = null;
+            std.debug.assert(b.spans.len == b.ids.len);
             try beams.append(keep, b);
         }
         live.deinit();
@@ -882,6 +890,7 @@ fn mergeBeam(
     list: *std.ArrayList(Beam),
     ids: []u32,
     spans: []CharSpan,
+    tail: ?CharSpan,
     p_b: f32,
     p_nb: f32,
     lm: f32,
@@ -897,6 +906,7 @@ fn mergeBeam(
         if (new_total > old_total) {
             existing.lm_score = lm;
             existing.spans = spans;
+            existing.tail = tail;
         }
         return;
     }
@@ -904,6 +914,7 @@ fn mergeBeam(
     try list.append(allocator, .{
         .ids = ids,
         .spans = spans,
+        .tail = tail,
         .p_blank = p_b,
         .p_non_blank = p_nb,
         .lm_score = lm,
@@ -1427,4 +1438,22 @@ test "CTC entropy retains the combined contribution of wide softmax tails" {
             try std.testing.expectApproxEqRel(@as(f32, @floatCast(entropy)), decoded.entropy, 0.001);
         }
     }
+}
+
+test "beam span history survives pruning, repetition and blank-separated duplicates" {
+    const a = std.testing.allocator;
+    const codec = try Codec.initFromCorpus(a, &.{"abc"}, .nfc);
+    defer codec.deinit(a);
+    const pattern = [_]usize{ 1, 1, 0, 1, 0, 2, 2, 3, 0 };
+    const T = pattern.len * 8;
+    var logits: [4 * T]f32 = @splat(-8);
+    for (0..T) |t| logits[pattern[t % pattern.len] * T + t] = if (t % 2 == 0) 5 else 7;
+    const greedy = try decode(a, &logits, 4, T, codec, .{});
+    defer greedy.deinit(a);
+    const beam = try decode(a, &logits, 4, T, codec, .{ .beam_width = 5 });
+    defer beam.deinit(a);
+    try std.testing.expectEqual(32, beam.text.len);
+    for (0..8) |i| try std.testing.expectEqualStrings("aabc", beam.text[i * 4 ..][0..4]);
+    try std.testing.expectEqualDeep(greedy.spans, beam.spans);
+    try std.testing.expectEqual(greedy.confidence, beam.confidence);
 }
