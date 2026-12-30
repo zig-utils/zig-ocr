@@ -175,8 +175,19 @@ pub const GrayImage = struct {
 
         var out = try GrayImage.init(allocator, dst_w, dst_h);
         errdefer out.deinit(allocator);
-        const horizontal = try TapTable.build(allocator, self.width, dst_w);
-        defer horizontal.deinit(allocator);
+        const horizontal = if (self.width != dst_w) try TapTable.build(allocator, self.width, dst_w) else null;
+        defer if (horizontal) |table| table.deinit(allocator);
+        const frow = try allocator.alloc(f32, if (horizontal != null) self.width else 0);
+        defer allocator.free(frow);
+        if (self.height == dst_h) {
+            const filtered = try allocator.alloc(f32, dst_w);
+            defer allocator.free(filtered);
+            for (0..dst_h) |y| {
+                resampleRow(horizontal.?, self.row(@intCast(y)), frow, 0, filtered);
+                storeRow(out.rowMut(@intCast(y)), filtered);
+            }
+            return out;
+        }
         const vertical = try TapTable.build(allocator, self.height, dst_h);
         defer vertical.deinit(allocator);
 
@@ -187,8 +198,6 @@ pub const GrayImage = struct {
         const strip = @min(dst_w, (2 * 1024 * 1024 / @sizeOf(f32)) / rows);
         const ring = try allocator.alloc(f32, rows * strip);
         defer allocator.free(ring);
-        const frow = try allocator.alloc(f32, self.width);
-        defer allocator.free(frow);
         const sums = try allocator.alloc(f32, strip);
         defer allocator.free(sums);
 
@@ -204,13 +213,18 @@ pub const GrayImage = struct {
                     const sy = start + t;
                     const filtered = ring[(sy % rows) * strip ..][0..width];
                     if (sy >= next) {
-                        resampleRow(horizontal, self.row(@intCast(sy)), frow, left, filtered);
+                        const input = self.row(@intCast(sy));
+                        if (horizontal) |table| {
+                            resampleRow(table, input, frow, left, filtered);
+                        } else {
+                            for (input[left..][0..width], filtered) |pixel, *v| v.* = @floatFromInt(pixel);
+                        }
                         next = sy + 1;
                     }
                     accumulateRow(sums[0..width], filtered, vertical.weights[y * vertical.stride + t]);
                 }
                 const dest = out.rowMut(@intCast(y))[left..][0..width];
-                for (dest, sums[0..width]) |*px, value| px.* = @intFromFloat(std.math.clamp(@round(value), 0.0, 255.0));
+                storeRow(dest, sums[0..width]);
             }
         }
         return out;
@@ -448,6 +462,10 @@ fn resampleRow(table: TapTable, src: []const u8, frow: []f32, left: usize, dst: 
     }
 }
 
+fn storeRow(dst: []u8, values: []const f32) void {
+    for (dst, values) |*px, value| px.* = @intFromFloat(std.math.clamp(@round(value), 0.0, 255.0));
+}
+
 fn accumulateRow(acc_row: []f32, srow: []const f32, weight: f32) void {
     const w = acc_row.len;
     var x: usize = 0;
@@ -627,6 +645,24 @@ test "Lanczos uses bounded intermediate strips and preserves vertical filter ord
         }
         for (image.row(@intCast(y)), sums) |pixel, sum| {
             try std.testing.expectEqual(@as(u8, @intFromFloat(std.math.clamp(@round(sum), 0, 255))), pixel);
+        }
+    }
+}
+
+test "Lanczos one-axis resize leaves adjacent stripes independent" {
+    const a = std.testing.allocator;
+    const src = try GrayImage.init(a, 3, 3);
+    defer src.deinit(a);
+    @memcpy(src.pixels, &[_]u8{ 15, 15, 15, 237, 237, 237, 42, 42, 42 });
+    const wider = try src.resizeLanczos3(a, 31, 3);
+    defer wider.deinit(a);
+    @memcpy(src.pixels, &[_]u8{ 15, 237, 42, 15, 237, 42, 15, 237, 42 });
+    const taller = try src.resizeLanczos3(a, 3, 31);
+    defer taller.deinit(a);
+    for ([_]u8{ 15, 237, 42 }, 0..) |value, index| {
+        for (0..31) |i| {
+            try std.testing.expectEqual(value, wider.at(@intCast(i), @intCast(index)));
+            try std.testing.expectEqual(value, taller.at(@intCast(index), @intCast(i)));
         }
     }
 }
