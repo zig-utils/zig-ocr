@@ -749,3 +749,19 @@ matched the final result at `bb742d5`. The margin adjustment
 contributed no further change here. Prioritize the remaining
 247-character deficit on Pinder. Compare line inputs on the
 36 paired crops and inspect the five unmatched lines.
+
+After the overlap check, use Pinder as a development page. On
+the same 36 matched lines, annotated crops gave 303 / 229 edits
+in Zig and 295 / 216 in native raw-line mode (characters / words).
+Detected rectangles gave 449 / 265 and 517 / 266 respectively.
+Neither engine read a whole line exactly in either comparison.
+Rectangles omit the sloping polygons used during page recognition.
+Optional deskew on the whole page cut Zig errors from 589 / 295
+to 406 / 264.
+
+The five unpaired references include a folio number and a short
+paragraph ending. The other three intersect a merged band beside
+a two-line note. At y=1030–1119 the mask has a 22-pixel gutter
+at x=1388–1409. Above it a fleck divides the gutter. The main
+text and note have different baselines. Test independent strips
+through this area and preserve the handwritten mark to the right.
