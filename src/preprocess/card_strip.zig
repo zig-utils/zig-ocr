@@ -1142,40 +1142,78 @@ fn eraseEdgeVerticalDividers(img: *Image.GrayImage, bg: f64) void {
     const thresh: u8 = @intFromFloat(std.math.clamp(@max(40.0, bg - 26.0), 0.0, 255.0));
     const bg_u8: u8 = @intFromFloat(std.math.clamp(@round(bg), 0.0, 255.0));
     const min_dark_rows: u32 = (h * 76) / 100;
-    const edge_zone: u32 = @min(28, w / 10);
+    const max_zone = 28;
+    const edge_zone: u32 = @min(max_zone, w / 10);
 
-    // Left edge zone [0..edge_zone)
-    var x: u32 = 0;
-    while (x < edge_zone) : (x += 1) {
-        var dark: u32 = 0;
+    for ([_]u32{ 0, w - edge_zone }) |start| {
+        // A divider may tilt across columns. Check the whole stroke
+        // before clearing any of its pixels. A blank column separates
+        // an adjacent letter, even beside a full-height divider.
+        var counts: [max_zone]u32 = @splat(0);
         for (0..h) |y| {
-            if (img.at(x, @intCast(y)) < thresh) dark += 1;
+            const row = img.row(@intCast(y))[start..][0..edge_zone];
+            for (row, counts[0..edge_zone]) |px, *count| count.* += @intFromBool(px < thresh);
         }
-        if (dark >= min_dark_rows) {
-            const ex0: u32 = if (x > 1) x - 1 else 0;
-            const ex1: u32 = @min(w, x + 2);
-            for (0..h) |y| {
-                const mrow = img.rowMut(@intCast(y));
-                for (ex0..ex1) |ex| mrow[ex] = bg_u8;
+        var x: u32 = 0;
+        while (x < edge_zone) {
+            if (counts[x] == 0) {
+                x += 1;
+                continue;
+            }
+            const first = x;
+            while (x < edge_zone and counts[x] != 0) x += 1;
+            const left = start + first;
+            const right = start + x;
+            // Protect an enclosed stem. A bar clipped by the outer
+            // column can be the visible edge of a wider page border.
+            const clipped = (left == 0 and counts[first] >= min_dark_rows) or
+                (right == w and counts[x - 1] >= min_dark_rows);
+            if (!clipped and
+                std.mem.min(u8, img.row(0)[left..right]) >= thresh and
+                std.mem.min(u8, img.row(h - 1)[left..right]) >= thresh) continue;
+
+            var col = first;
+            while (col < x) : (col += 1) {
+                if (counts[col] < min_dark_rows) continue;
+                const center = start + col;
+                for (0..h) |y| @memset(img.rowMut(@intCast(y))[center -| 1..@min(w, center + 2)], bg_u8);
+                col += 1; // the next column was cleared too
             }
         }
     }
-    // Right edge zone [w - edge_zone .. w)
-    x = w - edge_zone;
-    while (x < w) : (x += 1) {
-        var dark: u32 = 0;
-        for (0..h) |y| {
-            if (img.at(x, @intCast(y)) < thresh) dark += 1;
+}
+
+test "segmented lines retain tall stems separated from both margins" {
+    const a = std.testing.allocator;
+    var img = try Image.GrayImage.initFill(a, 300, 60, 230);
+    defer img.deinit(a);
+    for (0..60) |y| {
+        const row = img.rowMut(@intCast(y));
+        // A vertical rule drifts at the bottom. Its neighbor has
+        // nearly the same coverage but belongs to the first letter.
+        row[if (y < 55) @as(usize, 3) else 4] = 20;
+        if (y >= 4 and y < 56) {
+            row[0] = 20;
+            @memset(row[12..16], 20);
         }
-        if (dark >= min_dark_rows) {
-            const ex0: u32 = if (x > 1) x - 1 else 0;
-            const ex1: u32 = @min(w, x + 2);
-            for (0..h) |y| {
-                const mrow = img.rowMut(@intCast(y));
-                for (ex0..ex1) |ex| mrow[ex] = bg_u8;
-            }
-        }
+        if (y >= 5 and y < 56) @memset(row[278..282], 20);
+        // A worn table border reaches only the bottom edge.
+        if (y >= 6) @memset(row[286..290], 20);
+        @memset(row[294..297], 20);
     }
+    eraseEdgeVerticalDividers(&img, 230);
+    for (0..60) |y| {
+        const row = img.row(@intCast(y));
+        try std.testing.expect(std.mem.allEqual(u8, row[0..6], 230));
+        try std.testing.expect(std.mem.allEqual(u8, row[285..298], 230));
+        if (y >= 4 and y < 56) try std.testing.expect(std.mem.allEqual(u8, row[12..16], 20));
+        if (y >= 5 and y < 56) try std.testing.expect(std.mem.allEqual(u8, row[278..282], 20));
+    }
+
+    // A horizontal arm touching the edge does not make the stem a border.
+    @memset(img.rowMut(12)[0..16], 20);
+    eraseEdgeVerticalDividers(&img, 230);
+    try std.testing.expect(std.mem.allEqual(u8, img.row(12)[0..16], 20));
 }
 
 /// Lightweight per-line cleaner for full-page segmented lines:
