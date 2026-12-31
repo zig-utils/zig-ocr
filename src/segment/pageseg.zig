@@ -2494,6 +2494,35 @@ fn projectStrips(bin: Image.GrayImage, box: types.BBox, opts: SegmentOptions, lo
     return true;
 }
 
+// Estimate the fitting span from groups of strokes. A detached upright
+// may belong to a line but cannot establish the extent of both rows.
+fn fittingInset(bin: Image.GrayImage, box: types.BBox, pitch: u32, comptime reverse: bool) u32 {
+    const minimum = @max(1, pitch / 4);
+    var start: u32 = box.w / 3;
+    var last: u32 = 0;
+    var group: InkSpan = .{};
+    var offset: u32 = 0;
+    while (offset < box.w / 3) : (offset += 1) {
+        const x = if (reverse) box.x + box.w - 1 - offset else box.x + offset;
+        var column: InkSpan = .{};
+        var ink: u32 = 0;
+        for (box.y..box.y + box.h) |row| {
+            const y: u32 = @intCast(row);
+            if (bin.at(x, y) != 0) continue;
+            ink += 1;
+            column.include(.{ .top = y, .bottom = y + 1 });
+        }
+        if (ink < minimum) continue;
+        if (offset - last > pitch) group = .{};
+        if (group.bottom == 0) start = offset;
+        last = offset;
+        group.include(column);
+        if (group.height() > pitch) return start;
+    }
+    // A group at the cut may continue into the middle strip.
+    return if (offset - last <= pitch) start else offset;
+}
+
 // A sloping paragraph can have no horizontal valley at all. Search
 // residual bands after conventional splits so local evidence cannot
 // move an existing boundary or change the median used to split stacks.
@@ -2522,12 +2551,8 @@ fn separateSlopingLines(a: std.mem.Allocator, bin: Image.GrayImage, opts: Segmen
             // span at the measured pitch. Keep the full ink search box.
             if (pairs[1].bottom == 0) continue;
             const pitch = pairs[1].bottom - pairs[1].top;
-            const left = box.x + box.w / 3;
-            const right = box.x + box.w - box.w / 3;
-            var end = box.x + box.w;
-            while (span.x < left and !supportedColumn(bin, span.x, box.y, box.y + box.h, pitch / 4)) span.x += 1;
-            while (end > right and !supportedColumn(bin, end - 1, box.y, box.y + box.h, pitch / 4)) end -= 1;
-            span.w = end - span.x;
+            span.x += fittingInset(bin, box, pitch, false);
+            span.w -= span.x - box.x + fittingInset(bin, box, pitch, true);
             if (box.w - span.w < pitch or span.w / 3 < @max(1, opts.min_line_width)) continue;
             if (!projectStrips(bin, span, opts, local, storage, &pairs) or pairs[1].bottom == 0) continue;
         }
@@ -3555,15 +3580,33 @@ fn padDetectedLines(allocator: std.mem.Allocator, bin: Image.GrayImage, opts: Se
         const bx1 = @min(bin.width, l.bbox.x + l.bbox.w);
         const by1 = @min(bin.height, l.bbox.y + l.bbox.h);
         @memset(spans[bx0..bx1], .{});
-        for (by0..by1) |y_u| {
-            const y: u32 = @intCast(y_u);
-            const srow = bin.row(y);
-            for (spans[bx0..bx1], srow[bx0..bx1]) |*span, pixel| {
-                if (pixel == 0) span.include(.{ .top = y, .bottom = y + 1 });
+        // A pair fitted over a reduced span still owns any outlying
+        // strokes. Extrapolate the fitted strip across the margin
+        // before tightening, where a horizontal cut can miss them.
+        var fitted = l.boundary;
+        if (fitted) |p| {
+            if (p[1].x - p[0].x >= @as(f32, @floatFromInt(l.bbox.w))) fitted = null;
+        }
+        const h = if (fitted) |p| sloping.stripHeight(p) else by1 - by0;
+        if (fitted) |p| {
+            for (spans[bx0..bx1], bx0..) |*span, col| {
+                const x: u32 = @intCast(col);
+                const first = sloping.firstRow(p, x);
+                var y: u32 = @intCast(@max(0, first));
+                const stop = @min(bin.height, first + h);
+                while (y < stop) : (y += 1) {
+                    if (bin.at(x, y) == 0) span.include(.{ .top = y, .bottom = y + 1 });
+                }
+            }
+        } else {
+            for (by0..by1) |y_u| {
+                const y: u32 = @intCast(y_u);
+                const srow = bin.row(y);
+                for (spans[bx0..bx1], srow[bx0..bx1]) |*span, pixel| {
+                    if (pixel == 0) span.include(.{ .top = y, .bottom = y + 1 });
+                }
             }
         }
-
-        const h = by1 - by0;
         var tx0 = bx1;
         var tx1 = bx0;
         var x = bx0;
@@ -5225,6 +5268,53 @@ test "sloping pair estimates its pitch across printed columns despite an empty o
             try std.testing.expectEqual(1200, line.bbox.w);
             try std.testing.expectEqual(mirror, points[0].y > points[1].y);
             try std.testing.expectApproxEqAbs(@as(f32, 40), points[3].y - points[0].y, 1);
+        }
+    }
+}
+
+test "sloping pair fits the body and assigns a detached upright to its own strip" {
+    const a = std.testing.allocator;
+    var mask = try Image.GrayImage.initFill(a, 1200, 100, 255);
+    defer mask.deinit(a);
+    for ([_]bool{ false, true }) |mirror| {
+        for ([_]u32{ 1, 11, 16 }) |height| {
+            const width: u32 = if (height == 16) 14 else 6;
+            @memset(mask.pixels, 255);
+            for (0..720) |x| {
+                if (x % 30 >= 20) continue;
+                const col: u32 = @intCast(if (mirror) 1199 - x else x);
+                for ([_]usize{ 8, 48 }) |offset| {
+                    const top = offset + x * 24 / 780;
+                    for (top..top + 24) |y| mask.set(col, @intCast(y), 0);
+                }
+            }
+            const start: u32 = if (mirror) 60 - width else 1140;
+            const top = 56 - height / 2;
+            for (top..top + height) |y| @memset(mask.rowMut(@intCast(y))[start .. start + width], 0);
+            var lines: std.ArrayList(types.TextLine) = .empty;
+            defer {
+                for (lines.items) |line| line.deinit(a);
+                lines.deinit(a);
+            }
+            try lines.append(a, .{ .id = 0, .bbox = .{ .x = 0, .y = 0, .w = 1200, .h = 100 } });
+            try separateSlopingLines(a, mask, .{}, &lines);
+            try std.testing.expectEqual(2, lines.items.len);
+            lines.shrinkRetainingCapacity(try padDetectedLines(a, mask, .{}, lines.items, .{}));
+            try std.testing.expectEqual(2, lines.items.len);
+            for (lines.items, 0..) |*line, i| {
+                const points = line.boundary.?;
+                sloping.fit(points, &line.bbox, mask.height);
+                const b = line.bbox;
+                if (height == 1 or i == 1) {
+                    try std.testing.expect(b.x >= start + width or b.x + b.w <= start);
+                } else {
+                    try std.testing.expect(b.x <= start and b.x + b.w >= start + width);
+                    for (start..start + width) |x| {
+                        const first = sloping.firstRow(points, @intCast(x));
+                        try std.testing.expect(first <= top and first + sloping.stripHeight(points) >= top + height);
+                    }
+                }
+            }
         }
     }
 }

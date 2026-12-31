@@ -9,6 +9,16 @@ fn edge(p: []const Point, x: f32) f32 {
     return p[0].y + (x - p[0].x) * ((p[1].y - p[0].y) / (p[1].x - p[0].x));
 }
 
+pub fn stripHeight(p: []const Point) u32 {
+    return @intFromFloat(@round(p[3].y - p[0].y));
+}
+
+// First pixel center on or below the top edge. Keep the signed
+// coordinate until both ends of the strip have been calculated.
+pub fn firstRow(p: []const Point, x: u32) i64 {
+    return @intFromFloat(@ceil(edge(p, @as(f32, @floatFromInt(x)) + 0.5) - 0.5));
+}
+
 pub fn bounds(p: []const Point, box: *BBox, height: u32) void {
     const left = edge(p, @floatFromInt(box.x));
     const right = edge(p, @floatFromInt(box.x + box.w));
@@ -36,7 +46,7 @@ pub fn fit(p: []Point, box: *BBox, height: u32) void {
 // Shear vertically so the decoder's x coordinates stay in source
 // pixels. A single interpolation per sample avoids a second resize.
 pub fn crop(a: std.mem.Allocator, img: GrayImage, p: []const Point, b: BBox) !GrayImage {
-    const h: u32 = @intFromFloat(@round(p[3].y - p[0].y));
+    const h = stripHeight(p);
     var out = try GrayImage.init(a, b.w, h);
     for (0..b.w) |dx| {
         const x = b.x + @as(u32, @intCast(dx));
