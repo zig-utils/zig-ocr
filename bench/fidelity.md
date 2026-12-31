@@ -30,8 +30,12 @@ settings and references on both sides of each comparison.
    77 edits. [Isolated pairs](ocrd.md#isolated-pairs-below-the-stack-threshold)
    saved 430 edits across 11 originals. Recover reading order across
    the inline notes on Arnold 0114 (+132 at +1° despite 79 fewer local
-   errors). Inspect the left edge of the subtitle and separate the
-   ornament from the heading on Hohberg 0009 (86 behind native).
+   errors). The reference switches between paragraphs at unequal heights.
+   [Vertical support](ocrd.md#vertical-support-at-line-margins) recovered
+   the left edge of the Hohberg 0009 subtitle and saved 287 edits over
+   43 originals. Separate the ornament above the title. Trace the largest
+   remaining word gaps to native on Reinkingk 0151 (+76), Boeschenstain
+   0002 (+63) and Wecker 0017 (+54) to line geometry or recognition.
    On Dannhauer 0113 the gap is 47. Check the merged lines
    beside the drop capital on Arnold 0010.
    Removing a calibration strip exposed a median-height dependency

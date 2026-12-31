@@ -1717,3 +1717,57 @@ establish a general lead. Of 425 reference lines, matches rose from
   visible and only the code is in the reference. Errors stayed at 40
   characters and rose from eight to nine words. None of these changed
   rotations, extra controls or receipt readings was exact.
+
+## Vertical support at line margins
+
+On Hohberg 0009 the subtitle begins at x=976. Eleven columns of
+scattered marks near x=0 occupied 14 of the 55 rows. This barely
+passed the quarter-height minimum for an upright. Count consecutive
+ink-bearing rows for vertical support. The crop now begins at x=960,
+removing a false prefix and saving six character errors. The horizontal
+support test for dashes is unchanged.
+
+Compare ordered geometry on the same 75 inputs. On the 43 affected
+originals, 115 boxes changed and their combined area fell from 11.61
+to 9.93 megapixels. Of 1,611 reference lines, matches increased from
+1,331 to 1,339 at IoU 0.50 and from 802 to 824 at 0.75. Neither count
+declined on any page. Both runs detected 1,523 lines.
+
+Read all 43 originals using the same settings and full references.
+The 72,301 characters and 12,090 words include all marginalia.
+
+| Reader | Character edits | CER | Word edits | WER | Exact | Seconds | Peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Before | 18,814 | 26.02% | 8,565 | 70.84% | 0 | 86.60 | 78.2 |
+| After | 18,527 | 25.62% | 8,480 | 70.14% | 0 | 89.79 | 78.2 |
+| Native Tesseract | 19,380 | 26.80% | 8,035 | 66.46% | 0 | 86.24 | 240.9 |
+
+These totals combine cached and new single readings under varying load.
+Peaks are child or native host high-water marks. The pages are selected
+development cases. Two large native losses on Arnold 0114 and Hohberg
+0601 exceed the aggregate Zig advantage on characters. Zig still has
+445 extra word errors.
+
+Character edits improved on 31 pages, tied on seven and worsened on
+five. Word edits improved on 23, tied on 16 and worsened on four.
+Review all seven pages with an increase on either metric. The 15 changed
+margins contained marks, shadows and neighboring ink. No target-line
+text was visibly cut. A changed crop can still alter predictions
+inside the line. On Bohse a change at the left edge affected the last
+letter of a word near the middle, and a rose border still generated text.
+
+| Page | Change in character edits | Change in word edits |
+| --- | ---: | ---: |
+| Bohse 0021 | +4 | +1 |
+| Glauber 0032 | +6 | +1 |
+| Luther 0029 | −4 | +1 |
+| Rhegius 0014 | +1 | 0 |
+| Rollenhagen 0011 | +1 | 0 |
+| Schiller 0024 | −1 | +1 |
+| Silesius 0021 | +3 | −1 |
+
+On the five affected rotations, errors fell from 1,283 to 1,257
+characters and 494 to 482 words. None regressed or was exact. One
+of 1,786 KORIE fields changed. A clipped pair of marks after 600
+stopped producing a colon. Character errors fell from 16 to 15 and
+word errors from 11 to ten on that field.
