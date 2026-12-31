@@ -1202,7 +1202,10 @@ fn textBodyScale(src: Image.GrayImage, view: Image.GrayImage, paper: i16, range:
         rows += 1;
     }
     if (rows < 4 or 2 * rows < end - first) return null;
-    const context = @max(1, (end - first + 2) / 5);
+    // If the dense band itself spans the crop, its estimated margins
+    // would reproduce the full padded view. Compare the source scale
+    // instead. This keeps all rows and preserves the horizontal crop.
+    const context = if (first == 0 and end == src.height) 0 else @max(1, (end - first + 2) / 5);
     const skip_top = above -| (context -| first);
     const skip_bottom = below -| (context -| (src.height - end));
     if (skip_top + skip_bottom == 0) return null;
@@ -5086,6 +5089,22 @@ test "solid margins determine paper polarity around dense bold type" {
     }
     @memset(image.rowMut(0), 0);
     try std.testing.expect(edgePaper(image, 0, 255) == null);
+}
+
+test "body scale keeps the original sampling height when the dense body fills the crop" {
+    const a = std.testing.allocator;
+    var src = try Image.GrayImage.initFill(a, 120, 32, 255);
+    defer src.deinit(a);
+    for (0..32) |y| {
+        for (0..10) |i| @memset(src.rowMut(@intCast(y))[10 + 10 * i ..][0..4], 32);
+    }
+    var padded = try Image.GrayImage.initFill(a, 100, 44, 255);
+    defer padded.deinit(a);
+    for (0..32) |y| @memcpy(padded.rowMut(@intCast(y + 6)), src.row(@intCast(y))[8..108]);
+    const body = textBodyScale(src, padded, 255, 223, 0, 120, 0, 32, 10, 6, 6).?;
+    try std.testing.expectEqual(src.height, body.height);
+    try std.testing.expectEqual(padded.width, body.width);
+    for (0..32) |y| try std.testing.expectEqualSlices(u8, src.row(@intCast(y))[8..108], body.row(@intCast(y)));
 }
 
 test "body scale removes only synthetic padding and keeps peripheral marks" {
