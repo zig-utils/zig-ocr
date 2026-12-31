@@ -2396,3 +2396,35 @@ and zero exact pages. Native had 598 and 196 errors respectively
 46.54 billion instructions and 38.14 and 36.81 MiB peak RSS.
 The new scans show no generalization gain yet. Investigate the
 extra boxes on Luz and nn_besuch separately from matched line errors.
+
+### Tilted rules with pressure changes
+
+The three illustrations in the last independent check are now
+development pages. Two rules on Luz and one on Kant were read as
+text. At bfc538e a least squares fit to column centers can establish
+a common stroke despite the tilt. Check connected support on both
+sides of a break and local thickness to protect crossing strokes.
+
+Only Luz and Kant changed among 91 layouts (75 controls and 16
+later scans). Those three false lines disappeared, with no other
+transcript differences on the two pages. Line matches at IoU 0.50
+and 0.75 were unchanged. The 19 deskewed views and 1,786 KORIE
+field layouts were identical.
+
+| Page | Character edits before → after (native) | Word edits before → after (native) |
+| --- | --- | --- |
+| Luz 0007 | 166 → 59 (73) | 33 → 28 (18) |
+| Kant 0020 | 254 → 236 (216) | 88 → 87 (111) |
+
+Across the two changed pages, CER fell from 25.01% to 17.57% on
+1,679 characters and WER from 48.99% to 46.56% on 247 words.
+There were zero exact pages. Native had 289 character and 129 word
+edits. Retired instructions fell from 30.90 to 24.78 billion,
+elapsed time from 5.25 to 4.64 s, user CPU from 3.11 to 2.58 s
+and peak RSS from 41.03 to 37.08 MiB. These are single runs on
+development inputs. No rate of occurrence in other scans is implied.
+
+A short title separator on nn_besuch remains below the width gate.
+The nearby faint writing should be preserved. Next investigate
+cuts inside narrow numeric rows above wider type, including cases
+where a minimum in the ink count lies inside an intact digit.
