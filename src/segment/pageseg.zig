@@ -2726,15 +2726,36 @@ const Initial = struct {
     cut: u32,
 };
 
+// Search past isolated dust without crossing a marginal label. A
+// whole column of ink or a stroke supported over a quarter of the
+// local line pitch is already too much to ignore.
+fn initialSpan(columns: []const u32, height: u32, pitch: u32) ?struct { start: u32, stop: u32 } {
+    var x: u32 = 0;
+    var skipped: u64 = 0;
+    while (x < columns.len) {
+        while (x < columns.len and columns[x] == 0) x += 1;
+        const start = x;
+        var peak: u32 = 0;
+        while (x < columns.len and columns[x] != 0) : (x += 1) {
+            peak = @max(peak, columns[x]);
+            skipped += columns[x];
+        }
+        if (x == columns.len) return null;
+        if (x - start >= height / 2) return .{ .start = start, .stop = x };
+        if (skipped >= height or 4 * @max(x - start, peak) >= pitch) return null;
+    }
+    return null;
+}
+
 // A drop capital fills the valleys between several lines. Look for
 // uninterrupted ink in both projections on the leading side of a
 // vertical gutter, then confirm independent rows on the other side.
-fn findInitial(a: std.mem.Allocator, bin: Image.GrayImage, group: []const types.TextLine, columns: []bool, left: u32, right: u32) !?Initial {
+fn findInitial(a: std.mem.Allocator, bin: Image.GrayImage, group: []const types.TextLine, columns: []u32, left: u32, right: u32) !?Initial {
     // Do not replace fitted polygons.
     for (group) |line| if (line.boundary != null) return null;
     const first = group[0].bbox;
     const mid = left + (right - left) / 2;
-    @memset(columns[left..mid], false);
+    @memset(columns[left..mid], 0);
     var y = first.y;
     var result: ?Initial = null;
     for (group, 1..) |line, n| {
@@ -2742,24 +2763,25 @@ fn findInitial(a: std.mem.Allocator, bin: Image.GrayImage, group: []const types.
         const h = stop - first.y;
         if (h / 2 >= mid - left) break;
         while (y < stop) : (y += 1) {
-            for (columns[left..mid], bin.row(y)[left..mid]) |*occupied, pixel| occupied.* = occupied.* or pixel == 0;
+            for (columns[left..mid], bin.row(y)[left..mid]) |*occupied, pixel| occupied.* += @intFromBool(pixel == 0);
         }
         if (n < 3) continue;
-        var begin = left;
-        while (begin < mid and !columns[begin]) begin += 1;
-        var x = begin;
-        while (x < mid and columns[x]) x += 1;
+        const span = initialSpan(columns[left..mid], h, h / @as(u32, @intCast(n))) orelse continue;
+        const begin = left + span.start;
+        const x = left + span.stop;
         const w = x - begin;
-        if (x == mid or w < h / 2 or w > 2 * h) continue;
+        if (w > 2 * h) continue;
         var total: u64 = 0;
+        var ended = false;
         for (first.y..stop) |row| {
             const ink = std.mem.countScalar(u8, bin.row(@intCast(row))[begin..x], 0);
-            if (ink == 0) break;
+            if (ink == 0) ended = true;
+            if (ended and ink >= @max(2, w / 110)) break;
             total += ink;
         } else {
             if (try drawingEvidence(a, bin, begin, first.y, w, h, total) != .dominant) continue;
             var gap_end = x;
-            while (gap_end < mid and !columns[gap_end]) gap_end += 1;
+            while (gap_end < mid and columns[gap_end] == 0) gap_end += 1;
             result = .{ .box = .{ .x = begin, .w = w, .y = first.y, .h = h }, .count = n, .cut = x + (gap_end - x) / 2 };
         }
     }
@@ -2788,7 +2810,7 @@ fn followsRows(bin: Image.GrayImage, x: u32, rows: []const types.TextLine) bool 
 
 fn separateInitials(a: std.mem.Allocator, bin: Image.GrayImage, opts: SegmentOptions, lines: *std.ArrayList(types.TextLine), gutters: *std.ArrayList(InitialGutter)) !void {
     if (opts.direction != .horizontal_lr or lines.items.len < 3) return;
-    var columns: std.ArrayList(bool) = .empty;
+    var columns: std.ArrayList(u32) = .empty;
     defer columns.deinit(a);
     var i: usize = 0;
     while (i + 2 < lines.items.len) {
@@ -5865,7 +5887,7 @@ test "a connected initial spans paired rows without entering their padding" {
     const a = std.testing.allocator;
     var bin = try Image.GrayImage.initFill(a, 420, 176, 255);
     defer bin.deinit(a);
-    const Kind = enum { initial, grid, touching, separate, blank };
+    const Kind = enum { initial, dust, tail, label, next_row, grid, touching, separate, blank };
     for (std.enums.values(Kind)) |kind| {
         @memset(bin.pixels, 255);
         for (0..144) |y| {
@@ -5878,6 +5900,20 @@ test "a connected initial spans paired rows without entering their padding" {
                 };
                 if (ink) row[x + 12] = 0;
             }
+            switch (kind) {
+                .dust => if (y % 17 == 0) {
+                    row[2 + y % 4] = 0;
+                },
+                .label => if (y >= 4 and y < 20) {
+                    row[3] = 0;
+                },
+                .tail, .next_row => if (y >= 138) {
+                    @memset(row[12..156], 255);
+                    if (y == 142) row[24] = 0;
+                    if (kind == .next_row and y >= 141) @memset(row[50..80], 0);
+                },
+                else => {},
+            }
             if (kind == .touching) @memset(row[155..164], 0);
             if (kind != .blank and y % 24 >= 4 and y % 24 < 20) {
                 for (158..398) |x| if ((x - 158) % 16 < 10) {
@@ -5889,9 +5925,9 @@ test "a connected initial spans paired rows without entering their padding" {
         defer lines.deinit(a);
         var gutters: std.ArrayList(InitialGutter) = .empty;
         defer gutters.deinit(a);
-        for (0..3) |i| try lines.append(a, .{ .id = 0, .bbox = .{ .x = 12, .y = @intCast(16 + 48 * i), .w = 386, .h = 48 } });
+        for (0..3) |i| try lines.append(a, .{ .id = 0, .bbox = .{ .x = 0, .y = @intCast(16 + 48 * i), .w = 398, .h = 48 } });
         try separateInitials(a, bin, .{}, &lines, &gutters);
-        if (kind != .initial) {
+        if (kind != .initial and kind != .dust and kind != .tail) {
             try std.testing.expectEqual(3, lines.items.len);
             try std.testing.expectEqual(0, gutters.items.len);
             continue;
