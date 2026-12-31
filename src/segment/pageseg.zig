@@ -2492,6 +2492,18 @@ fn padDetectedLines(allocator: std.mem.Allocator, bin: Image.GrayImage, opts: Se
     return kept;
 }
 
+// Reconstruct a column from the mask once the gutter is known. These
+// projections create plain boxes with no separately owned boundaries.
+fn projectColumn(allocator: std.mem.Allocator, bin: Image.GrayImage, opts: SegmentOptions, a: u32, b: u32, top: u32, bottom: u32) !std.ArrayList(types.TextLine) {
+    var column: std.ArrayList(types.TextLine) = .empty;
+    errdefer column.deinit(allocator);
+    try extractHorizontalProjectionLines(allocator, bin, @min(a, b), @max(a, b), top, bottom, opts, &column);
+    if (column.items.len >= 3) try splitMergedDoubleLines(allocator, bin, opts, &column);
+    const kept = try padDetectedLines(allocator, bin, opts, column.items);
+    column.shrinkRetainingCapacity(kept);
+    return column;
+}
+
 // A marginal annotation can carry too little ink for a two-column cut.
 // Look for a justified edge followed by a run of wider lines. Require a
 // persistent gutter at the old edge and a denser, independent line grid
@@ -2512,7 +2524,26 @@ fn separateMarginalia(allocator: std.mem.Allocator, bin: Image.GrayImage, opts: 
                 low = @min(low, edge);
                 high = @max(high, edge);
             }
-            if (high - low > h / 4) continue;
+            if (high - low > h / 4) {
+                // A paragraph ending can fall short of a justified edge.
+                // Keep three aligned lines in the same block, ignoring
+                // only an inward outlier, never a protruding annotation.
+                if (start < 4) continue;
+                const block = items[start - 4 .. start];
+                var edges: [4]u32 = undefined;
+                for (block, items[start - 3 .. start + 1], &edges) |l, following, *edge| {
+                    const b = l.bbox;
+                    const next = following.bbox;
+                    if (next.y <= b.y or next.y > b.y + b.h + h) break;
+                    edge.* = if (left) b.x else b.x + b.w;
+                } else {
+                    std.mem.sort(u32, &edges, {}, std.sort.asc(u32));
+                    const offset: usize = @intFromBool(!left);
+                    low = edges[offset];
+                    high = edges[offset + 2];
+                }
+                if (high - low > h / 4) continue;
+            }
             // The padded edge may extend past the ink into the gutter.
             const lo = if (left) low else low -| h / 2;
             const hi = if (left) @min(bin.width, high + h / 2) else high;
@@ -2549,17 +2580,39 @@ fn separateMarginalia(allocator: std.mem.Allocator, bin: Image.GrayImage, opts: 
             var to = from + 1;
             while (to < ink.len and ink[to] == min) to += 1;
             const x = lo + @as(u32, @intCast((from + to) / 2));
-            var notes: std.ArrayList(types.TextLine) = .empty;
+            var notes = try projectColumn(allocator, bin, opts, x, outer, first.y, bottom);
             defer notes.deinit(allocator);
-            try extractHorizontalProjectionLines(allocator, bin, @min(x, outer), @max(x, outer), first.y, bottom, opts, &notes);
-            if (notes.items.len >= 3) try splitMergedDoubleLines(allocator, bin, opts, &notes);
-            const n = try padDetectedLines(allocator, bin, opts, notes.items);
+            const n = notes.items.len;
             if (n * 4 < 5 * (end - start)) continue;
-            // Projection appends bare boxes. Insert before narrowing any
-            // body boxes so allocation failure leaves the original intact.
-            for (notes.items[0..n]) |*l| clipAt(&l.bbox, x, left);
-            try lines.insertSlice(allocator, end, notes.items[0..n]);
-            for (lines.items[start..end]) |*l| clipAt(&l.bbox, x, !left);
+            // Scattered edge specks can form many short runs. A
+            // second text grid must cover at least half the affected
+            // height, counting overlapping padding only once.
+            var covered: u32 = 0;
+            var through = first.y;
+            for (notes.items) |note| {
+                const b = note.bbox;
+                const stop = @min(bottom, b.y + b.h);
+                covered += stop -| @max(through, b.y);
+                through = @max(through, stop);
+            }
+            if (2 * covered < bottom - first.y) continue;
+            // Notes can fill a valley between body lines. Project the
+            // inner side independently before committing the column cut.
+            var inner = if (left) @as(u32, 0) else bin.width;
+            var rectangular = true;
+            for (items[start..end]) |l| {
+                inner = if (left) @max(inner, l.bbox.x + l.bbox.w) else @min(inner, l.bbox.x);
+                if (l.boundary != null or l.baseline != null) rectangular = false;
+            }
+            var body = if (rectangular) try projectColumn(allocator, bin, opts, inner, x, first.y, bottom) else std.ArrayList(types.TextLine).empty;
+            defer body.deinit(allocator);
+            const extra = body.items.len -| (end - start);
+            // Reserve both insertions before changing any original box.
+            try lines.ensureUnusedCapacity(allocator, n + extra);
+            for (notes.items) |*l| clipAt(&l.bbox, x, left);
+            lines.insertSliceAssumeCapacity(end, notes.items);
+            if (extra > 0) lines.replaceRangeAssumeCapacity(start, end - start, body.items);
+            for (lines.items[start .. end + extra]) |*l| clipAt(&l.bbox, x, !left);
             return;
         }
     }
@@ -4328,4 +4381,52 @@ test "a deep stack split does not reclassify isolated parts as new pairs" {
     try splitMergedDoubleLines(a, mask, .{}, &lines);
     try std.testing.expectEqual(4, lines.items.len);
     try std.testing.expectEqual(72, lines.items[1].bbox.h);
+}
+
+test "an inset line before marginal notes does not hide the gutter or merge body rows" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |left| {
+        for ([_]bool{ false, true }) |sparse| {
+            var page = try Image.GrayImage.initFill(a, 480, 528, 255);
+            defer page.deinit(a);
+            var lines: std.ArrayList(types.TextLine) = .empty;
+            defer lines.deinit(a);
+            // One paragraph ends short. A note then spans the gap
+            // between two rows of the next paragraph.
+            for (0..11) |i| {
+                const y: u32 = @intCast(i * 48);
+                const edge: u32 = if (i == 2) 220 else 352;
+                for (y + 8..y + 40) |row| {
+                    const px = page.rowMut(@intCast(row));
+                    if (left) @memset(px[480 - edge .. 464], 0) else @memset(px[16..edge], 0);
+                }
+                if (i == 6) continue;
+                const w = if (i < 4) edge else 464;
+                try lines.append(a, .{ .id = 0, .direction = .horizontal_lr, .bbox = .{
+                    .x = if (left) 472 - w else 8,
+                    .y = y,
+                    .w = w,
+                    .h = if (i == 5) 96 else 48,
+                } });
+            }
+            const count: usize = if (sparse) 8 else 14;
+            for (0..count) |i| {
+                const top = 192 + i * (336 / count) + 2;
+                const x: usize = if (left) 20 else 360;
+                const h: usize = if (sparse) 6 else 16;
+                for (top..top + h) |y| @memset(page.rowMut(@intCast(y))[x..][0..100], 0);
+            }
+            try separateMarginalia(a, page, .{}, &lines);
+            if (sparse) {
+                try std.testing.expectEqual(10, lines.items.len);
+                try std.testing.expectEqual(464, lines.items[5].bbox.w);
+            } else {
+                try std.testing.expectEqual(25, lines.items.len);
+                try std.testing.expect(lines.items[5].bbox.h < 96);
+                const body = lines.items[6].bbox;
+                const note = lines.items[11].bbox;
+                try std.testing.expect(if (left) note.x + note.w <= body.x else body.x + body.w <= note.x);
+            }
+        }
+    }
 }
