@@ -781,7 +781,11 @@ pub const Network = struct {
                     else
                         try ops.conv2dForward(allocator, cur, c.weight, c.bias, c.spec);
                     if (training) {
-                        caches.?[li] = .{ .conv2d = .{ .x = cur, .y = try next.clone(allocator) } };
+                        // Transfer ownership only after the fallible copy succeeds.
+                        // A partial cache entry would also free cur on error.
+                        errdefer next.deinit(allocator);
+                        const saved = try next.clone(allocator);
+                        caches.?[li] = .{ .conv2d = .{ .x = cur, .y = saved } };
                     } else {
                         cur.deinit(allocator);
                     }
@@ -1087,4 +1091,24 @@ test "Tesseract convolution adds no signed contrast outside the crop" {
     defer out.logits.deinit(a);
     const expected: [9]f32 = @splat(1);
     try std.testing.expectEqualSlices(f32, &expected, out.logits.data);
+}
+
+test "forward releases intermediate activations on every allocation failure" {
+    const a = std.testing.allocator;
+    const codec = try Codec.initFromCorpus(a, &.{"abc"}, .nfc);
+    var net = try Network.initFromVgsl(a, "[1,8,0,1 Cr3,3,4 Mp2,2 Gn2 S1(1x0)1,3 Lbx4 O1c4]", codec, 42);
+    defer net.deinit(a);
+    const x = try Tensor.initZero(a, .{ .n = 1, .c = 1, .h = 8, .w = 10 });
+    defer x.deinit(a);
+
+    for ([_]bool{ false, true }) |training| {
+        try std.testing.checkAllAllocationFailures(a, struct {
+            fn exercise(allocator: std.mem.Allocator, model: *const Network, input: Tensor, train: bool) !void {
+                var prng = std.Random.DefaultPrng.init(99);
+                const result = try model.forward(allocator, input, if (train) prng.random() else null);
+                defer result.logits.deinit(allocator);
+                if (result.cache) |cache| cache.deinit(allocator);
+            }
+        }.exercise, .{ &net, x, training });
+    }
 }
