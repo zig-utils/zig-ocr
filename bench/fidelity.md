@@ -240,3 +240,22 @@ requested bytes from 11,314,224 to 10,195,708 and allocations from
 19,760 to 1,269. All 464 JSON results were unchanged by that optimization.
 All 16,504 entries across the Bengali, Chinese, Fraktur, Hindi, Japanese,
 Korean, Tamil and Thai models round-tripped from IDs to NFC and back.
+
+## Projection cost
+
+Compare the pre-optimization layout at `ce717d6` with `42c8a8a`.
+Reuse active row counts after cutting projection valleys and search
+only outside the current horizontal ink bounds. The column projection
+now stores one 16-bit count per column since a mask can have at most
+32,768 rows. The sum across columns still uses 64 bits.
+
+Ordered rectangles and boundary points matched on all 1,786 KORIE
+fields and 75 historical controls. On Apple Silicon, build a single
+worker with Zig 0.17.1 in small mode. Decode the PNGs for Dannhauer
+0121, Meyfart 0022 and Luther 1520 0029, segment each with defaults
+and write the ordered geometry. Over eight pairs with alternating
+order, median CPU time fell from 530 to 512 ms and median wall time
+from 546 to 528 ms. A separate timed pair reported 6.14 versus 5.96
+billion retired instructions and 35.5 versus 37.1 MiB peak RSS.
+The column buffer is smaller but the process peak did not improve.
+These measurements exclude recognition.

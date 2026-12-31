@@ -329,3 +329,10 @@ out-of-bounds clipping warning. Retain all results, including empty
 predictions. These scores describe cropped fields, not whole receipts.
 All ten offsets have now been used. Future independent checks need
 a new source of scans.
+
+After the projection optimization at `42c8a8a`, the optimized read command
+matched all 174 debug predictions byte for byte. Three runs per version
+of the optimized reader took 13.24, 17.10 and 18.30 seconds before and
+14.60, 13.61 and 23.19 seconds after. Peak memory ranged from 38.2 to
+39.6 MiB before and 36.9 to 41.4 MiB after. Host load varied substantially.
+The second executable contained only the read command.
