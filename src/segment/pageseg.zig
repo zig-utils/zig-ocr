@@ -1315,6 +1315,33 @@ fn alignedWordSpace(region: ProjectionRegion, bottom: u32, split: u32, min_heigh
     return shared;
 }
 
+// Each column receives at most one vote per row of a validated mask.
+const ColumnCount = std.math.IntFittingRange(0, Image.max_image_dim);
+
+fn projectRow(columns: []ColumnCount, row: []const u8) u32 {
+    var count: u32 = 0;
+    for (row, columns) |pixel, *column| {
+        const ink = @intFromBool(pixel == 0);
+        column.* += ink;
+        count += ink;
+    }
+    return count;
+}
+
+test "row projection agrees with scalar counts across unaligned spans and tails" {
+    var pixels: [68]u8 = undefined;
+    for (&pixels, 0..) |*pixel, x| pixel.* = @intCast(x % 3);
+    for (0..pixels.len) |n| {
+        var columns: [68]ColumnCount = @splat(255);
+        const row = pixels[1..][0..n];
+        try std.testing.expectEqual(std.mem.countScalar(u8, row, 0), projectRow(columns[1..][0..n], row));
+        for (columns, 0..) |count, x| {
+            const active = x > 0 and x <= n and pixels[x] == 0;
+            try std.testing.expectEqual(@as(u32, if (active) 256 else 255), count);
+        }
+    }
+}
+
 fn xyCutRecursive(
     allocator: std.mem.Allocator,
     bin: *Image.GrayImage,
@@ -1396,21 +1423,15 @@ fn xyCutRecursive(
         // ignoring isolated dust specks in blank margins so empty margins never inflate active_h/active_w.
         var ay0: u32 = y1;
         var ay1: u32 = y0;
-        const col_ink = try allocator.alloc(u32, x1 - x0);
+        const col_ink = try allocator.alloc(ColumnCount, x1 - x0);
         defer allocator.free(col_ink);
         @memset(col_ink, 0);
         var total_ink: u64 = 0;
         const min_active_row: u32 = @max(3, (x1 - x0) / 220);
         for (y0..y1) |y| {
             const srow = bin.row(@intCast(y));
-            var row_cnt: u32 = 0;
-            for (x0..x1) |x| {
-                if (srow[x] == 0) {
-                    col_ink[x - x0] += 1;
-                    total_ink += 1;
-                    row_cnt += 1;
-                }
-            }
+            const row_cnt = projectRow(col_ink, srow[x0..x1]);
+            total_ink += row_cnt;
             if (row_cnt >= min_active_row) {
                 const yu: u32 = @intCast(y);
                 if (yu < ay0) ay0 = yu;
