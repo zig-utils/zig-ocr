@@ -206,3 +206,19 @@ and 35 exact fields. Native had 1,145 edits (61.26% CER), 421 word errors
 (123.82% WER) and 18 exact fields. Zig took 23.35 and 18.71 s with 29.8
 and 33.2 MiB peaks. Native took 3.02 s with a 63.6 MiB host process peak.
 Host load varied. Offsets 6, 7 and 9 remain unused.
+
+## Local projections and short paragraph endings
+
+Offset 6 stayed held out until the short-line implementation was frozen.
+Use the archive, model and auto mode above with `--offset 6`. Across all
+174 fields on 64 receipts, every receipt score was unchanged from the
+initial local projection reader. Zig had 544 edits in 1,779 characters
+(30.58% CER), 237 word errors in 311 words (76.21% WER) and 46 exact
+fields. Native had 948 edits (53.29% CER), 344 word errors (110.61% WER)
+and 27 exact fields. Leptonica reported out-of-bounds clipping on field
+index 24. A fresh native recognizer per crop reproduced the warnings and
+all 174 predictions. No fields were excluded.
+
+Wall times were 15.51 and 12.91 s for Zig, 3.10 s native. Peaks were
+28.8 and 26.5 MiB for the CLI and 61.8 MiB for the native host. Host load
+varied. Offsets 7 and 9 remain unused.

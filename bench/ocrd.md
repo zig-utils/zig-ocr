@@ -1065,3 +1065,21 @@ native. Peaks were 59.0 MiB for each Zig CLI and 245.5 MiB for Python
 hosting Tesseract. The process boundaries differ. These single runs
 on a shared host cannot isolate the incremental cost. Aepinus and
 Aventinus had 28 and 35 detections for 18 and 26 lines respectively.
+
+## Short closing lines on tilted pages
+
+Compare the local pass above with `1b1b71d` on the same 55 default
+layouts, 11 deskewed pages and six first TIFFs. Only the default
+Boeschenstain 0002 layout changed. In four paragraphs a final line covers
+too little of the page to support gaps in all three strips. Applying
+the measured slope and pitch to the next line body recovers its width.
+A valley in that narrower span must still separate the two rows.
+
+Using the same full page reader and model, detections rose from 32 to
+36 for 45 lines, matches at 0.50 from 27 to 31 and at 0.75 from 15 to
+19. Character edits fell from 1,591 to 1,422 (49.39% to 44.15% CER).
+Word edits fell from 521 to 509 (87.12% to 85.12% WER). Neither reading
+was exact. Wall times were 4.85 and 7.37 s with 63.7 and 61.8 MiB peaks
+on a shared host. The narrower experimental crop saved one further edit
+but clipped a detached period in a synthetic test. Keep the word space
+for punctuation. The opt-in deskew result remains 808 edits.

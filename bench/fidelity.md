@@ -4,11 +4,12 @@ This work uses independent scans and tensor comparisons. Keep the
 [636-scan evaluation](scans.md) separate. Use the same image files, model,
 settings and references on both sides of each comparison.
 
-## Priorities after local line projections
+## Priorities after recovering short closing lines
 
-1. **Skew and merged paragraphs.** [Boeschenstain 0002](ocrd.md#sloping-paragraphs)
-   fell from 2,779 to 1,591 edits versus 808 with deskew. Trace the
-   remaining short paragraph endings against the preceding line pitch.
+1. **Skew and merged paragraphs.** [Boeschenstain 0002](ocrd.md#short-closing-lines-on-tilted-pages)
+   fell from 2,779 to 1,422 edits versus 808 with deskew. Only 19 of
+   45 boxes match at 0.75. Measure neighboring line contamination and
+   recognition on the same rows after local alignment.
    [Hohberg 0601](ocrd.md#divider-stability-under-rotation)
    retains both columns through the rotation sweep, but only 18 boxes
    match at IoU 0.75 at 0.6°. The projection experiment
