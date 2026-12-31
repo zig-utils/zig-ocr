@@ -1,10 +1,6 @@
-//! Superior CTC decoding engine:
-//! - Fast Greedy CTC (Kraken-compatible best path + exact character spans + confidence)
-//! - Exact Log-Space Prefix Beam Search (`beam_width > 1`) with exact per-character
-//!   timestep span tracking (so word bounding boxes stay pixel-exact under beam search!)
-//! - Frequency-weighted & case-aware Prefix-Trie Lexicon shallow fusion (including
-//!   end-of-line final-word completion bonus!)
-//! - Calibrated per-character/line confidence (0..100) & normalized Shannon entropy (0..1)
+//! Greedy CTC and log-space prefix beam search with optional lexicon scoring.
+//! Beam ranking sums retained path probabilities. Character spans follow
+//! the highest-probability retained alignment for the selected transcript.
 const std = @import("std");
 const Codec = @import("../model/codec.zig").Codec;
 const unicode = @import("../unicode.zig");
@@ -17,6 +13,7 @@ pub const CharSpan = struct {
     mapping: ?u32 = null,
     start_t: u32,
     end_t: u32,
+    /// Peak frame posterior, averaged over components for a multi-ID token.
     prob: f32,
 
     pub fn text(self: CharSpan, codec: Codec) []const u8 {
@@ -33,7 +30,7 @@ pub const CharSpan = struct {
 pub const DecodedSequence = struct {
     text: []u8,
     spans: []CharSpan,
-    /// Calibrated confidence 0..100 (mean per-character posterior probability).
+    /// Mean span score scaled to 0..100 and rounded.
     confidence: u8,
     /// Normalized frame Shannon entropy 0.0 (certain) .. 1.0 (uniform uncertainty).
     entropy: f32,
@@ -695,12 +692,25 @@ pub fn decode(
     return decodePrefixBeam(allocator, logits, num_classes, seq_len, codec, inv_temp, max_ent, opts);
 }
 
+// Prefix probability sums paths, but an alignment must follow a single
+// path. Keep one predecessor per ending state for each surviving prefix.
+const Parent = packed struct(u8) {
+    index: u7 = 0,
+    blank: bool = false,
+};
+
+const Trace = struct {
+    blank: Parent = .{},
+    label: Parent = .{},
+    repeated: bool = false,
+    prob: f32 = 0,
+};
+
 const Beam = struct {
     ids: []u32,
-    // Candidates borrow a live prefix until pruning. A repeat replaces
-    // the last span, an extension appends one, and a blank has no tail.
-    spans: []CharSpan,
-    tail: ?CharSpan = null,
+    best_blank: f32 = -std.math.inf(f32),
+    best_label: f32 = -std.math.inf(f32),
+    trace: Trace = .{},
     // Unique extensions can borrow the parent IDs until they survive pruning.
     pending_id: ?u32 = null,
     p_blank: f32,
@@ -785,12 +795,14 @@ fn decodePrefixBeam(
     const sa = arena.allocator();
 
     const beam_w: usize = @min(@as(usize, opts.beam_width), max_beam_width);
+    const history = try allocator.alloc(Trace, try std.math.mul(usize, seq_len, beam_w));
+    defer allocator.free(history);
     const top_k: usize = @min(num_classes, @max(beam_w * 2, 8));
 
     var beams: std.ArrayList(Beam) = .empty;
     try beams.append(la, .{
         .ids = &.{},
-        .spans = &.{},
+        .best_blank = 0,
         .p_blank = 0.0,
         .p_non_blank = -std.math.inf(f32),
         .lm_score = 0.0,
@@ -815,7 +827,6 @@ fn decodePrefixBeam(
             max_v = @max(max_v, value.*);
         }
         ent_sum += (try normalizeFrame(row, exps, max_v, inv_temp)) / max_ent;
-        const t_u32: u32 = @intCast(t);
 
         // Even mostly blank frames can change the winning collapsed path.
         // Prune by relative rank, keeping blank and repeats separately.
@@ -826,10 +837,15 @@ fn decodePrefixBeam(
         var next_beams: std.ArrayList(Beam) = .empty;
 
         for (beams.items, 0..) |beam, bi| {
+            const parent: Parent = .{ .index = @intCast(bi), .blank = beam.best_blank >= beam.best_label };
+            const best_path = @max(beam.best_blank, beam.best_label);
             const p_total = logAddExp(beam.p_blank, beam.p_non_blank);
             const last_id: u32 = if (beam.ids.len > 0) beam.ids[beam.ids.len - 1] else 0;
             if (book == null or book.?.canFinish(beam.states, remaining, true)) {
                 var blank = beam;
+                blank.trace = .{ .blank = parent };
+                blank.best_blank = best_path + row[0];
+                blank.best_label = -std.math.inf(f32);
                 blank.p_blank = p_total + row[0];
                 blank.p_non_blank = -std.math.inf(f32);
                 try mergeBeam(sa, &index.slots[bi], &next_beams, blank);
@@ -839,13 +855,10 @@ fn decodePrefixBeam(
             if (last_id != 0 and beam.p_non_blank > -std.math.inf(f32) and
                 (book == null or book.?.canFinish(beam.states, remaining, false)))
             {
-                const n = beam.spans.len - 1;
-                var last = beam.spans[n];
-                last.end_t = t_u32;
-                last.prob = @max(last.prob, exps[last_id]);
                 var repeated = beam;
-                repeated.spans = beam.spans[0..n];
-                repeated.tail = last;
+                repeated.trace = .{ .label = .{ .index = parent.index }, .repeated = true, .prob = exps[last_id] };
+                repeated.best_blank = -std.math.inf(f32);
+                repeated.best_label += row[last_id];
                 repeated.p_blank = -std.math.inf(f32);
                 repeated.p_non_blank += row[last_id];
                 try mergeBeam(sa, &index.slots[bi], &next_beams, repeated);
@@ -864,7 +877,7 @@ fn decodePrefixBeam(
                     try appendId(sa, beam.ids, cand.c)
                 else
                     beam.ids;
-                const tail = CharSpan{ .label = cand.c, .start_t = t_u32, .end_t = t_u32, .prob = exps[cand.c] };
+                const from_blank = cand.c == last_id;
                 var lm = beam.lm_score;
                 if (opts.lexicon) |lex| {
                     if (book) |b| {
@@ -873,8 +886,8 @@ fn decodePrefixBeam(
                 }
                 const extension: Beam = .{
                     .ids = ext,
-                    .spans = beam.spans,
-                    .tail = tail,
+                    .best_label = (if (from_blank) beam.best_blank else best_path) + cand.lp,
+                    .trace = .{ .label = .{ .index = parent.index, .blank = from_blank or parent.blank }, .prob = exps[cand.c] },
                     .pending_id = if (match == null and opts.lexicon == null) cand.c else null,
                     .p_blank = -std.math.inf(f32),
                     .p_non_blank = source + cand.lp,
@@ -899,13 +912,14 @@ fn decodePrefixBeam(
 
         var ranked: [max_beam_width]RankedBeam = undefined;
         const selected = selectBeams(next_beams.items, opts.lexicon_weight, ranked[0..beam_w]);
+        if (selected.len == 0 or selected[0].score == -std.math.inf(f32)) return error.InvalidLogits;
         // A blank or repeated symbol can borrow the previous live prefix.
         // Copy survivors before releasing that storage.
         var survivors = std.heap.ArenaAllocator.init(allocator);
         errdefer survivors.deinit();
         const keep = survivors.allocator();
         beams = .empty;
-        for (selected) |item| {
+        for (selected, 0..) |item, rank| {
             const candidate = next_beams.items[item.index];
             var b = candidate;
             if (book != null) b.states = try keep.dupe(u32, candidate.states);
@@ -913,13 +927,8 @@ fn decodePrefixBeam(
                 try appendId(keep, candidate.ids, id)
             else
                 try keep.dupe(u32, candidate.ids);
-            b.spans = if (candidate.tail) |tail|
-                try appendSpan(keep, candidate.spans, tail)
-            else
-                try keep.dupe(CharSpan, candidate.spans);
-            b.tail = null;
+            history[t * beam_w + rank] = candidate.trace;
             b.pending_id = null;
-            std.debug.assert(b.spans.len == b.ids.len);
             try beams.append(keep, b);
         }
         live.deinit();
@@ -927,7 +936,34 @@ fn decodePrefixBeam(
     }
 
     const best = beams.items[0];
-    return finish(allocator, codec, best.ids, best.spans, opts.norm_form, @floatCast(std.math.clamp(ent_sum / @as(f64, @floatFromInt(seq_len)), 0.0, 1.0)));
+    const spans = try allocator.alloc(CharSpan, best.ids.len);
+    defer allocator.free(spans);
+    // Visit the frames backwards. Only a repeat continues the same
+    // span into the previous frame. An extension consumes one ID.
+    var state: Parent = .{ .blank = best.best_blank >= best.best_label };
+    var remaining = best.ids.len;
+    var t = seq_len;
+    var continuing = false;
+    while (t != 0 and remaining != 0) {
+        t -= 1;
+        const trace = history[t * beam_w + state.index];
+        if (state.blank) {
+            state = trace.blank;
+            continue;
+        }
+        const span = &spans[remaining - 1];
+        if (continuing) {
+            span.start_t = @intCast(t);
+            span.prob = @max(span.prob, trace.prob);
+        } else {
+            span.* = .{ .label = best.ids[remaining - 1], .start_t = @intCast(t), .end_t = @intCast(t), .prob = trace.prob };
+        }
+        continuing = trace.repeated;
+        if (!continuing) remaining -= 1;
+        state = trace.label;
+    }
+    std.debug.assert(remaining == 0);
+    return finish(allocator, codec, best.ids, spans, opts.norm_form, @floatCast(std.math.clamp(ent_sum / @as(f64, @floatFromInt(seq_len)), 0.0, 1.0)));
 }
 
 /// CTC operates on classes. Only after repeat collapse and blank removal
@@ -970,24 +1006,20 @@ fn appendId(allocator: std.mem.Allocator, ids: []const u32, next_id: u32) ![]u32
     return out;
 }
 
-fn appendSpan(allocator: std.mem.Allocator, spans: []const CharSpan, next_sp: CharSpan) ![]CharSpan {
-    const out = try allocator.alloc(CharSpan, spans.len + 1);
-    @memcpy(out[0..spans.len], spans);
-    out[spans.len] = next_sp;
-    return out;
-}
-
 fn mergeBeam(allocator: std.mem.Allocator, slot: *?usize, list: *std.ArrayList(Beam), incoming: Beam) !void {
     if (slot.*) |i| {
         const existing = &list.items[i];
-        const old_total = logAddExp(existing.p_blank, existing.p_non_blank);
-        const new_total = logAddExp(incoming.p_blank, incoming.p_non_blank);
         existing.p_blank = logAddExp(existing.p_blank, incoming.p_blank);
         existing.p_non_blank = logAddExp(existing.p_non_blank, incoming.p_non_blank);
-        if (new_total > old_total) {
-            existing.lm_score = incoming.lm_score;
-            existing.spans = incoming.spans;
-            existing.tail = incoming.tail;
+        if (incoming.best_blank > existing.best_blank) {
+            existing.best_blank = incoming.best_blank;
+            existing.trace.blank = incoming.trace.blank;
+        }
+        if (incoming.best_label > existing.best_label) {
+            existing.best_label = incoming.best_label;
+            existing.trace.label = incoming.trace.label;
+            existing.trace.prob = incoming.trace.prob;
+            existing.trace.repeated = incoming.trace.repeated;
         }
         return;
     }
@@ -1196,6 +1228,7 @@ test "beam equals exhaustive three-frame CTC including blank-separated repeats" 
     for (0..27) |pattern| {
         var logits: [6]f32 = @splat(0);
         var weights: [3]f64 = @splat(0);
+        var strongest: [3]f64 = @splat(0);
         for (0..3) |t| logits[3 + t] = @as(f32, @floatFromInt((pattern / std.math.pow(usize, 3, t)) % 3)) * 2.3 - 2.1;
         for (0..8) |path| {
             var last = false;
@@ -1208,10 +1241,23 @@ test "beam equals exhaustive three-frame CTC including blank-separated repeats" 
                 last = label;
             }
             weights[count] += score;
+            strongest[count] = @max(strongest[count], score);
         }
         const dec = try decode(a, &logits, 2, 3, codec, .{ .beam_width = 32 });
         defer dec.deinit(a);
         try std.testing.expectEqual(std.mem.indexOfMax(f64, &weights), dec.text.len);
+        var alignment: f64 = 1;
+        for (dec.spans, 0..) |span, i| {
+            if (i > 0) try std.testing.expect(span.start_t > dec.spans[i - 1].end_t + 1);
+            var peak: f32 = 0;
+            for (span.start_t..span.end_t + 1) |t| {
+                const odds = @exp(logits[3 + t]);
+                alignment *= odds;
+                peak = @max(peak, odds / (1 + odds));
+            }
+            try std.testing.expectApproxEqAbs(peak, span.prob, 1e-6);
+        }
+        try std.testing.expectApproxEqRel(strongest[dec.text.len], alignment, 1e-6);
     }
 }
 
@@ -1299,6 +1345,9 @@ test "multi-ID beam ranks legal continuations even below the global shortlist" {
     const short = try decode(a, &one, 13, 1, codec, .{ .beam_width = 2 });
     defer short.deinit(a);
     try std.testing.expectEqualStrings("", short.text);
+    // No code fits a single frame when blank is also masked.
+    one[0] = -std.math.inf(f32);
+    try std.testing.expectError(error.InvalidLogits, decode(a, &one, 13, 1, codec, .{ .beam_width = 2 }));
 }
 
 test "multi-ID beam resolves overlapping Tesseract suffixes and scores completed words" {
@@ -1342,8 +1391,12 @@ test "multi-ID beam matches exhaustive CTC probability over complete sequences" 
         var logits: [12]f32 = undefined;
         for (&logits) |*value| value.* = rng.random().float(f32) * 8 - 4;
         var mass: [4]f64 = @splat(0);
+        var strongest: [4]f64 = @splat(0);
+        var bounds: [4]struct { first: usize, last: usize } = undefined;
         for (0..81) |alignment| {
             var raw = alignment;
+            var first: usize = 4;
+            var last: usize = 0;
             var prev: usize = 0;
             var collapsed: [4]u32 = undefined;
             var n: usize = 0;
@@ -1351,6 +1404,10 @@ test "multi-ID beam matches exhaustive CTC probability over complete sequences" 
             for (0..4) |t| {
                 const id = raw % 3;
                 raw /= 3;
+                if (id != 0) {
+                    first = @min(first, t);
+                    last = t;
+                }
                 if (id != 0 and prev != id) {
                     collapsed[n] = @intCast(id);
                     n += 1;
@@ -1359,12 +1416,22 @@ test "multi-ID beam matches exhaustive CTC probability over complete sequences" 
                 score *= @exp(@as(f64, logits[id * 4 + t]));
             }
             for (paths, 0..) |path, index| {
-                if (std.mem.eql(u32, path, collapsed[0..n])) mass[index] += score;
+                if (!std.mem.eql(u32, path, collapsed[0..n])) continue;
+                mass[index] += score;
+                if (score > strongest[index]) {
+                    strongest[index] = score;
+                    bounds[index] = .{ .first = first, .last = last };
+                }
             }
         }
         const result = try decode(a, &logits, 3, 4, codec, .{ .beam_width = 32 });
         defer result.deinit(a);
-        try std.testing.expectEqualStrings(readings[std.mem.indexOfMax(f64, &mass)], result.text);
+        const best = std.mem.indexOfMax(f64, &mass);
+        try std.testing.expectEqualStrings(readings[best], result.text);
+        if (result.spans.len != 0) {
+            try std.testing.expectEqual(bounds[best].first, result.spans[0].start_t);
+            try std.testing.expectEqual(bounds[best].last, result.spans[result.spans.len - 1].end_t);
+        }
     }
 }
 
@@ -1613,7 +1680,6 @@ test "bounded beam selection matches stable ranking across ties and pruning widt
     for (&candidates, &reference, 0..) |*candidate, *ref, i| {
         candidate.* = .{
             .ids = &.{},
-            .spans = &.{},
             .p_blank = -@as(f32, @floatFromInt(i % 5)),
             .p_non_blank = if (i % 3 == 0) -std.math.inf(f32) else -2,
             .lm_score = @floatFromInt(i % 4),
@@ -1636,7 +1702,7 @@ test "live prefix links distinguish equal suffixes and allow children before par
     var ids = [_]u32{ 3, 7, 5, 7, 3, 3, 4, 6 };
     var beams: [7]Beam = undefined;
     for (&beams, [_][]u32{ ids[0..2], ids[2..4], ids[4..6], ids[0..1], ids[2..3], ids[0..0], ids[6..8] }) |*beam, seq| {
-        beam.* = .{ .ids = seq, .spans = &.{}, .p_blank = 0, .p_non_blank = 0, .lm_score = 0 };
+        beam.* = .{ .ids = seq, .p_blank = 0, .p_non_blank = 0, .lm_score = 0 };
     }
     const index = PrefixIndex.init(&beams);
     for (beams, 0..) |parent, i| {
