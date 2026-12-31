@@ -1719,6 +1719,19 @@ fn isRuleBand(columns: []const InkSpan, page_width: u32, height: u32) bool {
     return continuousRule(columns, height) or dashedRule(columns, height);
 }
 
+// A dash or upright has support on at least one axis. For narrow
+// marks count occupied rows, since a pair of specks can span a tall box.
+fn strokeSupport(bin: Image.GrayImage, start: u32, end: u32, group: InkSpan, cols: u32, h: u32) u32 {
+    if (cols > h / 4 or group.height() <= cols) return cols;
+    var rows: u32 = 0;
+    for (group.top..group.bottom) |y| {
+        if (std.mem.indexOfScalar(u8, bin.row(@intCast(y))[start..end], 0) == null) continue;
+        rows += 1;
+        if (rows > h / 4) break;
+    }
+    return @max(cols, rows);
+}
+
 fn padDetectedLines(allocator: std.mem.Allocator, bin: Image.GrayImage, opts: SegmentOptions, lines: []types.TextLine) !usize {
     if (lines.len == 0) return 0;
     const spans = try allocator.alloc(InkSpan, bin.width);
@@ -1738,43 +1751,48 @@ fn padDetectedLines(allocator: std.mem.Allocator, bin: Image.GrayImage, opts: Se
             }
         }
 
-        // A blank gap at least as wide as the line is tall separates ink
-        // groups. Ignore marginal specks within the vertical padding scale,
-        // keeping punctuation within words and distant full-height columns.
         const h = by1 - by0;
         var tx0 = bx1;
         var tx1 = bx0;
         var x = bx0;
+        // A gap of a line height separates fields. Within a field, test
+        // support on either side of a half-height word space separately.
+        // A stray speck must not inherit the support of the whole word.
         while (x < bx1) {
             if (spans[x].bottom == 0) {
                 x += 1;
                 continue;
             }
-            const start = x;
-            var end = x;
-            var group: InkSpan = .{};
+            var first = bx1;
+            var last: u32 = 0;
             var occupied: u32 = 0;
-            while (x < bx1 and x - end < h) : (x += 1) {
-                if (spans[x].bottom == 0) continue;
-                end = x + 1;
-                group.include(spans[x]);
-                occupied += 1;
-            }
-            // A thin dash or upright stroke has support along at least
-            // one axis. Measure occupied rows as well as columns so
-            // vertically scattered dust cannot imitate a tall stroke.
-            if (occupied <= h / 4) {
-                if (group.height() <= h / 4) continue;
-                var ink_rows: u32 = 0;
-                for (group.top..group.bottom) |y| {
-                    if (std.mem.indexOfScalar(u8, bin.row(@intCast(y))[start..end], 0) == null) continue;
-                    ink_rows += 1;
-                    if (ink_rows > h / 4) break;
+            var strongest: u32 = 0;
+            while (x < bx1) {
+                const start = x;
+                var end = x;
+                var group: InkSpan = .{};
+                var cols: u32 = 0;
+                while (x < bx1 and x - end < (h + 1) / 2) : (x += 1) {
+                    if (spans[x].bottom == 0) continue;
+                    end = x + 1;
+                    group.include(spans[x]);
+                    cols += 1;
                 }
-                if (ink_rows <= h / 4) continue;
+                // Give a detached mark half the support required of a
+                // field. Several dots together can form an ellipsis.
+                const support = strokeSupport(bin, start, end, group, cols, h);
+                if (support > h / 8) {
+                    first = @min(first, start);
+                    last = end;
+                    occupied += cols;
+                    strongest = @max(strongest, support);
+                }
+                while (x < bx1 and spans[x].bottom == 0) x += 1;
+                if (x - end >= h) break;
             }
-            tx0 = @min(tx0, start);
-            tx1 = end;
+            if (@max(occupied, strongest) <= h / 4) continue;
+            tx0 = @min(tx0, first);
+            tx1 = last;
         }
         if (tx0 >= tx1) {
             tx0 = bx0;
@@ -2323,6 +2341,30 @@ test "pageseg keeps large block lettering joined by straight stems" {
     const layout = try segment(a, page, .{ .mode = .block, .suppress_rules = false });
     defer layout.deinit(a);
     try std.testing.expectEqual(1, layout.lines.len);
+}
+
+test "word spaces separate marginal dust without dropping detached punctuation" {
+    const a = std.testing.allocator;
+    var mask = try Image.GrayImage.initFill(a, 320, 80, 255);
+    defer mask.deinit(a);
+    for (20..60) |y| @memset(mask.rowMut(@intCast(y))[142..210], 0);
+    // The dots span a word space each, with the same gaps as the dust.
+    for (53..59) |y| {
+        for ([_]usize{ 42, 76, 110 }) |x| @memset(mask.rowMut(@intCast(y))[x..][0..6], 0);
+    }
+    mask.rowMut(56)[12] = 0;
+    mask.rowMut(21)[237] = 0;
+    mask.rowMut(55)[237] = 0;
+    mask.rowMut(39)[265] = 0;
+    var lines = [_]types.TextLine{.{
+        .id = 0,
+        .bbox = .{ .x = 0, .y = 20, .w = mask.width, .h = 40 },
+        .direction = .horizontal_lr,
+    }};
+    try std.testing.expectEqual(1, try padDetectedLines(a, mask, .{}, &lines));
+    const box = lines[0].bbox;
+    try std.testing.expectEqual(42 - 13, box.x);
+    try std.testing.expectEqual(210 + 13, box.x + box.w);
 }
 
 test "pageseg excludes distant specks but keeps punctuation, dashes and separate fields" {
