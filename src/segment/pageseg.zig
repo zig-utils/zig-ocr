@@ -607,25 +607,74 @@ fn paperSpan(gray: Image.GrayImage, comptime rows: bool, lo: u32, hi: u32, count
     return best;
 }
 
-// A facing leaf can project past the dark surround on just one side.
+// A raised fold can be lighter than the scanner bed beyond the paper,
+// yet cast a dark shadow on the paper itself. Locate its outside ends
+// independently to avoid mistaking a printed divider for the fold.
+fn framePeak(gray: Image.GrayImage, left: bool, y: u32, window: u32) ?u32 {
+    const limit = gray.width / 4;
+    var best: u32 = 0;
+    var at: u32 = 0;
+    var sum: u32 = 0;
+    for (0..limit) |d| {
+        for (y..y + border_cell) |cy| {
+            const row = gray.row(@intCast(cy));
+            sum += row[if (left) d else gray.width - 1 - d];
+            if (d >= border_cell) sum -= row[if (left) d - border_cell else gray.width - 1 - d + border_cell];
+        }
+        if (sum > best) {
+            best = sum;
+            at = @intCast(d -| (border_cell / 2));
+        }
+    }
+    if (at < 2 * window or at + 2 * window >= limit) return null;
+    const x = if (left) at else gray.width - 1 - at;
+    for ([_]u32{ x - window, x + window }) |flank| {
+        var background: u32 = 0;
+        for (y..y + border_cell) |cy| {
+            for (gray.row(@intCast(cy))[flank..][0..border_cell]) |v| background += v;
+        }
+        if (best * 3 <= background * 4) return null;
+    }
+    return at;
+}
+
+fn foldDepth(gray: Image.GrayImage, bin: Image.GrayImage, top: u32, bottom: u32, left: bool, window: u32) ?u32 {
+    const a = framePeak(gray, left, 0, window) orelse return null;
+    const b = framePeak(gray, left, gray.height - border_cell, window) orelse return null;
+    if (@max(a, b) - @min(a, b) > window) return null;
+    const start = (a + b) / 2 - window / 2;
+    const x = if (left) start else gray.width - start - window;
+    var isolated: u32 = 0;
+    for (top..bottom) |y| {
+        const row = bin.row(@intCast(y));
+        if (std.mem.indexOfScalar(u8, row[x..][0..window], 0) != null and
+            std.mem.indexOfScalar(u8, row[x - window .. x], 0) == null and
+            std.mem.indexOfScalar(u8, row[x + window ..][0..window], 0) == null) isolated += 1;
+    }
+    return if (isolated * 4 >= (bottom - top) * 3) start + window else null;
+}
+
+// Locate the inner edge of the shadow if the fold is not already known.
 // Its paper is brighter than the scanner bed but lies in the shadow
 // of the fold. Look for a sustained step back to the main paper level,
 // then require a clear gutter before separating the two leaves.
-fn maskFacingLeaf(gray: Image.GrayImage, bin: *Image.GrayImage, top: u32, bottom: u32, left: bool, threshold: u8, window: u32) void {
+fn maskFacingLeaf(gray: Image.GrayImage, bin: *Image.GrayImage, top: u32, bottom: u32, left: bool, threshold: u8, window: u32, fold: ?u32) void {
     const limit = gray.width / 4;
     const height = bottom - top;
     if (limit < 3 * window or height < verticalRuleLength(gray.height)) return;
-    var depth: u32 = 0;
-    while (depth < limit - 2 * window) : (depth += 1) {
-        const x = if (left) depth else gray.width - 1 - depth;
-        var bright: u32 = 0;
-        for (top..bottom) |y| {
-            bright += @intFromBool(gray.row(@intCast(y))[x] >= threshold);
+    var depth: u32 = fold orelse 0;
+    if (fold == null) {
+        while (depth < limit - 2 * window) : (depth += 1) {
+            const x = if (left) depth else gray.width - 1 - depth;
+            var bright: u32 = 0;
+            for (top..bottom) |y| {
+                bright += @intFromBool(gray.row(@intCast(y))[x] >= threshold);
+                if (bright * 4 > height) break;
+            }
             if (bright * 4 > height) break;
         }
-        if (bright * 4 > height) break;
     }
-    if (depth < window or depth == limit - 2 * window) return;
+    if (depth < window or depth >= limit - 2 * window) return;
     // Cut along a continuous strip of background. Never splice the
     // two pages back together where a nearby glyph enters the gutter.
     var clear: u32 = 0;
@@ -716,6 +765,13 @@ fn maskDarkPageBorders(allocator: std.mem.Allocator, gray: Image.GrayImage, bin:
         if (bx0 > 0) @memset(drow[0..bx0], 255);
         if (bx1 < w) @memset(drow[bx1..w], 255);
     }
+
+    // The dark-cell flood can erase the crease. Measure its support
+    // now, then check gutters once the surrounding frame is clear.
+    const window = 2 * layoutRadius(w) + 1;
+    const open = !embedded and bx0 == 0 and bx1 == w and top_y >= border_cell and h - bot_y >= border_cell;
+    const left_fold = if (open) foldDepth(gray, bin.*, by0, by1, true, window) else null;
+    const right_fold = if (open) foldDepth(gray, bin.*, by0, by1, false, window) else null;
 
     // 3. Downsampled (4x4 cell) border-connected dark flood-fill inside [bx0..bx1, by0..by1)
     //    to erase tilted black corner wedges & edge shadows without touching interior text!
@@ -812,9 +868,10 @@ fn maskDarkPageBorders(allocator: std.mem.Allocator, gray: Image.GrayImage, bin:
     if (embedded and queue.items.len != 0) {
         try maskFilmInserts(allocator, bin, bx0, by0, cw, ch, visited, &queue);
     }
-    if (!embedded and by0 > 0 and by1 < h and (bx0 == 0) != (bx1 == w)) {
+    if (!embedded and by0 > 0 and by1 < h) {
         const mid: u8 = @intFromFloat((bg + @as(f32, @floatFromInt(bright_thresh))) / 2);
-        maskFacingLeaf(gray, bin, by0, by1, bx0 == 0, mid, 2 * layoutRadius(w) + 1);
+        if (bx0 == 0 and (bx1 < w or left_fold != null)) maskFacingLeaf(gray, bin, by0, by1, true, mid, window, left_fold);
+        if (bx1 == w and (bx0 > 0 or right_fold != null)) maskFacingLeaf(gray, bin, by0, by1, false, mid, window, right_fold);
     }
     return .{ .start = by0, .end = by1, .left_trim = bx0, .right_trim = w - bx1 };
 }
@@ -4955,4 +5012,41 @@ test "suppressed rule core joins residual strokes only for final rule classifica
     try std.testing.expectEqual(1, try padDetectedLines(a, mask, .{}, &isolated, &.{}));
     try std.testing.expectEqual(0, try padDetectedLines(a, mask, .{}, &connected, erased.items));
     try std.testing.expectEqual(255, mask.at(450, 110));
+}
+
+test "a fold needs aligned bright ends outside the paper and a clear interior gutter" {
+    const a = std.testing.allocator;
+    var gray = try Image.GrayImage.initFill(a, 800, 600, 20);
+    defer gray.deinit(a);
+    var bin = try Image.GrayImage.initFill(a, 800, 600, 255);
+    defer bin.deinit(a);
+    for ([_]bool{ false, true }) |left| {
+        for ([_]enum { fold, divider, offset, crossing, no_shadow }{ .fold, .divider, .offset, .crossing, .no_shadow }) |kind| {
+            @memset(gray.pixels, 20);
+            @memset(bin.pixels, 255);
+            for (0..600) |y| {
+                const page = gray.rowMut(@intCast(y));
+                const row = bin.rowMut(@intCast(y));
+                const depth: usize = if (kind == .offset and y >= 560) 130 else 80;
+                const x = if (left) depth else 800 - depth - 4;
+                if (y < 40 or y >= 560) {
+                    if (kind != .divider) @memset(page[x..][0..4], 90);
+                    continue;
+                }
+                @memset(page, 220);
+                if (kind != .no_shadow) {
+                    @memset(page[x..][0..4], 110);
+                    @memset(row[x..][0..4], 0);
+                }
+                if (y % 30 < 12) {
+                    @memset(if (left) row[5..25] else row[775..795], 0);
+                    @memset(row[170..630], 0);
+                }
+            }
+            if (kind == .crossing) @memset(bin.rowMut(300)[5..795], 0);
+            _ = try maskDarkPageBorders(a, gray, &bin, false);
+            try std.testing.expectEqual(if (kind == .fold) @as(u8, 255) else 0, bin.at(if (left) 15 else 784, 300));
+            try std.testing.expectEqual(0, bin.at(400, 300));
+        }
+    }
 }
