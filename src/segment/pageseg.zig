@@ -382,6 +382,29 @@ fn bindingStart(gray: ?Image.GrayImage, y: u32, left: bool, width: u32, band: u3
     return if (left) offset else width - offset - band;
 }
 
+// A binding stroke can straddle the nominal band boundary. Allow
+// at most one stroke width of drift. Pick one boundary for the entire
+// page, requiring the same clear gutter and coverage as the fixed band.
+fn bindingExtension(bin: Image.GrayImage, left: bool, window: u32, band: u32, gray: ?Image.GrayImage) u32 {
+    const extra = @min(max_v_thickness, bin.width / 4 - band);
+    if (extra == 0) return 0;
+    var votes: [max_v_thickness]u32 = @splat(0);
+    for (0..bin.height) |y| {
+        const row = bin.row(@intCast(y));
+        const offset = canvasInset(gray, @intCast(y), left, bin.width / 4 - band);
+        for (votes[0..extra], 1..) |*hits, step| {
+            const size = band + step;
+            const start = @min(offset, bin.width / 4 - size);
+            const edge = if (left) start else bin.width - start - size;
+            const gap = if (left) edge + size else edge - window;
+            if (std.mem.indexOfScalar(u8, row[gap..][0..window], 0) != null) continue;
+            if (std.mem.indexOfScalar(u8, row[edge..][0..size], 0) != null) hits.* += 1;
+        }
+    }
+    const best = std.mem.indexOfMax(u32, votes[0..extra]);
+    return if (votes[best] * 4 >= bin.height * 3) @intCast(best + 1) else 0;
+}
+
 /// A wandering shadow may have no single dense column. A broad shadow
 /// must be isolated across three quarters of the page. For a broken
 /// hairline require the support of a vertical rule and consistent position
@@ -390,7 +413,7 @@ fn maskBindingShadow(bin: *Image.GrayImage, window: u32, left: bool, counts: []u
     const width = 2 * window;
     if (width > bin.width / 4) return;
     const inset = bindingInset(bin.*, width, left, counts, gray);
-    const band = width + inset;
+    var band = width + inset;
 
     var active: u32 = 0;
     var isolated: u32 = 0;
@@ -419,7 +442,12 @@ fn maskBindingShadow(bin: *Image.GrayImage, window: u32, left: bool, counts: []u
             previous = .{ .x = x, .y = y };
         }
     }
-    const dense = isolated * 4 >= bin.height * 3;
+    var dense = isolated * 4 >= bin.height * 3;
+    if (!dense and active * 4 >= bin.height * 3) {
+        const extension = bindingExtension(bin.*, left, window, band, gray);
+        band += extension;
+        dense = extension != 0;
+    }
     // Never let interpolated gaps contribute more than the observed
     // ink. A few isolated specks can span the full height of a page.
     const support = aligned + @min(bridged, aligned);
@@ -3739,5 +3767,33 @@ test "binding bands follow sloping exposure edges and leave inside text intact" 
         try std.testing.expect(std.mem.allEqual(u8, row[0 .. left + 104], 255));
         try std.testing.expect(std.mem.allEqual(u8, row[right - 104 ..], 255));
         if (y % 40 < 22) try std.testing.expect(std.mem.allEqual(u8, row[left + 104 .. right - 104], 0));
+    }
+}
+
+test "a drifting second binding stroke needs one consistent full-width gutter" {
+    const a = std.testing.allocator;
+    var mask = try Image.GrayImage.initFill(a, 480, 300, 255);
+    defer mask.deinit(a);
+    for (0..300) |y| {
+        const row = mask.rowMut(@intCast(y));
+        @memset(row[12..19], 0);
+        const x = 59 + y / 50;
+        @memset(row[x..][0..4], 0);
+        @memset(row[100..150], 0);
+        // Mirror both strokes. On alternate rows, the inner text
+        // starts too near for any common 31-pixel gutter.
+        @memset(row[461..468], 0);
+        @memset(row[480 - x - 4 ..][0..4], 0);
+        @memset(row[330..(if (y % 2 == 0) @as(usize, 390) else 380)], 0);
+    }
+    var counts: [480]u32 = undefined;
+    maskBindingShadow(&mask, 31, true, &counts, null);
+    maskBindingShadow(&mask, 31, false, &counts, null);
+    for (0..300) |y| {
+        const row = mask.row(@intCast(y));
+        try std.testing.expect(std.mem.allEqual(u8, row[0..100], 255));
+        try std.testing.expect(std.mem.allEqual(u8, row[100..150], 0));
+        try std.testing.expectEqual(0, row[465]);
+        try std.testing.expectEqual(0, row[480 - 59 - y / 50 - 1]);
     }
 }
