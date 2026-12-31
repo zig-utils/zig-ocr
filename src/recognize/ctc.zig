@@ -124,7 +124,7 @@ pub const Lexicon = struct {
             // Match tokenBonus before building *any* index, including RTL
             // suffixes and folded aliases. Equivalent keys share the maximum
             // frequency, just like repeated rows in the same spelling.
-            const normalized = if (simpleNfc(w_slice)) null else try unicode.normalize(allocator, w_slice, .nfc);
+            const normalized = try normalizeQuery(allocator, w_slice);
             defer if (normalized) |owned_word| allocator.free(owned_word);
             w_slice = normalized orelse w_slice;
 
@@ -225,7 +225,12 @@ pub const Lexicon = struct {
     }
 
     pub fn bonus(self: *const Lexicon, allocator: std.mem.Allocator, partial_word: []const u8, word_complete: bool) f32 {
-        _ = allocator;
+        const normalized = normalizeQuery(allocator, partial_word) catch return 0;
+        defer if (normalized) |owned| allocator.free(owned);
+        return self.bonusNfc(normalized orelse partial_word, word_complete);
+    }
+
+    fn bonusNfc(self: *const Lexicon, partial_word: []const u8, word_complete: bool) f32 {
         if (partial_word.len == 0) return 0.0;
         var stack_buf: [128]u8 = undefined;
         if (word_complete) {
@@ -246,18 +251,11 @@ pub const Lexicon = struct {
 
     /// Count how many words in `text` match the lexicon (exact or case-folded).
     pub fn countExactHits(self: *const Lexicon, allocator: std.mem.Allocator, text: []const u8) u32 {
-        _ = allocator;
         var hits: u32 = 0;
-        var stack_buf: [128]u8 = undefined;
         var it = std.mem.tokenizeScalar(u8, text, ' ');
         while (it.next()) |tok| {
             const clean = std.mem.trim(u8, tok, " .,:;-/|()");
-            if (clean.len < 2) continue;
-            if (self.words.contains(clean)) {
-                hits += 1;
-            } else if (foldLowercaseIntoBuf(&stack_buf, clean)) |low| {
-                if (self.words.contains(low)) hits += 1;
-            }
+            if (self.containsWord(allocator, clean) catch false) hits += 1;
         }
         return hits;
     }
@@ -269,8 +267,11 @@ pub const Lexicon = struct {
         if (self.entries.len == 0 or raw_word.len < 3) return null;
         if (self.words.contains(raw_word)) return null;
 
+        const normalized = try normalizeQuery(allocator, raw_word);
+        defer if (normalized) |owned| allocator.free(owned);
+        if (normalized) |word| if (word.len < 3 or self.words.contains(word)) return null;
         var low_buf: [128]u8 = undefined;
-        const lower = foldLowercaseIntoBuf(&low_buf, raw_word) orelse return null;
+        const lower = foldLowercaseIntoBuf(&low_buf, normalized orelse raw_word) orelse return null;
         if (self.lower_to_canon.get(lower)) |canon| {
             return try allocator.dupe(u8, canon);
         }
@@ -348,10 +349,14 @@ pub const Lexicon = struct {
     /// lexicon entry whose combined OCR confusion distance to BOTH readings is tighter than either alone.
     pub fn matchHybridConsensus(self: *const Lexicon, allocator: std.mem.Allocator, word_a: []const u8, word_b: []const u8) !?[]u8 {
         if (self.entries.len == 0 or word_a.len < 3 or word_b.len < 3) return null;
+        const norm_a = try normalizeQuery(allocator, word_a);
+        defer if (norm_a) |owned| allocator.free(owned);
+        const norm_b = try normalizeQuery(allocator, word_b);
+        defer if (norm_b) |owned| allocator.free(owned);
         var low_a_buf: [128]u8 = undefined;
         var low_b_buf: [128]u8 = undefined;
-        const low_a = foldLowercaseIntoBuf(&low_a_buf, word_a) orelse return null;
-        const low_b = foldLowercaseIntoBuf(&low_b_buf, word_b) orelse return null;
+        const low_a = foldLowercaseIntoBuf(&low_a_buf, norm_a orelse word_a) orelse return null;
+        const low_b = foldLowercaseIntoBuf(&low_b_buf, norm_b orelse word_b) orelse return null;
         if (std.mem.eql(u8, low_a, low_b)) return null;
 
         const cps_a = try utf8ToCodepoints(allocator, low_a);
@@ -401,13 +406,24 @@ pub const Lexicon = struct {
     }
 
     pub fn hasExactWord(self: *const Lexicon, word: []const u8) bool {
-        if (self.entries.len == 0 or word.len < 2) return false;
+        // This API has no scratch allocator. Keep normal queries local
+        // and avoid mutating the shared dictionary arena on long inputs.
+        var bytes: [2048]u8 = undefined;
+        var scratch = std.heap.FixedBufferAllocator.init(&bytes);
+        return self.containsWord(scratch.allocator(), word) catch
+            self.containsWord(std.heap.page_allocator, word) catch false;
+    }
+
+    fn containsWord(self: *const Lexicon, a: std.mem.Allocator, word: []const u8) !bool {
+        if (word.len < 2) return false;
         if (self.words.contains(word)) return true;
+        const normalized = try normalizeQuery(a, word);
+        defer if (normalized) |owned| a.free(owned);
+        const key = normalized orelse word;
+        if (normalized != null and self.words.contains(key)) return true;
         var buf: [128]u8 = undefined;
-        if (foldLowercaseIntoBuf(&buf, word)) |low| {
-            return self.words.contains(low) or self.lower_to_canon.contains(low);
-        }
-        return false;
+        const lower = foldLowercaseIntoBuf(&buf, key) orelse return false;
+        return self.words.contains(lower);
     }
 };
 
@@ -1191,6 +1207,11 @@ fn partText(part: []const u8, _: void) []const u8 {
     return part;
 }
 
+fn normalizeQuery(a: std.mem.Allocator, word: []const u8) !?[]u8 {
+    if (simpleNfc(word)) return null;
+    return try unicode.normalize(a, word, .nfc);
+}
+
 fn simpleNfc(word: []const u8) bool {
     // Below U+0300 all scalars are NFC starters and none can be
     // the second scalar of a canonical composition. Their UTF-8
@@ -1208,7 +1229,7 @@ fn tokenBonus(a: std.mem.Allocator, lex: *const Lexicon, parts: []const []const 
         @memcpy(buf[len..][0..part.len], part);
         len += part.len;
     } else {
-        if (simpleNfc(buf[0..len])) return lex.bonus(a, buf[0..len], complete);
+        if (simpleNfc(buf[0..len])) return lex.bonusNfc(buf[0..len], complete);
     }
 
     var logical: ?[][]const u8 = null;
@@ -1224,11 +1245,11 @@ fn tokenBonus(a: std.mem.Allocator, lex: *const Lexicon, parts: []const []const 
     defer a.free(word);
     for (word) |ch| {
         if (ch >= 128) break;
-    } else return lex.bonus(a, word, complete);
+    } else return lex.bonusNfc(word, complete);
     const normalized = try unicode.normalize(a, word, .nfc);
     defer a.free(normalized);
     if (logical != null and !complete) return if (lex.rtl_suffixes.contains(normalized)) 0.08 else 0;
-    return lex.bonus(a, normalized, complete);
+    return lex.bonusNfc(normalized, complete);
 }
 
 fn lastWordBonus(a: std.mem.Allocator, lex: *const Lexicon, codec: Codec, ids: []const u32, complete: bool) !f32 {
@@ -1989,4 +2010,26 @@ test "literal lowercase frequencies take precedence over generated aliases in ei
             try std.testing.expect((try lex.correctWord(a, "ähre")) == null);
         }
     }
+}
+
+test "direct lexicon lookups agree with NFC decoder queries" {
+    const a = std.testing.allocator;
+    var lex = try Lexicon.loadFromText(a, "A\u{308}hre\n");
+    defer lex.deinit(a);
+    const nfd = "A\u{308}hre";
+    try std.testing.expect(lex.hasExactWord(nfd));
+    try std.testing.expect(lex.hasExactWord("a\u{308}HRE"));
+    try std.testing.expectEqual(@as(u32, 2), lex.countExactHits(a, nfd ++ ", a\u{308}hre."));
+    try std.testing.expectEqual(lex.bonus(a, "Ähre", true), lex.bonus(a, nfd, true));
+    try std.testing.expectEqual(lex.bonus(a, "Äh", false), lex.bonus(a, "A\u{308}h", false));
+    try std.testing.expect((try lex.correctWord(a, nfd)) == null);
+    try std.testing.expect((try lex.matchHybridConsensus(a, "Ähre", nfd)) == null);
+    var short = try Lexicon.loadFromText(a, "in\nä");
+    defer short.deinit(a);
+    try std.testing.expect(short.hasExactWord("in"));
+    try std.testing.expect(short.hasExactWord("a\u{308}"));
+    const pad: [800]u8 = @splat(122);
+    var long = try Lexicon.loadFromText(a, pad ++ "ä");
+    defer long.deinit(a);
+    try std.testing.expect(long.hasExactWord(pad ++ "a\u{308}"));
 }
