@@ -1902,3 +1902,41 @@ load. All nine transcriptions remained identical at 23.43% CER, 66.57%
 WER and zero exact pages. Full read JSON including word coordinates
 matched on Heyden and Reinkingk. The extra Heyden band and Luther's
 803 character errors remain recognition and layout follow-ups.
+
+### Staggered lines sharing a projection band
+
+Check the 75 historical layouts without deskew, the 19 originals with
+active deskew and 1,786 receipt fields. Only the three historical
+layouts below changed. Each gained one detection. Compare the same
+single-threaded deu_latf page reader before and after the split.
+The previous source-bound change left reader crops untouched.
+
+| Page | Deskew | Matches at 0.50 / 0.75 | Character errors | Word errors |
+| --- | --- | --- | ---: | ---: |
+| Historia 0009 | off | 28 / 20 → 28 / 20 | 395 → 385 | 198 → 198 |
+| Luther 0003 | on | 31 / 26 → 33 / 27 | 803 → 810 | 272 → 273 |
+| Reinkingk 0151 | on | 56 / 39 → 57 / 40 | 433 → 424 | 303 → 302 |
+
+CER fell from 29.08% to 28.86% on 5,609 characters. WER stayed at
+81.80% on 945 words. No page was exact. Alternating the builds took
+7.70 and 7.25 s elapsed, 6.13 and 6.06 s user CPU, 59.3 and 58.7 MiB
+peak RSS and 86.14 and 86.17 billion retired instructions.
+
+The Luther regression is real under the unchanged page metric. The
+reference places five lines near y=1831–2146 before the block starting
+at y=929, both in XML sequence and in the indexed reading order.
+The last short line in the image reads “dꝛeyerley weyſze.” and is
+followed by “a ij”. The earlier reader returned “Feperepmwain a”.
+The split returned “„dreperley weyſze.” and “ai” at the physical end
+of the page. Keep the localization gain and report the page penalty.
+
+The widest gutter on Reinkingk falls between two fields of the lower
+line. Assigning each half directly to its own line increased errors.
+Using the two dense row ranges to recover the fields across the band
+also recovers the end of the upper line. Short crossbars in a stretched
+receipt word triggered a false split in an earlier trial. Requiring
+both dense bodies to span half a typical line height removed it.
+
+Further work should separate illustration fragments from short lines
+on Heyden and measure the cost of missing spaces on correctly paired
+lines. Keep reading-order disagreements visible in the page scores.
