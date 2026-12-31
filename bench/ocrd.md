@@ -458,3 +458,40 @@ Prioritize line extraction on Estor (134 crop errors versus 523 on the
 page), and compare the signal inside polygon and rectangular crops on
 Glauber (524 crop errors, 62% of all Zig polygon errors). Retain the
 four scans as development cases after this first comparison.
+
+### Recursive splits in overlapping paragraphs
+
+Compare `2219db8` and `80b9251` with the binding-shadow model, using
+`bench/ocrd_layout.py` and `bench/ocrd_pages.py` as above. The development
+set comprises Arnold and the annotated middle TIFFs in volume positions
+7–24. Twelve of the 16 default layouts were identical. The table includes
+all four pages whose boxes changed. Score both readers on the complete
+pages, including diagrams and marginalia.
+
+| Page | Detected lines | Matches at 0.50 | Matches at 0.75 | Character edits | Word edits |
+|---|---:|---:|---:|---:|---:|
+| Boeschenstain | 16 → 17 | 6 → 6 | 2 → 2 | 2,799 → 2,780 | 580 → 580 |
+| Calvi | 23 → 28 | 10 → 10 | 0 → 0 | 392 → 336 | 135 → 132 |
+| Estor | 32 → 35 | 30 → 34 | 25 → 30 | 523 → 313 | 143 → 124 |
+| Glauber | 32 → 33 | 26 → 27 | 14 → 14 | 716 → 673 | 274 → 273 |
+
+On these four pages alone, CER fell from 54.04% to 50.04% over 8,197
+characters and WER from 81.85% to 80.19% over 1,383 words. Neither run
+had an exact page. Elapsed time rose from 26.15 to 34.06 s and peak child
+RSS fell from 58.5 to 46.8 MiB under varying host load. More detected
+lines also mean more recognition calls.
+
+With `--deskew`, only Calvi and Boeschenstain changed. Calvi had the
+same improvement as above. Boeschenstain went from 1,015 to 927 edits
+and 488 to 481 word errors. Across the pair, CER fell from 34.32% to
+30.80% and WER from 82.96% to 81.62%, with no exact pages. Elapsed
+time was 19.55 and 20.40 s with peaks of 63.3 and 49.3 MiB. All 1,095
+KORIE development crops retained identical default segmentation.
+
+On Estor the initial 327-row band had a valley with 110 ink pixels
+against a peak of 316. After two splits, a 166-row child with a valley
+of 130 against 316 lost its parent’s overlap classification because
+the median line height was 51. Keeping that evidence for descendants
+recovered repeated lines. Carrying it through every deep separator
+also split a large title on Heyden and increased rectangular crop
+errors from 210 to 226. That variant was rejected.
