@@ -1002,6 +1002,32 @@ fn supportedColumn(bin: Image.GrayImage, x: usize, top: u32, bottom: u32, minimu
     return false;
 }
 
+// Continue past the dense body only along touching foreground runs.
+// A thin tip can be narrower than the projection support threshold.
+fn rowsTouch(a: []const u8, b: []const u8) bool {
+    for (b, 0..) |px, x| {
+        if (px == 0 and std.mem.indexOfScalar(u8, a[x -| 1..@min(a.len, x + 2)], 0) != null) return true;
+    }
+    return false;
+}
+
+fn crossesColumn(bin: Image.GrayImage, x: u32, top: u32, bottom: u32) bool {
+    for (top..bottom) |y| {
+        const row = bin.row(@intCast(y));
+        if (row[x - 1] == 0 and row[x] == 0) return true;
+    }
+    return false;
+}
+
+fn extendTips(bin: Image.GrayImage, box: *types.BBox, top: u32, stop: u32) void {
+    const start = box.x;
+    const end = box.x + box.w;
+    var bottom = box.y + box.h;
+    while (box.y > top and rowsTouch(bin.row(box.y)[start..end], bin.row(box.y - 1)[start..end])) box.y -= 1;
+    while (bottom < stop and rowsTouch(bin.row(bottom - 1)[start..end], bin.row(bottom)[start..end])) bottom += 1;
+    box.h = bottom - box.y;
+}
+
 // Two short lines separated horizontally can overlap vertically at
 // their ascenders and descenders. Find the widest gutter between
 // supported columns, ignoring scattered specks. Compare the two
@@ -1059,9 +1085,26 @@ fn staggeredPair(bin: Image.GrayImage, b: types.BBox, typical_height: u32) ?[2]t
         }
         box.* = .{ .x = left, .w = right - left, .y = span.top, .h = span.height() };
     }
-    for (&boxes) |*box| {
-        const start = @max(b.x, box.x -| typical_height / 2);
-        const end = @min(b.x + b.w, box.x + box.w + typical_height / 2);
+    // Allow detached marks within half a line height. If that limit
+    // cuts a foreground run, continue through it up to the gutter
+    // midpoint. The other body owns the far side of the gutter.
+    const leftmost: usize = @intFromBool(boxes[1].x < boxes[0].x);
+    const left_box = boxes[leftmost];
+    const cut = (left_box.x + left_box.w + boxes[1 - leftmost].x) / 2;
+    for (&boxes, 0..) |*box, i| {
+        const lo = if (i == leftmost) b.x else cut;
+        const hi = if (i == leftmost) cut else b.x + b.w;
+        extendTips(bin, box, b.y, b.y + b.h);
+        const margin = typical_height / 2;
+        var start = @max(lo, box.x -| margin);
+        var end = @min(hi, box.x + box.w + margin);
+        // A detached mark just beyond the margin needs independent
+        // stroke support, as in padDetectedLines. Do not follow dust.
+        const minimum = typical_height / 8 + 1;
+        if (start > lo and supportedColumn(bin, start - 1, box.y, box.y + box.h, minimum)) start -= 1;
+        if (end < hi and supportedColumn(bin, end, box.y, box.y + box.h, minimum)) end += 1;
+        while (start > lo and crossesColumn(bin, start, box.y, box.y + box.h)) start -= 1;
+        while (end < hi and crossesColumn(bin, end, box.y, box.y + box.h)) end += 1;
         box.x = start;
         box.w = end - start;
     }
@@ -2242,6 +2285,7 @@ fn extractHorizontalProjectionLines(
     const min_ink: u32 = @max(2, (x1 - x0) / 110);
     const region = ProjectionRegion{ .bin = bin, .x0 = x0, .x1 = x1, .y0 = y0 };
     separateLineBodies(row_ink, min_ink, opts.min_line_height, region);
+    const initial = out.items.len;
     var dy: u32 = 0;
     while (dy < h) {
         if (row_ink[dy] < min_ink) {
@@ -2257,7 +2301,25 @@ fn extractHorizontalProjectionLines(
             for (row_ink[dy..next]) |count| total_ink += count;
             dy = next;
         }
+        const before = out.items.len;
         try appendTightLine(allocator, bin, x0, x1, y0 + start, y0 + dy, total_ink, opts, out);
+        // A sparse bridge may already have separated the projections,
+        // leaving both tips in the gap. Test the joint band only if no
+        // row is blank and the bodies could be staggered.
+        if (out.items.len == before or before == initial) continue;
+        const upper = &out.items[before - 1].bbox;
+        const lower = &out.items[before].bbox;
+        const gap = upper.y + upper.h;
+        if (gap >= lower.y or std.mem.indexOfScalar(u32, row_ink[gap - y0 .. lower.y - y0], 0) != null) continue;
+        // The projected heights omit the tips. Estimate line pitch
+        // from the two centers before recovering their common gap.
+        const height = (lower.y + lower.h / 2) - (upper.y + upper.h / 2);
+        if (lower.y - gap >= @min(upper.h, lower.h) or height < 4) continue;
+        if (staggeredPair(bin, .{ .x = x0, .w = x1 - x0, .y = upper.y, .h = lower.y + lower.h - upper.y }, height)) |pair| {
+            if (@min(pair[0].h, pair[1].h) < opts.min_line_height or @min(pair[0].w, pair[1].w) < opts.min_line_width) continue;
+            upper.* = pair[0];
+            lower.* = pair[1];
+        }
     }
 }
 
@@ -4656,4 +4718,45 @@ test "a wide gap inside the lower line does not attach its first field to the up
     const lower = lines.items[1].bbox;
     try std.testing.expect(upper.x + upper.w <= 157 and upper.h == 34);
     try std.testing.expect(lower.x <= 157 and lower.x + lower.w >= 346 and lower.y == 40);
+}
+
+test "staggered rows keep thin attached tips and punctuation across the gutter" {
+    const a = std.testing.allocator;
+    var page = try Image.GrayImage.initFill(a, 360, 350, 255);
+    defer page.deinit(a);
+    for ([_]bool{ false, true }) |reverse| {
+        for ([_]u32{ 1, 2, 9, 10 }) |tip| {
+            @memset(page.pixels, 255);
+            for ([_]u32{ 20, 210, 280 }) |y0| for (y0..y0 + 40) |y| {
+                for (0..8) |k| @memset(page.rowMut(@intCast(y))[40 + 34 * k ..][0..18], 0);
+            };
+            for ([_]types.BBox{
+                .{ .x = 70, .y = 100, .w = 64, .h = 32 },
+                .{ .x = 215, .y = 144, .w = 64, .h = 32 },
+                .{ .x = 70, .y = 132, .w = tip, .h = 14 },
+                .{ .x = 215, .y = 130, .w = tip, .h = 14 },
+                .{ .x = 154, .y = 125, .w = 6, .h = 6 },
+            }) |b| {
+                const x = if (reverse) page.width - b.x - b.w else b.x;
+                for (b.y..b.y + b.h) |y| @memset(page.rowMut(@intCast(y))[x..][0..b.w], 0);
+            }
+            for ([_]types.PageSegMode{ .auto, .block }) |mode| {
+                const seg = try segment(a, page, .{ .mode = mode });
+                defer seg.deinit(a);
+                try std.testing.expectEqual(5, seg.lines.len);
+                const upper = seg.lines[1].bbox;
+                const lower = seg.lines[2].bbox;
+                try std.testing.expect(upper.y <= 100 and upper.y + upper.h >= 146);
+                try std.testing.expect(containsBox(lower, .{ .x = if (reverse) 81 else 215, .y = 130, .w = 64, .h = 46 }));
+                try std.testing.expect(upper.y >= 60 and lower.y + lower.h <= 210);
+                if (reverse) {
+                    try std.testing.expect(upper.x <= 200 and upper.x + upper.w >= 290);
+                    try std.testing.expect(lower.x + lower.w <= upper.x);
+                } else {
+                    try std.testing.expect(upper.x <= 70 and upper.x + upper.w >= 160);
+                    try std.testing.expect(upper.x + upper.w <= lower.x);
+                }
+            }
+        }
+    }
 }
