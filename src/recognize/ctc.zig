@@ -121,6 +121,13 @@ pub const Lexicon = struct {
             }
             if (w_slice.len == 0) continue;
 
+            // Match tokenBonus before building *any* index, including RTL
+            // suffixes and folded aliases. Equivalent keys share the maximum
+            // frequency, just like repeated rows in the same spelling.
+            const normalized = if (simpleNfc(w_slice)) null else try unicode.normalize(allocator, w_slice, .nfc);
+            defer if (normalized) |owned_word| allocator.free(owned_word);
+            w_slice = normalized orelse w_slice;
+
             // Store exact form + lowercase ASCII/German-umlaut folded form for case-insensitive recall.
             const canonical = try insertWord(allocator, &words, &prefixes, &owned, w_slice, freq_weight);
             const lower = try foldLowercase(allocator, w_slice);
@@ -157,6 +164,8 @@ pub const Lexicon = struct {
         while (i > 0) {
             i -= 1;
             const entry = &entries.items[i];
+            // Later duplicates may have raised the weight since insertion.
+            entry.weight = words.get(entry.word).?;
             entry.next = heads[entry.cps.len];
             heads[entry.cps.len] = i;
         }
@@ -1179,11 +1188,16 @@ fn partText(part: []const u8, _: void) []const u8 {
     return part;
 }
 
-fn tokenBonus(a: std.mem.Allocator, lex: *const Lexicon, parts: []const []const u8, complete: bool) !f32 {
-    if (parts.len == 0) return 0;
+fn simpleNfc(word: []const u8) bool {
     // Below U+0300 all scalars are NFC starters and none can be
     // the second scalar of a canonical composition. Their UTF-8
     // encodings use lead bytes below 0xCC and need no bidi reordering.
+    for (word) |byte| if (byte >= 0xcc) return false;
+    return std.unicode.utf8ValidateSlice(word);
+}
+
+fn tokenBonus(a: std.mem.Allocator, lex: *const Lexicon, parts: []const []const u8, complete: bool) !f32 {
+    if (parts.len == 0) return 0;
     var buf: [128]u8 = undefined;
     var len: usize = 0;
     for (parts) |part| {
@@ -1191,9 +1205,7 @@ fn tokenBonus(a: std.mem.Allocator, lex: *const Lexicon, parts: []const []const 
         @memcpy(buf[len..][0..part.len], part);
         len += part.len;
     } else {
-        for (buf[0..len]) |byte| {
-            if (byte >= 0xcc) break;
-        } else if (std.unicode.utf8ValidateSlice(buf[0..len])) return lex.bonus(a, buf[0..len], complete);
+        if (simpleNfc(buf[0..len])) return lex.bonus(a, buf[0..len], complete);
     }
 
     var logical: ?[][]const u8 = null;
@@ -1931,4 +1943,25 @@ test "lexicon fast path preserves NFC boundaries and long words" {
     defer codec.deinit(a);
     const ids: [129]u32 = @splat(1);
     try std.testing.expectEqual(@as(f32, 2.5), try lastWordBonus(a, &lex, codec, &ids, true));
+}
+
+test "canonical dictionary spellings share beam scores and candidate frequency" {
+    const a = std.testing.allocator;
+    const codec = try Codec.initFromAlphabet(a, &.{ "x", "ä" }, .nfc);
+    defer codec.deinit(a);
+    var single = try Lexicon.loadFromText(a, "a\u{308}");
+    defer single.deinit(a);
+    const dec = try decode(a, &.{ -20, 2, 1.75 }, 3, 1, codec, .{ .beam_width = 2, .lexicon = &single });
+    defer dec.deinit(a);
+    try std.testing.expectEqualStrings("ä", dec.text);
+
+    for ([_][]const u8{ "A\u{308}hre\t1\nÄhre\t100", "Ähre\t100\nA\u{308}hre\t1" }) |content| {
+        var lex = try Lexicon.loadFromText(a, content);
+        defer lex.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), lex.entries.len);
+        try std.testing.expectEqualStrings("Ähre", lex.lower_to_canon.get("ähre").?);
+        try std.testing.expectEqual(@as(f32, 1.3), lex.entries[0].weight);
+        try std.testing.expectEqual(lex.entries[0].weight, lex.words.get("Ähre").?);
+        try std.testing.expectEqual(@as(f32, 0.08), try tokenBonus(a, &lex, &.{ "a", "\u{308}", "h" }, false));
+    }
 }
