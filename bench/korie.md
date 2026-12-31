@@ -336,3 +336,29 @@ of the optimized reader took 13.24, 17.10 and 18.30 seconds before and
 14.60, 13.61 and 23.19 seconds after. Peak memory ranged from 38.2 to
 39.6 MiB before and 36.9 to 41.4 MiB after. Host load varied substantially.
 The second executable contained only the read command.
+
+## Isolating the single-line gap
+
+On offset 7 after `42c8a8a`, group all 145 fields with a single
+rectangular detection by whether its box spans the entire image.
+Compare auto mode with line mode on the original pixels and line
+mode on exactly the detected rectangle. In a separate debug build,
+keep auto segmentation but pass its cropped pixels directly to
+`recognizeLineWithSoft` in `processLine`, skipping illumination
+leveling and segmented line cleanup. Keep all other settings fixed.
+
+| Input | Full image, 131 fields | Smaller rectangle, 14 fields |
+| --- | ---: | ---: |
+| Auto | 191 / 128 / 43 | 19 / 12 / 6 |
+| Line on original | 133 / 116 / 61 | 20 / 13 / 5 |
+| Line on rectangle | 133 / 116 / 61 | 19 / 12 / 5 |
+| Auto bypass experiment | 134 / 117 / 60 | 19 / 12 / 5 |
+
+Cells give character errors, word errors and exact fields. The bypass
+matched line mode on the rectangle on 144 of 145 predictions. The one
+exception was a 21 by 54 pixel field. On full images, CER fell from
+18.02% to 12.64% and WER from 68.09% to 62.23%. Of 59 receipts in
+this group, 34 improved and 11 regressed by 15 characters combined.
+On smaller rectangles two of 12 improved and four regressed. Groups
+can share receipts. Do not ship this bypass. Isolate contrast scaling,
+edge erasure and padding separately before changing the cleanup path.
