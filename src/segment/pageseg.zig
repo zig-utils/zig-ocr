@@ -3689,6 +3689,54 @@ fn fadedRule(gray: Image.GrayImage, b: types.BBox, columns: []const InkSpan) boo
         maximum >= 20 * b.h and support * 4 >= 3 * columns.len;
 }
 
+fn projectInkStrip(bin: Image.GrayImage, p: []const Point, spans: []InkSpan, left: u32, right: u32) void {
+    const h = sloping.stripHeight(p);
+    for (spans[left..right], left..) |*span, col| {
+        const x: u32 = @intCast(col);
+        const first = sloping.firstRow(p, x);
+        var y: u32 = @intCast(@max(0, first));
+        const stop = @min(bin.height, first + h);
+        span.* = .{};
+        while (y < stop) : (y += 1) {
+            if (bin.at(x, y) == 0) span.include(.{ .top = y, .bottom = y + 1 });
+        }
+    }
+}
+
+// A detached glyph can fall on the wrong side of a horizontal
+// cut. Reassign only that field when a line-height gap separates
+// it from the body in both projections. Wider fields can be notes.
+fn projectEdge(bin: Image.GrayImage, box: types.BBox, p: []const Point, spans: []InkSpan, comptime reverse: bool) u32 {
+    const h = sloping.stripHeight(p);
+    var first = box.w;
+    var end: u32 = 0;
+    var offset: u32 = 0;
+    while (offset < box.w / 3) : (offset += 1) {
+        const x = if (reverse) box.x + box.w - 1 - offset else box.x + offset;
+        const top = sloping.firstRow(p, x);
+        const lo: u32 = @intCast(@max(0, top));
+        const hi: u32 = @intCast(std.math.clamp(top + h, 0, bin.height));
+        if (spans[x].bottom != 0 or (lo < hi and supportedColumn(bin, x, lo, hi, 1))) {
+            first = @min(first, offset);
+            end = offset + 1;
+            if (end - first > h) return 0;
+        } else if (end != 0 and offset + 1 - end >= @max(h, box.h)) {
+            const left = if (reverse) box.x + box.w - end else box.x + first;
+            // A stroke cut by the strip can be the top of a note
+            // on the next line. Require an intact, detached field.
+            for (left..left + (end - first)) |col| {
+                const y = sloping.firstRow(p, @intCast(col));
+                for ([_]i64{ y, y + h - 1 }) |edge| {
+                    if (edge >= 0 and edge < bin.height and bin.at(@intCast(col), @intCast(edge)) == 0) return 0;
+                }
+            }
+            projectInkStrip(bin, p, spans, left, left + (end - first));
+            return end;
+        }
+    }
+    return 0;
+}
+
 fn padDetectedLines(allocator: std.mem.Allocator, bin: Image.GrayImage, opts: SegmentOptions, lines: []types.TextLine, evidence: PaddingEvidence) !usize {
     if (lines.len == 0) return 0;
     const spans = try allocator.alloc(InkSpan, bin.width);
@@ -3701,32 +3749,26 @@ fn padDetectedLines(allocator: std.mem.Allocator, bin: Image.GrayImage, opts: Se
         const by0 = l.bbox.y;
         const bx1 = @min(bin.width, l.bbox.x + l.bbox.w);
         const by1 = @min(bin.height, l.bbox.y + l.bbox.h);
-        @memset(spans[bx0..bx1], .{});
-        // A pair fitted over a reduced span still owns any outlying
-        // strokes. Extrapolate the fitted strip across the margin
-        // before tightening, where a horizontal cut can miss them.
-        var fitted = l.boundary;
-        if (fitted) |p| {
-            if (p[1].x - p[0].x >= @as(f32, @floatFromInt(l.bbox.w))) fitted = null;
-        }
-        const h = if (fitted) |p| sloping.stripHeight(p) else by1 - by0;
-        if (fitted) |p| {
-            for (spans[bx0..bx1], bx0..) |*span, col| {
-                const x: u32 = @intCast(col);
-                const first = sloping.firstRow(p, x);
-                var y: u32 = @intCast(@max(0, first));
-                const stop = @min(bin.height, first + h);
-                while (y < stop) : (y += 1) {
-                    if (bin.at(x, y) == 0) span.include(.{ .top = y, .bottom = y + 1 });
-                }
-            }
+        const pitch = if (l.boundary) |p| sloping.stripHeight(p) else by1 - by0;
+        const reduced = if (l.boundary) |p| p[1].x - p[0].x < @as(f32, @floatFromInt(l.bbox.w)) else false;
+        var body_start = bx0;
+        var body_end = bx1;
+        if (reduced) {
+            // A pair fitted over a reduced span still owns any outlying
+            // strokes. Extrapolate across the margin before tightening.
+            projectInkStrip(bin, l.boundary.?, spans, bx0, bx1);
         } else {
+            @memset(spans[bx0..bx1], .{});
             for (by0..by1) |y_u| {
                 const y: u32 = @intCast(y_u);
                 const srow = bin.row(y);
                 for (spans[bx0..bx1], srow[bx0..bx1]) |*span, pixel| {
                     if (pixel == 0) span.include(.{ .top = y, .bottom = y + 1 });
                 }
+            }
+            if (l.boundary) |p| {
+                body_start += projectEdge(bin, l.bbox, p, spans, false);
+                body_end -= projectEdge(bin, l.bbox, p, spans, true);
             }
         }
         var tx0 = bx1;
@@ -3740,6 +3782,7 @@ fn padDetectedLines(allocator: std.mem.Allocator, bin: Image.GrayImage, opts: Se
                 x += 1;
                 continue;
             }
+            const h = if (reduced or x < body_start or x >= body_end) pitch else by1 - by0;
             var first = bx1;
             var last: u32 = 0;
             var occupied: u32 = 0;
@@ -5432,46 +5475,81 @@ test "sloping pair fits the body and assigns a detached upright to its own strip
     const a = std.testing.allocator;
     var mask = try Image.GrayImage.initFill(a, 1200, 100, 255);
     defer mask.deinit(a);
-    for ([_]bool{ false, true }) |mirror| {
-        for ([_]u32{ 1, 11, 16 }) |height| {
-            const width: u32 = if (height == 16) 14 else 6;
-            @memset(mask.pixels, 255);
-            for (0..720) |x| {
-                if (x % 30 >= 20) continue;
-                const col: u32 = @intCast(if (mirror) 1199 - x else x);
-                for ([_]usize{ 8, 48 }) |offset| {
-                    const top = offset + x * 24 / 780;
-                    for (top..top + 24) |y| mask.set(col, @intCast(y), 0);
+    // At 720 px the outer strip is empty. At 840 and 960 it
+    // contributes to the fit even though the mark is far away.
+    for ([_]usize{ 720, 840, 960 }) |extent| {
+        for ([_]bool{ false, true }) |mirror| {
+            for ([_]u32{ 1, 11, 16 }) |height| {
+                const width: u32 = if (height == 16) 14 else 6;
+                @memset(mask.pixels, 255);
+                for (0..extent) |x| {
+                    if (x % 30 >= 20) continue;
+                    const col: u32 = @intCast(if (mirror) 1199 - x else x);
+                    for ([_]usize{ 8, 48 }) |offset| {
+                        const top = offset + x * 24 / 780;
+                        for (top..@min(mask.height, top + 24)) |y| mask.set(col, @intCast(y), 0);
+                    }
                 }
-            }
-            const start: u32 = if (mirror) 60 - width else 1140;
-            const top = 56 - height / 2;
-            for (top..top + height) |y| @memset(mask.rowMut(@intCast(y))[start .. start + width], 0);
-            var lines: std.ArrayList(types.TextLine) = .empty;
-            defer {
-                for (lines.items) |line| line.deinit(a);
-                lines.deinit(a);
-            }
-            try lines.append(a, .{ .id = 0, .bbox = .{ .x = 0, .y = 0, .w = 1200, .h = 100 } });
-            try separateSlopingLines(a, mask, .{}, &lines);
-            try std.testing.expectEqual(2, lines.items.len);
-            lines.shrinkRetainingCapacity(try padDetectedLines(a, mask, .{}, lines.items, .{}));
-            try std.testing.expectEqual(2, lines.items.len);
-            for (lines.items, 0..) |*line, i| {
-                const points = line.boundary.?;
-                sloping.fit(points, &line.bbox, mask.height);
-                const b = line.bbox;
-                if (height == 1 or i == 1) {
-                    try std.testing.expect(b.x >= start + width or b.x + b.w <= start);
-                } else {
-                    try std.testing.expect(b.x <= start and b.x + b.w >= start + width);
-                    for (start..start + width) |x| {
-                        const first = sloping.firstRow(points, @intCast(x));
-                        try std.testing.expect(first <= top and first + sloping.stripHeight(points) >= top + height);
+                const start: u32 = if (mirror) 60 - width else 1140;
+                const top = 56 - height / 2;
+                for (top..top + height) |y| @memset(mask.rowMut(@intCast(y))[start .. start + width], 0);
+                var lines: std.ArrayList(types.TextLine) = .empty;
+                defer {
+                    for (lines.items) |line| line.deinit(a);
+                    lines.deinit(a);
+                }
+                try lines.append(a, .{ .id = 0, .bbox = .{ .x = 0, .y = 0, .w = 1200, .h = 100 } });
+                try separateSlopingLines(a, mask, .{}, &lines);
+                try std.testing.expectEqual(2, lines.items.len);
+                lines.shrinkRetainingCapacity(try padDetectedLines(a, mask, .{}, lines.items, .{}));
+                try std.testing.expectEqual(2, lines.items.len);
+                for (lines.items, 0..) |*line, i| {
+                    const points = line.boundary.?;
+                    sloping.fit(points, &line.bbox, mask.height);
+                    const b = line.bbox;
+                    if (height == 1 or i == 1) {
+                        try std.testing.expect(b.x >= start + width or b.x + b.w <= start);
+                    } else {
+                        try std.testing.expect(b.x <= start and b.x + b.w >= start + width);
+                        var strip = try sloping.crop(a, mask, points, b);
+                        defer strip.deinit(a);
+                        var mass: u32 = 0;
+                        for (start..start + width) |x| {
+                            for (0..strip.height) |y| mass += 255 - strip.at(@intCast(x - b.x), @intCast(y));
+                            const first = sloping.firstRow(points, @intCast(x));
+                            try std.testing.expect(first <= top and first + sloping.stripHeight(points) >= top + height);
+                        }
+                        try std.testing.expectEqual(255 * width * height, mass);
                     }
                 }
             }
         }
+    }
+}
+
+test "sloping edge recovery excludes cut strokes and separate blocks" {
+    const a = std.testing.allocator;
+    var mask = try Image.GrayImage.initFill(a, 600, 110, 255);
+    defer mask.deinit(a);
+    const points = [_]Point{
+        .{ .x = 0, .y = 20 },   .{ .x = 600, .y = 50 },
+        .{ .x = 600, .y = 90 }, .{ .x = 0, .y = 60 },
+    };
+    const Kind = enum { glyph, crossing, block };
+    for (std.enums.values(Kind)) |kind| {
+        @memset(mask.pixels, 255);
+        for (40..55) |y| @memset(mask.rowMut(@intCast(y))[20..400], 0);
+        // The provisional band ends at 60. The fitted strip ends
+        // around 87 here. A crossing is only a fragment of a note.
+        const bottom: u32 = if (kind == .crossing) 97 else 82;
+        const right: u32 = if (kind == .block) 590 else 546;
+        for (66..bottom) |y| @memset(mask.rowMut(@intCast(y))[540..right], 0);
+        var lines = [_]types.TextLine{.{ .id = 0, .bbox = .{ .x = 0, .y = 20, .w = 600, .h = 40 }, .boundary = try a.dupe(Point, &points) }};
+        const kept = try padDetectedLines(a, mask, .{}, &lines, .{});
+        defer for (lines[0..kept]) |line| line.deinit(a);
+        try std.testing.expectEqual(1, kept);
+        const b = lines[0].bbox;
+        try std.testing.expectEqual(kind == .glyph, b.x + b.w >= right);
     }
 }
 
