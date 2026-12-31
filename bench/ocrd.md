@@ -529,3 +529,29 @@ the reader traverses the entire left column before the upper right
 paragraph. The page contains a spanning section heading between two
 pairs of columns. Keep the corrected split and the original whole-page
 scores. Treat these scans as development examples from now on.
+
+### Column order across a section heading
+
+Re-evaluate the five pages above as a development set at `6b06480`.
+On Hohberg 0601, the central divider stops for the two-line chapter
+heading. Reading the upper pair of columns first reduced CER from
+50.51% to 30.45% and WER from 83.79% to 70.54%. The other four pages
+had unchanged error counts. Over all five pages the reader made 3,101
+character errors (27.67%) and 1,209 word errors (68.85%), with no exact
+pages. Wall time was 27.25 s and peak child RSS was 70.0 MiB. Native
+Tesseract still leads on WER and time. The 19-character advantage on
+this development set depends on one page.
+
+Of 246 annotated lines, matches rose from 190 to 193 at 0.50 and from
+84 to 86 at 0.75. Detections rose from 246 to 253. Cropping away the
+margins beside headings lost the page number. Projecting those margins
+separately preserves the number but adds false detections on the frame.
+This cost 28 character and ten word errors compared with discarding
+the margins. The previous 16 TIFF layouts were unchanged. All 61 of
+1,095 KORIE crops large enough for divider detection retained their boxes.
+
+Next, measure how often curved frame lines contaminate the right column
+on Hohberg 0601. It contributes 1,707 of 3,101 character errors. Check
+the blank margins and line inputs before changing recognition. For a
+fresh comparison, continue at TIFF volume position 31 and keep default
+page scores separate from experiments with deskew.
