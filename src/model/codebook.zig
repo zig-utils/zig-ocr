@@ -31,7 +31,6 @@ pub const Book = struct {
     max_bytes: usize = 0,
     nodes: std.ArrayList(Node) = .empty,
     edges: []Edge = &.{},
-
     multi: bool = false,
 
     pub const Edge = struct {
@@ -58,18 +57,27 @@ pub const Book = struct {
         @memset(self.singles, &.{});
         @memset(self.used, false);
         self.used[0] = true;
+        // Most tokens contribute one leaf. Reserve the index up front so
+        // growing it does not strand earlier buffers in the model arena.
+        const size = std.math.cast(u32, entries.len) orelse return error.InvalidCodec;
+        try self.by_text.ensureTotalCapacity(a, size);
+        try self.nodes.ensureTotalCapacity(a, entries.len + 1);
         try self.nodes.append(a, .{}); // root
         var edges = std.AutoHashMap([2]u32, u32).init(allocator);
         defer edges.deinit();
         var seen = std.StringHashMap(void).init(allocator);
         defer seen.deinit();
+        try edges.ensureTotalCapacity(size);
+        try seen.ensureTotalCapacity(size);
+        var scratch = std.heap.ArenaAllocator.init(allocator);
+        defer scratch.deinit();
         for (entries, 0..) |entry, i| {
             if ((try seen.getOrPut(entry.text)).found_existing) return error.InvalidCodec;
             if (entry.ids.len == 0 or entry.text.len == 0 or !std.unicode.utf8ValidateSlice(entry.text)) return error.InvalidCodec;
             const text = try a.dupe(u8, entry.text);
             self.entries[i] = .{ .text = text, .ids = try a.dupe(u32, entry.ids) };
-            const key = try unicode.normalize(allocator, text, form);
-            defer allocator.free(key);
+            _ = scratch.reset(.retain_capacity);
+            const key = try unicode.normalize(scratch.allocator(), text, form);
             const normalized = if (std.mem.eql(u8, key, text)) text else try a.dupe(u8, key);
             self.max_bytes = @max(self.max_bytes, normalized.len);
             const slot = try self.by_text.getOrPut(a, normalized);
