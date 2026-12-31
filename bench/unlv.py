@@ -37,23 +37,25 @@ def tilt(image, degrees):
     return padded.rotate(-degrees, resample=Image.Resampling.BILINEAR, fillcolor=255)
 
 
-def native(model, images):
+def native(model, images, mode="block"):
     import tesserocr as tess
 
     model = Path(model).resolve(strict=True)
     if model.suffix != ".traineddata":
         raise ValueError("Expected a .traineddata model")
+    psm = {"line": tess.PSM.SINGLE_LINE, "raw": tess.PSM.RAW_LINE,
+           "block": tess.PSM.SINGLE_BLOCK, "auto": tess.PSM.AUTO}[mode]
     texts = []
     start = time.perf_counter()
     with tess.PyTessBaseAPI(path=str(model.parent), lang=model.stem,
-                           oem=tess.OEM.LSTM_ONLY, psm=tess.PSM.SINGLE_BLOCK) as api:
+                           oem=tess.OEM.LSTM_ONLY, psm=psm) as api:
         for image in images:
             api.SetImage(image)
             texts.append(api.GetUTF8Text().removesuffix("\n"))
     return texts, time.perf_counter() - start, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
 
 
-def recognize(args, folder, images):
+def recognize(args, folder, images, mode="block"):
     jobs = folder / "jobs.jsonl"
     with jobs.open("w") as f:
         for i, image in enumerate(images):
@@ -62,7 +64,7 @@ def recognize(args, folder, images):
             print(json.dumps({"path": str(path)}), file=f)
     start = time.perf_counter()
     output = subprocess.check_output([
-        args.ocr, "read", "--batch", jobs, "--mode", "block", "--threads", "1",
+        args.ocr, "read", "--batch", jobs, "--mode", mode, "--threads", "1",
         "--beam-width", "1", "-m", args.model, *(["--deskew"] if args.deskew else []),
     ])
     elapsed = time.perf_counter() - start
