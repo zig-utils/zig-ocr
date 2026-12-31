@@ -2003,3 +2003,31 @@ page transcriptions and 371 single-line KORIE fields (offsets 0 and 5).
 
 Arnold accounts for the overall page advantage. On Ballenstedt Zig
 made 589 character and 187 word errors versus native 396 and 117.
+
+### Stroke retention after staggered splitting
+
+A synthetic staggered pair with 40-pixel surrounding lines exposed
+a discontinuity. Nine-pixel tips were dropped while ten-pixel tips
+were retained. The horizontal margin could also stop at the first
+column of a detached mark. Use dense projections to find the bodies,
+then follow touching ink past their limits. Constrain horizontal
+growth to the corresponding side of the gap. One-pixel tips can
+fall below the initial projection threshold, so check for a shared
+nonblank gap between already separated projections as well.
+
+The regression test checks 1, 2, 9 and 10 pixel tips, a detached
+six-pixel square, both orientations and automatic and block modes.
+Against bf2cb61 two of 75 default layouts changed (Historia 0009
+and Praetorius 0132), plus two of 19 deskewed originals (Luther
+0003 and Reinkingk 0151). Counts at both IoU thresholds held on
+each page. All 1,786 KORIE field layouts matched.
+
+Read the four affected images with the corresponding deskew settings.
+Historia and Luther each saved one character error. Reinkingk changed
+text at equal error counts. Praetorius was identical. CER went from
+2,027 to 2,025 errors in 8,269 characters (24.51% to 24.49%). WER
+remained 76.79% (1,059/1,379) with no exact pages. In alternating
+runs elapsed time was 10.01 and 9.61 s, user CPU 8.64 and 8.13 s,
+peak RSS 58.3 and 61.3 MiB and retired instructions 126.48 and
+126.51 billion. An earlier trial that expanded through occupied
+columns without checking continuity added a stray dash on Luther.
