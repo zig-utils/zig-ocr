@@ -191,10 +191,16 @@ fn segmentAligned(allocator: std.mem.Allocator, img: Image.GrayImage, opts: Segm
     else
         PaperBounds{ .end = bin.height };
 
+    var erased: std.ArrayList(RuleRun) = .empty;
+    defer {
+        for (erased.items) |*run| run.ink.deinit(allocator);
+        erased.deinit(allocator);
+    }
+
     // Erase solid horizontal & vertical form rules on the segmentation mask so table
     // dividers and card borders never glue columns or lines together!
     if (opts.suppress_rules and bin.width >= 120 and bin.height >= 80) {
-        try suppressFormRules(allocator, &bin, 2 * sauvola_rad + 1, paper, if (film == .tilted) seg_src else null);
+        try suppressFormRules(allocator, &bin, 2 * sauvola_rad + 1, paper, if (film == .tilted) seg_src else null, if (opts.mode == .sparse) null else &erased);
     }
 
     // A rotated frame need not share the angle of the printed text.
@@ -244,7 +250,8 @@ fn segmentAligned(allocator: std.mem.Allocator, img: Image.GrayImage, opts: Segm
     // so split halves never clip tall stamped digits (`6703343`) or German umlauts.
     if (opts.mode != .sparse) {
         try separateSlopingLines(allocator, bin, opts, &lines);
-        const kept = try padDetectedLines(allocator, bin, opts, lines.items);
+        // Recorded runs are in the original, unsheared coordinate system.
+        const kept = try padDetectedLines(allocator, bin, opts, lines.items, if (slope == 0) erased.items else &.{});
         lines.shrinkRetainingCapacity(kept);
     }
 
@@ -869,8 +876,12 @@ fn enqueueSpan(a: std.mem.Allocator, seen: []bool, w: u32, i: usize, runs: *std.
 const max_h_thickness: u32 = 6;
 const max_v_thickness: u32 = 12;
 
+// At most four qualifying runs per row. Store one bit per covered
+// column so repeated dropouts cannot create a record per pixel.
+const RuleRun = struct { y: u32, start: u32, end: u32, ink: std.bit_set.Dynamic };
+
 /// Mark long, thin rules before erasing them to preserve crossing strokes.
-fn suppressFormRules(allocator: std.mem.Allocator, bin: *Image.GrayImage, window: u32, paper: PaperBounds, tilted: ?Image.GrayImage) !void {
+fn suppressFormRules(allocator: std.mem.Allocator, bin: *Image.GrayImage, window: u32, paper: PaperBounds, tilted: ?Image.GrayImage, erased: ?*std.ArrayList(RuleRun)) !void {
     const w = bin.width;
     const h = bin.height;
     const min_h_run: u32 = @max(80, w / 4);
@@ -909,12 +920,28 @@ fn suppressFormRules(allocator: std.mem.Allocator, bin: *Image.GrayImage, window
             }
             const end = x - gaps;
             if (end > start and (end - start) >= min_h_run) {
+                var removed: ?*std.bit_set.Dynamic = null;
                 for (start..end) |cx| {
                     var up: u32 = 0;
                     while (up <= max_h_thickness and y >= up and bin.at(@intCast(cx), y - up) != 255) up += 1;
                     var down: u32 = 1;
                     while (down <= max_h_thickness and y + down < h and bin.at(@intCast(cx), y + down) != 255) down += 1;
-                    if (up > 0 and up + down - 1 <= max_h_thickness) drow[cx] = marked;
+                    if (up > 0 and up + down - 1 <= max_h_thickness) {
+                        drow[cx] = marked;
+                        if (erased) |runs| {
+                            if (removed == null) {
+                                try runs.ensureUnusedCapacity(allocator, 1);
+                                runs.appendAssumeCapacity(.{
+                                    .y = y,
+                                    .start = start,
+                                    .end = end,
+                                    .ink = try std.bit_set.Dynamic.initEmpty(allocator, end - start),
+                                });
+                                removed = &runs.items[runs.items.len - 1].ink;
+                            }
+                            removed.?.set(cx - start);
+                        }
+                    }
                 }
             }
         }
@@ -2656,7 +2683,7 @@ fn paddedMarginY(height: u32, minimum: u32) u32 {
     return @max(minimum, @min(max_line_padding_y, height / 6));
 }
 
-fn padDetectedLines(allocator: std.mem.Allocator, bin: Image.GrayImage, opts: SegmentOptions, lines: []types.TextLine) !usize {
+fn padDetectedLines(allocator: std.mem.Allocator, bin: Image.GrayImage, opts: SegmentOptions, lines: []types.TextLine, erased: []const RuleRun) !usize {
     if (lines.len == 0) return 0;
     const spans = try allocator.alloc(InkSpan, bin.width);
     defer allocator.free(spans);
@@ -2732,6 +2759,18 @@ fn padDetectedLines(allocator: std.mem.Allocator, bin: Image.GrayImage, opts: Se
         const ty0 = if (vertical.bottom != 0) vertical.top else by0;
         const ty1 = if (vertical.bottom != 0) vertical.bottom else by1;
         const lh = @max(1, ty1 - ty0);
+        // A rule can be continuous before suppression and look like
+        // separate labels afterwards. Restore the removed ink only in
+        // the column projection for the rule check, never in the mask.
+        if (lh <= (tx1 - tx0) / 20 and tx1 - tx0 >= @max(80, bin.width / 4) and ty0 != 0 and ty1 != bin.height) {
+            for (erased) |run| {
+                if (run.y >= ty1) break;
+                if (run.y < ty0 or run.start >= tx1 or run.end <= tx0) continue;
+                for (@max(run.start, tx0)..@min(run.end, tx1)) |cx| {
+                    if (run.ink.isSet(cx - run.start)) spans[cx].include(.{ .top = run.y, .bottom = run.y + 1 });
+                }
+            }
+        }
         if (opts.suppress_rules and (isRuleBand(spans[tx0..tx1], bin.width, lh) or hasRuleCore(bin, .{ .x = tx0, .y = ty0, .w = tx1 - tx0, .h = lh }))) {
             l.deinit(allocator);
             continue;
@@ -2773,7 +2812,7 @@ fn projectColumn(allocator: std.mem.Allocator, bin: Image.GrayImage, opts: Segme
     errdefer column.deinit(allocator);
     try extractHorizontalProjectionLines(allocator, bin, @min(a, b), @max(a, b), top, bottom, opts, &column);
     if (column.items.len >= 3) try splitMergedDoubleLines(allocator, bin, opts, &column);
-    const kept = try padDetectedLines(allocator, bin, opts, column.items);
+    const kept = try padDetectedLines(allocator, bin, opts, column.items, &.{});
     column.shrinkRetainingCapacity(kept);
     return column;
 }
@@ -3410,7 +3449,7 @@ test "scattered rows do not form an upright at the edge of a line" {
         .bbox = .{ .x = 0, .y = 12, .w = mask.width, .h = 56 },
         .direction = .horizontal_lr,
     }};
-    try std.testing.expectEqual(1, try padDetectedLines(a, mask, .{}, &lines));
+    try std.testing.expectEqual(1, try padDetectedLines(a, mask, .{}, &lines, &.{}));
     try std.testing.expectEqual(100 - 16, lines[0].bbox.x);
     try std.testing.expectEqual(252 + 16, lines[0].bbox.x + lines[0].bbox.w);
 }
@@ -3433,7 +3472,7 @@ test "word spaces separate marginal dust without dropping detached punctuation" 
         .bbox = .{ .x = 0, .y = 20, .w = mask.width, .h = 40 },
         .direction = .horizontal_lr,
     }};
-    try std.testing.expectEqual(1, try padDetectedLines(a, mask, .{}, &lines));
+    try std.testing.expectEqual(1, try padDetectedLines(a, mask, .{}, &lines, &.{}));
     const box = lines[0].bbox;
     try std.testing.expectEqual(42 - 13, box.x);
     try std.testing.expectEqual(210 + 13, box.x + box.w);
@@ -3456,18 +3495,18 @@ test "pageseg excludes distant specks but keeps punctuation, dashes and separate
         .direction = .horizontal_lr,
     };
     var lines = [_]types.TextLine{original};
-    try std.testing.expectEqual(1, try padDetectedLines(a, mask, .{}, &lines));
+    try std.testing.expectEqual(1, try padDetectedLines(a, mask, .{}, &lines, &.{}));
     try std.testing.expectEqual(70, lines[0].bbox.x);
     try std.testing.expectEqual(60, lines[0].bbox.w);
 
     @memset(mask.rowMut(24)[170..190], 0);
     lines[0] = original;
-    try std.testing.expectEqual(1, try padDetectedLines(a, mask, .{}, &lines));
+    try std.testing.expectEqual(1, try padDetectedLines(a, mask, .{}, &lines, &.{}));
     try std.testing.expectEqual(130, lines[0].bbox.w);
 
     for (14..38) |y| mask.rowMut(@intCast(y))[243] = 0;
     lines[0] = original;
-    try std.testing.expectEqual(1, try padDetectedLines(a, mask, .{}, &lines));
+    try std.testing.expectEqual(1, try padDetectedLines(a, mask, .{}, &lines, &.{}));
     try std.testing.expectEqual(184, lines[0].bbox.w);
 }
 
@@ -3479,7 +3518,7 @@ test "form suppression preserves crossing strokes and skips gaps in a broken rul
     for (5..155) |y| @memset(mask.rowMut(@intCast(y))[80..83], 0);
     for (70..73) |y| mask.rowMut(@intCast(y))[130] = 255;
     @memset(mask.rowMut(34)[80..83], 255);
-    try suppressFormRules(a, &mask, 31, .{ .end = mask.height }, null);
+    try suppressFormRules(a, &mask, 31, .{ .end = mask.height }, null, null);
     for (0..160) |y| {
         for (mask.row(@intCast(y)), 0..) |pixel, x| {
             const crossing = y >= 70 and y < 73 and x >= 80 and x < 83;
@@ -3505,8 +3544,8 @@ test "pageseg drops isolated sloping rules but keeps underlined text" {
         .{ .id = 1, .bbox = .{ .x = 0, .y = 44, .w = 500, .h = 21 }, .direction = .horizontal_lr },
     };
     var unfiltered = lines;
-    try std.testing.expectEqual(2, try padDetectedLines(a, mask, .{ .suppress_rules = false }, &unfiltered));
-    try std.testing.expectEqual(1, try padDetectedLines(a, mask, .{}, &lines));
+    try std.testing.expectEqual(2, try padDetectedLines(a, mask, .{ .suppress_rules = false }, &unfiltered, &.{}));
+    try std.testing.expectEqual(1, try padDetectedLines(a, mask, .{}, &lines, &.{}));
     try std.testing.expectEqual(1, lines[0].id);
 }
 
@@ -4281,7 +4320,7 @@ test "tightening drops empty rule bands without losing a narrow exclamation mark
         line.* = .{ .id = @intCast(i), .bbox = .{ .x = 0, .y = @intCast(60 * i), .w = 320, .h = 60 }, .direction = .horizontal_lr };
     }
     clearVerticalRules(&bin);
-    try std.testing.expectEqual(1, try padDetectedLines(a, bin, .{}, &lines));
+    try std.testing.expectEqual(1, try padDetectedLines(a, bin, .{}, &lines, &.{}));
     try std.testing.expectEqual(2, lines[0].id);
     try std.testing.expect(lines[0].bbox.x + lines[0].bbox.w < 60);
 }
@@ -4319,7 +4358,7 @@ test "cleared film margins do not count against interrupted binding shadows" {
     for (mask.pixels) |*px| px.* = if (px.* < 145) 0 else 255;
     const paper = try maskDarkPageBorders(a, gray, &mask, false);
     try std.testing.expect(paper.end - paper.start < 420);
-    try suppressFormRules(a, &mask, 31, paper, null);
+    try suppressFormRules(a, &mask, 31, paper, null, null);
     for (130..510) |y| {
         try std.testing.expectEqual(255, mask.at(8, @intCast(y)));
         try std.testing.expectEqual(255, mask.at(47, @intCast(y)));
@@ -4478,7 +4517,7 @@ test "padding excludes wholly clipped neighboring tips but keeps complete marks"
             const body: types.TextLine = .{ .id = 2, .bbox = .{ .x = 10, .y = main_y, .w = 280, .h = 60 } };
             const tips: types.TextLine = .{ .id = 1, .bbox = .{ .x = 50, .y = edge_y, .w = 55, .h = 6 } };
             var lines = if (top) [_]types.TextLine{ tips, body } else [_]types.TextLine{ body, tips };
-            const kept = try padDetectedLines(a, bin, .{}, &lines);
+            const kept = try padDetectedLines(a, bin, .{}, &lines, &.{});
             try std.testing.expectEqual(@as(usize, if (clipped) 1 else 2), kept);
             try std.testing.expectEqual(2, lines[if (top and !clipped) @as(usize, 1) else 0].id);
         }
@@ -4509,8 +4548,8 @@ test "interrupted creases are measured from the trimmed paper on either side" {
     try std.testing.expect(paper.left_trim > 110 and paper.right_trim > 110);
     var control = try mask.clone(a);
     defer control.deinit(a);
-    try suppressFormRules(a, &control, 31, .{ .end = control.height }, null);
-    try suppressFormRules(a, &mask, 31, paper, null);
+    try suppressFormRules(a, &control, 31, .{ .end = control.height }, null, null);
+    try suppressFormRules(a, &mask, 31, paper, null, null);
     try std.testing.expectEqual(0, control.at(141, 110));
     try std.testing.expectEqual(0, control.at(818, 110));
     try std.testing.expectEqual(255, mask.at(141, 110));
@@ -4886,4 +4925,34 @@ test "uneven printed rule has a common horizontal stroke across narrow breaks" {
         bin.rowMut(@intCast(y))[65 + 20 * i] = 255;
     };
     try std.testing.expect(!hasRuleCore(bin, box));
+}
+
+test "suppressed rule core joins residual strokes only for final rule classification" {
+    const a = std.testing.allocator;
+    var mask = try Image.GrayImage.initFill(a, 1000, 240, 255);
+    defer mask.deinit(a);
+    // Two thick ends and a short thick patch remain after the thin
+    // connecting stroke is removed. A one-pixel dropout is real paper.
+    for (110..113) |y| @memset(mask.rowMut(@intCast(y))[100..900], 0);
+    for (107..116) |y| {
+        const row = mask.rowMut(@intCast(y));
+        @memset(row[100..430], 0);
+        @memset(row[490..510], 0);
+        @memset(row[570..900], 0);
+        row[473] = 255;
+    }
+    var erased: std.ArrayList(RuleRun) = .empty;
+    defer {
+        for (erased.items) |*run| run.ink.deinit(a);
+        erased.deinit(a);
+    }
+    try suppressFormRules(a, &mask, 31, .{ .end = mask.height }, null, &erased);
+    try std.testing.expectEqual(3, erased.items.len);
+    for (erased.items) |run| try std.testing.expect(!run.ink.isSet(473 - run.start));
+    const candidate = types.TextLine{ .id = 0, .bbox = .{ .x = 100, .y = 107, .w = 800, .h = 9 }, .direction = .horizontal_lr };
+    var isolated = [_]types.TextLine{candidate};
+    var connected = isolated;
+    try std.testing.expectEqual(1, try padDetectedLines(a, mask, .{}, &isolated, &.{}));
+    try std.testing.expectEqual(0, try padDetectedLines(a, mask, .{}, &connected, erased.items));
+    try std.testing.expectEqual(255, mask.at(450, 110));
 }
