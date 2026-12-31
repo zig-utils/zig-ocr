@@ -4,11 +4,13 @@ This work uses independent scans and tensor comparisons. Keep the
 [636-scan evaluation](scans.md) separate. Use the same image files, model,
 settings and references on both sides of each comparison.
 
-## Priorities after page edge correction
+## Priorities after tilted divider recovery
 
 1. **Skew and merged paragraphs.** Boeschenstain 0002 falls from 2,779
-   edits to 808 with deskew. Trace [Hohberg 0601](ocrd.md#page-edges-during-deskew)
-   through the column cut at nearby angles. The projection experiment
+   edits to 808 with deskew. Test local line projections where tilt fills the
+   valleys between rows. [Hohberg 0601](ocrd.md#divider-stability-under-rotation)
+   retains both columns through the rotation sweep, but only 18 boxes
+   match at IoU 0.75 at 0.6°. The projection experiment
    also merged two pairs on Heyden. Keep deskew opt-in. On [Pistoris](ocrd.md#shaded-paper)
    two false detections remain on the top edge of the shadow.
    [Tighter margins](ocrd.md#marginal-ink-across-word-spaces) saved 456

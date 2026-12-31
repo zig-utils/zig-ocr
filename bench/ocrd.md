@@ -972,3 +972,35 @@ lost 46 as pairs merged. Refining angles with full-resolution grayscale
 projection differences raised Hohberg 0601 from 1,348 to 4,317 edits.
 Investigate the stability of the column cut under small rotations before
 changing angle selection. Deskew remains opt-in.
+
+## Divider stability under rotation
+
+On Hohberg 0601 the old search could follow at most 28 pixels of
+horizontal drift in 3,447 active rows. At 0.6° deskew the rule moves
+about 40 pixels. Only 49 of 200 samples at the old winning slope
+had clear margins, below the 90 needed. Searching farther when the
+first pass fails recovers 100 clear samples. An unconditional wider
+search moved a valid split at 0.5° and cost 11 character edits, so
+the second pass keeps validated cuts intact.
+
+Using the same experimental angle refinement on both sides at 0.6°,
+detections went from 57 to 125 and one-to-one matches at IoU 0.5
+from 0 to 96. Only 18 matched at 0.75. Character edits fell from
+4,317 to 1,727 of 5,605 (77.02% to 30.81% CER), word edits from 886
+to 670 of 913 (97.04% to 73.38% WER). Neither reading was exact.
+Wall time was 7.00 and 8.74 s, peak RSS 89.1 and 75.1 MiB. This is
+a stress test on one development page. The shipped estimator still
+chooses 0.5° and produces fewer errors there (1,356).
+
+For a layout stress test, rotate the grayscale page by the negative
+of each angle below with `rotatePage` and segment in auto mode.
+
+| Correction in degrees | 0.3 | 0.4 | 0.5 | 0.55 | 0.6 | 0.65 | 0.7 | 0.8 | 0.9 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Previous boxes | 125 | 124 | 124 | 60 | 57 | 55 | 57 | 60 | 58 |
+| Two-pass boxes | 125 | 124 | 124 | 127 | 125 | 129 | 126 | 127 | 125 |
+
+The nine layout runs took 9.14 and 8.91 s wall time, 5.89 and 5.88 s
+CPU, and peaked at 37.6 MiB each. Host load varied. All 55 original
+auto layouts and the 11 rotated by the production estimator retained
+identical boxes in reading order. No default accuracy gain is claimed.
