@@ -2250,3 +2250,35 @@ The full reader ranged from 65.27 to 71.73 MiB earlier and 71.91 to
 72.13 MiB revised. All four transcripts matched their respective
 first runs. The peak gap narrowed on repetition. These measurements
 do not establish a memory saving.
+
+### Faded horizontal rules
+
+The three scans from the independent illustration check are now
+development inputs. On 18 matched Glauber lines (IoU ≥ 0.50), Zig
+made 110 character errors against 118 native raw on annotated polygons.
+Using detected boxes instead gave 183 and 157. On 17 matched Justi
+lines the respective counts were 42 and 32 on polygons and 37 and 41
+on boxes. Neither comparison includes the unmatched rows.
+
+On Glauber one worn horizontal rule accounted for a long false line.
+Sauvola found foreground in 74% of the columns. Within the narrow
+band Otsu separated enough weak ink to follow the rule over small gaps.
+Only count revived columns in long connected strokes. Control cases
+include a dotted leader, an upright, blank gaps and displaced gray
+marks. The second threshold never changes recognition pixels.
+
+At 1b75040 compared with bb4703f, the only transcript change was
+removal of the false line. Glauber dropped from 497 to 373 character
+errors and 169 to 158 word errors against 354 and 142 native. Across
+all three pages CER fell from 27.44% to 24.44% and WER from 68.28%
+to 66.44%, with zero exact pages. Layouts were unchanged on the 75
+controls, 19 deskewed views, 11 earlier development scans and 1,786
+KORIE fields.
+
+In the three-page run retired instructions decreased from 90.68
+to 86.82 billion, elapsed time increased from 6.86 to 7.30 s, user
+CPU from 5.79 to 6.50 s and peak RSS from 76.7 to 80.2 MiB.
+Repeating Glauber alone in revised, earlier, earlier, revised order
+gave 41.61 → 37.64 billion mean instructions, 3.28 → 3.10 s mean
+elapsed time, 2.93 → 2.82 s mean user CPU and 52.8 → 52.1 MiB
+maximum RSS. Elapsed times overlapped.

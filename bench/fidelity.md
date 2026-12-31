@@ -84,8 +84,11 @@ settings and references on both sides of each comparison.
    the cell size to 8×8 linked 95% of the Basilius paragraph.
    Avoid indiscriminate closing. On the [three later scans](ocrd.md#independent-illustration-check),
    Hohberg saved 60 edits but curved lettering inside the engraving
-   remains unread. Check the 10 missed matches on Glauber and 14 on
-   Justi before attributing the 143 and 86 edit gaps to recognition.
+   remains unread. A [faded rule](ocrd.md#faded-horizontal-rules)
+   explained 124 of the 143 excess edits on Glauber. Isolate the
+   large capital spanning four lines on Justi, where the matched
+   boxes cost Zig 37 edits against 41 native raw but full pages
+   still differ by 86 edits.
    On Praetorius 0020, only 13 of 46
    lines matched at 0.50. Trace the transition from full width to columns.
    The middle TIFF sample is exhausted. Use a separate collection for
