@@ -1181,8 +1181,23 @@ fn partText(part: []const u8, _: void) []const u8 {
 
 fn tokenBonus(a: std.mem.Allocator, lex: *const Lexicon, parts: []const []const u8, complete: bool) !f32 {
     if (parts.len == 0) return 0;
+    // Below U+0300 all scalars are NFC starters and none can be
+    // the second scalar of a canonical composition. Their UTF-8
+    // encodings use lead bytes below 0xCC and need no bidi reordering.
+    var buf: [128]u8 = undefined;
+    var len: usize = 0;
+    for (parts) |part| {
+        if (part.len > buf.len - len) break;
+        @memcpy(buf[len..][0..part.len], part);
+        len += part.len;
+    } else {
+        for (buf[0..len]) |byte| {
+            if (byte >= 0xcc) break;
+        } else if (std.unicode.utf8ValidateSlice(buf[0..len])) return lex.bonus(a, buf[0..len], complete);
+    }
+
     var logical: ?[][]const u8 = null;
-    defer if (logical) |buf| a.free(buf);
+    defer if (logical) |copy| a.free(copy);
     for (parts) |part| {
         if (!bidi.containsRtl(part)) continue;
         // Prefix expansion still needs the original order on the next frame.
@@ -1204,8 +1219,10 @@ fn tokenBonus(a: std.mem.Allocator, lex: *const Lexicon, parts: []const []const 
 fn lastWordBonus(a: std.mem.Allocator, lex: *const Lexicon, codec: Codec, ids: []const u32, complete: bool) !f32 {
     var start = ids.len;
     while (start > 0 and !std.mem.eql(u8, codec.labels[ids[start - 1]], " ")) start -= 1;
-    const tokens = try a.alloc([]const u8, ids.len - start);
-    defer a.free(tokens);
+    var local: [32][]const u8 = undefined;
+    const n = ids.len - start;
+    const tokens = if (n <= local.len) local[0..n] else try a.alloc([]const u8, n);
+    defer if (n > local.len) a.free(tokens);
     for (tokens, ids[start..]) |*token, id| token.* = codec.labels[id];
     return tokenBonus(a, lex, tokens, complete);
 }
@@ -1891,4 +1908,27 @@ test "beam retains a space completed by the last component of a code" {
     const dec = try decode(a, &logits, 11, 4, codec, .{ .beam_width = 2, .lexicon = &lex });
     defer dec.deinit(a);
     try std.testing.expectEqualStrings("a a", dec.text);
+}
+
+test "lexicon fast path preserves NFC boundaries and long words" {
+    const a = std.testing.allocator;
+    const data = @import("../unicode_data.zig");
+    for (&data.compose) |entry| try std.testing.expect(@as(u21, @truncate(entry[0])) >= 0x300);
+    for (&data.classes) |entry| try std.testing.expect(entry[0] >= 0x300);
+    for (0..0x300) |i| {
+        var bytes: [4]u8 = undefined;
+        const n = try std.unicode.utf8Encode(@intCast(i), &bytes);
+        const normalized = try unicode.normalize(a, bytes[0..n], .nfc);
+        defer a.free(normalized);
+        try std.testing.expectEqualStrings(bytes[0..n], normalized);
+    }
+    const long: [129]u8 = @splat(97);
+    var lex = try Lexicon.loadFromText(a, "éſ\nà\n" ++ long ++ "\n");
+    defer lex.deinit(a);
+    try std.testing.expectEqual(@as(f32, 2.5), try tokenBonus(a, &lex, &.{ "é", "ſ" }, true));
+    try std.testing.expectEqual(@as(f32, 2.5), try tokenBonus(a, &lex, &.{ "a", "\u{300}" }, true));
+    const codec = try Codec.initFromCorpus(a, &.{"a"}, .nfc);
+    defer codec.deinit(a);
+    const ids: [129]u32 = @splat(1);
+    try std.testing.expectEqual(@as(f32, 2.5), try lastWordBonus(a, &lex, codec, &ids, true));
 }
