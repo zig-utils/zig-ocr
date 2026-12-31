@@ -350,6 +350,61 @@ fn maskBindingShadow(bin: *Image.GrayImage, window: u32, left: bool, counts: []u
     }
 }
 
+const PaperSpan = struct {
+    start: u32 = 0,
+    end: u32 = 0,
+
+    fn consider(best: *PaperSpan, start: u32, end: u32) void {
+        if (end - start > best.end - best.start) best.* = .{ .start = start, .end = end };
+    }
+};
+
+const border_cell = 4;
+
+// A shadow on paper can be as dark as a frame in projection. A true
+// divider interrupts the paper across the other axis. A continuous
+// strip of paper on both sides connects the two bright regions. A
+// single crossing at a tilted page corner is insufficient.
+fn crossesBand(gray: Image.GrayImage, comptime rows: bool, lo: u32, hi: u32, start: u32, end: u32, threshold: u8) bool {
+    var run: u32 = 0;
+    for (lo..hi) |j| {
+        for (start..end) |i| {
+            const px = if (rows) gray.row(@intCast(i))[j] else gray.row(@intCast(j))[i];
+            if (px < threshold) {
+                run = 0;
+                break;
+            }
+        } else {
+            run += 1;
+            if (run >= border_cell) return true;
+        }
+    }
+    return false;
+}
+
+fn paperSpan(gray: Image.GrayImage, comptime rows: bool, lo: u32, hi: u32, counts: []const u32, threshold: u8) PaperSpan {
+    const min_bright = (hi - lo) * 22 / 100;
+    const min_bar = @max(12, counts.len / 45);
+    var best: PaperSpan = .{};
+    var i: u32 = 0;
+    while (i < counts.len and counts[i] < min_bright) i += 1;
+    var start = i;
+    while (i < counts.len) {
+        while (i < counts.len and counts[i] >= min_bright) i += 1;
+        const end = i;
+        while (i < counts.len and counts[i] < min_bright) i += 1;
+        if (i < counts.len) {
+            if (i - end < min_bar) continue;
+            const mid = lo + (hi - lo) / 2;
+            if (crossesBand(gray, rows, lo, mid, end, i, threshold) and
+                crossesBand(gray, rows, mid, hi, end, i, threshold)) continue;
+        }
+        best.consider(start, end);
+        start = i;
+    }
+    return best;
+}
+
 /// Detect and erase solid dark scanner / microfilm borders surrounding a bright page
 /// (including white film-counter digits embedded inside dark top/bottom borders and
 /// tilted dark corner wedges touching the paper edge). Safe no-op on white-margin pages!
@@ -362,106 +417,25 @@ fn maskDarkPageBorders(allocator: std.mem.Allocator, gray: Image.GrayImage, bin:
     const bright_thresh: u8 = @intFromFloat(std.math.clamp(@min(145.0, bg - 55.0), 40.0, 200.0));
     // Real black microfilm borders & film divider bars have < 15% bright pixels (even with
     // white LED frame counters like `0922`), whereas paper rows with dense text stay >= 25% bright.
-    const min_bright_cols: u32 = (w * 22) / 100;
+    const counts = try allocator.alloc(u32, @max(w, h));
+    defer allocator.free(counts);
+    for (counts[0..h], 0..) |*n, y| {
+        n.* = 0;
+        for (gray.row(@intCast(y))) |px| n.* += @intFromBool(px >= bright_thresh);
+    }
+    const vertical = paperSpan(gray, true, 0, w, counts[0..h], bright_thresh);
+    const top_y = vertical.start;
+    const bot_y = vertical.end;
+    if (bot_y - top_y <= h * 35 / 100) return;
 
-    // 1. Find the largest contiguous vertical bright-paper span [top_y .. bot_y),
-    //    bridging thin horizontal form rules (< min_bar_h) while breaking on genuine
-    //    dark microfilm borders / LED frame counters (>= min_bar_h).
-    const min_bar_h: u32 = @max(12, h / 45);
-    var best_y0: u32 = 0;
-    var best_y1: u32 = 0;
-    var cur_y0: u32 = 0;
-    var in_y = false;
-    var dark_y_run: u32 = 0;
-    for (0..h) |y_u| {
-        const srow = gray.row(@intCast(y_u));
-        var bright: u32 = 0;
-        for (srow) |px| {
-            if (px >= bright_thresh) bright += 1;
-        }
-        const is_bright = bright >= min_bright_cols;
-        if (is_bright) {
-            if (!in_y) {
-                in_y = true;
-                cur_y0 = @intCast(y_u);
-            }
-            dark_y_run = 0;
-        } else if (in_y) {
-            dark_y_run += 1;
-            if (dark_y_run >= min_bar_h) {
-                in_y = false;
-                const y1_c: u32 = @as(u32, @intCast(y_u)) + 1 - dark_y_run;
-                if (y1_c > cur_y0 and y1_c - cur_y0 > best_y1 - best_y0) {
-                    best_y0 = cur_y0;
-                    best_y1 = y1_c;
-                }
-                dark_y_run = 0;
-            }
-        }
+    @memset(counts[0..w], 0);
+    for (top_y..bot_y) |y| {
+        for (gray.row(@intCast(y)), counts[0..w]) |px, *n| n.* += @intFromBool(px >= bright_thresh);
     }
-    if (in_y) {
-        const y1_c = h - dark_y_run;
-        if (y1_c > cur_y0 and y1_c - cur_y0 > best_y1 - best_y0) {
-            best_y0 = cur_y0;
-            best_y1 = y1_c;
-        }
-    }
-    if (best_y1 <= best_y0 + (h * 35) / 100) return;
-    const top_y = best_y0;
-    const bot_y = best_y1;
-
-    // 2. Find the largest contiguous horizontal bright-paper span [left_x .. right_x)
-    //    over [top_y .. bot_y), bridging thin vertical form dividers (< min_bar_w) while
-    //    breaking on wide black microfilm divider bars separating adjacent frames!
-    const col_bright = try allocator.alloc(u32, w);
-    defer allocator.free(col_bright);
-    @memset(col_bright, 0);
-    for (top_y..bot_y) |y_u| {
-        const srow = gray.row(@intCast(y_u));
-        for (srow, col_bright) |px, *cnt| {
-            if (px >= bright_thresh) cnt.* += 1;
-        }
-    }
-    const eff_h = bot_y - top_y;
-    const min_col_bright: u32 = (eff_h * 22) / 100;
-    const min_bar_w: u32 = @max(12, w / 45);
-
-    var best_x0: u32 = 0;
-    var best_x1: u32 = 0;
-    var cur_x0: u32 = 0;
-    var in_x = false;
-    var dark_x_run: u32 = 0;
-    for (0..w) |x_u| {
-        const is_bright = col_bright[x_u] >= min_col_bright;
-        if (is_bright) {
-            if (!in_x) {
-                in_x = true;
-                cur_x0 = @intCast(x_u);
-            }
-            dark_x_run = 0;
-        } else if (in_x) {
-            dark_x_run += 1;
-            if (dark_x_run >= min_bar_w) {
-                in_x = false;
-                const x1_c: u32 = @as(u32, @intCast(x_u)) + 1 - dark_x_run;
-                if (x1_c > cur_x0 and x1_c - cur_x0 > best_x1 - best_x0) {
-                    best_x0 = cur_x0;
-                    best_x1 = x1_c;
-                }
-                dark_x_run = 0;
-            }
-        }
-    }
-    if (in_x) {
-        const x1_c = w - dark_x_run;
-        if (x1_c > cur_x0 and x1_c - cur_x0 > best_x1 - best_x0) {
-            best_x0 = cur_x0;
-            best_x1 = x1_c;
-        }
-    }
-    if (best_x1 <= best_x0 + (w * 35) / 100) return;
-    const left_x = best_x0;
-    const right_x = best_x1;
+    const horizontal = paperSpan(gray, false, top_y, bot_y, counts[0..w], bright_thresh);
+    const left_x = horizontal.start;
+    const right_x = horizontal.end;
+    if (right_x - left_x <= w * 35 / 100) return;
 
     const trimmed_any = (top_y > 0 or bot_y < h or left_x > 0 or right_x < w);
     if (!trimmed_any) return;
@@ -485,7 +459,7 @@ fn maskDarkPageBorders(allocator: std.mem.Allocator, gray: Image.GrayImage, bin:
 
     // 3. Downsampled (4x4 cell) border-connected dark flood-fill inside [bx0..bx1, by0..by1)
     //    to erase tilted black corner wedges & edge shadows without touching interior text!
-    const cell: u32 = 4;
+    const cell: u32 = border_cell;
     const cw = (bx1 - bx0 + cell - 1) / cell;
     const ch = (by1 - by0 + cell - 1) / cell;
     const dark_cell = try allocator.alloc(u8, @as(usize, cw) * @as(usize, ch));
@@ -2093,6 +2067,32 @@ test "pageseg discovers multi-line layout, suppresses form rules, and splits two
     // Left column comes before right column in reading order!
     try std.testing.expect(seg.lines[0].bbox.x < 100);
     try std.testing.expect(seg.lines[2].bbox.x > 250);
+}
+
+test "page borders preserve enclosed shadows but reject one-sided frame crossings" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |rows| {
+        var gray = try Image.GrayImage.initFill(a, 320, 320, 20);
+        defer gray.deinit(a);
+        for (20..300) |y| @memset(gray.rowMut(@intCast(y))[20..300], 230);
+        // The shadow occupies enough of each scanline to look like a
+        // separator in projection. Ink remains visible on the dim paper.
+        for ([_]bool{ true, false }) |enclosed| {
+            for (80..122) |i| {
+                for (42..(if (enclosed) @as(usize, 278) else 300)) |j| {
+                    gray.set(@intCast(if (rows) j else i), @intCast(if (rows) i else j), 100);
+                }
+            }
+            var mask = try Image.GrayImage.initFill(a, 320, 320, 255);
+            defer mask.deinit(a);
+            for ([_]u32{ 10, 60, 105, 180 }) |i| mask.set(i, i, 0);
+            try maskDarkPageBorders(a, gray, &mask);
+            try std.testing.expectEqual(255, mask.row(10)[10]);
+            try std.testing.expectEqual(@as(u8, if (enclosed) 0 else 255), mask.row(60)[60]);
+            try std.testing.expectEqual(@as(u8, if (enclosed) 0 else 255), mask.row(105)[105]);
+            try std.testing.expectEqual(0, mask.row(180)[180]);
+        }
+    }
 }
 
 test "pageseg masks solid dark microfilm borders and embedded frame counters" {

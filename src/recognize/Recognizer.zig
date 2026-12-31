@@ -4264,7 +4264,9 @@ fn processLine(a: std.mem.Allocator, models: []const *const Network, work: Image
     defer if (!whole) cropped.deinit(a);
     if (opts.mode == .line or opts.preprocess != .none)
         return try recognizeLineWithSoft(a, models, cropped, if (idx == 0) soft else null, if (idx == 0) raw else null, b, @intCast(idx), opts);
-    const clean = try card_strip.cleanSegmentedPageLineDetailed(a, cropped) orelse return null;
+    const leveled = try @import("../preprocess/illumination.zig").level(a, cropped);
+    defer if (leveled) |im| im.deinit(a);
+    const clean = try card_strip.cleanSegmentedPageLineDetailed(a, leveled orelse cropped) orelse return null;
     defer clean.image.deinit(a);
     const local = seg_types.BBox{ .x = 0, .w = clean.image.width, .y = b.y, .h = b.h };
     var reading = try recognizeLine(a, models, clean.image, local, @intCast(idx), opts);
