@@ -199,6 +199,8 @@ fn segmentAligned(allocator: std.mem.Allocator, img: Image.GrayImage, opts: Segm
         .line => unreachable,
     }
 
+    if (opts.suppress_rules and opts.mode != .sparse) clearVerticalRules(&bin);
+
     // Split any abnormally tall merged double-lines at their horizontal projection valley
     // BEFORE padding so `med_h` reflects true unpadded character height!
     if (lines.items.len >= 3) {
@@ -676,6 +678,7 @@ fn enqueueSpan(a: std.mem.Allocator, seen: []bool, w: u32, i: usize, runs: *std.
 }
 
 const max_h_thickness: u32 = 6;
+const max_v_thickness: u32 = 12;
 
 /// Mark long, thin rules before erasing them to preserve crossing strokes.
 fn suppressFormRules(allocator: std.mem.Allocator, bin: *Image.GrayImage, window: u32) !void {
@@ -687,7 +690,6 @@ fn suppressFormRules(allocator: std.mem.Allocator, bin: *Image.GrayImage, window
     // the tilted Hough detector & eraser in `xyCutRecursive()` so partial erasure
     // never drops them into a gap between straight-rule removal and tilted-divider detection.
     const min_v_run = verticalRuleLength(h);
-    const max_v_thickness: u32 = 12;
 
     // The Sauvola mask has only 0 and 255. Mark rule ink in place so
     // both passes can measure thickness against the original foreground.
@@ -1017,34 +1019,82 @@ fn dividerBounds(votes: []const u8, peak: usize, min_votes: u8) struct { start: 
 // Follow a mildly sloping horizontal rule across breaks no wider than
 // the gutter. Preserve thick intersections with text and vertical rules.
 fn followRule(bin: *Image.GrayImage, center: u32, seed: u32, limit: u32, gap: u32, erase: bool) u32 {
-    const left = limit < center;
-    var x = center;
-    var y = seed;
+    return traceRule(bin, false, center, seed, limit, gap, erase).ink;
+}
+
+const RuleTrace = struct { ink: u32 = 0, span: u32 = 0, drift: u32 = 0, width: u32 = 0 };
+
+fn rulePixel(bin: *Image.GrayImage, comptime vertical: bool, along: u32, across: u32) *u8 {
+    return if (vertical) &bin.rowMut(along)[across] else &bin.rowMut(across)[along];
+}
+
+fn traceRule(bin: *Image.GrayImage, comptime vertical: bool, center: u32, seed: u32, limit: u32, gap: u32, erase: bool) RuleTrace {
+    const thickness = if (vertical) max_v_thickness else max_h_thickness;
+    const hi = if (vertical) bin.width else bin.height;
+    const backwards = limit < center;
+    var pos = center;
+    var mid = seed;
     var missed: u32 = 0;
-    var covered: u32 = 0;
-    while (x != limit and missed <= gap) {
-        const col = if (left) x - 1 else x;
-        x = if (left) col else col + 1;
+    var result: RuleTrace = .{};
+    while (pos != limit and missed <= gap) {
+        const at = if (backwards) pos - 1 else pos;
+        pos = if (backwards) at else at + 1;
         missed += 1;
-        const cy = if (bin.at(col, y) == 0) y else if (y > 0 and bin.at(col, y - 1) == 0)
-            y - 1
-        else if (y + 1 < bin.height and bin.at(col, y + 1) == 0)
-            y + 1
+        const anchor = if (rulePixel(bin, vertical, at, mid).* == 0) mid else if (mid > 0 and rulePixel(bin, vertical, at, mid - 1).* == 0)
+            mid - 1
+        else if (mid + 1 < hi and rulePixel(bin, vertical, at, mid + 1).* == 0)
+            mid + 1
         else
             continue;
-        var top = cy;
-        var end = cy + 1;
-        while (top > 0 and end - top <= max_h_thickness and bin.at(col, top - 1) == 0) top -= 1;
-        while (end < bin.height and end - top <= max_h_thickness and bin.at(col, end) == 0) end += 1;
-        if (end - top > max_h_thickness) continue;
-        y = (top + end - 1) / 2;
+        var start = anchor;
+        var end = anchor + 1;
+        while (start > 0 and end - start <= thickness and rulePixel(bin, vertical, at, start - 1).* == 0) start -= 1;
+        while (end < hi and end - start <= thickness and rulePixel(bin, vertical, at, end).* == 0) end += 1;
+        if (end - start > thickness) continue;
+        mid = (start + end - 1) / 2;
         missed = 0;
-        covered += 1;
+        result.ink += 1;
+        result.width = @max(result.width, end - start);
+        result.span = if (backwards) center - pos else pos - center;
+        result.drift = @max(result.drift, @max(seed, mid) - @min(seed, mid));
         if (erase) {
-            for (top..end) |py| bin.set(col, @intCast(py), 255);
+            for (start..end) |py| rulePixel(bin, vertical, at, @intCast(py)).* = 255;
         }
     }
-    return covered;
+    return result;
+}
+
+// Keep dividers until column selection is complete. A tilted border can
+// survive the column-wise run filter and create spurious row projections.
+// Seed twice per minimum rule length, then verify the whole path.
+fn clearVerticalRules(bin: *Image.GrayImage) void {
+    const minimum = verticalRuleLength(bin.height);
+    if (minimum > bin.height) return;
+    var y = minimum / 2;
+    while (y < bin.height) : (y += minimum / 2) {
+        const row = bin.row(y);
+        var x: u32 = 0;
+        while (x < bin.width) {
+            if (row[x] != 0) {
+                x += 1;
+                continue;
+            }
+            const start = x;
+            while (x < bin.width and row[x] == 0) x += 1;
+            if (x - start > max_v_thickness) continue;
+            const center = (start + x - 1) / 2;
+            const up = traceRule(bin, true, y, center, 0, 4, false);
+            const down = traceRule(bin, true, y, center, bin.height, 4, false);
+            const span = up.span + down.span;
+            const ink = up.ink + down.ink;
+            // Apply the same coverage and aspect limits as horizontal
+            // rule bands, allowing for the width of the stroke itself.
+            if (ink < minimum or ink < 20 * @max(up.width, down.width)) continue;
+            if (ink < span - span / 10 or @max(up.drift, down.drift) > max_v_thickness + span / 20) continue;
+            _ = traceRule(bin, true, y, center, 0, 4, true);
+            _ = traceRule(bin, true, y, center, bin.height, 4, true);
+        }
+    }
 }
 
 // A horizontal rule above two columns can separate a spanning heading.
@@ -2123,9 +2173,12 @@ fn padDetectedLines(allocator: std.mem.Allocator, bin: Image.GrayImage, opts: Se
             tx0 = @min(tx0, first);
             tx1 = last;
         }
+        // Erasing a border can leave only isolated flecks. Expanding
+        // to the original box here would feed a full row of noise to
+        // the recognizer. A narrow upright still has vertical support.
         if (tx0 >= tx1) {
-            tx0 = bx0;
-            tx1 = bx1;
+            l.deinit(allocator);
+            continue;
         }
         var vertical: InkSpan = .{};
         for (spans[tx0..tx1]) |span| vertical.include(span);
@@ -3497,4 +3550,48 @@ test "a text flank entering the search window is not a parallel divider" {
     const bars = dividerBounds(&votes, 30, 90);
     try std.testing.expectEqual(29, bars.start);
     try std.testing.expectEqual(39, bars.end);
+}
+
+test "vertical trace preserves crossings, diagonal strokes and repeated short stems" {
+    const a = std.testing.allocator;
+    var bin = try Image.GrayImage.initFill(a, 480, 360, 255);
+    defer bin.deinit(a);
+    for (20..340) |y| {
+        const row = bin.rowMut(@intCast(y));
+        const rule = 64 - y / 24;
+        @memset(row[rule..][0..3], 0);
+        @memset(row[130 + y / 2 ..][0..2], 0);
+        if (y % 12 < 9) @memset(row[400..403], 0);
+    }
+    for (130..133) |y| @memset(bin.rowMut(@intCast(y))[16..96], 0);
+    clearVerticalRules(&bin);
+    for (20..340) |y| {
+        const row = bin.row(@intCast(y));
+        try std.testing.expectEqual(@as(u8, if (y >= 130 and y < 133) 0 else 255), row[64 - y / 24]);
+        try std.testing.expectEqual(0, row[130 + y / 2]);
+        if (y % 12 < 9) try std.testing.expectEqual(0, row[400]);
+    }
+}
+
+test "tightening drops empty rule bands without losing a narrow exclamation mark" {
+    const a = std.testing.allocator;
+    var bin = try Image.GrayImage.initFill(a, 320, 180, 255);
+    defer bin.deinit(a);
+    for (0..180) |y| {
+        const x = 268 + y / 30;
+        @memset(bin.rowMut(@intCast(y))[x..][0..3], 0);
+    }
+    // The middle band has only isolated specks after border removal.
+    bin.set(10, 72, 0);
+    bin.set(190, 80, 0);
+    for (126..151) |y| @memset(bin.rowMut(@intCast(y))[32..35], 0);
+    for (156..160) |y| @memset(bin.rowMut(@intCast(y))[32..35], 0);
+    var lines: [3]types.TextLine = undefined;
+    for (&lines, 0..) |*line, i| {
+        line.* = .{ .id = @intCast(i), .bbox = .{ .x = 0, .y = @intCast(60 * i), .w = 320, .h = 60 }, .direction = .horizontal_lr };
+    }
+    clearVerticalRules(&bin);
+    try std.testing.expectEqual(1, try padDetectedLines(a, bin, .{}, &lines));
+    try std.testing.expectEqual(2, lines[0].id);
+    try std.testing.expect(lines[0].bbox.x + lines[0].bbox.w < 60);
 }
