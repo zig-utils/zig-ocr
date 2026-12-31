@@ -2080,3 +2080,22 @@ peak RSS 64.3 and 65.4 MiB and retired instructions 62.51 and 62.50
 billion. The largest remaining gaps are Bernd (294 vs 67 characters),
 Benner (280 vs 127) and Basilius (239 vs 127). Compare line geometry
 and matched inputs on Bernd first. These pages now enter development.
+
+### Rechecking the original horizontal stroke
+
+On Bernd 0066 the heading rule occupied all 925 columns before
+horizontal suppression. It covered only 79% afterwards, leaving
+apparent breaks of 21 and 76 columns. Erasing the full local thickness
+of qualifying runs introduced extra detections on six other pages.
+Instead, 4c447ed records the erased pixels as bits along the measured
+runs. Only the rule classifier sees the reconstructed projection.
+Stored evidence is discarded when layout shear changes coordinates.
+
+Bernd lost one false line, saving 95 character and two word errors.
+The other three development texts matched. Across the four pages
+CER fell from 23.92% to 21.24% and WER from 55.67% to 55.32%, with
+zero exact pages. Against the cached 3a668f3 layout results, elapsed
+time was 4.71 and 3.88 s, user time 4.30 and 3.50 s, peak RSS 65.4
+and 63.4 MiB and retired instructions 62.50 and 59.15 billion.
+All 75 earlier layouts, 19 deskewed layouts and 1,786 field layouts
+matched. Bernd still includes a narrow strip of the adjacent page.
