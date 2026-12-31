@@ -1669,9 +1669,19 @@ fn padDetectedLines(allocator: std.mem.Allocator, bin: Image.GrayImage, opts: Se
                 group.include(spans[x]);
                 occupied += 1;
             }
-            // Count inked columns so a thin dash survives, but scattered
-            // dots spanning the same width do not look like a dash.
-            if (@max(group.height(), occupied) <= h / 4) continue;
+            // A thin dash or upright stroke has support along at least
+            // one axis. Measure occupied rows as well as columns so
+            // vertically scattered dust cannot imitate a tall stroke.
+            if (occupied <= h / 4) {
+                if (group.height() <= h / 4) continue;
+                var ink_rows: u32 = 0;
+                for (group.top..group.bottom) |y| {
+                    if (std.mem.indexOfScalar(u8, bin.row(@intCast(y))[start..end], 0) == null) continue;
+                    ink_rows += 1;
+                    if (ink_rows > h / 4) break;
+                }
+                if (ink_rows <= h / 4) continue;
+            }
             tx0 = @min(tx0, start);
             tx1 = end;
         }
@@ -2052,6 +2062,8 @@ test "pageseg excludes distant specks but keeps punctuation, dashes and separate
     mask.rowMut(22)[10] = 0;
     mask.rowMut(22)[30] = 0;
     mask.rowMut(35)[310] = 0;
+    mask.rowMut(12)[310] = 0; // A vertical pair is not a stroke.
+    mask.rowMut(21)[305] = 0;
     mask.rowMut(41)[119] = 0; // Nearby period.
     const original = types.TextLine{
         .id = 0,
