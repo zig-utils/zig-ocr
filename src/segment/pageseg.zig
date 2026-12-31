@@ -996,10 +996,7 @@ fn splitMergedDoubleLines(
         var min_dy: u32 = mid_lo;
         for (0..h) |dy| {
             const srow = bin.row(y0 + @as(u32, @intCast(dy)));
-            var cnt: u32 = 0;
-            for (x0..x1) |x| {
-                if (srow[x] == 0) cnt += 1;
-            }
+            const cnt: u32 = @intCast(std.mem.countScalar(u8, srow[x0..x1], 0));
             if (cnt > peak) peak = cnt;
             if (dy >= mid_lo and dy <= mid_hi and cnt < min_ink) {
                 min_ink = cnt;
@@ -1344,10 +1341,7 @@ fn xyCutRecursive(
         const min_row_active: u32 = @max(4, (x1 - x0) / 220);
         for (0..h_span) |dy| {
             const srow = bin.row(y0 + @as(u32, @intCast(dy)));
-            var cnt: u32 = 0;
-            for (x0..x1) |x| {
-                if (srow[x] == 0) cnt += 1;
-            }
+            const cnt: u32 = @intCast(std.mem.countScalar(u8, srow[x0..x1], 0));
             row_ink[dy] = cnt;
             if (cnt >= min_row_active) {
                 const dyu: u32 = @intCast(dy);
@@ -1945,8 +1939,8 @@ fn separateSlopingLines(a: std.mem.Allocator, bin: Image.GrayImage, opts: Segmen
             const part = storage[i * h ..][0..h];
             @memset(part, .{});
             for (local, 0..) |*v, dy| {
-                v.* = 0;
-                for (bin.row(box.y + @as(u32, @intCast(dy)))[x..][0..third]) |px| v.* += @intFromBool(px == 0);
+                const row = bin.row(box.y + @as(u32, @intCast(dy)));
+                v.* = @intCast(std.mem.countScalar(u8, row[x..][0..third], 0));
             }
             separateLineBodies(local, @max(2, third / 110), opts.min_line_height, .{ .bin = bin, .x0 = x, .x1 = x + third, .y0 = box.y, .gaps = part });
             if (LocalGap.first(part) == null) break;
@@ -2024,30 +2018,24 @@ fn extractHorizontalProjectionLines(
     defer allocator.free(row_ink);
     for (0..h) |dy| {
         const srow = bin.row(y0 + @as(u32, @intCast(dy)));
-        var cnt: u32 = 0;
-        for (x0..x1) |x| {
-            if (srow[x] == 0) cnt += 1;
-        }
+        const cnt: u32 = @intCast(std.mem.countScalar(u8, srow[x0..x1], 0));
         row_ink[dy] = cnt;
     }
 
     const min_ink: u32 = @max(2, (x1 - x0) / 110);
     separateLineBodies(row_ink, min_ink, opts.min_line_height, .{ .bin = bin, .x0 = x0, .x1 = x1, .y0 = y0 });
-    var in_line = false;
-    var ly0: u32 = 0;
-    for (0..h) |dy| {
-        const active = row_ink[dy] >= min_ink;
-        if (active and !in_line) {
-            in_line = true;
-            ly0 = y0 + @as(u32, @intCast(dy));
-        } else if (!active and in_line) {
-            in_line = false;
-            const ly1 = y0 + @as(u32, @intCast(dy));
-            try appendTightLine(allocator, bin, x0, x1, ly0, ly1, opts, out);
+    var dy: u32 = 0;
+    while (dy < h) {
+        if (row_ink[dy] < min_ink) {
+            dy += 1;
+            continue;
         }
-    }
-    if (in_line) {
-        try appendTightLine(allocator, bin, x0, x1, ly0, y1, opts, out);
+        const start = dy;
+        // Valley cuts only zero separator rows. Active rows still carry
+        // their original counts, including the last row of the region.
+        var total_ink: u64 = 0;
+        while (dy < h and row_ink[dy] >= min_ink) : (dy += 1) total_ink += row_ink[dy];
+        try appendTightLine(allocator, bin, x0, x1, y0 + start, y0 + dy, total_ink, opts, out);
     }
 }
 
@@ -2058,23 +2046,19 @@ fn appendTightLine(
     x1: u32,
     ly0: u32,
     ly1: u32,
+    total_ink: u64,
     opts: SegmentOptions,
     out: *std.ArrayList(types.TextLine),
 ) !void {
     if (ly1 <= ly0 or (ly1 - ly0) < opts.min_line_height) return;
     var min_x: u32 = x1;
     var max_x: u32 = x0;
-    var total_ink: u64 = 0;
     for (ly0..ly1) |y| {
-        const srow = bin.row(@intCast(y));
-        for (x0..x1) |x| {
-            if (srow[x] == 0) {
-                const xu: u32 = @intCast(x);
-                if (xu < min_x) min_x = xu;
-                if (xu > max_x) max_x = xu;
-                total_ink += 1;
-            }
-        }
+        const row = bin.row(@intCast(y));
+        // Only ink outside the current bounds can widen the line.
+        if (std.mem.findScalar(u8, row[x0..min_x], 0)) |left| min_x = x0 + @as(u32, @intCast(left));
+        if (std.mem.findScalarLast(u8, row[max_x..x1], 0)) |right| max_x += @intCast(right);
+        if (min_x == x0 and max_x + 1 == x1) break;
     }
     if (max_x <= min_x) return;
     const lw = max_x - min_x + 1;
@@ -2894,6 +2878,30 @@ test "pageseg keeps short paragraph endings on the measured line grid" {
     defer layout.deinit(a);
     try std.testing.expectEqual(6, layout.lines.len);
     try std.testing.expect(layout.lines[3].bbox.w < page.width / 2);
+}
+
+test "projection preserves expanding margins and counts the final row at the rule threshold" {
+    const a = std.testing.allocator;
+    var page = try Image.GrayImage.initFill(a, 230, 14, 255);
+    defer page.deinit(a);
+    var lines: std.ArrayList(types.TextLine) = .empty;
+    defer lines.deinit(a);
+
+    // Eight rows of 170 pixels cover exactly 85% of a 200-pixel band.
+    // Both extremes occur after the first row. Ignore ink outside the ROI.
+    for (6..14) |y| {
+        const x: usize = if (y == 13) 40 else if (y == 9) 10 else 25;
+        @memset(page.rowMut(@intCast(y))[x..][0..170], 0);
+        page.rowMut(@intCast(y))[0] = 0;
+    }
+    try extractHorizontalProjectionLines(a, page, 5, 219, 2, 14, .{}, &lines);
+    try std.testing.expectEqual(1, lines.items.len);
+    try std.testing.expectEqual(types.BBox{ .x = 10, .y = 6, .w = 200, .h = 8 }, lines.items[0].bbox);
+
+    lines.clearRetainingCapacity();
+    page.rowMut(13)[39] = 0;
+    try extractHorizontalProjectionLines(a, page, 5, 219, 2, 14, .{}, &lines);
+    try std.testing.expectEqual(0, lines.items.len);
 }
 
 test "confirmed paragraph endings supply pitch for the following pair" {
