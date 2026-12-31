@@ -809,7 +809,24 @@ fn decodePrefixBeam(
     });
 
     const book = if (codec.book != null and codec.book.?.multi) codec.book else null;
-    const storage = try allocator.alloc(TopEntry, top_k - 1 + beam_w - 1);
+    // A space may complete a word before the final frame. Include its
+    // last ID even when the acoustic shortlist would omit the token.
+    var boundaries: std.ArrayList(u32) = .empty;
+    defer boundaries.deinit(allocator);
+    if (opts.lexicon != null and top_k < num_classes) {
+        if (book) |b| {
+            for (b.entries) |entry| {
+                if (std.mem.indexOfScalar(u8, entry.text, ' ') == null) continue;
+                const id = entry.ids[entry.ids.len - 1];
+                if (std.mem.indexOfScalar(u32, boundaries.items, id) == null) try boundaries.append(allocator, id);
+            }
+        } else {
+            for (codec.labels[1..], 1..) |label, id| {
+                if (std.mem.eql(u8, label, " ")) try boundaries.append(allocator, @intCast(id));
+            }
+        }
+    }
+    const storage = try allocator.alloc(TopEntry, top_k - 1 + beam_w - 1 + @max(1, boundaries.items.len));
     defer allocator.free(storage);
     const top_buf = storage[0 .. top_k - 1];
     const row = try allocator.alloc(f32, num_classes);
@@ -878,11 +895,20 @@ fn decodePrefixBeam(
                     const id = child.ids[child.ids.len - 1];
                     if (row[id] == -std.math.inf(f32)) continue;
                     if (book) |b| if (!b.canFinish(child.states, remaining, false)) continue;
-                    for (candidates) |entry| {
-                        if (entry.c == id) break;
+                    includeClass(storage, &count, id, row[id]);
+                }
+                if (opts.lexicon) |lex| {
+                    if (remaining == 0) {
+                        if (try bestFinalExtension(allocator, codec, lex, opts.lexicon_weight, row, beam, last_id, p_total, storage[0..count])) |extra| {
+                            storage[count] = extra;
+                            count += 1;
+                        }
                     } else {
-                        storage[count] = .{ .c = id, .lp = row[id] };
-                        count += 1;
+                        for (boundaries.items) |id| {
+                            if (row[id] == -std.math.inf(f32)) continue;
+                            if (book) |b| if (!b.canExtend(beam.states, id, remaining)) continue;
+                            includeClass(storage, &count, id, row[id]);
+                        }
                     }
                 }
             }
@@ -903,9 +929,7 @@ fn decodePrefixBeam(
                 const from_blank = cand.c == last_id;
                 var lm = beam.lm_score;
                 if (opts.lexicon) |lex| {
-                    if (book) |b| {
-                        if (states[0] == 0) lm = try scoreTokens(sa, lex, b, ext, false);
-                    } else lm += try scoreLexiconExtension(sa, lex, codec, ext, cand.c);
+                    if (book == null or states[0] == 0) lm = try extensionScore(sa, lex, codec, ext, beam.lm_score);
                 }
                 const extension: Beam = .{
                     .ids = ext,
@@ -1027,6 +1051,35 @@ fn finish(a: std.mem.Allocator, codec: Codec, ids: []const u32, raw: []const Cha
     return .{ .text = text, .spans = try spans.toOwnedSlice(a), .confidence = confidence, .entropy = entropy };
 }
 
+// All collisions with live children are already on the list. Remaining
+// extensions are unique and there is no future frame, so only the best
+// omitted completion per parent can win. Reuse scratch across classes.
+fn bestFinalExtension(allocator: std.mem.Allocator, codec: Codec, lex: *const Lexicon, weight: f32, row: []const f32, beam: Beam, last: u32, total: f32, listed: []const TopEntry) !?TopEntry {
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    var best: ?TopEntry = null;
+    var score = -std.math.inf(f32);
+    outer: for (row[1..], 1..) |lp, c| {
+        const id: u32 = @intCast(c);
+        const source = if (id == last) beam.p_blank else total;
+        if (source == -std.math.inf(f32) or lp == -std.math.inf(f32)) continue;
+        if (codec.book) |b| {
+            if (!b.used[id] or (b.multi and !b.canExtend(beam.states, id, 0))) continue;
+        }
+        for (listed) |entry| if (entry.c == id) continue :outer;
+        _ = scratch.reset(.retain_capacity);
+        const ids = try appendId(a, beam.ids, id);
+        const lm = try extensionScore(a, lex, codec, ids, beam.lm_score);
+        const rank = source + lp + weight * (lm + try scoreFinalWord(a, lex, codec, ids));
+        if (rank > score) {
+            score = rank;
+            best = .{ .c = id, .lp = lp };
+        }
+    }
+    return best;
+}
+
 fn appendId(allocator: std.mem.Allocator, ids: []const u32, next_id: u32) ![]u32 {
     const out = try allocator.alloc(u32, ids.len + 1);
     @memcpy(out[0..ids.len], ids);
@@ -1057,6 +1110,12 @@ fn mergeBeam(allocator: std.mem.Allocator, slot: *?usize, list: *std.ArrayList(B
 
 const Book = @import("../model/codebook.zig").Book;
 const TopEntry = struct { c: u32, lp: f32 };
+
+fn includeClass(storage: []TopEntry, count: *usize, id: u32, lp: f32) void {
+    for (storage[0..count.*]) |entry| if (entry.c == id) return;
+    storage[count.*] = .{ .c = id, .lp = lp };
+    count.* += 1;
+}
 
 fn topClasses(row: []const f32, buf: []TopEntry, used: ?[]const bool, book: ?*const Book, states: []const u32, remaining: usize, last_id: u32, can_repeat: bool) []const TopEntry {
     if (buf.len == 0) return buf;
@@ -1151,16 +1210,17 @@ fn lastWordBonus(a: std.mem.Allocator, lex: *const Lexicon, codec: Codec, ids: [
     return tokenBonus(a, lex, tokens, complete);
 }
 
-fn scoreLexiconExtension(allocator: std.mem.Allocator, lexicon: ?*const Lexicon, codec: Codec, ids: []const u32, added_id: u32) !f32 {
-    const lex = lexicon orelse return 0.0;
+fn extensionScore(a: std.mem.Allocator, lex: *const Lexicon, codec: Codec, ids: []const u32, previous: f32) !f32 {
+    if (codec.book) |b| if (b.multi) return scoreTokens(a, lex, b, ids, false);
+    const added_id = ids[ids.len - 1];
     const is_space = added_id < codec.labels.len and std.mem.eql(u8, codec.labels[added_id], " ");
     // Mildly discourage leading or consecutive spaces under beam search.
     if (is_space) {
-        if (ids.len <= 1) return -0.4;
+        if (ids.len <= 1) return previous - 0.4;
         const prev_id = ids[ids.len - 2];
-        if (prev_id < codec.labels.len and std.mem.eql(u8, codec.labels[prev_id], " ")) return -0.4;
+        if (prev_id < codec.labels.len and std.mem.eql(u8, codec.labels[prev_id], " ")) return previous - 0.4;
     }
-    return lastWordBonus(allocator, lex, codec, if (is_space) ids[0 .. ids.len - 1] else ids, is_space);
+    return previous + try lastWordBonus(a, lex, codec, if (is_space) ids[0 .. ids.len - 1] else ids, is_space);
 }
 
 fn scoreFinalWord(allocator: std.mem.Allocator, lex: *const Lexicon, codec: Codec, ids: []const u32) !f32 {
@@ -1767,4 +1827,68 @@ test "live prefix links distinguish equal suffixes and allow children before par
             try std.testing.expectEqual(expected, index.child(&beams, i, @intCast(id)));
         }
     }
+}
+test "beam ranks final word bonuses before the acoustic class cutoff" {
+    const a = std.testing.allocator;
+    const alphabet = "abcdefgh";
+    var lex = try Lexicon.loadFromText(a, "h\n");
+    defer lex.deinit(a);
+    for ([_]bool{ false, true }) |multi| {
+        var ids: [8][2]u32 = undefined;
+        var entries: [8]@import("../model/codec.zig").Mapping = undefined;
+        for (&entries, 0..) |*entry, i| {
+            ids[i] = .{ 9, @intCast(i + 1) };
+            entry.* = .{ .ids = if (multi) &ids[i] else ids[i][1..], .text = alphabet[i..][0..1] };
+        }
+        const codec = try Codec.initFromMappings(a, &entries, if (multi) 10 else 9, .nfc, .kraken);
+        defer codec.deinit(a);
+        const frames: usize = if (multi) 2 else 1;
+        var logits: [20]f32 = @splat(-std.math.inf(f32));
+        if (multi) logits[18] = 0;
+        for (1..9) |id| logits[id * frames + frames - 1] = if (id == 8) -0.5 else 0;
+        const dec = try decode(a, &logits, codec.numClasses(), frames, codec, .{ .beam_width = 2, .lexicon = &lex });
+        defer dec.deinit(a);
+        try std.testing.expectEqualStrings("h", dec.text);
+    }
+}
+
+test "beam retains a low-ranked word separator before the last frame" {
+    const a = std.testing.allocator;
+    const codec = try Codec.initFromAlphabet(a, &.{ "a", "b", "c", "d", "e", "f", "g", "h", " " }, .nfc);
+    defer codec.deinit(a);
+    var lex = try Lexicon.loadFromText(a, "a\n");
+    defer lex.deinit(a);
+    var logits: [30]f32 = @splat(-std.math.inf(f32));
+    logits[3] = 0;
+    for (2..9) |id| logits[id * 3 + 1] = 0;
+    logits[28] = -0.5;
+    logits[5] = 0;
+    const dec = try decode(a, &logits, 10, 3, codec, .{ .beam_width = 2, .lexicon = &lex });
+    defer dec.deinit(a);
+    try std.testing.expectEqualStrings("a a", dec.text);
+}
+
+test "beam retains a space completed by the last component of a code" {
+    const a = std.testing.allocator;
+    const alphabet = "bcdefgh ";
+    var ids: [8][2]u32 = undefined;
+    var entries: [9]@import("../model/codec.zig").Mapping = undefined;
+    entries[0] = .{ .text = "a", .ids = &.{1} };
+    for (entries[1..], 0..) |*entry, i| {
+        ids[i] = .{ 10, @intCast(i + 2) };
+        entry.* = .{ .ids = &ids[i], .text = alphabet[i..][0..1] };
+    }
+    const codec = try Codec.initFromMappings(a, &entries, 11, .nfc, .tesseract);
+    defer codec.deinit(a);
+    var lex = try Lexicon.loadFromText(a, "a\n");
+    defer lex.deinit(a);
+    var logits: [44]f32 = @splat(-std.math.inf(f32));
+    logits[4] = 0;
+    logits[41] = 0;
+    for (2..9) |id| logits[id * 4 + 2] = 0;
+    logits[38] = -0.5;
+    logits[7] = 0;
+    const dec = try decode(a, &logits, 11, 4, codec, .{ .beam_width = 2, .lexicon = &lex });
+    defer dec.deinit(a);
+    try std.testing.expectEqualStrings("a a", dec.text);
 }
