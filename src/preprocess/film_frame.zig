@@ -3,16 +3,20 @@ const std = @import("std");
 const GrayImage = @import("../image/Image.zig").GrayImage;
 const BBox = @import("../segment/types.zig").BBox;
 
+// A white canvas resampled into 8-bit grayscale may vary by one
+// quantization step. Use the same cutoff for all four projections.
+const canvas_white = std.math.maxInt(u8) - 1;
+
 // A film strip can be surrounded by a white PDF canvas. Counting the
 // canvas in dark-bar projections turns an entire frame into one text line.
-// Keep every non-white pixel and let the normal border mask handle the film.
+// Only remove the canvas after confirming the film geometry.
 pub fn bounds(img: GrayImage) ?BBox {
     if (img.width < 160 or img.height < 160) return null;
     var top: u32 = 0;
-    while (top < img.height and std.mem.allEqual(u8, img.row(top), 255)) top += 1;
+    while (top < img.height and std.mem.min(u8, img.row(top)) >= canvas_white) top += 1;
     if (top == 0 or img.height - top < 160) return null;
     var bottom = img.height;
-    while (std.mem.allEqual(u8, img.row(bottom - 1), 255)) bottom -= 1;
+    while (std.mem.min(u8, img.row(bottom - 1)) >= canvas_white) bottom -= 1;
     const height = bottom - top;
     if (bottom == img.height or height < 160) return null;
 
@@ -21,14 +25,35 @@ pub fn bounds(img: GrayImage) ?BBox {
     for (top..bottom) |y| {
         const row = img.row(@intCast(y));
         var x: u32 = 0;
-        while (x < left and row[x] == 255) x += 1;
+        while (x < left and row[x] >= canvas_white) x += 1;
         left = x;
         x = img.width;
-        while (x > right and row[x - 1] == 255) x -= 1;
+        while (x > right and row[x - 1] >= canvas_white) x -= 1;
         right = x;
         if (left == 0 or right == img.width) return null;
     }
-    return exposure(img, left, right, top, bottom);
+    if (exposure(img, left, right, top, bottom)) |frame| return frame;
+    const width = right - left;
+    if (width < 160) return null;
+    // A scan can be cropped through one or two sides of the film.
+    // Without a complete surround, require uninterrupted dark bars
+    // on adjacent sides. Test inside the antialiased canvas transition.
+    const dx = @max(12, width / 45);
+    const dy = @max(12, height / 45);
+    const x0 = left + dx / 2;
+    const x1 = right - dx / 2;
+    const y0 = top + dy / 2;
+    const y1 = bottom - dy / 2;
+    if (!solid(img, x0, x1, y0, top + dy) and !solid(img, x0, x1, bottom - dy, y1)) return null;
+    if (!solid(img, x0, left + dx, y0, y1) and !solid(img, right - dx, x1, y0, y1)) return null;
+    return .{ .x = left, .y = top, .w = width, .h = height };
+}
+
+fn solid(img: GrayImage, x0: u32, x1: u32, y0: u32, y1: u32) bool {
+    for (y0..y1) |y| for (img.row(@intCast(y))[x0..x1]) |px| {
+        if (px >= 145) return false;
+    };
+    return true;
 }
 
 fn exposure(img: GrayImage, left: u32, right: u32, top: u32, bottom: u32) ?BBox {
@@ -206,4 +231,52 @@ test "film frame: require the film surround and substantial ink on both cards" {
     // A counter or a stray line at the bottom is not a second card.
     for (350..490) |y| @memset(mask.rowMut(@intCast(y)), 255);
     try std.testing.expect(compactCardGap(gray, mask) == null);
+}
+
+test "partial film on resampled canvas needs adjoining solid bars" {
+    const a = std.testing.allocator;
+    var sheet = try GrayImage.initFill(a, 480, 380, 255);
+    defer sheet.deinit(a);
+    const frame = BBox{ .x = 50, .y = 40, .w = 380, .h = 300 };
+    for ([_]bool{ false, true }) |top| for ([_]bool{ false, true }) |left| {
+        for (40..340) |y| @memset(sheet.rowMut(@intCast(y))[50..430], 230);
+        // A row of interpolation rounding error reaches the canvas edge.
+        @memset(sheet.rowMut(40)[0..50], 254);
+        const y0: usize = if (top) 40 else 310;
+        for (y0..y0 + 30) |y| @memset(sheet.rowMut(@intCast(y))[50..430], 15);
+        try std.testing.expect(bounds(sheet) == null);
+        const x: usize = if (left) 50 else 400;
+        for (40..340) |y| @memset(sheet.rowMut(@intCast(y))[x..][0..30], 15);
+        try std.testing.expectEqual(frame, bounds(sheet).?);
+        // A gap in the side bar makes a table or heading ambiguous.
+        @memset(sheet.rowMut(150)[x..][0..30], 230);
+        try std.testing.expect(bounds(sheet) == null);
+    };
+}
+
+test "a padded cropped film keeps the unpadded line boxes in source coordinates" {
+    const segment = @import("../segment/pageseg.zig").segment;
+    const a = std.testing.allocator;
+    var scan = try GrayImage.initFill(a, 380, 300, 230);
+    defer scan.deinit(a);
+    for (0..300) |y| @memset(scan.rowMut(@intCast(y))[0..if (y < 35) @as(usize, 380) else 36], 15);
+    for ([_]usize{ 84, 162 }) |top| for (top..top + 16) |y| {
+        @memset(scan.rowMut(@intCast(y))[82..240], 20);
+    };
+    const reference = try segment(a, scan, .{});
+    defer reference.deinit(a);
+    try std.testing.expectEqual(2, reference.lines.len);
+    var sheet = try GrayImage.initFill(a, 460, 360, 255);
+    defer sheet.deinit(a);
+    for (0..300) |y| @memcpy(sheet.rowMut(@intCast(y + 30))[40..420], scan.row(@intCast(y)));
+    @memset(sheet.rowMut(30)[0..40], 254);
+    const result = try segment(a, sheet, .{});
+    defer result.deinit(a);
+    try std.testing.expectEqual(reference.lines.len, result.lines.len);
+    for (reference.lines, result.lines) |before, after| {
+        var b = before.bbox;
+        b.x += 40;
+        b.y += 30;
+        try std.testing.expectEqual(b, after.bbox);
+    }
 }
