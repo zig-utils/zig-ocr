@@ -1035,3 +1035,30 @@ errors on the other three. No page was exact. Wall time was
 16.94 and 20.70 s under load, user CPU 13.32 and 13.02 s,
 retired instructions 133.63 and 129.62 billion and peak RSS
 47.91 and 50.09 MiB.
+
+### Detached glyphs on a full-width fit
+
+Compare `e2f08ef` with `2ebec53`. A provisional horizontal cut can
+cross an isolated glyph even if all strips contributed to the
+slope. Measure a detached edge field in the fitted strip after
+confirming a line-height gap in both projections. Leave wider
+fields and ink touching the fitted cut alone. Projecting the
+entire line changed unrelated body boxes. Allowing a cut field
+included the top of Pinder's handwritten annotation at 50% and
+75% scale. Both alternatives were rejected.
+
+Measure inverted pixel intensity in the six source columns after
+tightening, fitting and cropping the sloping pairs. Use widths
+720, 780, 840 and 960, drifts 12 and 24 per 780 px, both mirrors,
+two vertical positions seven pixels apart and mark heights 0–5,
+9, 10 and 16. All 288 pairs split. Complete 16 px marks rose from
+28 to 32 of 32. No neighboring crop contained mark ink. The
+smaller marks still fell below the existing support requirement.
+
+All 100 development layouts, nine Pinder scales, 12 other resized
+views, 19 deskewed controls and 1,786 KORIE field layouts stayed
+identical. The 48 rendered pairs with a detached digit also kept
+identical layouts. No real-document CER or WER gain established.
+Two runs of the four-page segmentation control took 8.86–8.87
+billion instructions before and 8.88–8.91 billion after. User CPU
+was 0.89–0.90 and 0.91–0.93 s. Peak RSS stayed below 46 MiB.
