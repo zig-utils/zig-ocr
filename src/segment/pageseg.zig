@@ -2080,11 +2080,13 @@ fn continuousRule(columns: []const InkSpan, height: usize) bool {
         // A marginal fleck may survive trimming when taller than the
         // padding. It contributes no evidence for the stroke.
         if ((start == 0 or x == columns.len) and width <= height / 4 and run.height() <= height / 2) continue;
-        if (width < 4 * height) return false;
         if (end != 0 and (start - end > height or !touches(previous, columns[start]))) return false;
         end = x;
         previous = columns[end - 1];
-        support += width;
+        // Dropouts may divide a small part of the rule into short
+        // fragments. Check their alignment, but count only long strokes
+        // toward coverage so a dotted leader cannot qualify.
+        if (width >= 4 * height) support += width;
     }
     return support >= columns.len - columns.len / 10;
 }
@@ -3594,4 +3596,16 @@ test "tightening drops empty rule bands without losing a narrow exclamation mark
     try std.testing.expectEqual(1, try padDetectedLines(a, bin, .{}, &lines));
     try std.testing.expectEqual(2, lines[0].id);
     try std.testing.expect(lines[0].bbox.x + lines[0].bbox.w < 60);
+}
+
+test "short aligned fragments do not veto a long rule or count as support" {
+    var spans: [400]InkSpan = @splat(.{ .top = 3, .bottom = 7 });
+    for ([_]usize{ 180, 185, 190, 195 }) |i| spans[i] = .{};
+    try std.testing.expect(continuousRule(&spans, 8));
+    // Even an excluded fragment must not leave the rule corridor.
+    spans[188] = .{ .top = 8, .bottom = 10 };
+    try std.testing.expect(!continuousRule(&spans, 8));
+    spans[188] = .{ .top = 3, .bottom = 7 };
+    for ([_]usize{ 200, 205, 210, 215, 220, 225 }) |i| spans[i] = .{};
+    try std.testing.expect(!continuousRule(&spans, 8));
 }
