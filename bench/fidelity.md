@@ -36,6 +36,13 @@ settings and references on both sides of each comparison.
    43 originals. Separate the ornament above the title. Trace the largest
    remaining word gaps to native on Reinkingk 0151 (+76), Boeschenstain
    0002 (+63) and Wecker 0017 (+54) to line geometry or recognition.
+   [Matched crops](ocrd.md#matched-line-diagnostics-on-three-word-error-regressions-against-native)
+   show 336 additional Zig character errors from switching polygons to
+   rectangles. Wider beams and closer area resampling did not close the gap.
+   [Deskew and marginal notes](ocrd.md#deskew-and-marginal-note-recovery)
+   saved 688 character errors on nine deskewed pages, including 449 on
+   Reinkingk 0151. Check the 28 lost tight matches, the extra band on
+   Heyden and the source-space height of long lines on Luther 0003.
    On Dannhauer 0113 the gap is 47. Check the merged lines
    beside the drop capital on Arnold 0010.
    Removing a calibration strip exposed a median-height dependency
@@ -296,7 +303,8 @@ with integer runs of identical vertical shifts. Mirror the column index
 for a negative slope to preserve half-pixel rounding. The search keeps
 the same foreground sampling phase even when a row ends partway through
 a sample interval. Use direct evaluation for strips wider than the sample
-count. This also avoids a signed 32-bit overflow in the old numerator.
+count. Wide intermediates also cover offset calculations beyond the
+current 32,768-pixel image dimension limit.
 
 Take the rectangular bounds of detections at least five times as wide as
 high from Reinkingk 0151, Boeschenstain 0002, Wecker 0017, Hohberg 0009

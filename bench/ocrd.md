@@ -1817,3 +1817,59 @@ width. Both comparisons matched all 354,912 grayscale pixels. This does
 not cover every reduction ratio or the rest of the input transform.
 Neither variant improved the combined rectangle scores. Keep the
 existing filter and greedy default.
+
+## Deskew and marginal note recovery
+
+Previously a candidate skew could project ink beyond the working image
+and lose votes. The same synthetic line with slope −1/16 gave −1.6°
+at the upper edge and −3.4° farther inside. Reserve the maximum vertical
+displacement on each side and round scalar and vector projections
+consistently. The edge estimate is now −3.4°. Reject negative or
+nonfinite limits and bound the search to a half turn.
+
+On Reinkingk 0151 the projection fix alone moved the estimated angle
+from −0.3° to −0.6°. Character errors fell from 882 to 731 but the
+margin detector missed the notes. A short paragraph ending interrupted
+the three aligned right edges. Allow one inset among four consecutive
+lines and require the notes to cover at least half the affected height.
+Without the coverage check, scattered marks on Lied 0006 produced nine
+false notes. The recovered column reduced Reinkingk to 520 errors.
+Projecting the body independently then separated two merged lines and
+reduced errors to 433. The extra projection retains existing sloped
+boundaries and only replaces rectangular rows if it recovers more lines.
+
+Compare 75 historical inputs. With deskew disabled, all ordered layouts
+and all 1,786 KORIE field layouts remained identical. With deskew enabled,
+nine originals changed rotation and box geometry. Read those nine with
+the same model, one worker and greedy decoding. These are development
+comparisons. The default remains unchanged.
+
+| Page | Estimated degrees before / after | Character errors before / after | Word errors before / after |
+| --- | ---: | ---: | ---: |
+| Aepinus 0006 | 0.3 / 0.6 | 242 / 193 | 111 / 93 |
+| Brenz 0046 | 0 / 0.5 | 188 / 125 | 76 / 63 |
+| Heyden 0013 | 0.5 / 1.0 | 146 / 174 | 72 / 79 |
+| Kistler 0021 | 0 / 0.5 | 527 / 390 | 212 / 205 |
+| Luther 0003 | −0.6 / −0.9 | 786 / 803 | 272 / 272 |
+| Meyfart 0022 | 0.2 / 0.5 | 337 / 331 | 112 / 107 |
+| Reinkingk 0151 | −0.3 / −0.6 | 882 / 433 | 350 / 303 |
+| Schiller 0024 | 0 / −0.4 | 191 / 171 | 95 / 89 |
+| Wecker 0017 | −0.9 / −1.0 | 278 / 269 | 225 / 211 |
+
+For 12,329 characters and 2,136 words, CER fell from 29.01% to 23.43%
+and WER from 71.40% to 66.57%. Native Tesseract automatic page mode
+scored 24.84% and 63.67%. None was exact. A second run alternating the
+order of the two Zig binaries reproduced every transcription. Elapsed
+time was 23.35 and 22.28 s, user CPU 15.85 and 15.36 s, and peak RSS
+54.0 and 53.1 MiB. Instructions retired fell from 205.8 to 196.3 billion.
+Native readings from separate runs totaled 14.51 s with a cumulative
+240.9 MiB host peak.
+
+The geometry tradeoff matters. Detections rose from 283 to 292 for 298
+references. Matches rose from 241 to 254 at IoU 0.50 but fell from 138
+to 110 at 0.75. The source rectangle encloses the four rotated corners,
+so even a small additional angle can increase the height of a long line.
+Heyden lost three matches at 0.50 and now has a short extra band below
+the illustrated initial. Luther kept 30 matches at 0.50 but lost ten
+at 0.75. Inspect the source ink bounds and the separated bands before
+broadening the use of deskew.
