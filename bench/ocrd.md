@@ -2169,3 +2169,47 @@ Elapsed time was 9.12 → 7.27 s, user CPU 8.04 → 6.10 s, retired
 instructions 101.50 → 75.13 billion and peak RSS 64.2 → 59.7 MiB.
 These single runs include cached baseline measurements on Blumenbach.
 The timing gain reflects fewer lines sent to recognition.
+
+### Connected illustrations in automatic layout
+
+On Basilius 0023 a connected component occupied 77% of a woodcut's
+ink. The splitter found nine false lines in the drawing. Clearing it
+from the projection changed the estimated text pitch and merged lines.
+Instead, record the graphic and discard contained boxes after splitting
+and interline noise detection. The original 11 matched text boxes are
+unchanged. One annotated line is still missing.
+
+Compare 5d58df5 with 199ad16, auto, one thread, beam 1, deu_latf best.
+Among 75 original and rotated layouts, 19 deskewed layouts, eight recent
+scans and 1,786 KORIE fields, only the first three originals below and
+three transformed views of Aepinus 0006 changed. Original and deskewed
+match counts at both IoU thresholds held. The stamp on Aepinus kept its
+boxes. On the −1.5°, +1.5° and deskewed views respectively, character
+errors went from 229 to 198, 230 to 192 and 193 to 154. Word errors
+went from 108 to 105, 115 to 111 and 93 to 90.
+
+| Original | Characters | Edits | Words | Word edits |
+| --- | ---: | ---: | ---: | ---: |
+| Basilius 0023 | 574 | 239 → 154 | 96 | 86 → 81 |
+| Luther 0011 | 598 | 258 → 202 | 105 | 97 → 96 |
+| Aepinus 0006 | 1,088 | 242 → 170 | 201 | 111 → 105 |
+| Aepinus 0020 | 699 | 135 → 99 | 111 | 65 → 63 |
+| Bohse 0009 | 376 | 166 → 161 | 56 | 43 → 43 |
+| Estor 0007 | 739 | 407 → 407 | 111 | 94 → 94 |
+
+Across the five changed originals CER fell from 31.18% to 23.57%
+and WER from 70.65% to 68.19%. Wall time was 9.77 → 8.36 s,
+user CPU 7.52 → 6.26 s, instructions 82.73 → 63.82 billion and
+peak RSS 37.75 → 38.95 MiB. These are single runs under variable load.
+
+The last three rows were a separate check. From the same pinned
+OCR-D tree, scan unused GT-PAGE XML paths in lexical order, taking
+the first three pages with a text line and a GraphicRegion bounding
+rectangle covering at least 5% of the image. Both XML and TIFF blobs
+were verified against the tree. The initial tall-band detector left all
+three transcripts unchanged with 708/1,814 character and 202/278 word
+errors. Native had 426 and 171. These pages became development data
+when investigating wide engravings. The revised detector scored 667
+and 200. No engine returned an exact page in this three-page check.
+Estor still has six false lines from a fragmented ornament. Its largest
+component accounts for only 11% of the ornament's ink.
