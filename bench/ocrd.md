@@ -373,3 +373,88 @@ On Buerger (−0.4°), both runs produced 71 character and 22 word
 edits (31.70% CER and 59.46% WER). Neither scan was exact in either
 mode. Two rotated pages are insufficient evidence to enable deskew
 by default.
+
+## Full-page reader and interrupted binding shadows
+
+Run `bench/ocrd_pages.py` with the pinned Fraktur model from the binding
+shadow comparison above. The evaluator passes each complete Pillow
+grayscale page to the production reader and scores the JSON `text` field
+against PAGE lines joined by a newline in XML order. For native Tesseract
+5.5.4 it uses PSM AUTO and removes the API's final line terminator.
+This differs from the polygon evaluator and from reading detected boxes
+as independent lines. Each page includes model startup. Native peak RSS
+includes Python and Zig peak RSS is the high-water mark of the CLI children.
+
+```sh
+export OMP_THREAD_LIMIT=1 OMP_NUM_THREADS=1
+python3 bench/ocrd_pages.py "$data"/*.xml --model "$data/deu_latf.traineddata"
+python3 bench/ocrd_pages.py "$data"/*.xml --model "$data/deu_latf.traineddata" --deskew
+python3 bench/ocrd_pages.py "$data"/*.xml --model "$data/deu_latf.traineddata" --engine tesseract
+```
+
+Compare d18db53 with 8b45375. The latter also incorporates the film-frame
+change in 68fa5fe. A separate geometry comparison to 68fa5fe confirmed
+the same changes. Thin binding artifacts can disappear intermittently
+after local thresholding. Checking their position across occupied rows
+keeps them from stretching otherwise short lines to the edge of a scan.
+Broad marks and rows touching text are retained in this additional pass.
+
+| Page and mode | Character edits before → after | Word edits before → after | Seconds before → after |
+|---|---:|---:|---:|
+| Buerger | 71 → 23 | 22 → 12 | 0.91 → 0.71 |
+| Buerger with deskew | 71 → 30 | 22 → 16 | 0.79 → 0.37 |
+| Boeschenstain | 2,799 → 2,799 | 581 → 580 | 2.32 → 2.11 |
+| Boeschenstain with deskew | 1,015 → 1,015 | 488 → 488 | 4.05 → 3.99 |
+
+Native scored 33 character and 14 word edits on Buerger (224 characters,
+37 words), and 810 and 430 on Boeschenstain (3,221 characters, 598 words).
+No page was exact. The paired Zig run peaked at 71.6 MiB. The two other
+readings of Buerger obtained from detected crops alone were 94 and 19
+character edits, illustrating why the production reader needs its own check.
+
+Buerger went from zero to two IoU 0.75 matches without rotation and from
+one to two with rotation. At 0.50 it retained five and four respectively.
+Boeschenstain retained its match counts. The other nine annotated TIFFs
+from volume positions 7–18 and Arnold had identical boxes in default mode.
+
+### Additional historical holdout
+
+Continue the TIFF selection above with volume positions 19 through 24
+at the same OCR-D revision. The middle TIFFs for Gerstner and Herder
+have no same-stem XML. The four remaining basenames are
+`estor_rechtsgelehrsamkeit02_1758_0119`, `euler_rechenkunst01_1738_0031`,
+`glauber_opera01_1658_0032` and `heyden_paedono_1548_0013`.
+Use a separate directory for these files in the commands above.
+
+The paired comparison before and after the shadow change preserved all
+114 detected boxes (93 and 63 matches out of 132 at 0.50 and 0.75)
+and all four default page scores. No pages were exact. Native emitted a
+Leptonica box warning. All four pages were included.
+
+| Page | Zig CER | Zig with deskew | Native CER |
+|---|---:|---:|---:|
+| Estor | 29.19% | 11.05% | 5.58% |
+| Euler | 28.51% | 28.51% | 53.31% |
+| Glauber | 31.06% | 33.93% | 15.14% |
+| Heyden | 25.51% | 23.62% | 16.67% |
+| Combined over 5,783 characters | 29.38% | 24.68% | 18.93% |
+
+Over 891 words WER was 65.99%, 59.48% and 57.91% respectively. Wall time
+was 12.41, 8.55 and 8.59 seconds with peak RSS of 60.7, 82.3 and 175.1 MiB.
+The default baseline took 8.77 seconds and 63.4 MiB. Host load varied.
+Deskew gained 325 edits on Estor but lost 66 on Glauber and dropped
+Glauber's IoU 0.75 matches from 14 to 3. Keep the option explicit.
+
+For diagnosis, run `bench/ocrd.py` with the same directory and model on
+each engine. On the 132 annotated polygon crops Zig had 846 edits over
+5,655 characters (14.96%), 500 word errors (56.12%) and 15 exact lines.
+Native single-line mode had 1,532 edits (27.09%), 539 word errors (60.49%)
+and six exact lines. The crop comparison took 23.97 and 4.74 seconds with
+45.5 and 125.7 MiB peaks. These labels omit inter-line separators. Crop
+masking and reading mode both change, so the gap to page CER cannot be
+attributed entirely to segmentation.
+
+Prioritize line extraction on Estor (134 crop errors versus 523 on the
+page), and compare the signal inside polygon and rectangular crops on
+Glauber (524 crop errors, 62% of all Zig polygon errors). Retain the
+four scans as development cases after this first comparison.

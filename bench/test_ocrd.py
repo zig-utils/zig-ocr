@@ -87,3 +87,24 @@ class PageTests(unittest.TestCase):
             self.assertEqual(report["total"]["matched75"], 1)
             self.assertEqual(report["reading"]["total"]["edits"], 2)
             self.assertEqual(report["reading"]["total"]["word_edits"], 1)
+
+    def test_whole_page_keeps_blank_lines_and_ignores_region_text(self):
+        import xml.etree.ElementTree as ET
+        from .ocrd_pages import transcription
+
+        page = ET.fromstring("""<Page xmlns="urn:page">
+            <TextRegion>
+              <TextLine><TextEquiv><Unicode> Z </Unicode></TextEquiv></TextLine>
+              <TextLine><TextEquiv><Unicode/></TextEquiv></TextLine>
+              <TextEquiv><Unicode>other</Unicode></TextEquiv>
+            </TextRegion>
+            <TextRegion>
+              <TextLine><TextEquiv><Unicode>A</Unicode></TextEquiv></TextLine>
+            </TextRegion>
+        </Page>""")
+        self.assertEqual(transcription(page), " Z \n\nA")
+        ET.SubElement(page, "TextLine")
+        with self.assertRaises(ValueError):
+            transcription(page)
+        with self.assertRaises(ValueError):
+            transcription(ET.Element("Page"))
