@@ -305,3 +305,27 @@ on every field. Debug elapsed times were 59.47 and 13.84 seconds.
 The cumulative child-process memory peak was 31.8 MiB after each.
 Native took 0.61 seconds with a 45.8 MiB host peak. The selection
 favors this change and debug timings do not predict release throughput.
+
+## Final independent receipt partition
+
+Freeze the segmentation changes through `ce717d6` before opening offset 9.
+This gives 63 new receipts with 174 fields, 1,749 characters and 322 words.
+Use auto mode with the pinned Korean model. Compare raw text from the
+optimized CLI at `94db936` with the debug public library as above.
+The optimized rebuild was killed under load. Timings and memory include
+different builds and reader processes and should not be used to rank performance.
+
+| Reader | Character edits / CER | Word edits / WER | Exact fields | Seconds | Peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Zig before | 526 / 30.07% | 237 / 73.60% | 44 | 13.24 | 39.6 |
+| Zig after | 516 / 29.50% | 235 / 72.98% | 44 | 85.63 | 35.5 |
+| Native Tesseract auto | 985 / 56.32% | 375 / 116.46% | 22 | 2.91 | 62.8 |
+
+Only one field changed in both ordered boxes and raw text. Its first
+box was entirely within the top padding of the second box. Character
+errors on that field fell from 12 to 2 and word errors from 4 to 2.
+One receipt improved and 62 were unchanged. Native reported one
+out-of-bounds clipping warning. Retain all results, including empty
+predictions. These scores describe cropped fields, not whole receipts.
+All ten offsets have now been used. Future independent checks need
+a new source of scans.
