@@ -317,7 +317,7 @@ fn isolatedEndpoint(row: []const u8, window: u32, left: bool) ?usize {
 // its fixed gutter. Locate the most strongly supported corridor using
 // one vote per row. Measure the span between votes, bridging at most
 // one thresholding window per gap.
-fn maskCurvedRule(bin: *Image.GrayImage, window: u32, left: bool, counts: []u32) void {
+fn maskCurvedRule(bin: *Image.GrayImage, window: u32, left: bool, counts: []u32, cleared: u32) void {
     const limit = bin.width / 4;
     @memset(counts[0..limit], 0);
     for (0..bin.height) |y| {
@@ -338,6 +338,18 @@ fn maskCurvedRule(bin: *Image.GrayImage, window: u32, left: bool, counts: []u32)
     // Don't infer more length from dropouts than from observations.
     // On small strips insist on the full minimum rule length.
     if (best < verticalRuleLength(bin.height / 2)) return;
+    if (cleared != 0) {
+        // A second crease must be separate from the erased band and
+        // have its own page-length gutter. Taking isolated pieces out
+        // of a printed border can break the later vertical rule trace.
+        if (start < cleared + window) return;
+        const x = if (left) start + window else bin.width - start - 2 * window;
+        var clear: u32 = 0;
+        for (0..bin.height) |y| {
+            if (std.mem.indexOfScalar(u8, bin.row(@intCast(y))[x..][0..window], 0) == null) clear += 1;
+        }
+        if (clear * 4 < bin.height * 3) return;
+    }
     if (best <= bin.height / 2) {
         // Sparse evidence must include a stroke longer than a dot is
         // wide. Equally spaced list markers can span an entire page.
@@ -453,7 +465,7 @@ fn maskBindingShadow(bin: *Image.GrayImage, window: u32, left: bool, counts: []u
     const support = aligned + @min(bridged, aligned);
     // Inside a padded scan a short, thin vertical stroke could also
     // be a marginal annotation. Only expand for page-height shadows.
-    if (!dense and (inset != 0 or support < verticalRuleLength(bin.height) or aligned * 4 < active * 3)) return maskCurvedRule(bin, window, left, counts);
+    if (!dense and (inset != 0 or support < verticalRuleLength(bin.height) or aligned * 4 < active * 3)) return maskCurvedRule(bin, window, left, counts, 0);
     for (0..bin.height) |y| {
         const row = bin.rowMut(@intCast(y));
         const edge = bindingStart(gray, @intCast(y), left, bin.width, band);
@@ -463,6 +475,9 @@ fn maskBindingShadow(bin: *Image.GrayImage, window: u32, left: bool, counts: []u
         const boundary = if (left) edge + band else edge;
         if (row[boundary - 1] != 0 or row[boundary] != 0) @memset(row[edge..][0..band], 255);
     }
+    // A neighboring page border can hide a separate binding crease
+    // from the endpoint projection. Inspect the newly exposed margin.
+    if (dense) maskCurvedRule(bin, window, left, counts, band);
 }
 
 const PaperSpan = struct {
@@ -3795,5 +3810,33 @@ test "a drifting second binding stroke needs one consistent full-width gutter" {
         try std.testing.expect(std.mem.allEqual(u8, row[100..150], 0));
         try std.testing.expectEqual(0, row[465]);
         try std.testing.expectEqual(0, row[480 - 59 - y / 50 - 1]);
+    }
+}
+
+test "a page border can conceal a separate interrupted binding crease" {
+    const a = std.testing.allocator;
+    var mask = try Image.GrayImage.initFill(a, 840, 480, 255);
+    defer mask.deinit(a);
+    for (0..480) |y| {
+        const row = mask.rowMut(@intCast(y));
+        @memset(row[15..23], 0);
+        @memset(row[817..825], 0);
+        if (y % 24 < 10) {
+            const x = 128 + y / 60;
+            @memset(row[x..][0..3], 0);
+            @memset(row[840 - x - 3 ..][0..3], 0);
+        }
+        // The right-hand stroke borders a text column. Avoid breaking
+        // that stroke into short pieces where it passes between lines.
+        if (y % 24 >= 10) @memset(row[250..690], 0);
+    }
+    var counts: [840]u32 = undefined;
+    maskBindingShadow(&mask, 31, true, &counts, null);
+    maskBindingShadow(&mask, 31, false, &counts, null);
+    for (0..480) |y| {
+        const row = mask.row(@intCast(y));
+        try std.testing.expect(std.mem.allEqual(u8, row[0..250], 255));
+        try std.testing.expectEqual(255, row[820]);
+        if (y % 24 < 10) try std.testing.expectEqual(0, row[840 - 128 - y / 60 - 1]);
     }
 }
