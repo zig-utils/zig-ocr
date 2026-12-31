@@ -1758,6 +1758,29 @@ const ProjectionRegion = struct {
     x1: u32,
     y0: u32,
 
+    // A short label can fall below the page-wide ink threshold
+    // between the shoulders of the same letters. Only bridge shallow
+    // gaps carried by continuous stems. Explicit cuts remain zero.
+    fn continuation(region: ProjectionRegion, rows: []const u32, body: u32, stop: u32, min_ink: u32, min_height: u32) ?u32 {
+        if (stop == rows.len or stop - body < min_height or rows[stop] == 0) return null;
+        var next = stop;
+        while (next < rows.len and rows[next] < min_ink and rows[next] != 0) next += 1;
+        if (next == rows.len or rows[next] == 0 or next - stop > stop - body) return null;
+        var end = next;
+        while (end < rows.len and rows[end] >= min_ink) end += 1;
+        if (end - next < @max(min_height, next - stop)) return null;
+        const low = std.mem.min(u32, rows[stop..next]);
+        if (low < 2 or low * 100 <= std.mem.max(u32, rows[body..end]) * 28) return null;
+        // Every stroke at the narrowest row must traverse the gap,
+        // and a majority must continue into both neighboring bodies.
+        const majority = low / 2 + 1;
+        if (!region.bridged(stop, next, low) or !region.bridged(stop - 1, next + 1, majority)) return null;
+        // A stroke continuing above and below both bodies can be a
+        // vertical divider. It is not evidence for joining the text.
+        if (region.bridged(body -| 1, @min(end + 1, rows.len), majority)) return null;
+        return next;
+    }
+
     // Count columns containing a continuous stroke across the valley.
     // Stop when a row with the minimum ink is fully accounted for.
     fn bridged(region: ProjectionRegion, start: usize, end: usize, min: u32) bool {
@@ -2044,7 +2067,8 @@ fn extractHorizontalProjectionLines(
     }
 
     const min_ink: u32 = @max(2, (x1 - x0) / 110);
-    separateLineBodies(row_ink, min_ink, opts.min_line_height, .{ .bin = bin, .x0 = x0, .x1 = x1, .y0 = y0 });
+    const region = ProjectionRegion{ .bin = bin, .x0 = x0, .x1 = x1, .y0 = y0 };
+    separateLineBodies(row_ink, min_ink, opts.min_line_height, region);
     var dy: u32 = 0;
     while (dy < h) {
         if (row_ink[dy] < min_ink) {
@@ -2052,10 +2076,14 @@ fn extractHorizontalProjectionLines(
             continue;
         }
         const start = dy;
-        // Valley cuts only zero separator rows. Active rows still carry
-        // their original counts, including the last row of the region.
         var total_ink: u64 = 0;
-        while (dy < h and row_ink[dy] >= min_ink) : (dy += 1) total_ink += row_ink[dy];
+        while (true) {
+            const body = dy;
+            while (dy < h and row_ink[dy] >= min_ink) : (dy += 1) total_ink += row_ink[dy];
+            const next = region.continuation(row_ink, body, dy, min_ink, opts.min_line_height) orelse break;
+            for (row_ink[dy..next]) |count| total_ink += count;
+            dy = next;
+        }
         try appendTightLine(allocator, bin, x0, x1, y0 + start, y0 + dy, total_ink, opts, out);
     }
 }
@@ -4076,4 +4104,54 @@ test "separated pieces of a curved rule require elongated strokes on both sides"
         if (i % 32 == 0) spans[i] = .{};
     }
     try std.testing.expect(!isRuleBand(&spans, 1600, 18));
+}
+
+test "projection follows stems through shallow valleys without joining adjacent labels" {
+    const a = std.testing.allocator;
+    var img = try Image.GrayImage.initFill(a, 1320, 62, 255);
+    defer img.deinit(a);
+    var lines: std.ArrayList(types.TextLine) = .empty;
+    defer lines.deinit(a);
+
+    // The stems occupy eight columns, below the page threshold of 12.
+    for (12..46) |y| {
+        const row = img.rowMut(@intCast(y));
+        @memset(row[620..624], 0);
+        @memset(row[639..643], 0);
+        if (y < 25 or y >= 32) @memset(row[630..637], 0);
+    }
+    try extractHorizontalProjectionLines(a, img, 0, img.width, 0, img.height, .{}, &lines);
+    try std.testing.expectEqual(1, lines.items.len);
+    try std.testing.expectEqual(34, lines.items[0].bbox.h);
+
+    // Identical row counts, but the intervening strokes no longer
+    // connect to either body.
+    for (25..32) |y| {
+        const row = img.rowMut(@intCast(y));
+        @memset(row, 255);
+        @memset(row[651..659], 0);
+    }
+    lines.clearRetainingCapacity();
+    try extractHorizontalProjectionLines(a, img, 0, img.width, 0, img.height, .{}, &lines);
+    try std.testing.expectEqual(2, lines.items.len);
+}
+
+test "a vertical divider spanning both labels does not bridge their gap" {
+    const a = std.testing.allocator;
+    var img = try Image.GrayImage.initFill(a, 1320, 62, 255);
+    defer img.deinit(a);
+    var lines: std.ArrayList(types.TextLine) = .empty;
+    defer lines.deinit(a);
+    for (0..62) |y| {
+        const row = img.rowMut(@intCast(y));
+        @memset(row[612..620], 0);
+        if ((y >= 12 and y < 25) or (y >= 32 and y < 46)) @memset(row[632..644], 0);
+    }
+    try extractHorizontalProjectionLines(a, img, 0, img.width, 0, img.height, .{}, &lines);
+    try std.testing.expectEqual(2, lines.items.len);
+
+    // The lower label may end at the boundary of a subregion.
+    lines.clearRetainingCapacity();
+    try extractHorizontalProjectionLines(a, img, 0, img.width, 0, 46, .{}, &lines);
+    try std.testing.expectEqual(2, lines.items.len);
 }
