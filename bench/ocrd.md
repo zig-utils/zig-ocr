@@ -2345,3 +2345,54 @@ all outputs. In revised, earlier, earlier, revised order the mean
 instruction count fell from 38.86 to 36.63 billion and user CPU
 from 3.33 to 3.14 s. Peak RSS was 5.94 vs 5.67 MiB. Elapsed time
 was noisy (4.38 and 4.00 s earlier, 6.88 and 3.74 s revised).
+
+An ablation with both final margins and the second body-scale
+prediction disabled gave 2,691 character and 919 word errors on the
+same ten pages. It consumed 242.16 billion instructions. Disabling
+the second prediction recovered most of the additional cost but
+still left 12 extra character errors on Kant and three on Bebel
+relative to the original. Neither experimental change shipped.
+
+### Fragmented engravings
+
+8ac8f96 checks whether a complex fragment belongs to a larger drawing
+by pooling at the mean horizontal stroke width. It protects text rows
+by checking for deep valleys separately on each side of the band.
+Pooling alone joined type to large initials on Bohse 0036, Brenz
+0158 and other controls. The two-sided check preserved those rows.
+
+Only five out of 88 development layouts changed (75 controls and
+13 more recent scans). All 16 removed lines were in ornaments on
+visual inspection. No other transcript lines changed on those pages.
+Line matches at 0.50 and 0.75 IoU stayed constant. One of 19
+deskewed views changed (Glauber 0032, two fewer boxes and unchanged
+matches). All 1,786 KORIE field layouts stayed fixed.
+
+| Changed page | Character errors before → after (native) | Word errors before → after (native) |
+| --- | --- | --- |
+| Estor 0007 | 407 → 315 (145) | 94 → 74 (54) |
+| Glauber 0029 | 373 → 343 (354) | 158 → 155 (142) |
+| Glauber 0032 | 554 → 546 (349) | 261 → 259 (212) |
+| Hohberg 0009 | 319 → 272 (239) | 201 → 199 (177) |
+| Justi 0031 | 226 → 158 (186) | 64 → 53 (49) |
+
+Across these five affected pages CER changed from 25.78% to 22.42%
+(7,288 characters) and WER from 72.44% to 68.90% (1,074 words).
+Native scored 17.47% and 59.03%. No exact pages. Comparing the
+build before the cleaner optimization with both changes together
+gave 149.03 → 130.65 billion instructions, 13.35 → 11.17 s user
+CPU, 16.67 → 13.24 s elapsed and 67.45 → 65.69 MiB peak RSS.
+These timings include machine load and are specific to changed pages.
+
+For an independent check, continue through previously unused OCR-D
+PAGE files in path order, keeping the first three with text lines and
+a GraphicRegion bounding box covering at least 5% of the page. Of
+16 files screened, Loeber 0005, Luz 0007 and nn_besuch 00001
+qualified. Both builds returned identical text on all three with
+745/1,672 character errors (44.56%), 222/269 word errors (82.53%)
+and zero exact pages. Native had 598 and 196 errors respectively
+(35.77% and 72.86%) and zero exact pages. The two Zig runs took
+4.09 and 4.61 s elapsed, 3.50 and 3.58 s user CPU, 46.59 and
+46.54 billion instructions and 38.14 and 36.81 MiB peak RSS.
+The new scans show no generalization gain yet. Investigate the
+extra boxes on Luz and nn_besuch separately from matched line errors.
