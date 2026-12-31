@@ -2181,9 +2181,38 @@ fn touches(a: InkSpan, b: InkSpan) bool {
     return a.top <= b.bottom and b.top <= a.bottom;
 }
 
+// Row-wise erasure can split a long, slightly curved stroke into
+// many fragments. Require the whole band to fit within two stroke
+// widths and at least one connected run with the aspect of a rule.
+// This excludes short leaders and any tall adjoining glyph.
+fn fragmentedRule(columns: []const InkSpan, height: usize) bool {
+    const thickness = columns.len / 80;
+    if (height > 2 * thickness) return false;
+    var blank: usize = 0;
+    var occupied: usize = 0;
+    var longest: usize = 0;
+    var run: usize = 0;
+    for (columns, 0..) |span, x| {
+        if (span.bottom == 0) {
+            // A separate field can contain a short label or page number.
+            blank += 1;
+            if (blank > 2 * height) return false;
+            run = 0;
+            continue;
+        }
+        if (span.height() > thickness) return false;
+        blank = 0;
+        occupied += 1;
+        if (run != 0 and !touches(columns[x - 1], span)) run = 0;
+        run += 1;
+        longest = @max(longest, run);
+    }
+    return longest >= 20 * height and occupied * 4 >= columns.len * 3;
+}
+
 fn isRuleBand(columns: []const InkSpan, page_width: u32, height: u32) bool {
     if (columns.len < @max(80, page_width / 4) or height > columns.len / 20) return false;
-    return continuousRule(columns, height) or dashedRule(columns, height);
+    return continuousRule(columns, height) or dashedRule(columns, height) or fragmentedRule(columns, height);
 }
 
 // A dash or upright has support on at least one axis. For narrow
@@ -3839,4 +3868,26 @@ test "a page border can conceal a separate interrupted binding crease" {
         try std.testing.expectEqual(255, row[820]);
         if (y % 24 < 10) try std.testing.expectEqual(0, row[840 - 128 - y / 60 - 1]);
     }
+}
+
+test "long horizontal stroke fragments exclude labels, strokes of text and leaders" {
+    var spans: [1200]InkSpan = @splat(.{});
+    for (&spans, 0..) |*span, x| {
+        if (x > 480 and x % 53 < 9) continue;
+        const y: u32 = @intCast(5 + x / 100);
+        span.* = .{ .top = y, .bottom = y + 6 };
+    }
+    try std.testing.expect(!continuousRule(&spans, 17));
+    try std.testing.expect(isRuleBand(&spans, 1500, 17));
+    const saved = spans[1199];
+    spans[1199] = .{ .top = 5, .bottom = 22 };
+    try std.testing.expect(!isRuleBand(&spans, 1500, 17));
+    spans[1199] = saved;
+    const before = spans;
+    @memset(spans[1050..1100], .{});
+    try std.testing.expect(!isRuleBand(&spans, 1500, 17));
+    spans = before;
+    // Subdivide the only long run without changing the overall slope.
+    for ([_]usize{ 100, 220, 330, 440 }) |x| spans[x] = .{};
+    try std.testing.expect(!fragmentedRule(&spans, 17));
 }
