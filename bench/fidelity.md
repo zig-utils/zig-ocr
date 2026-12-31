@@ -72,18 +72,22 @@ settings and references on both sides of each comparison.
    On [Praetorius 0132](ocrd.md#interrupted-rules-and-short-lines)
    edits fell from 723 to 439 versus 319 native. On 33 matched lines
    the detected rectangles cost Zig 85 more edits than the polygons.
-2. **Separate adjacent lines and illustrations.** Check the extra boxes on
-   [Aepinus 0006 and Aventinus 0006](ocrd.md#first-tiff-comparison).
-   Together Zig trails native by 365 character edits despite matching
-   41 of 44 lines at 0.50. On Aepinus four boxes cross a printed ornament
-   and seven cover a seal below it. Aventinus has eight low-overlap
-   boxes around a seal and show-through below the text. Both seals have
-   legible text outside the PAGE transcription. Preserve that text.
-   Check whether connected strokes spanning multiple bands distinguish
-   the ornament and seal outlines from actual rows. On Praetorius 0020,
-   only 13 of 46 lines matched at 0.50. Trace the transition from full
-   width to columns. On Luther 1526, all 19 lines matched at 0.50 but
-   there were 39 detections. Measure insertions from the illustrations.
+2. **Separate adjacent lines and illustrations.** In the
+   [first TIFF comparison](ocrd.md#first-tiff-comparison) Aepinus 0006
+   and Aventinus 0006 had legible seals outside the PAGE transcription.
+   Preserve their text. At 199ad16 the four Aepinus ornament boxes
+   disappeared while the stamp boxes remained. On Luther 1526, 39
+   detections fell to 31 with all 19 matches retained. The right
+   illustration lost eight false lines. Examine the left illustration
+   and the six remaining false lines on Estor 0007. Pooling foreground
+   over 5×5 cells linked 98% of the Estor ornament, but increasing
+   the cell size to 8×8 linked 95% of the Basilius paragraph.
+   Avoid indiscriminate closing. On the [three later scans](ocrd.md#independent-illustration-check),
+   Hohberg saved 60 edits but curved lettering inside the engraving
+   remains unread. Check the 10 missed matches on Glauber and 14 on
+   Justi before attributing the 143 and 86 edit gaps to recognition.
+   On Praetorius 0020, only 13 of 46
+   lines matched at 0.50. Trace the transition from full width to columns.
    The middle TIFF sample is exhausted. Use a separate collection for
    future independent volumes and label same-volume comparisons separately.
 3. **Recognition after cropping.** On annotated TIFF polygons Arnold alone
@@ -446,3 +450,35 @@ points, a combining mark across tokens and the long-word fallback.
 Mean user times were 6.15, 6.69 and 3.69 s, maximum RSS 27.8, 28.6
 and 23.2 MiB. Elapsed ranges were 6.89–13.33, 7.31–14.14 and
 4.06–9.89 s. This small dictionary probes decoder behavior and cost.
+
+### Canonical dictionary keys and queries
+
+At 9100a55, the beam lookup and dictionary loader both use NFC.
+On six letters at widths 2, 5 and 32 the 18 decomposed-key misses
+fell to zero. Across 13 padding lengths with both key forms, 156
+cases agreed on prefix, complete token, split token and OOV scores.
+At b58e6f2, literal case variants get distinct entries before folded
+aliases are generated. Repeated NFC keys use the largest supplied
+weight. The preferred spelling for an ambiguous case lookup has
+the greatest frequency, with file order breaking ties.
+
+At 586d4c3, direct lookup, scoring and correction accept decomposed
+queries. Exact hits work even in a dictionary without any fuzzy
+candidates. The focused test also compiled for wasm32-wasi. Replaying
+the same 678 historical decodes and fixed dictionary returned byte
+identical text and spans (41.41 billion instructions, 4.43 s user,
+16.61 s elapsed and 24.5 MiB peak RSS). The historical dictionary
+contains only ASCII and cannot measure gains for decomposed keys.
+
+### Mirrored frames and small type
+
+A four-pixel sampling cell shifted three pixels on reflection.
+Reflecting the whole cell at 2eee710 reduced differences from 8/48
+mirrored pairs to zero on synthetic 960 and 1,824 pixel wide frames.
+At 1c1c51b the interline filter measures local contrast and checks
+overlap of the upper and lower column projections. Across six shades,
+three pitches, two stem variants and three layout modes, losses of
+the entire small numeric row fell from 20/108 to zero. All five
+neighboring body lines remained. Both changes preserved the 75 layout
+controls, 11 later originals and 19 deskewed outputs. The interline
+change also preserved all 1,786 KORIE field layouts.

@@ -2213,3 +2213,40 @@ when investigating wide engravings. The revised detector scored 667
 and 200. No engine returned an exact page in this three-page check.
 Estor still has six false lines from a fragmented ornament. Its largest
 component accounts for only 11% of the ornament's ink.
+
+### Independent illustration check
+
+Freeze 199ad16 and repeat the illustrated-page selection on the next
+unused files in the same tree. These scans were unseen during detector
+development. Other pages from the same collection were used previously.
+After checking 19 XMLs, the first qualifying scans were Glauber 0029,
+Hohberg 0007 and Justi 0031. Verify the TIFF and XML blob IDs before
+reading. Compare against 5d58df5 with the same auto, single-thread,
+beam 1 settings. The later fold and interline changes preserved all
+three layouts byte for byte.
+
+| Page | Characters | Earlier / revised / native edits | Words | Earlier / revised / native word edits |
+| --- | ---: | ---: | ---: | ---: |
+| Glauber 0029 | 1,377 | 497 / 497 / 354 | 196 | 169 / 169 / 142 |
+| Hohberg 0007 | 1,822 | 428 / 368 / 331 | 259 | 177 / 169 / 141 |
+| Justi 0031 | 945 | 272 / 272 / 186 | 144 | 71 / 71 / 49 |
+| Total | 4,144 | 1,197 / 1,137 / 871 | 599 | 417 / 409 / 332 |
+
+CER was 28.89%, 27.44% and 21.02%. WER was 69.62%, 68.28%
+and 55.43%. All three engines or builds had zero exact pages.
+Only Hohberg changed, from 41 to 36 boxes, retaining 31 matches
+at 0.50 IoU and 19 at 0.75. The five removed readings were noise.
+The engraving does contain curved lettering outside the transcription.
+Auto layout skips that lettering with the artwork. Reading inscriptions
+inside illustrations remains an open problem.
+
+Elapsed times were 14.12, 14.60 and 7.38 s. Zig user CPU went from
+9.71 to 9.45 s and instructions from 94.56 to 90.87 billion. First-run
+peak RSS was 58.3 and 71.7 MiB. Native ran in the Python harness.
+
+Repeat Hohberg in revised, earlier, earlier, revised order. Loading and
+segmenting alone peaked at 36.95 MiB earlier and 36.91 MiB revised.
+The full reader ranged from 65.27 to 71.73 MiB earlier and 71.91 to
+72.13 MiB revised. All four transcripts matched their respective
+first runs. The peak gap narrowed on repetition. These measurements
+do not establish a memory saving.
