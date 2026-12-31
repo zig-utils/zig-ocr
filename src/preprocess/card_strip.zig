@@ -1270,6 +1270,19 @@ fn boundedMargin(length: u32, span: u32, requested: u32) u32 {
     return @min(requested, (limit -| length) / 2);
 }
 
+// Examine the original rows only. The background above and below them
+// is synthetic and may be shorter than the requested probe.
+fn clearPageLineEdges(allocator: std.mem.Allocator, work: Image.GrayImage, probe: u32) !void {
+    const height = work.height - 2 * probe;
+    var line = Image.GrayImage{
+        .width = work.width,
+        .height = height,
+        .pixels = work.pixels[probe * work.width ..][0 .. height * work.width],
+    };
+    try clearClippedLine(allocator, &line, false);
+    try clearClippedLine(allocator, &line, true);
+}
+
 pub fn cleanSegmentedPageLineDetailed(allocator: std.mem.Allocator, src: Image.GrayImage) !?CleanedLine {
     if (src.width < 12 or src.height < 8) return .{ .image = try src.clone(allocator) };
 
@@ -1307,13 +1320,7 @@ pub fn cleanSegmentedPageLineDetailed(allocator: std.mem.Allocator, src: Image.G
     for (work.pixels) |*px| px.* = lut[px.*];
 
     if (bg >= 110 and src.width >= src.height) {
-        var line = Image.GrayImage{
-            .width = src.width,
-            .height = src.height,
-            .pixels = work.pixels[8 * src.width ..][0..src.pixels.len],
-        };
-        try clearClippedLine(allocator, &line, false);
-        try clearClippedLine(allocator, &line, true);
+        try clearPageLineEdges(allocator, work, probe);
     }
 
     // Tight vertical & horizontal crop around real dark text ink (< 200).
@@ -1977,6 +1984,33 @@ test "segmented page line removes clipped letters across a blank row but keeps s
     defer line.image.deinit(a);
     try std.testing.expectEqual(9, line.origin_y);
     try std.testing.expectEqual(27, line.image.height - 2 * line.pad_y);
+}
+
+test "clipped page edges follow the available probe at both ends" {
+    const a = std.testing.allocator;
+    var src = try Image.GrayImage.initFill(a, 160, 40, 255);
+    defer src.deinit(a);
+    for (0..4) |i| {
+        const x = 12 + i * 32;
+        for (0..4) |d| {
+            @memset(src.rowMut(@intCast(d))[x..][0..8], 0);
+            @memset(src.rowMut(@intCast(39 - d))[x..][0..8], 0);
+        }
+        for (10..30) |y| @memset(src.rowMut(@intCast(y))[x..][0..12], 0);
+    }
+    for (0..9) |i| {
+        const probe: u32 = @intCast(i);
+        const padded = try src.pad(a, 0, probe, 0, probe, 255);
+        defer padded.deinit(a);
+        try clearPageLineEdges(a, padded, probe);
+        for (0..padded.height) |y| {
+            const row = padded.row(@intCast(y));
+            if (y >= probe + 10 and y < probe + 30)
+                try std.testing.expectEqualSlices(u8, src.row(@intCast(y - probe)), row)
+            else
+                try std.testing.expect(std.mem.allEqual(u8, row, 255));
+        }
+    }
 }
 
 test "segmented line margins respect the image dimension budget" {
