@@ -157,7 +157,7 @@ fn segmentAligned(allocator: std.mem.Allocator, img: Image.GrayImage, opts: Segm
     const paper = if (bin.width >= 160 and bin.height >= 160)
         try maskDarkPageBorders(allocator, seg_src, &bin, film != .none)
     else
-        PaperSpan{ .end = bin.height };
+        PaperBounds{ .end = bin.height };
 
     // Erase solid horizontal & vertical form rules on the segmentation mask so table
     // dividers and card borders never glue columns or lines together!
@@ -317,7 +317,7 @@ fn isolatedEndpoint(row: []const u8, window: u32, left: bool) ?usize {
 // its fixed gutter. Locate the most strongly supported corridor using
 // one vote per row. Measure the span between votes, bridging at most
 // one thresholding window per gap.
-fn maskCurvedRule(bin: *Image.GrayImage, window: u32, left: bool, counts: []u32, cleared: u32) void {
+fn maskCurvedRule(bin: *Image.GrayImage, window: u32, left: bool, counts: []u32, cleared: u32, trim: u32) void {
     const limit = bin.width / 4;
     @memset(counts[0..limit], 0);
     for (0..bin.height) |y| {
@@ -368,7 +368,14 @@ fn maskCurvedRule(bin: *Image.GrayImage, window: u32, left: bool, counts: []u32,
             longest = @max(run, longest);
             previous = .{ .x = x, .y = y };
         }
-        if (longest <= max_h_thickness or covered * 4 < @as(u64, bin.height) * 3) return;
+        if (longest <= max_h_thickness) return;
+        // An interrupted crease just inside a detected paper edge can
+        // stop partway down the page. Use the same length requirement
+        // as a straight edge rule, limiting inferred gaps to observed ink.
+        const near_edge = trim != 0 and start <= trim + window;
+        if (near_edge) {
+            if (@min(covered, 2 * best) < verticalRuleLength(bin.height)) return;
+        } else if (covered * 4 < @as(u64, bin.height) * 3) return;
     }
     for (0..bin.height) |y| {
         const row = bin.rowMut(@intCast(y));
@@ -421,7 +428,7 @@ fn bindingExtension(bin: Image.GrayImage, left: bool, window: u32, band: u32, gr
 /// must be isolated across three quarters of the page. For a broken
 /// hairline require the support of a vertical rule and consistent position
 /// on three quarters of the ink-bearing rows in the edge and its gutter.
-fn maskBindingShadow(bin: *Image.GrayImage, window: u32, left: bool, counts: []u32, gray: ?Image.GrayImage) void {
+fn maskBindingShadow(bin: *Image.GrayImage, window: u32, left: bool, counts: []u32, gray: ?Image.GrayImage, trim: u32) void {
     const width = 2 * window;
     if (width > bin.width / 4) return;
     const inset = bindingInset(bin.*, width, left, counts, gray);
@@ -465,7 +472,7 @@ fn maskBindingShadow(bin: *Image.GrayImage, window: u32, left: bool, counts: []u
     const support = aligned + @min(bridged, aligned);
     // Inside a padded scan a short, thin vertical stroke could also
     // be a marginal annotation. Only expand for page-height shadows.
-    if (!dense and (inset != 0 or support < verticalRuleLength(bin.height) or aligned * 4 < active * 3)) return maskCurvedRule(bin, window, left, counts, 0);
+    if (!dense and (inset != 0 or support < verticalRuleLength(bin.height) or aligned * 4 < active * 3)) return maskCurvedRule(bin, window, left, counts, 0, trim);
     for (0..bin.height) |y| {
         const row = bin.rowMut(@intCast(y));
         const edge = bindingStart(gray, @intCast(y), left, bin.width, band);
@@ -477,8 +484,15 @@ fn maskBindingShadow(bin: *Image.GrayImage, window: u32, left: bool, counts: []u
     }
     // A neighboring page border can hide a separate binding crease
     // from the endpoint projection. Inspect the newly exposed margin.
-    if (dense) maskCurvedRule(bin, window, left, counts, band);
+    if (dense) maskCurvedRule(bin, window, left, counts, band, 0);
 }
+
+const PaperBounds = struct {
+    start: u32 = 0,
+    end: u32,
+    left_trim: u32 = 0,
+    right_trim: u32 = 0,
+};
 
 const PaperSpan = struct {
     start: u32 = 0,
@@ -552,7 +566,7 @@ fn paperSpan(gray: Image.GrayImage, comptime rows: bool, lo: u32, hi: u32, count
 /// Detect and erase solid dark scanner / microfilm borders surrounding a bright page
 /// (including white film-counter digits embedded inside dark top/bottom borders and
 /// tilted dark corner wedges touching the paper edge). Safe no-op on white-margin pages!
-fn maskDarkPageBorders(allocator: std.mem.Allocator, gray: Image.GrayImage, bin: *Image.GrayImage, embedded: bool) !PaperSpan {
+fn maskDarkPageBorders(allocator: std.mem.Allocator, gray: Image.GrayImage, bin: *Image.GrayImage, embedded: bool) !PaperBounds {
     const w = gray.width;
     const h = gray.height;
     const bg = gray.percentile(85.0);
@@ -698,7 +712,7 @@ fn maskDarkPageBorders(allocator: std.mem.Allocator, gray: Image.GrayImage, bin:
     if (embedded and queue.items.len != 0) {
         try maskFilmInserts(allocator, bin, bx0, by0, cw, ch, visited, &queue);
     }
-    return .{ .start = by0, .end = by1 };
+    return .{ .start = by0, .end = by1, .left_trim = bx0, .right_trim = w - bx1 };
 }
 
 // The exterior flood cannot enter a light calibration strip surrounded
@@ -759,7 +773,7 @@ const max_h_thickness: u32 = 6;
 const max_v_thickness: u32 = 12;
 
 /// Mark long, thin rules before erasing them to preserve crossing strokes.
-fn suppressFormRules(allocator: std.mem.Allocator, bin: *Image.GrayImage, window: u32, paper: PaperSpan, tilted: ?Image.GrayImage) !void {
+fn suppressFormRules(allocator: std.mem.Allocator, bin: *Image.GrayImage, window: u32, paper: PaperBounds, tilted: ?Image.GrayImage) !void {
     const w = bin.width;
     const h = bin.height;
     const min_h_run: u32 = @max(80, w / 4);
@@ -942,8 +956,8 @@ fn suppressFormRules(allocator: std.mem.Allocator, bin: *Image.GrayImage, window
         .pixels = bin.pixels[paper.start * w .. paper.end * w],
     };
     const gray: ?Image.GrayImage = if (tilted) |src| .{ .width = w, .height = view.height, .pixels = src.pixels[paper.start * w .. paper.end * w] } else null;
-    maskBindingShadow(&view, window, true, run_start, gray);
-    maskBindingShadow(&view, window, false, run_start, gray);
+    maskBindingShadow(&view, window, true, run_start, gray, paper.left_trim);
+    maskBindingShadow(&view, window, false, run_start, gray, paper.right_trim);
 }
 
 /// If a detected line box is > 2.15x the median line height, check its middle 50%
@@ -3175,8 +3189,8 @@ test "isolated broken binding shadows on either edge do not stretch text lines" 
     @memset(mask.rowMut(60)[100..300], 0);
     @memset(mask.rowMut(90)[40..150], 0);
     var counts: [400]u32 = undefined;
-    maskBindingShadow(&mask, 31, true, &counts, null);
-    maskBindingShadow(&mask, 31, false, &counts, null);
+    maskBindingShadow(&mask, 31, true, &counts, null, 0);
+    maskBindingShadow(&mask, 31, false, &counts, null, 0);
     try std.testing.expectEqual(255, mask.at(17, 61));
     try std.testing.expectEqual(255, mask.at(382, 61));
     try std.testing.expectEqual(0, mask.at(100, 60));
@@ -3194,8 +3208,8 @@ test "a narrow text column and a dense edge without a gutter survive shadow mask
         @memset(row[310..330], 0);
     }
     var counts: [400]u32 = undefined;
-    maskBindingShadow(&mask, 31, true, &counts, null);
-    maskBindingShadow(&mask, 31, false, &counts, null);
+    maskBindingShadow(&mask, 31, true, &counts, null, 0);
+    maskBindingShadow(&mask, 31, false, &counts, null, 0);
     try std.testing.expectEqual(0, mask.at(25, 60));
     try std.testing.expectEqual(0, mask.at(360, 80));
 }
@@ -3374,8 +3388,8 @@ test "broken binding hairlines preserve larger marks and rows touching text" {
     @memset(mask.rowMut(100)[20..40], 0);
     @memset(mask.rowMut(110)[65..160], 0);
     var counts: [400]u32 = undefined;
-    maskBindingShadow(&mask, 31, true, &counts, null);
-    maskBindingShadow(&mask, 31, false, &counts, null);
+    maskBindingShadow(&mask, 31, true, &counts, null, 0);
+    maskBindingShadow(&mask, 31, false, &counts, null, 0);
     try std.testing.expectEqual(255, mask.at(17, 90));
     try std.testing.expectEqual(0, mask.at(20, 100));
     try std.testing.expectEqual(0, mask.at(18, 110));
@@ -3392,8 +3406,8 @@ test "thin edge shadow bridges dropouts but sparse dots survive" {
         if (y % 12 == 0) mask.set(380, @intCast(y), 0);
     }
     var counts: [400]u32 = undefined;
-    maskBindingShadow(&mask, 31, true, &counts, null);
-    maskBindingShadow(&mask, 31, false, &counts, null);
+    maskBindingShadow(&mask, 31, true, &counts, null, 0);
+    maskBindingShadow(&mask, 31, false, &counts, null, 0);
     try std.testing.expectEqual(255, mask.at(12, 24));
     try std.testing.expectEqual(0, mask.at(380, 24));
 }
@@ -3502,8 +3516,8 @@ test "scanner padding and isolated dust do not move a binding shadow into text" 
     mask.set(898, 0, 0);
     @memset(mask.rowMut(200)[150..750], 0);
     var counts: [900]u32 = undefined;
-    maskBindingShadow(&mask, 31, true, &counts, null);
-    maskBindingShadow(&mask, 31, false, &counts, null);
+    maskBindingShadow(&mask, 31, true, &counts, null, 0);
+    maskBindingShadow(&mask, 31, false, &counts, null, 0);
     for (0..500) |y| {
         const row = mask.row(@intCast(y));
         try std.testing.expect(std.mem.indexOfScalar(u8, row[110..150], 0) == null);
@@ -3527,8 +3541,8 @@ test "padded margins retain a partial stroke and do not displace an existing edg
         if (y < 180) row[770] = 0;
     }
     var counts: [900]u32 = undefined;
-    maskBindingShadow(&mask, 31, true, &counts, null);
-    maskBindingShadow(&mask, 31, false, &counts, null);
+    maskBindingShadow(&mask, 31, true, &counts, null, 0);
+    maskBindingShadow(&mask, 31, false, &counts, null, 0);
     try std.testing.expectEqual(255, mask.at(40, 30));
     try std.testing.expectEqual(0, mask.at(100, 30));
     try std.testing.expectEqual(0, mask.at(770, 30));
@@ -3553,8 +3567,8 @@ test "a curved edge rule has a local gutter even when text enters the fixed gutt
     mask.set(56, 120, 0);
     mask.set(743, 120, 0);
     var counts: [800]u32 = undefined;
-    maskBindingShadow(&mask, 31, true, &counts, null);
-    maskBindingShadow(&mask, 31, false, &counts, null);
+    maskBindingShadow(&mask, 31, true, &counts, null, 0);
+    maskBindingShadow(&mask, 31, false, &counts, null, 0);
     for (0..300) |y| {
         const row = mask.row(@intCast(y));
         const x = 15 + @min(y, 300 - y) / 10;
@@ -3580,8 +3594,8 @@ test "two short rows ending in isolated stems do not form a curved rule" {
         }
     }
     var counts: [720]u32 = undefined;
-    maskBindingShadow(&mask, 31, true, &counts, null);
-    maskBindingShadow(&mask, 31, false, &counts, null);
+    maskBindingShadow(&mask, 31, true, &counts, null, 0);
+    maskBindingShadow(&mask, 31, false, &counts, null, 0);
     for ([_]usize{ 8, 64 }, [_]usize{ 15, 34 }) |top, x| {
         const row = mask.row(@intCast(top));
         try std.testing.expectEqual(0, row[x]);
@@ -3600,8 +3614,8 @@ test "curved rule evidence distinguishes dispersed dropouts from a compact margi
         mask.set(@intCast(840 - i / 10), @intCast(225 + i), 0);
     }
     var counts: [960]u32 = undefined;
-    maskBindingShadow(&mask, 31, true, &counts, null);
-    maskBindingShadow(&mask, 31, false, &counts, null);
+    maskBindingShadow(&mask, 31, true, &counts, null, 0);
+    maskBindingShadow(&mask, 31, false, &counts, null, 0);
     for (0..150) |i| {
         try std.testing.expectEqual(255, mask.at(@intCast(120 + i / 10), @intCast((i / 10) * 40 + i % 10)));
         try std.testing.expectEqual(0, mask.at(@intCast(840 - i / 10), @intCast(225 + i)));
@@ -3620,7 +3634,7 @@ test "disconnected list bullets in an inset margin survive curved rule removal" 
         }
     }
     var counts: [960]u32 = undefined;
-    maskBindingShadow(&mask, 31, true, &counts, null);
+    maskBindingShadow(&mask, 31, true, &counts, null, 0);
     for (0..30) |i| try std.testing.expectEqual(0, mask.at(122, @intCast(i * 20 + 2)));
 }
 
@@ -3943,8 +3957,8 @@ test "binding bands follow sloping exposure edges and leave inside text intact" 
         if (y % 40 < 22) @memset(row[left + 104 .. right - 104], 0);
     }
     var counts: [720]u32 = undefined;
-    maskBindingShadow(&mask, 31, true, &counts, gray);
-    maskBindingShadow(&mask, 31, false, &counts, gray);
+    maskBindingShadow(&mask, 31, true, &counts, gray, 0);
+    maskBindingShadow(&mask, 31, false, &counts, gray, 0);
     for (0..480) |y| {
         const left = y / 12;
         const right = 720 - (39 - left);
@@ -3972,8 +3986,8 @@ test "a drifting second binding stroke needs one consistent full-width gutter" {
         @memset(row[330..(if (y % 2 == 0) @as(usize, 390) else 380)], 0);
     }
     var counts: [480]u32 = undefined;
-    maskBindingShadow(&mask, 31, true, &counts, null);
-    maskBindingShadow(&mask, 31, false, &counts, null);
+    maskBindingShadow(&mask, 31, true, &counts, null, 0);
+    maskBindingShadow(&mask, 31, false, &counts, null, 0);
     for (0..300) |y| {
         const row = mask.row(@intCast(y));
         try std.testing.expect(std.mem.allEqual(u8, row[0..100], 255));
@@ -4001,8 +4015,8 @@ test "a page border can conceal a separate interrupted binding crease" {
         if (y % 24 >= 10) @memset(row[250..690], 0);
     }
     var counts: [840]u32 = undefined;
-    maskBindingShadow(&mask, 31, true, &counts, null);
-    maskBindingShadow(&mask, 31, false, &counts, null);
+    maskBindingShadow(&mask, 31, true, &counts, null, 0);
+    maskBindingShadow(&mask, 31, false, &counts, null, 0);
     for (0..480) |y| {
         const row = mask.row(@intCast(y));
         try std.testing.expect(std.mem.allEqual(u8, row[0..250], 255));
@@ -4079,6 +4093,38 @@ test "padding excludes wholly clipped neighboring tips but keeps complete marks"
             try std.testing.expectEqual(2, lines[if (top and !clipped) @as(usize, 1) else 0].id);
         }
     }
+}
+
+test "interrupted creases are measured from the trimmed paper on either side" {
+    const a = std.testing.allocator;
+    var gray = try Image.GrayImage.initFill(a, 960, 660, 230);
+    defer gray.deinit(a);
+    for (0..gray.height) |y| {
+        const row = gray.rowMut(@intCast(y));
+        @memset(row[0..110], 15);
+        @memset(row[850..], 15);
+    }
+    // The same interrupted stroke in an untrimmed margin could be
+    // part of a note. Only the scanner surround establishes the edge.
+    for (90..370) |y| {
+        if (y % 44 < 13) continue;
+        const row = gray.rowMut(@intCast(y));
+        @memset(row[140..143], 0);
+        @memset(row[817..820], 0);
+    }
+    var mask = try gray.clone(a);
+    defer mask.deinit(a);
+    for (mask.pixels) |*px| px.* = if (px.* < 145) 0 else 255;
+    const paper = try maskDarkPageBorders(a, gray, &mask, false);
+    try std.testing.expect(paper.left_trim > 110 and paper.right_trim > 110);
+    var control = try mask.clone(a);
+    defer control.deinit(a);
+    try suppressFormRules(a, &control, 31, .{ .end = control.height }, null);
+    try suppressFormRules(a, &mask, 31, paper, null);
+    try std.testing.expectEqual(0, control.at(141, 110));
+    try std.testing.expectEqual(0, control.at(818, 110));
+    try std.testing.expectEqual(255, mask.at(141, 110));
+    try std.testing.expectEqual(255, mask.at(818, 110));
 }
 
 test "separated pieces of a curved rule require elongated strokes on both sides" {
