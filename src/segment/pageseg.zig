@@ -2217,22 +2217,37 @@ fn fragmentedRule(columns: []const InkSpan, height: usize) bool {
     var occupied: usize = 0;
     var longest: usize = 0;
     var run: usize = 0;
+    var stroke: InkSpan = .{};
+    var separated = false;
+    var supported = false;
     for (columns, 0..) |span, x| {
         if (span.bottom == 0) {
-            // A separate field can contain a short label or page number.
             blank += 1;
-            if (blank > 2 * height) return false;
             run = 0;
             continue;
         }
         if (span.height() > thickness) return false;
+        if (blank > 2 * height) {
+            // Across a wide gap either side could be a short label.
+            // Require an independently elongated stroke in each field.
+            if (!supported) return false;
+            separated = true;
+            supported = false;
+        }
         blank = 0;
         occupied += 1;
-        if (run != 0 and !touches(columns[x - 1], span)) run = 0;
+        if (run == 0 or !touches(columns[x - 1], span)) {
+            run = 0;
+            stroke = .{};
+        }
         run += 1;
+        stroke.include(span);
         longest = @max(longest, run);
+        const end_of_run = x + 1 == columns.len or !touches(span, columns[x + 1]);
+        if (end_of_run and run >= 4 * height and run >= 20 * stroke.height()) supported = true;
     }
-    return longest >= 20 * height and occupied * 4 >= columns.len * 3;
+    if (occupied * 4 < columns.len * 3) return false;
+    return if (separated) supported else longest >= 20 * height;
 }
 
 fn isRuleBand(columns: []const InkSpan, page_width: u32, height: u32) bool {
@@ -4036,4 +4051,29 @@ test "padding excludes wholly clipped neighboring tips but keeps complete marks"
             try std.testing.expectEqual(2, lines[if (top and !clipped) @as(usize, 1) else 0].id);
         }
     }
+}
+
+test "separated pieces of a curved rule require elongated strokes on both sides" {
+    var spans: [1200]InkSpan = @splat(.{});
+    for ([_]usize{ 0, 660 }) |base| {
+        for (0..3) |i| {
+            const top: u32 = @intCast(6 * i);
+            const at = base + i * 185;
+            @memset(spans[at..][0..170], .{ .top = top, .bottom = top + 6 });
+        }
+    }
+    try std.testing.expect(isRuleBand(&spans, 1600, 18));
+    // A horizontal arm ending in a tall stem has to be measured
+    // as one stroke, even if the arm alone would look like a rule.
+    const before = spans;
+    for (0..3) |i| {
+        spans[660 + i * 185 + 169] = .{ .top = 2, .bottom = 16 };
+    }
+    try std.testing.expect(!isRuleBand(&spans, 1600, 18));
+    spans = before;
+    // Replace the right stroke with a separate run of short marks.
+    for (660..1200) |i| {
+        if (i % 32 == 0) spans[i] = .{};
+    }
+    try std.testing.expect(!isRuleBand(&spans, 1600, 18));
 }
