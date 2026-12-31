@@ -1873,3 +1873,32 @@ Heyden lost three matches at 0.50 and now has a short extra band below
 the illustrated initial. Luther kept 30 matches at 0.50 but lost ten
 at 0.75. Inspect the source ink bounds and the separated bands before
 broadening the use of deskew.
+
+### Source bounds after deskew
+
+Compared 7b04965 and 3f92628 on all 19 originals where deskew rotates
+the image in the 65-page development pool. The classical segmenter now
+projects the ink in each assigned row before restoring the requested
+vertical margin. The reader retains its padded crops and word boxes.
+The production segment command agreed with the Zig API on every page.
+
+| Sample | Reference lines | Detections | Matches at 0.50 | Matches at 0.75 |
+| --- | ---: | ---: | ---: | ---: |
+| All 19 rotated originals | 699 | 697 | 569 → 589 | 283 → 464 |
+| Nine with changed angles above | 298 | 292 | 254 → 260 | 110 → 206 |
+
+No page lost matches at 0.50. At 0.75 Bürger went from 2 to 1 and
+Reinkingk from 40 to 39. The Bürger example near y=1463 has a short
+printed line inside a wider annotation. The Reinkingk example near
+y=781 has overlapping vertical extents with both neighbors. Inspection
+showed the tighter boxes still enclosed the print in these examples.
+Including neighboring ink from the padded rows in the projection only
+raised the total to 311 at 0.75.
+
+Alternating the segment binaries on the 19 scans took 6.73 and 5.16 s
+elapsed, 3.98 and 4.01 s user CPU, 37.7 and 37.0 MiB peak RSS and
+41.53 and 41.63 billion retired instructions. Wall time varied under
+load. All nine transcriptions remained identical at 23.43% CER, 66.57%
+WER and zero exact pages. Full read JSON including word coordinates
+matched on Heyden and Reinkingk. The extra Heyden band and Luther's
+803 character errors remain recognition and layout follow-ups.
