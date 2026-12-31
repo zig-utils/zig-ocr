@@ -410,3 +410,31 @@ version on the first group, median instructions fell from 2.512 to
 2.016 billion (19.7%), user time from 0.31 to 0.26 s and elapsed time
 from 0.41 to 0.32 s. Peak RSS was 20.7 and 20.9 MiB. This measures
 decoding on synthetic logits, excluding image inference.
+
+### Lexicon word boundaries
+
+With 12 labels spaced by 0.01 from 2.00 down and blank at -40,
+use each label as a one-word dictionary in turn. Repeat with a
+shared leading component forced on frame one for a two-ID codec.
+Across widths 2, 4, 5, 6, 7 and 32 the 0.35-weighted bonus should
+always win. At c704711, 28 of 144 cases missed it. At 27a6f94 all
+passed, and all acoustic controls retained the strongest class.
+Tests also force a low-ranked space before the last frame. Earlier
+beam pruning can still lose a word before it reaches a boundary.
+
+Repeat the 678 direct decodes above with a fixed test lexicon of German
+articles and conjunctions, one entry per line without frequencies.
+
+```text
+der die das den dem des ein eine eines einem einen einer und oder aber denn sondern
+```
+
+All text and spans matched at all three revisions. Scoring completions
+increased mean retired instructions from 71.76 to 77.41 billion over
+two runs. Avoiding allocations and redundant normalization on short
+words below U+0300 reduced that to 41.27 billion. Tests check the
+composition and combining-class tables, NFC stability of all 768 code
+points, a combining mark across tokens and the long-word fallback.
+Mean user times were 6.15, 6.69 and 3.69 s, maximum RSS 27.8, 28.6
+and 23.2 MiB. Elapsed ranges were 6.89–13.33, 7.31–14.14 and
+4.06–9.89 s. This small dictionary probes decoder behavior and cost.
