@@ -22,6 +22,19 @@ int main(void) {
   if (ocr_project_ink_rows_bytes_v1(gray, sizeof gray - 1, 0, 0, 3, 200, 3, sums, 2) != ZIG_OCR_INVALID_ARGUMENT ||
       sums[0] != 152 || sums[1] != 176) return 1;
 
+  zig_ocr_ink_image *ink = NULL;
+  if (ocr_ink_decode_v1(gray, sizeof gray - 1, &ink) != ZIG_OCR_OK || !ink) return 1;
+  if (ocr_ink_columns_v1(ink, 1, 0, 2, 200, sums, 2) != ZIG_OCR_OK ||
+      sums[0] != 256 || sums[1] != 72) return 1;
+  if (ocr_ink_rows_v1(ink, 1, 0, 2, 200, 1, sums, 2) != ZIG_OCR_OK ||
+      sums[0] != 152 || sums[1] != 176) return 1;
+  if (ocr_ink_rows_v1(ink, 1, 0, 2, 200, 0, sums, 2) != ZIG_OCR_INVALID_ARGUMENT ||
+      ocr_ink_columns_v1(ink, 2, 0, 2, 200, sums, 2) != ZIG_OCR_INVALID_ARGUMENT ||
+      sums[0] != 152 || sums[1] != 176) return 1;
+  ocr_ink_free_v1(ink);
+  if (ocr_ink_decode_v1(NULL, 0, &ink) != ZIG_OCR_INVALID_ARGUMENT || ink) return 1;
+  ocr_ink_free_v1(NULL);
+
   /* Clean form name through C ABI. */
   const char *raw = "me: Abbing Vorname: Elisabeth Wohnu";
   char *cleaned = NULL;

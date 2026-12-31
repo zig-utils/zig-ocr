@@ -1126,6 +1126,56 @@ test "partial C result releases every initialized word on failure" {
     }.run, .{page});
 }
 
+// A handle owns decoded pixels, never the caller's encoded buffer.
+const InkImage = ocr.image.GrayImage;
+
+export fn ocr_ink_decode_v1(img_bytes: ?[*]const u8, img_len: usize, out_image: ?*?*InkImage) Status {
+    clearLastError();
+    const out = out_image orelse return failure(.invalid_argument);
+    out.* = null;
+    const bytes = img_bytes orelse return failure(.invalid_argument);
+    if (img_len == 0) return failure(.invalid_argument);
+    const a = capiAllocator();
+    const img = a.create(InkImage) catch return failure(.out_of_memory);
+    img.* = ocr.image.detect.loadGrayFromBytes(a, bytes[0..img_len]) catch |err| {
+        a.destroy(img);
+        return mapError(err);
+    };
+    out.* = img;
+    return .ok;
+}
+
+export fn ocr_ink_free_v1(image: ?*InkImage) void {
+    const img = image orelse return;
+    const a = capiAllocator();
+    img.deinit(a);
+    a.destroy(img);
+}
+
+export fn ocr_ink_columns_v1(image: ?*const InkImage, x: u32, y: u32, height: u32, white: u8, columns: ?[*]u32, width: usize) Status {
+    clearLastError();
+    const img = image orelse return failure(.invalid_argument);
+    const out = columns orelse return failure(.invalid_argument);
+    if (width == 0 or width > ocr.image.Image.max_image_dim or height == 0) return failure(.invalid_argument);
+    img.projectInk(x, y, height, white, out[0..width]) catch |err| return mapError(err);
+    return .ok;
+}
+
+export fn ocr_ink_rows_v1(image: ?*const InkImage, x: u32, y: u32, width: u32, white: u8, bands: u32, sums: ?[*]u32, count: usize) Status {
+    clearLastError();
+    const img = image orelse return failure(.invalid_argument);
+    const out = sums orelse return failure(.invalid_argument);
+    if (!validRowOutput(width, bands, count)) return failure(.invalid_argument);
+    img.projectInkRows(x, y, width, white, bands, out[0..count]) catch |err| return mapError(err);
+    return .ok;
+}
+
+fn validRowOutput(width: u32, bands: u32, count: usize) bool {
+    return bands > 0 and bands <= width and width <= ocr.image.Image.max_image_dim and
+        count > 0 and count <= ocr.image.Image.max_image_pixels and count % bands == 0 and
+        count / bands <= ocr.image.Image.max_image_dim;
+}
+
 export fn ocr_project_ink_bytes_v1(
     img_bytes: ?[*]const u8,
     img_len: usize,
@@ -1162,9 +1212,7 @@ export fn ocr_project_ink_rows_bytes_v1(
     clearLastError();
     const bytes = img_bytes orelse return failure(.invalid_argument);
     const out = sums orelse return failure(.invalid_argument);
-    if (img_len == 0 or bands == 0 or bands > width or width > ocr.image.Image.max_image_dim or
-        count == 0 or count > ocr.image.Image.max_image_pixels or count % bands != 0 or
-        count / bands > ocr.image.Image.max_image_dim) return failure(.invalid_argument);
+    if (img_len == 0 or !validRowOutput(width, bands, count)) return failure(.invalid_argument);
     const a = capiAllocator();
     const img = ocr.image.detect.loadGrayFromBytes(a, bytes[0..img_len]) catch |err| return mapError(err);
     defer img.deinit(a);

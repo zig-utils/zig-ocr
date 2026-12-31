@@ -5,6 +5,7 @@ import {
   cleanFormName,
   supportsX86V3,
   loadFirstAvailable,
+  InkImage,
   OcrError,
   OcrLexicon,
   OcrModel,
@@ -222,4 +223,29 @@ it('projects row sums across unequal bands while excluding ink outside the regio
   expect(() => projectInkRowsBytes(png, { ...region, width: 8192, height: 8192 })).toThrow(RangeError)
   expect(() => projectInkRowsBytes(png, { ...region, y: 5 })).toThrow(OcrError)
   expect(() => projectInkRowsBytes(new Uint8Array([1]), region)).toThrow(OcrError)
+})
+
+it('reuses an owned image for independent ink regions without borrowing encoded input', () => {
+  const bytes = makeSyntheticGrayPng(13, 8, (x, y) => (x * 19 + y * 41) % 256)
+  const source = new Uint8Array(bytes)
+  const image = InkImage.decode(bytes)
+  bytes.fill(0)
+  try {
+    for (const cutoff of [0, 155, 200, 255]) {
+      const region = { x: 2, y: 3, width: 11, height: 5 }
+      expect(image.columns(region, cutoff)).toEqual(projectInkBytes(source, region, cutoff))
+      for (const bands of [1, 4, 11])
+        expect(image.rows(region, cutoff, bands)).toEqual(projectInkRowsBytes(source, region, cutoff, bands))
+    }
+    expect(() => image.columns({ x: 12, y: 0, width: 2, height: 1 })).toThrow(OcrError)
+    expect(() => image.rows({ x: 0, y: 7, width: 1, height: 2 })).toThrow(OcrError)
+    expect(() => image.rows({ x: 0, y: 0, width: 1, height: 1 }, 255, 2)).toThrow(RangeError)
+  }
+  finally {
+    image.close()
+  }
+  image.close()
+  expect(() => image.columns({ x: 0, y: 0, width: 1, height: 1 })).toThrow(OcrError)
+  expect(() => InkImage.decode(new Uint8Array())).toThrow(RangeError)
+  expect(() => InkImage.decode(bytes)).toThrow(OcrError)
 })

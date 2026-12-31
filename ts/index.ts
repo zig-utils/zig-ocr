@@ -97,6 +97,10 @@ const symbols = {
   ocr_result_free_v1: { args: [FFIType.ptr], returns: FFIType.void },
   ocr_segment_file_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.u8, FFIType.u8, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
   ocr_segment_bytes_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.u8, FFIType.u8, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
+  ocr_ink_decode_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
+  ocr_ink_free_v1: { args: [FFIType.ptr], returns: FFIType.void },
+  ocr_ink_columns_v1: { args: [FFIType.ptr, FFIType.u32, FFIType.u32, FFIType.u32, FFIType.u8, FFIType.ptr, FFIType.u64], returns: FFIType.i32 },
+  ocr_ink_rows_v1: { args: [FFIType.ptr, FFIType.u32, FFIType.u32, FFIType.u32, FFIType.u8, FFIType.u32, FFIType.ptr, FFIType.u64], returns: FFIType.i32 },
   ocr_project_ink_rows_bytes_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.u32, FFIType.u32, FFIType.u32, FFIType.u8, FFIType.u32, FFIType.ptr, FFIType.u64], returns: FFIType.i32 },
   ocr_project_ink_bytes_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.u32, FFIType.u32, FFIType.u32, FFIType.u8, FFIType.ptr, FFIType.u64], returns: FFIType.i32 },
   ocr_segment_stamps_bytes_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
@@ -860,17 +864,72 @@ export interface ImageRegion {
   height: number
 }
 
-function validateInkRegion(bytes: Uint8Array, region: ImageRegion, white: number) {
+function validateInkRegion(region: ImageRegion, white: number, bytes?: Uint8Array) {
   const { x, y, width, height } = region
-  if (!bytes.byteLength || ![x, y, width, height, white].every(Number.isInteger)
+  if (bytes?.byteLength === 0 || ![x, y, width, height, white].every(Number.isInteger)
     || x < 0 || y < 0 || x > 0xFFFFFFFF || y > 0xFFFFFFFF || white < 0 || white > 255
     || width < 1 || height < 1 || width > 32768 || height > 32768 || width * height > 64_000_000)
     throw new RangeError('Expected image bytes, a nonempty pixel region and an 8-bit white level')
 }
 
+/** An immutable decoded page for repeated ink measurements. Use one per
+ * frame and dispose after the final region. The input bytes are not retained. */
+export class InkImage {
+  #handle: bigint
+
+  private constructor(handle: bigint) {
+    this.#handle = handle
+  }
+
+  static decode(bytes: Uint8Array): InkImage {
+    if (!bytes.byteLength) throw new RangeError('Expected encoded image bytes')
+    const handle = new BigUint64Array(1)
+    const status = lib.symbols.ocr_ink_decode_v1(ptr(bytes), bytes.byteLength, ptr(handle))
+    if (status !== Status.ok || !handle[0]) throw new OcrError(status, lastError())
+    return new InkImage(handle[0])
+  }
+
+  columns(region: ImageRegion, white = 255): Uint32Array {
+    if (!this.#handle) throw new OcrError(Status.invalidArgument, 'image is closed')
+    validateInkRegion(region, white)
+    const { x, y, width, height } = region
+    const columns = new Uint32Array(width)
+    const status = lib.symbols.ocr_ink_columns_v1(this.#handle, x, y, height, white, ptr(columns), width)
+    if (status !== Status.ok) throw new OcrError(status, lastError())
+    return columns
+  }
+
+  rows(region: ImageRegion, white = 255, bands = 1): Uint32Array {
+    if (!this.#handle) throw new OcrError(Status.invalidArgument, 'image is closed')
+    validateInkRegion(region, white)
+    const { x, y, width, height } = region
+    const sums = rowBuffer(width, height, bands)
+    const status = lib.symbols.ocr_ink_rows_v1(this.#handle, x, y, width, white, bands, ptr(sums), sums.length)
+    if (status !== Status.ok) throw new OcrError(status, lastError())
+    return sums
+  }
+
+  close(): void {
+    if (this.#handle) {
+      lib.symbols.ocr_ink_free_v1(this.#handle)
+      this.#handle = 0n
+    }
+  }
+
+  [Symbol.dispose](): void {
+    this.close()
+  }
+}
+
+function rowBuffer(width: number, height: number, bands: number) {
+  if (!Number.isInteger(bands) || bands < 1 || bands > width)
+    throw new RangeError('Expected between one band and one per pixel column')
+  return new Uint32Array(height * bands)
+}
+
 /** Column sums of max(white - gray, 0) within a rectangle of an encoded image. */
 export function projectInkBytes(bytes: Uint8Array, region: ImageRegion, white = 255): Uint32Array {
-  validateInkRegion(bytes, region, white)
+  validateInkRegion(region, white, bytes)
   const { x, y, width, height } = region
   const columns = new Uint32Array(width)
   const status = lib.symbols.ocr_project_ink_bytes_v1(ptr(bytes), bytes.byteLength, x, y, height, white, ptr(columns), width)
@@ -880,11 +939,9 @@ export function projectInkBytes(bytes: Uint8Array, region: ImageRegion, white = 
 
 /** Row sums in adjacent vertical bands. Output index is row * bands + band. */
 export function projectInkRowsBytes(bytes: Uint8Array, region: ImageRegion, white = 255, bands = 1): Uint32Array {
-  validateInkRegion(bytes, region, white)
+  validateInkRegion(region, white, bytes)
   const { x, y, width, height } = region
-  if (!Number.isInteger(bands) || bands < 1 || bands > width)
-    throw new RangeError('Expected between one band and one per pixel column')
-  const sums = new Uint32Array(height * bands)
+  const sums = rowBuffer(width, height, bands)
   const status = lib.symbols.ocr_project_ink_rows_bytes_v1(ptr(bytes), bytes.byteLength, x, y, width, white, bands, ptr(sums), sums.length)
   if (status !== Status.ok) throw new OcrError(status, lastError())
   return sums

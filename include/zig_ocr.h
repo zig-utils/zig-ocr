@@ -30,6 +30,7 @@ typedef enum zig_ocr_status {
 
 typedef struct zig_ocr_model zig_ocr_model;
 typedef struct zig_ocr_lexicon zig_ocr_lexicon;
+typedef struct zig_ocr_ink_image zig_ocr_ink_image;
 
 typedef struct zig_ocr_read_options {
   /* Must be >= 16 (v0.1.0 layout) or sizeof(zig_ocr_read_options) (40 bytes). */
@@ -192,6 +193,21 @@ zig_ocr_status ocr_segment_bytes_v1(
   uint8_t auto_deskew,
   char **out_json,
   size_t *out_len
+);
+
+/* Decode once for multiple projections. Input bytes may be released after
+ * the call. On failure *out_image is NULL. Free a successful handle exactly
+ * once after all reads. Passing NULL to free is safe. The same region, output
+ * length and failure rules apply as for the encoded-byte functions below. */
+zig_ocr_status ocr_ink_decode_v1(const uint8_t *bytes, size_t len, zig_ocr_ink_image **out_image);
+void ocr_ink_free_v1(zig_ocr_ink_image *image);
+zig_ocr_status ocr_ink_columns_v1(
+  const zig_ocr_ink_image *image, uint32_t x, uint32_t y, uint32_t height,
+  uint8_t white, uint32_t *columns, size_t width
+);
+zig_ocr_status ocr_ink_rows_v1(
+  const zig_ocr_ink_image *image, uint32_t x, uint32_t y, uint32_t width,
+  uint8_t white, uint32_t bands, uint32_t *sums, size_t count
 );
 
 /* Sum max(white - gray, 0) down each column, starting at (x, y).

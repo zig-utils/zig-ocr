@@ -85,6 +85,19 @@ Use `projectInkRowsBytes(scan, region, white, bands)` for row sums. By default i
 
 The Zig method `GrayImage.projectInkRows` and C function `ocr_project_ink_rows_bytes_v1` take a caller-owned buffer of `height * bands` unsigned 32-bit integers. Both check the full rectangle before writing.
 
+For several measurements on one page, decode it once. The returned arrays remain usable after the image is closed.
+
+```ts
+import { InkImage } from 'zig-ocr'
+
+using image = InkImage.decode(await Bun.file('form.png').bytes())
+const region = { x: 100, y: 50, width: 320, height: 40 }
+const columns = image.columns(region, 225)
+const rows = image.rows(region, 180, 8)
+```
+
+Without `using`, call `image.close()` in a `finally` block. In C, pass the handle from `ocr_ink_decode_v1` to `ocr_ink_columns_v1` or `ocr_ink_rows_v1`, then call `ocr_ink_free_v1` once. The handle owns the grayscale pixels. You can release the encoded buffer immediately after decoding.
+
 ### Fixed-pitch form stamps
 
 Use `segmentStampBytes` to locate serial numbers on a form. Supply a rectangle and the estimated spacing between glyph centres in pixels. Set `minCells` and `maxCells` to restrict run length within 3 to 12 cells. The defaults are 5 and 8.
