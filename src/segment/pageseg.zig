@@ -3176,6 +3176,88 @@ fn weakInterline(src: Image.GrayImage, bin: Image.GrayImage, b: types.BBox, abov
     return pairs * 4 < ink;
 }
 
+// A thick tilted rule can move by more than its own thickness.
+// Fit the center of the projected stroke, giving each occupied column
+// equal weight so heavy ends do not dominate the estimated slope.
+fn fittedRuleCore(columns: []const InkSpan) bool {
+    const width = columns.len;
+    var count: usize = 0;
+    var ink: usize = 0;
+    var sx: f64 = 0;
+    var sy: f64 = 0;
+    var sxx: f64 = 0;
+    var sxy: f64 = 0;
+    for (columns, 0..) |span, i| {
+        if (span.bottom == 0) continue;
+        if (span.height() > width / 40) return false;
+        const x: f64 = @floatFromInt(i);
+        const y = @as(f64, @floatFromInt(span.top + span.bottom)) * 0.5;
+        sx += x;
+        sy += y;
+        sxx += x * x;
+        sxy += x * y;
+        count += 1;
+        ink += span.height();
+    }
+    if (count < 2 or count < width - width / 10) return false;
+    const n: f64 = @floatFromInt(count);
+    const slope = (n * sxy - sx * sy) / (n * sxx - sx * sx);
+    const offset = (sy - slope * sx) / n;
+    // One connected stroke must account for three quarters of the
+    // width. Apply the same core fraction to each substantial piece
+    // across a break. Only interior flecks smaller than the mean
+    // thickness can be ignored, and they contribute no support.
+    var longest: usize = 0;
+    var support: usize = 0;
+    var x: usize = 0;
+    while (x < width) {
+        if (columns[x].bottom == 0) {
+            x += 1;
+            continue;
+        }
+        const start = x;
+        var core: usize = 0;
+        var height: u32 = 0;
+        while (x < width and columns[x].bottom != 0) : (x += 1) {
+            const span = columns[x];
+            if (x > start and !touches(columns[x - 1], span)) return false;
+            height = @max(height, span.height());
+            const y = offset + slope * @as(f64, @floatFromInt(x));
+            const top: f64 = @floatFromInt(span.top);
+            const bottom: f64 = @floatFromInt(span.bottom);
+            if (y >= top and y <= bottom) core += 1;
+        }
+        const len = x - start;
+        if (len * count >= 4 * ink) {
+            if (core * 4 < 3 * len) return false;
+            support += len;
+            longest = @max(longest, core);
+        } else if (height * count > ink or start == 0 or x == width) return false;
+    }
+    if (support < width - width / 10 or longest * 4 < 3 * width) return false;
+
+    // A crossing stem can share the fitted core. Compare thickness
+    // with a local mean over one stroke on either side. This follows
+    // gradual thickening at the ends without accepting sharp spurs.
+    const radius = (ink + count - 1) / count;
+    var local_ink: usize = 0;
+    var local_count: usize = 0;
+    var end: usize = 0;
+    for (columns, 0..) |span, i| {
+        while (end < @min(width, i + radius + 1)) : (end += 1) {
+            local_ink += columns[end].height();
+            local_count += @intFromBool(columns[end].bottom != 0);
+        }
+        if (i > radius) {
+            const old = columns[i - radius - 1];
+            local_ink -= old.height();
+            local_count -= @intFromBool(old.bottom != 0);
+        }
+        if (span.height() * local_count > 2 * local_ink) return false;
+    }
+    return true;
+}
+
 const PaddingEvidence = struct {
     gutters: []const InitialGutter = &.{},
     gray: ?Image.GrayImage = null,
@@ -3197,7 +3279,7 @@ const PaddingEvidence = struct {
             }
         }
         if (isRuleBand(columns, bin.width, b.h) or hasRuleCore(bin, b)) return true;
-        return interior and fadedRule(self.gray orelse return false, b, columns);
+        return interior and (fittedRuleCore(columns) or fadedRule(self.gray orelse return false, b, columns));
     }
 };
 
@@ -5816,4 +5898,36 @@ test "fragmented hatching must leave neither half with interline valleys" {
             try std.testing.expectEqual(layout == .engraving, try isIllustration(a, bin, 10, 8, w, h, ink));
         }
     }
+}
+
+test "fitted rule core follows sloping pressure changes and rejects crossing strokes" {
+    var spans: [960]InkSpan = @splat(.{});
+    for (&spans, 0..) |*span, x| {
+        const y: u32 = @intCast(40 + x / 64);
+        const radius: u32 = @intCast(3 + (96 -| @min(x, 959 - x)) / 20);
+        span.* = .{ .top = y - radius, .bottom = y + radius };
+    }
+    try std.testing.expect(fittedRuleCore(&spans));
+    @memset(spans[790..870], .{});
+    // A small fleck in the break supplies no support.
+    spans[830] = .{ .top = 56, .bottom = 58 };
+    try std.testing.expect(fittedRuleCore(&spans));
+    std.mem.reverse(InkSpan, &spans);
+    try std.testing.expect(fittedRuleCore(&spans));
+    const before = spans;
+    @memset(spans[430..433], .{ .top = 38, .bottom = 58 });
+    try std.testing.expect(!fittedRuleCore(&spans));
+    spans = before;
+    @memset(spans[0..90], .{ .top = 22, .bottom = 28 });
+    try std.testing.expect(!fittedRuleCore(&spans));
+    spans = before;
+    // An isolated terminal mark is not a second rule fragment.
+    @memset(spans[0..8], .{ .top = 51, .bottom = 55 });
+    @memset(spans[8..16], .{});
+    try std.testing.expect(!fittedRuleCore(&spans));
+    // Dense, individually aligned strokes do not form a single rule.
+    for (&spans, 0..) |*span, x| {
+        span.* = if (x % 24 == 12) .{} else .{ .top = 40, .bottom = 45 };
+    }
+    try std.testing.expect(!fittedRuleCore(&spans));
 }
