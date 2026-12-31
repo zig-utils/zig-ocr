@@ -1551,6 +1551,69 @@ fn spacedField(img: Image.GrayImage) ?f64 {
     return high - low;
 }
 
+/// After deskew and contrast normalization a faint dotted rule can still
+/// look like a separate word. Only suppress a regular run in the left
+/// margin, separated from taller ink by at least one whole dot pitch.
+fn suppressFormLeader(img: *Image.GrayImage) void {
+    const h = img.height;
+    if (h < 48 or img.width < 4 * h) return;
+    const limit = @min(img.width / 3, h * 3);
+    var count: u32 = 0;
+    var prev: u32 = 0;
+    var pitch: u32 = 0;
+    var baseline: u32 = 0;
+    var end: u32 = 0;
+    var x: u32 = 0;
+    while (x < limit) {
+        const start = x;
+        var top = h;
+        var bottom: u32 = 0;
+        while (x < limit) : (x += 1) {
+            var ink = false;
+            for (0..h) |row| {
+                const y: u32 = @intCast(row);
+                if (img.at(x, y) >= 224) continue;
+                top = @min(top, y);
+                bottom = @max(bottom, y);
+                ink = true;
+            }
+            if (!ink) break;
+        }
+        if (x == start) {
+            x += 1;
+            continue;
+        }
+        if (x == limit) return;
+        const height = bottom - top + 1;
+        if (height >= h / 4) {
+            if (count < 4 or start - end < pitch or top >= baseline or bottom + h / 10 < baseline) return;
+            // Include the faint interpolation fringe, but keep ink above
+            // and below the dotted band and leave the word margin intact.
+            const fringe = @min(pitch / 3, @max(2, h / 48));
+            const radius = h / 8;
+            for (baseline - radius..baseline + radius + 1) |row| {
+                @memset(img.rowMut(@intCast(row))[0 .. end + fringe], 255);
+            }
+            return;
+        }
+        if (x - start > h / 12 or height > h / 10 or top < h / 2 or bottom > h * 4 / 5) return;
+        const mid = (start + x) / 2;
+        const cy = (top + bottom) / 2;
+        if (count == 0) {
+            baseline = cy;
+        } else {
+            const dx = mid - prev;
+            if (count == 1) pitch = dx;
+            if (pitch < h / 8 or pitch > h / 3 or @max(dx, pitch) - @min(dx, pitch) > pitch / 6) return;
+            if (@max(cy, baseline) - @min(cy, baseline) > h / 24) return;
+        }
+        prev = mid;
+        end = x;
+        count += 1;
+        x += 1;
+    }
+}
+
 /// Full archival card-strip preprocessing pipeline.
 pub fn cleanCardStrip(allocator: std.mem.Allocator, src: Image.GrayImage, opts: Options) !CleanResult {
     if (isSliver(src.width, src.height, opts.min_crop_width, opts.min_aspect_ratio)) {
@@ -1644,7 +1707,8 @@ pub fn cleanCardStrip(allocator: std.mem.Allocator, src: Image.GrayImage, opts: 
         }
     }
 
-    const final_res = try normalizeAndTrim(allocator, cur, opts.target_height, opts.compress_wide_gaps);
+    var final_res = try normalizeAndTrim(allocator, cur, opts.target_height, opts.compress_wide_gaps);
+    if (opts.suppress_dotted_baseline) suppressFormLeader(&final_res.image);
     cur.deinit(allocator);
 
     return .{
@@ -2138,4 +2202,33 @@ test "regular spacing alone cannot establish a clean single field" {
     try std.testing.expect(spacedField(stacked) == null);
     for (10..50) |y| @memset(img.rowMut(@intCast(y))[68..82], 240);
     try std.testing.expect(spacedField(img) == null);
+}
+
+test "form leaders require isolated regular dots before a separate letter" {
+    const a = std.testing.allocator;
+    for ([_]u32{ 1, 2 }) |s| {
+        for (0..6) |variant| {
+            var img = try Image.GrayImage.initFill(a, 800 * s, 80 * s, 255);
+            defer img.deinit(a);
+            const count: usize = if (variant == 1) 3 else 4;
+            for (0..count) |i| {
+                const x = (12 + 16 * @as(u32, @intCast(i)) + @as(u32, if (variant == 2 and i == 2) 7 else 0)) * s;
+                const y = (46 + @as(u32, @intCast(i / 2))) * s;
+                for (y..y + 3 * s) |row| @memset(img.rowMut(@intCast(row))[x .. x + 3 * s], 188);
+            }
+            img.set(63 * s, 47 * s, 241);
+            img.set(63 * s, 9 * s, 241);
+            // A pale stem, an adjoining word, and a line of dots alone must survive.
+            if (variant == 3) img.set(28 * s, 27 * s, 218);
+            const word: u32 = if (variant == 4) 66 * s else 105 * s;
+            if (variant != 5) {
+                for (16 * s..53 * s) |row| @memset(img.rowMut(@intCast(row))[word .. word + 16 * s], 48);
+            }
+            suppressFormLeader(&img);
+            try std.testing.expectEqual(@as(u8, if (variant == 0) 255 else 188), img.at(12 * s, 46 * s));
+            if (variant == 0) try std.testing.expectEqual(255, img.at(63 * s, 47 * s));
+            try std.testing.expectEqual(241, img.at(63 * s, 9 * s));
+            if (variant != 5) try std.testing.expectEqual(48, img.at(word, 16 * s));
+        }
+    }
 }
