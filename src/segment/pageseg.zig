@@ -2335,16 +2335,21 @@ fn isRuleBand(columns: []const InkSpan, page_width: u32, height: u32) bool {
 }
 
 // A dash or upright has support on at least one axis. For narrow
-// marks count occupied rows, since a pair of specks can span a tall box.
+// marks, scattered specks must not add up to a vertical stroke.
 fn strokeSupport(bin: Image.GrayImage, start: u32, end: u32, group: InkSpan, cols: u32, h: u32) u32 {
     if (cols > h / 4 or group.height() <= cols) return cols;
-    var rows: u32 = 0;
+    var longest = cols;
+    var run: u32 = 0;
     for (group.top..group.bottom) |y| {
-        if (std.mem.indexOfScalar(u8, bin.row(@intCast(y))[start..end], 0) == null) continue;
-        rows += 1;
-        if (rows > h / 4) break;
+        if (std.mem.indexOfScalar(u8, bin.row(@intCast(y))[start..end], 0) == null) {
+            run = 0;
+            continue;
+        }
+        run += 1;
+        longest = @max(longest, run);
+        if (longest > h / 4) break;
     }
-    return @max(cols, rows);
+    return longest;
 }
 
 // A cropped line above or below the main line can leave just the
@@ -3060,6 +3065,27 @@ test "pageseg keeps large block lettering joined by straight stems" {
     const layout = try segment(a, page, .{ .mode = .block, .suppress_rules = false });
     defer layout.deinit(a);
     try std.testing.expectEqual(1, layout.lines.len);
+}
+
+test "scattered rows do not form an upright at the edge of a line" {
+    const a = std.testing.allocator;
+    var mask = try Image.GrayImage.initFill(a, 280, 80, 255);
+    defer mask.deinit(a);
+    for (12..68) |y| @memset(mask.rowMut(@intCast(y))[100..180], 0);
+    // Both margins have 16 ink-bearing rows in the same two columns.
+    // Only the right margin contains a continuous upright.
+    for (0..16) |i| {
+        @memset(mask.rowMut(@intCast(14 + 3 * i))[20..22], 0);
+        @memset(mask.rowMut(@intCast(34 + i))[250..252], 0);
+    }
+    var lines = [_]types.TextLine{.{
+        .id = 0,
+        .bbox = .{ .x = 0, .y = 12, .w = mask.width, .h = 56 },
+        .direction = .horizontal_lr,
+    }};
+    try std.testing.expectEqual(1, try padDetectedLines(a, mask, .{}, &lines));
+    try std.testing.expectEqual(100 - 16, lines[0].bbox.x);
+    try std.testing.expectEqual(252 + 16, lines[0].bbox.x + lines[0].bbox.w);
 }
 
 test "word spaces separate marginal dust without dropping detached punctuation" {
