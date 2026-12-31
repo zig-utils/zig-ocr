@@ -180,7 +180,7 @@ fn segmentAligned(allocator: std.mem.Allocator, img: Image.GrayImage, opts: Segm
     const seg_src = img;
     // Fast O(1) integral-image Sauvola binarization (scale window to page resolution
     // so thick 300-DPI stamped digits like `6703343` never hollow out).
-    const sauvola_rad: u32 = if (seg_src.width >= 1800) 24 else 15;
+    const sauvola_rad = layoutRadius(seg_src.width);
     var bin = try binarize.sauvola(allocator, seg_src, .{ .window_radius = sauvola_rad, .k = 0.25 });
     defer bin.deinit(allocator);
 
@@ -536,6 +536,10 @@ const PaperSpan = struct {
     }
 };
 
+fn layoutRadius(width: u32) u32 {
+    return if (width >= 1800) 24 else 15;
+}
+
 const border_cell = 4;
 
 // A shadow on paper can be as dark as a frame in projection. A true
@@ -594,6 +598,62 @@ fn paperSpan(gray: Image.GrayImage, comptime rows: bool, lo: u32, hi: u32, count
         start = i;
     }
     return best;
+}
+
+// A facing leaf can project past the dark surround on just one side.
+// Its paper is brighter than the scanner bed but lies in the shadow
+// of the fold. Look for a sustained step back to the main paper level,
+// then require a clear gutter before separating the two leaves.
+fn maskFacingLeaf(gray: Image.GrayImage, bin: *Image.GrayImage, top: u32, bottom: u32, left: bool, threshold: u8, window: u32) void {
+    const limit = gray.width / 4;
+    const height = bottom - top;
+    if (limit < 3 * window or height < verticalRuleLength(gray.height)) return;
+    var depth: u32 = 0;
+    while (depth < limit - 2 * window) : (depth += 1) {
+        const x = if (left) depth else gray.width - 1 - depth;
+        var bright: u32 = 0;
+        for (top..bottom) |y| {
+            bright += @intFromBool(gray.row(@intCast(y))[x] >= threshold);
+            if (bright * 4 > height) break;
+        }
+        if (bright * 4 > height) break;
+    }
+    if (depth < window or depth == limit - 2 * window) return;
+    // Cut along a continuous strip of background. Never splice the
+    // two pages back together where a nearby glyph enters the gutter.
+    var clear: u32 = 0;
+    var cut: u32 = 0;
+    for (depth..depth + window) |d| {
+        const x = if (left) d else gray.width - 1 - d;
+        for (top..bottom) |y| {
+            if (bin.row(@intCast(y))[x] == 0) {
+                clear = 0;
+                break;
+            }
+        } else {
+            clear += 1;
+            if (clear == border_cell) {
+                cut = @intCast(d + 1);
+                break;
+            }
+        }
+    }
+    if (cut == 0) return;
+    const edge = if (left) cut else gray.width - cut;
+    const gap = if (left) edge else edge - window;
+    clear = 0;
+    for (top..bottom) |y| {
+        const paper = gray.row(@intCast(y))[gap..][0..window];
+        if (std.mem.indexOfScalar(u8, bin.row(@intCast(y))[gap..][0..window], 0) != null) continue;
+        var bright: u32 = 0;
+        for (paper) |v| bright += @intFromBool(v >= threshold);
+        if (bright * 4 >= window * 3) clear += 1;
+    }
+    if (clear * 4 < height * 3) return;
+    for (top..bottom) |y| {
+        const row = bin.rowMut(@intCast(y));
+        @memset(if (left) row[0..edge] else row[edge..], 255);
+    }
 }
 
 /// Detect and erase solid dark scanner / microfilm borders surrounding a bright page
@@ -744,6 +804,10 @@ fn maskDarkPageBorders(allocator: std.mem.Allocator, gray: Image.GrayImage, bin:
     }
     if (embedded and queue.items.len != 0) {
         try maskFilmInserts(allocator, bin, bx0, by0, cw, ch, visited, &queue);
+    }
+    if (!embedded and by0 > 0 and by1 < h and (bx0 == 0) != (bx1 == w)) {
+        const mid: u8 = @intFromFloat((bg + @as(f32, @floatFromInt(bright_thresh))) / 2);
+        maskFacingLeaf(gray, bin, by0, by1, bx0 == 0, mid, 2 * layoutRadius(w) + 1);
     }
     return .{ .start = by0, .end = by1, .left_trim = bx0, .right_trim = w - bx1 };
 }
@@ -2513,6 +2577,24 @@ fn fragmentedRule(columns: []const InkSpan, height: usize) bool {
     return if (separated) supported else longest >= 20 * height;
 }
 
+// Uneven pressure makes a printed rule thicker than its thin ends.
+// Measure actual ink across the band, not just the vertical extent of
+// each column. Require a shared horizontal core through the dropouts.
+fn hasRuleCore(bin: Image.GrayImage, b: types.BBox) bool {
+    if (b.w < @max(80, bin.width / 4) or b.h > b.w / 40) return false;
+    for (b.y..b.y + b.h) |y| {
+        const pixels = bin.row(@intCast(y))[b.x..][0..b.w];
+        if (std.mem.countScalar(u8, pixels, 0) < b.w - b.w / 10) continue;
+        var support: usize = 0;
+        var runs = std.mem.tokenizeScalar(u8, pixels, 255);
+        while (runs.next()) |stroke| {
+            if (stroke.len >= 4 * b.h) support += stroke.len;
+        }
+        if (support * 4 >= 3 * b.w) return true;
+    }
+    return false;
+}
+
 fn isRuleBand(columns: []const InkSpan, page_width: u32, height: u32) bool {
     if (columns.len < @max(80, page_width / 4) or height > columns.len / 20) return false;
     return continuousRule(columns, height) or dashedRule(columns, height) or fragmentedRule(columns, height);
@@ -2650,7 +2732,7 @@ fn padDetectedLines(allocator: std.mem.Allocator, bin: Image.GrayImage, opts: Se
         const ty0 = if (vertical.bottom != 0) vertical.top else by0;
         const ty1 = if (vertical.bottom != 0) vertical.bottom else by1;
         const lh = @max(1, ty1 - ty0);
-        if (opts.suppress_rules and isRuleBand(spans[tx0..tx1], bin.width, lh)) {
+        if (opts.suppress_rules and (isRuleBand(spans[tx0..tx1], bin.width, lh) or hasRuleCore(bin, .{ .x = tx0, .y = ty0, .w = tx1 - tx0, .h = lh }))) {
             l.deinit(allocator);
             continue;
         }
@@ -4759,4 +4841,49 @@ test "staggered rows keep thin attached tips and punctuation across the gutter" 
             }
         }
     }
+}
+
+test "facing page needs a shadow and an unbroken gutter in either orientation" {
+    const a = std.testing.allocator;
+    var gray = try Image.GrayImage.initFill(a, 800, 600, 20);
+    defer gray.deinit(a);
+    var bin = try Image.GrayImage.initFill(a, 800, 600, 255);
+    defer bin.deinit(a);
+    for ([_]bool{ true, false }) |left| {
+        for ([_]enum { separate, bright, crossing }{ .separate, .bright, .crossing }) |kind| {
+            @memset(gray.pixels, 20);
+            @memset(bin.pixels, 255);
+            for (40..560) |y| {
+                const paper = gray.rowMut(@intCast(y));
+                @memset(paper[40..760], 220);
+                @memset(if (left) paper[0..90] else paper[710..], if (kind == .bright) 220 else 160);
+                if (y % 30 < 12) {
+                    const ink = bin.rowMut(@intCast(y));
+                    @memset(if (left) ink[10..60] else ink[740..790], 0);
+                    @memset(ink[170..630], 0);
+                }
+            }
+            if (kind == .crossing) @memset(bin.rowMut(300)[10..790], 0);
+            _ = try maskDarkPageBorders(a, gray, &bin, false);
+            try std.testing.expectEqual(if (kind == .separate) @as(u8, 255) else 0, bin.at(if (left) 30 else 769, 300));
+            try std.testing.expectEqual(0, bin.at(400, 300));
+        }
+    }
+}
+
+test "uneven printed rule has a common horizontal stroke across narrow breaks" {
+    const a = std.testing.allocator;
+    var bin = try Image.GrayImage.initFill(a, 920, 80, 255);
+    defer bin.deinit(a);
+    const box = types.BBox{ .x = 60, .y = 20, .w = 800, .h = 20 };
+    for (0..5) |i| {
+        const x = 60 + i * 160;
+        for (20 + i..40 - i) |y| @memset(bin.rowMut(@intCast(y))[x..][0..152], 0);
+    }
+    try std.testing.expect(hasRuleCore(bin, box));
+    // Dense rows of separate characters can also cover most columns.
+    for (20..40) |y| for (0..40) |i| {
+        bin.rowMut(@intCast(y))[65 + 20 * i] = 255;
+    };
+    try std.testing.expect(!hasRuleCore(bin, box));
 }
