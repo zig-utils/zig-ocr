@@ -24,7 +24,12 @@ settings and references on both sides of each comparison.
 2. **Separate adjacent lines and illustrations.** Check the extra boxes on
    [Aepinus 0006 and Aventinus 0006](ocrd.md#first-tiff-comparison).
    Together Zig trails native by 365 character edits despite matching
-   41 of 44 lines at 0.50. On Praetorius 0020,
+   41 of 44 lines at 0.50. On Aepinus four boxes cross a printed ornament
+   and seven cover a seal below it. Aventinus has eight low-overlap
+   boxes around a seal and show-through below the text. Both seals have
+   legible text outside the PAGE transcription. Preserve that text.
+   Check whether connected strokes spanning multiple bands distinguish
+   the ornament and seal outlines from actual rows. On Praetorius 0020,
    only 13 of 46 lines matched at 0.50. Trace the transition from full
    width to columns. On Luther 1526, all 19 lines matched at 0.50 but
    there were 39 detections. Measure insertions from the illustrations.
