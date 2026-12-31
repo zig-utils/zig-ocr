@@ -128,44 +128,47 @@ pub const Lexicon = struct {
             defer if (normalized) |owned_word| allocator.free(owned_word);
             w_slice = normalized orelse w_slice;
 
-            // Store exact form + lowercase ASCII/German-umlaut folded form for case-insensitive recall.
-            const canonical = try insertWord(allocator, &words, &prefixes, &owned, w_slice, freq_weight);
-            const lower = try foldLowercase(allocator, w_slice);
+            _ = try insertWord(allocator, &words, &prefixes, &owned, w_slice, freq_weight);
+        }
+
+        // Index all literal spellings before deriving lowercase aliases.
+        // Appending an alias can relocate owned.items, so access it by index.
+        const literal_count = owned.items.len;
+        for (0..literal_count) |idx| {
+            const canon_word = owned.items[idx];
+            const freq_weight = words.get(canon_word).?;
+            const lower = try foldLowercase(allocator, canon_word);
             defer allocator.free(lower);
-            var lower_key: ?[]const u8 = null;
-            if (!std.mem.eql(u8, lower, w_slice)) {
-                lower_key = try insertWord(allocator, &words, &prefixes, &owned, lower, freq_weight * 0.85);
-            }
-            if (canonical) |canon_word| {
-                // A partial right-to-left word starts at its logical end.
-                if (bidi.containsRtl(canon_word)) {
-                    var suffix = canon_word;
-                    while (suffix.len != 0) {
-                        try suffixes.put(suffix, {});
-                        suffix = suffix[std.unicode.utf8ByteSequenceLength(suffix[0]) catch unreachable ..];
-                    }
-                }
-                if (lower_key) |lk| {
-                    if (!lower_to_canon.contains(lk)) try lower_to_canon.put(lk, canon_word);
-                } else if (!lower_to_canon.contains(canon_word)) {
-                    try lower_to_canon.put(canon_word, canon_word);
-                }
-                const cps = try utf8ToCodepoints(allocator, lower);
-                if (cps.len >= 3 and cps.len <= 44) {
-                    errdefer allocator.free(cps);
-                    try entries.append(allocator, .{ .word = canon_word, .cps = cps, .weight = freq_weight });
-                } else {
-                    allocator.free(cps);
+            const key = try insertWord(allocator, &words, &prefixes, &owned, lower, 0);
+            const preferred = try lower_to_canon.getOrPut(key);
+            // Retain file order for tied frequencies.
+            if (!preferred.found_existing or freq_weight > words.get(preferred.value_ptr.*).?) preferred.value_ptr.* = canon_word;
+            // A partial right-to-left word starts at its logical end.
+            if (bidi.containsRtl(canon_word)) {
+                var suffix = canon_word;
+                while (suffix.len != 0) {
+                    try suffixes.put(suffix, {});
+                    suffix = suffix[std.unicode.utf8ByteSequenceLength(suffix[0]) catch unreachable ..];
                 }
             }
+            const cps = try utf8ToCodepoints(allocator, lower);
+            if (cps.len >= 3 and cps.len <= 44) {
+                errdefer allocator.free(cps);
+                try entries.append(allocator, .{ .word = canon_word, .cps = cps, .weight = freq_weight });
+            } else {
+                allocator.free(cps);
+            }
+        }
+        // The alias discount applies only when the dictionary did not
+        // supply its own frequency for that literal lowercase spelling.
+        for (owned.items[literal_count..]) |alias| {
+            words.getPtr(alias).?.* = words.get(lower_to_canon.get(alias).?).? * 0.85;
         }
         var heads: [45]usize = @splat(end);
         var i = entries.items.len;
         while (i > 0) {
             i -= 1;
             const entry = &entries.items[i];
-            // Later duplicates may have raised the weight since insertion.
-            entry.weight = words.get(entry.word).?;
             entry.next = heads[entry.cps.len];
             heads[entry.cps.len] = i;
         }
@@ -192,10 +195,10 @@ pub const Lexicon = struct {
         owned: *std.ArrayList([]u8),
         w: []const u8,
         weight: f32,
-    ) !?[]const u8 {
-        if (words.getPtr(w)) |existing| {
-            existing.* = @max(existing.*, weight);
-            return null;
+    ) ![]const u8 {
+        if (words.getEntry(w)) |existing| {
+            existing.value_ptr.* = @max(existing.value_ptr.*, weight);
+            return existing.key_ptr.*;
         }
         try owned.ensureUnusedCapacity(allocator, 1);
         const dup = try allocator.dupe(u8, w);
@@ -1963,5 +1966,27 @@ test "canonical dictionary spellings share beam scores and candidate frequency" 
         try std.testing.expectEqual(@as(f32, 1.3), lex.entries[0].weight);
         try std.testing.expectEqual(lex.entries[0].weight, lex.words.get("Ähre").?);
         try std.testing.expectEqual(@as(f32, 0.08), try tokenBonus(a, &lex, &.{ "a", "\u{308}", "h" }, false));
+    }
+}
+
+test "literal lowercase frequencies take precedence over generated aliases in either order" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |upper_wins| {
+        const upper = if (upper_wins) "Ähre\t100" else "Ähre\t1";
+        const lower = if (upper_wins) "ähre\t1" else "ähre\t100";
+        for ([_]bool{ false, true }) |reverse| {
+            const text = try std.mem.join(a, "\n", if (reverse) &.{ lower, upper } else &.{ upper, lower });
+            defer a.free(text);
+            var lex = try Lexicon.loadFromText(a, text);
+            defer lex.deinit(a);
+            try std.testing.expectEqual(@as(usize, 2), lex.entries.len);
+            try std.testing.expectEqual(@as(f32, if (upper_wins) 1.0 else 1.3), lex.words.get("ähre").?);
+            for ([_][]const u8{ "ÄHRE", "ähro" }) |input| {
+                const fixed = (try lex.correctWord(a, input)).?;
+                defer a.free(fixed);
+                try std.testing.expectEqualStrings(if (upper_wins) "Ähre" else "ähre", fixed);
+            }
+            try std.testing.expect((try lex.correctWord(a, "ähre")) == null);
+        }
     }
 }
