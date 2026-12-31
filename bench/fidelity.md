@@ -4,14 +4,19 @@ This work uses independent scans and tensor comparisons. Keep the
 [636-scan evaluation](scans.md) separate. Use the same image files, model,
 settings and references on both sides of each comparison.
 
-## Priorities after partial film recovery
+## Priorities after tilted film recovery
 
-1. **Skew and merged paragraphs.** [Partial film recovery](ocrd.md#partial-film-inside-white-padding)
-   saved 2,866 edits on the ten deskewed views. The remaining 5,164
-   still exceed native's 2,363. Trace the one-box failure on Alberti
-   +1.5° and why both corrected Aepinus views exceed 500 edits versus
-   106 and 121 native. Compare the same line crops on Dannhauer 0113
-   (979 edits versus 304 native) before and after masking show-through.
+1. **Show-through, column layout and merged paragraphs.**
+   [Tilted film recovery](ocrd.md#tilted-film-and-enclosed-calibration-strips)
+   saved 3,233 default and 1,755 deskewed edits on ten views. The
+   remaining 3,443 and 3,409 still exceed native's 2,363. First compare
+   identical crops on Dannhauer 0113 before and after masking
+   show-through. It trails by 601 edits at +1° and 675 without rotation.
+   Check the merged lines beside the drop capital on Arnold 0010.
+   Removing a calibration strip exposed a median-height dependency
+   and cost two line matches despite lower CER. Profile the additional
+   recognition time on recovered rows. Inspect how often an entire
+   bright insert is enclosed before optimizing the extra flood.
    [Boeschenstain 0002](ocrd.md#local-alignment-at-recognition-time)
    fell from 2,779 to 1,316 edits versus 808 with deskew. Local alignment
    improved matches at 0.75 from 19 to 27 of 45.

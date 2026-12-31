@@ -1186,3 +1186,95 @@ The aggregate CER advantage over native comes entirely from Arnold,
 the largest page. Native won the other four and the overall word score.
 Peaks are process high-water marks for the CLI children and the native
 Python host. Single runs under variable load give limited timing evidence.
+
+## Tilted film and enclosed calibration strips
+
+Repeat the [five-volume stress test](#rotation-stress-test-on-five-volumes)
+with the same model, image bytes, scoring and native readings. The
+default and deskew baselines are the previously recorded readers above.
+These are synthetic rotations of real scans. They measure sensitivity
+to canvas geometry and give no estimate of the frequency in production.
+
+The white triangles inside a tilted exposure leaked into both paper
+projections. Cropping just the exterior whitespace still returned one
+box on Alberti +1.5°. Trace the transition from canvas to film and check
+the slopes of adjoining edges for perpendicularity. A short interruption
+also needs two parallel bars. Flood from the exposure perimeter even
+when neither axis trims a whole band. Estimate the angle on surviving
+ink and shear the binary mask in place. The resulting line polygons
+sample the original grayscale image. Full-page deskew stays opt-in.
+
+On Arnold 0010 the exterior flood stopped at a bright calibration strip.
+Removing small regions fully surrounded by border-connected film saved
+42 and 41 default edits. With deskew, the changed line-height distribution
+also merged rows on the negative rotation, losing two matches at 0.50
+despite saving seven character edits and twelve word errors. The drop
+capital remains a challenge.
+
+For line geometry, rotate the four corners of each source reference box
+about the original image center, translate to the padded center and
+round outward. Count matches against these 232 boxes in source space.
+
+| Mode | Detections | Matches at 0.50 | Matches at 0.75 |
+| --- | ---: | ---: | ---: |
+| Default before | 229 | 102 | 6 |
+| Default after | 270 | 175 | 94 |
+| Deskew before | 308 | 108 | 48 |
+| Deskew after | 262 | 182 | 104 |
+
+| Reader | Edits / CER | Word errors / WER | Exact | Seconds | Peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Default before | 6,676 / 58.37% | 1,620 / 93.53% | 0 | 15.30 | 171.1 |
+| Default after | 3,443 / 30.10% | 1,217 / 70.27% | 0 | 39.35 | 70.2 |
+| Deskew before | 5,164 / 45.15% | 1,607 / 92.78% | 0 | 40.83 | 75.4 |
+| Deskew after | 3,409 / 29.80% | 1,192 / 68.82% | 0 | 37.00 | 78.0 |
+| Native Tesseract | 2,363 / 20.66% | 1,034 / 59.70% | 0 | 11.93 | 220.2 |
+
+All ten default readings improved in both metrics. Eight deskewed
+readings improved and two tied. Default recognition now processes
+more text and took substantially longer. Timings include variable
+machine load. Memory is the CLI child high-water mark for Zig and
+the native Python host for Tesseract. All 55 original page layouts,
+11 deskew controls, six first TIFF layouts and the 19 unrotated
+padding controls retained identical ordered boxes.
+
+### Divider validation on another five pages
+
+Use the five pages from [padding without rotation](#padding-without-rotation)
+with `tilt(image, 1.0)` in place of the 64-pixel border. Use default
+auto layout and the same model. This is a development comparison.
+Removing the calibration strip changed the sampled projection rows on
+Arnold 0114. A rising flank at the search limit exceeded 90 votes and
+widened the proposed divider to 24 pixels. Requiring a valley beyond
+each additional bar restored both columns. Detections rose from 64
+to 141 and character edits fell from 4,368 to 2,338 on this ablation.
+
+| Reader | Edits / CER | Word errors / WER | Exact | Seconds | Peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Before | 6,796 / 60.30% | 1,701 / 88.04% | 0 | 22.44 | 268.3 |
+| After | 3,684 / 32.69% | 1,249 / 64.65% | 0 | 18.06 | 65.0 |
+| Native Tesseract | 3,236 / 28.71% | 1,097 / 56.78% | 0 | 14.65 | 179.7 |
+
+Four improved in CER. Dannhauer tied at 929 character edits versus
+328 native. All five improved in WER. The rotated recognition runs
+above used the three segmentation changes on top of `9a79fe7`.
+
+### Additional rotation check after freezing the changes
+
+Use the next five qualifying files in the same order, Hohberg 0009,
+Kant 0020, Lessing 0084, Luther 0029 and Luz 0020. Apply
+`tilt(image, -1.0)` with default auto segmentation. These transformed
+views were held back until after development. Their original layouts
+were already in the 55-page set. There are 6,668 characters and 1,034
+words. All five improved in both metrics. Native won all five in CER.
+
+| Reader | Edits / CER | Word errors / WER | Exact | Seconds | Peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Before | 3,481 / 52.20% | 925 / 89.46% | 0 | 16.96 | 86.4 |
+| After | 1,790 / 26.84% | 732 / 70.79% | 0 | 12.73 | 86.4 |
+| Native Tesseract | 978 / 14.67% | 571 / 55.22% | 0 | 8.42 | 234.5 |
+
+The last comparison interleaved the Zig executables. The child RSS
+high-water mark accumulates across both, so 86.4 MiB describes the
+pair. Native uses the host process. The larger drop in default runtime
+on these five than on the development pages needs a controlled replay.
