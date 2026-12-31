@@ -143,6 +143,13 @@ decoding. To include the scanned Syriac line, set `KRAKEN_TEST_RESOURCES`
 to a local copy of [Kraken's test resources](https://github.com/mittagessen/kraken/tree/fafc2c5a9af7dc5b3911fc2af62df475cc29969a/tests/resources)
 containing `000236.png` and `000236.gt.txt` when running `python3 tests/cli.py`.
 
+### Microfilm on white pages
+
+For a dark film frame surrounded by pure white padding, page segmentation
+can measure the film borders within the exposure. Line boxes still refer
+to the original page. Frames with interrupted side bars may retain the
+padding, including cases where another card crosses the frame edge.
+
 ### Line preparation
 
 In single-line mode, an unrectified tall strip with repeated separated

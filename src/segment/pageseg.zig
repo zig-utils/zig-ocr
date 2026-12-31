@@ -13,6 +13,7 @@ const Image = @import("../image/Image.zig");
 const binarize = @import("../preprocess/binarize.zig");
 const deskew = @import("../preprocess/deskew.zig");
 const types = @import("types.zig");
+const film_frame = @import("../preprocess/film_frame.zig");
 
 pub const SegmentOptions = struct {
     mode: types.PageSegMode = .auto,
@@ -84,6 +85,19 @@ pub fn segment(allocator: std.mem.Allocator, img: Image.GrayImage, opts: Segment
 
     const aligned = try prepareDeskew(allocator, img, opts.auto_deskew);
     defer aligned.deinit(allocator);
+    if (film_frame.bounds(aligned.image)) |frame| {
+        const exposure = try aligned.image.crop(allocator, frame.x, frame.y, frame.w, frame.h);
+        defer exposure.deinit(allocator);
+        var result = try segmentAligned(allocator, exposure, opts);
+        result.width = img.width;
+        result.height = img.height;
+        for (result.lines) |*line| {
+            line.bbox.x += frame.x;
+            line.bbox.y += frame.y;
+            line.bbox = aligned.sourceBox(line.bbox);
+        }
+        return result;
+    }
     const result = try segmentAligned(allocator, aligned.image, opts);
     for (result.lines) |*line| line.bbox = aligned.sourceBox(line.bbox);
     return result;
