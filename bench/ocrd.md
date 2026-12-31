@@ -1647,3 +1647,73 @@ Hohberg 0009 at −1° gained two word errors despite seven fewer character
 errors. The changes are confined to the ornament and title, including
 an extra isolated vertical bar. Keep this case for testing separation
 of decorations from headings.
+
+## Isolated pairs below the stack threshold
+
+Two neighboring rows can overlap enough to measure less than 2.15
+times the median line height. On Hohberg 0009 the title and subtitle
+occupied 163 pixels against a median of 85. The gap had 93 ink pixels
+against peaks of 1,052 and 384. Compare the valley with the weaker
+peak, check for continuous stems and measure the vertical extent of
+ink in each column. Only test an original band as an isolated pair.
+Reapplying this test inside a previously split stack divided an
+ornament and raised errors from 346 to 369. The column check also
+avoids reading a sloping border above the Dannhauer 0121 heading,
+which cost 69 characters in an earlier trial.
+
+Of the same 75 inputs, 11 originals and three rotations changed.
+Score all affected originals against the unchanged full references,
+with the same reader settings as above.
+
+| Page | Character errors before / after | Word errors before / after |
+| --- | ---: | ---: |
+| Aepinus 0006 | 269 / 242 | 117 / 111 |
+| Ballenstedt 00003 | 439 / 430 | 130 / 127 |
+| Basilius 0008 | 435 / 420 | 238 / 238 |
+| Benner 0015 | 210 / 172 | 105 / 101 |
+| Euler 0031 | 278 / 195 | 85 / 70 |
+| Hohberg 0009 | 346 / 325 | 200 / 201 |
+| Hohberg 0601 | 1,195 / 1,159 | 544 / 541 |
+| Luther 0003 | 812 / 733 | 276 / 276 |
+| Osiander 0008 | 159 / 136 | 122 / 117 |
+| Pinder 0041 | 594 / 519 | 259 / 256 |
+| Rhegius 0014 | 259 / 235 | 126 / 125 |
+
+| Reader | CER (20,663 chars) | WER (3,310 words) | Exact | Seconds | Peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Before | 24.18% | 66.53% | 0 | 23.50 | 77.2 |
+| After | 22.10% | 65.35% | 0 | 24.79 | 70.4 |
+| Native Tesseract | 27.18% | 65.74% | 0 | 18.76 | 240.9 |
+
+These are single readings with cumulative child or native host peaks.
+Hohberg 0601 alone accounts for 1,053 of the 1,050 character lead
+over native. The selection depends on geometry changes and cannot
+establish a general lead. Of 425 reference lines, matches rose from
+369 to 380 at IoU 0.50 and 255 to 265 at 0.75. Detections rose from
+423 to 435.
+
+### Rotation and receipt regressions
+
+* Ballenstedt at ±1.5° saved 19 characters and one word combined.
+  Alberti at +1.5° cost six characters and five words. The newly read
+  last sentence and footer reduced errors on those lines from 46 to
+  12, but the unchanged noise below now aligns differently against
+  the page ending. Deskewing this view saved 20 characters and one word
+  compared with the previous deskewed reader.
+* Including that deskewed view, four of the 31 extra controls changed.
+  Character errors rose from 3,261 to 3,325 and word errors from 1,154
+  to 1,184. Heyden and Hohberg 0009 saved 41 and seven characters
+  respectively but cost one and four words. On the original Hohberg
+  title alone, character errors fell from 44 to 22 and word errors
+  from 11 to nine. The subtitle crop still includes left-margin noise.
+* Arnold 0114 at +1° cost 132 characters and 26 words. Reading the
+  right-column notes as four lines instead of two reduced errors from
+  188 to 109 characters against their own four annotations. The reader
+  emits the left column first while the reference switches columns
+  around the notes. Keep the page regression in the totals. The local
+  comparisons diagnose alignment effects only.
+* One of 1,786 KORIE fields changed. On IMG00402 the first product
+  code separated from the Korean text beneath it. Both lines are
+  visible and only the code is in the reference. Errors stayed at 40
+  characters and rose from eight to nine words. None of these changed
+  rotations, extra controls or receipt readings was exact.

@@ -27,8 +27,11 @@ settings and references on both sides of each comparison.
    edits across nine readings.
    [Paper edges and short labels](ocrd.md#paper-edges-and-short-labels)
    saved 186 edits on six originals. Hohberg 0011 now trails native by
-   77 edits. Separate the ornament from the heading on Hohberg 0009
-   (107 edits behind native) and check the two extra word errors at −1°.
+   77 edits. [Isolated pairs](ocrd.md#isolated-pairs-below-the-stack-threshold)
+   saved 430 edits across 11 originals. Recover reading order across
+   the inline notes on Arnold 0114 (+132 at +1° despite 79 fewer local
+   errors). Inspect the left edge of the subtitle and separate the
+   ornament from the heading on Hohberg 0009 (86 behind native).
    On Dannhauer 0113 the gap is 47. Check the merged lines
    beside the drop capital on Arnold 0010.
    Removing a calibration strip exposed a median-height dependency
