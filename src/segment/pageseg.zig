@@ -156,6 +156,7 @@ fn segmentAligned(allocator: std.mem.Allocator, img: Image.GrayImage, opts: Segm
     // Tighten each final line box to its ink bounds and apply proportional white padding
     // so split halves never clip tall stamped digits (`6703343`) or German umlauts.
     if (opts.mode != .sparse) {
+        try separateSlopingLines(allocator, bin, opts, &lines);
         const kept = try padDetectedLines(allocator, bin, opts, lines.items);
         lines.shrinkRetainingCapacity(kept);
     }
@@ -1455,7 +1456,24 @@ fn xyCutRecursive(
     try extractHorizontalProjectionLines(allocator, bin.*, x0, x1, y0, y1, opts, out);
 }
 
+// Bound each confirmed gap by the centers of its two neighboring
+// line bodies. The same interval must contain the gap in both side strips.
+const LocalGap = struct {
+    top: u32 = 0,
+    bottom: u32 = 0,
+
+    fn between(a: LineBody, b: LineBody) LocalGap {
+        return .{ .top = @intCast(a.center()), .bottom = @intCast(b.center()) };
+    }
+
+    fn first(gaps: []const LocalGap) ?usize {
+        for (gaps, 0..) |g, i| if (g.bottom != 0) return i;
+        return null;
+    }
+};
+
 const ProjectionRegion = struct {
+    gaps: ?[]LocalGap = null,
     bin: Image.GrayImage,
     x0: u32,
     x1: u32,
@@ -1510,6 +1528,10 @@ const LineBody = struct {
     fn separate(a: LineBody, b: LineBody, c: LineBody, rows: []u32, region: ProjectionRegion) bool {
         const left = a.valley(b, rows, region) orelse return false;
         const right = b.valley(c, rows, region) orelse return false;
+        if (region.gaps) |gaps| {
+            gaps[left] = LocalGap.between(a, b);
+            gaps[right] = LocalGap.between(b, c);
+        }
         rows[left] = 0;
         rows[right] = 0;
         return true;
@@ -1568,6 +1590,69 @@ fn separateLineBodies(rows: []u32, min_ink: u32, min_height: u32, region: Projec
         }
         first = prev;
         prev = body;
+    }
+}
+
+// A sloping paragraph can have no horizontal valley at all. Search
+// residual bands after conventional splits so local evidence cannot
+// move an existing boundary or change the median used to split stacks.
+fn separateSlopingLines(a: std.mem.Allocator, bin: Image.GrayImage, opts: SegmentOptions, lines: *std.ArrayList(types.TextLine)) !void {
+    const minimum = 3 * @as(usize, opts.min_line_height) + 2;
+    var max_h: usize = 0;
+    for (lines.items) |line| max_h = @max(max_h, line.bbox.h);
+    if (max_h < minimum) return;
+    const projection = try a.alloc(u32, max_h);
+    defer a.free(projection);
+    const gaps = try a.alloc(LocalGap, 3 * max_h);
+    defer a.free(gaps);
+    var index = lines.items.len;
+    while (index > 0) {
+        index -= 1;
+        const box = lines.items[index].bbox;
+        const h: usize = box.h;
+        const third = box.w / 3;
+        if (h < minimum or third < @max(1, opts.min_line_width)) continue;
+        const storage = gaps[0 .. 3 * h];
+        const local = projection[0..h];
+        // Start in the middle. Most boxes contain one line and need
+        // neither side projection.
+        for ([_]u32{ 1, 0, 2 }) |i| {
+            const x = box.x + i * third;
+            const part = storage[i * h ..][0..h];
+            @memset(part, .{});
+            for (local, 0..) |*v, dy| {
+                v.* = 0;
+                for (bin.row(box.y + @as(u32, @intCast(dy)))[x..][0..third]) |px| v.* += @intFromBool(px == 0);
+            }
+            separateLineBodies(local, @max(2, third / 110), opts.min_line_height, .{ .bin = bin, .x0 = x, .x1 = x + third, .y0 = box.y, .gaps = part });
+            if (LocalGap.first(part) == null) break;
+        } else {
+            // Two gaps establish a pitch. Both must progress across
+            // the page in the same direction, unlike a thickening stem.
+            var count: usize = 0;
+            var descending = false;
+            for (storage[h .. 2 * h], 0..) |gap, dy| {
+                if (gap.bottom == 0) continue;
+                const left = LocalGap.first(storage[gap.top..gap.bottom]) orelse continue;
+                const right = LocalGap.first(storage[2 * h + gap.top .. 2 * h + gap.bottom]) orelse continue;
+                const mid = dy - gap.top;
+                if (mid <= @min(left, right) or mid >= @max(left, right)) continue;
+                if (count > 0 and descending != (left < right)) {
+                    count = 0;
+                    break;
+                }
+                descending = left < right;
+                local[count] = @intCast(dy);
+                count += 1;
+            }
+            if (count < 2) continue;
+            const children = try lines.addManyAt(a, index + 1, count);
+            lines.items[index].bbox.h = local[0];
+            for (children, 0..) |*line, i| {
+                const end = if (i + 1 < count) local[i + 1] else box.h;
+                line.* = .{ .id = 0, .bbox = .{ .x = box.x, .y = box.y + local[i], .w = box.w, .h = end - local[i] }, .direction = opts.direction };
+            }
+        }
     }
 }
 
@@ -3034,5 +3119,39 @@ test "vector divider votes match scalar projections at both edges" {
         try std.testing.expectEqualSlices(u8, &expected, &votes);
         try std.testing.expectEqual(std.mem.max(u8, &expected), peak.count);
         try std.testing.expectEqual(peak.count, votes[peak.x]);
+    }
+}
+
+test "local projections separate sloping rows only with consistent drift" {
+    const a = std.testing.allocator;
+    for ([_]enum { rising, falling, chevron }{ .rising, .falling, .chevron }) |shape| {
+        var page = try Image.GrayImage.initFill(a, 940, 240, 245);
+        defer page.deinit(a);
+        for (0..900) |x| {
+            if (x % 30 >= 20) continue;
+            const offset = switch (shape) {
+                .rising => (899 - x) / 40,
+                .falling => x / 40,
+                .chevron => @min(x, 899 - x) / 20,
+            };
+            // A 22 px sweep fills the 12 px gaps in the full projection.
+            for (0..5) |i| {
+                const top = 20 + offset + i * 36;
+                for (top..top + 24) |y| page.set(@intCast(x + 20), @intCast(y), 15);
+            }
+        }
+        const seg = try segment(a, page, .{ .mode = .column });
+        defer seg.deinit(a);
+        if (shape == .chevron) {
+            // A repeated ornament has opposite drift at its two ends.
+            try std.testing.expectEqual(1, seg.lines.len);
+            continue;
+        }
+        try std.testing.expectEqual(5, seg.lines.len);
+        for (seg.lines, 0..) |line, i| {
+            const center = 43 + i * 36;
+            try std.testing.expect(line.bbox.w >= 890);
+            try std.testing.expect(line.bbox.y <= center and line.bbox.y + line.bbox.h > center);
+        }
     }
 }
