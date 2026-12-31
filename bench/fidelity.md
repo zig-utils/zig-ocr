@@ -20,11 +20,11 @@ settings and references on both sides of each comparison.
    [Matched line inputs](ocrd.md#binding-strokes-crossing-the-gutter)
    attribute 564 extra Zig errors to switching from polygons to detected
    rectangles on 77 paired lines. Finding a consistent gutter saved
-   342 page errors across Dannhauer 0121 and Meyfart 0022. Hohberg
-   0011 still loses 252 edits on rectangle inputs. Inspect its second
-   interrupted edge stroke after clearing the first one. On Dannhauer
-   0113 the two rules
-   around the heading survive as false lines. The top rule loses 94
+   342 page errors across Dannhauer 0121 and Meyfart 0022.
+   [Separating the crease](ocrd.md#separate-border-and-binding-crease)
+   saved 82 on Hohberg 0011, leaving a 242-edit gap to native.
+   Check its title, drop capital and the two false horizontal lines.
+   On Dannhauer 0113 the rules around the heading survive as false lines. The top rule loses 94
    occupied columns during straight-rule removal. Check stroke
    continuity before partial removal. Check the merged lines
    beside the drop capital on Arnold 0010.

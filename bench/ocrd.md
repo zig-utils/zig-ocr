@@ -1471,3 +1471,26 @@ for the three pages together. Eight more paired trials gave 0.831
 and 0.840 seconds, with median elapsed times of 1.193 and 1.138
 seconds. The search adds work on crowded edges. The host was under
 memory pressure and these timings do not establish a throughput gain.
+
+## Separate border and binding crease
+
+On Hohberg 0011, a neighboring page border near x = 25 concealed a
+broken binding crease around x = 185. After clearing the outer band,
+1,188 rows supported the crease. Bridging gaps up to the threshold
+window covered 3,509 of 3,797 rows. The first attempt at a second
+trace also fragmented a printed border on Dannhauer 0113, dropping
+matches at IoU 0.75 from 23 to 20. Requiring a separate corridor and
+its own sustained gutter restored the original ordered boxes there.
+
+Against `932e1da`, the 55 originals, six first TIFF controls, 11
+deskew checks and 30 rotated views retained their ordered layouts.
+Only Hohberg changed on the four additional pages. The detected count
+went from 46 to 45 for 46 annotated lines. Matches stayed at 39 at
+IoU 0.50 and increased from 30 to 31 at 0.75. Character errors fell
+from 795 to 713, and word errors fell from 378 to 353. Native still
+leads on this page with 471 character and 279 word errors.
+
+Across the four pages, CER went from 25.33% to 24.43%, WER from
+68.85% to 67.21%, with zero exact pages and no regressions. The two
+runs took 15.40 and 12.31 seconds with peaks of 75.6 and 76.2 MiB.
+These single timings on a busy host cannot establish a speedup.
