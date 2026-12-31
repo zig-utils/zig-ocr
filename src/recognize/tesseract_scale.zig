@@ -4,6 +4,8 @@ const GrayImage = @import("../image/Image.zig").GrayImage;
 
 // Leptonica's grayscale linear interpolator anchors the grid at the first
 // sample and truncates coordinates to sixteenths of a source pixel.
+const Sample = struct { u32, u32, u32 };
+
 const Axis = struct {
     last: u32,
     step: f32,
@@ -12,7 +14,7 @@ const Axis = struct {
         return .{ .last = src - 1, .step = @as(f32, @floatFromInt(16 * src)) / @as(f32, @floatFromInt(dst)) };
     }
 
-    fn at(self: Axis, index: usize) struct { u32, u32, u32 } {
+    fn at(self: Axis, index: usize) Sample {
         const pos: u32 = @intFromFloat(self.step * @as(f32, @floatFromInt(index)));
         const lo = @min(pos >> 4, self.last);
         return .{ lo, @min(lo + 1, self.last), pos & 15 };
@@ -27,15 +29,23 @@ pub fn linear(a: std.mem.Allocator, image: GrayImage, w: u32, h: u32) !GrayImage
     const double = h == 2 * image.height and w == 2 * image.width;
     const quadruple = h == 4 * image.height and w == 4 * image.width;
     const bias: u32 = if (double or quadruple) 0 else 128;
-    for (0..h) |y| {
-        const y0, const y1, const fy = ys.at(y);
-        const top = image.row(y0);
-        const bottom = image.row(y1);
-        for (out.rowMut(@intCast(y)), 0..) |*dest, x| {
-            const x0, const x1, const fx = xs.at(x);
-            const u = top[x0] * (16 - fx) + top[x1] * fx;
-            const v = bottom[x0] * (16 - fx) + bottom[x1] * fx;
-            dest.* = @intCast((u * (16 - fy) + v * fy + bias) >> 8);
+    // The same horizontal coordinates apply to every output row.
+    // Cache one strip at a time to keep scratch independent of line width.
+    var samples: [128]Sample = undefined;
+    var start: usize = 0;
+    while (start < w) : (start += samples.len) {
+        const strip = samples[0..@min(w - start, samples.len)];
+        for (strip, start..) |*sample, x| sample.* = xs.at(x);
+        for (0..h) |y| {
+            const y0, const y1, const fy = ys.at(y);
+            const top = image.row(y0);
+            const bottom = image.row(y1);
+            for (out.rowMut(@intCast(y))[start..][0..strip.len], strip) |*dest, sample| {
+                const x0, const x1, const fx = sample;
+                const u = top[x0] * (16 - fx) + top[x1] * fx;
+                const v = bottom[x0] * (16 - fx) + bottom[x1] * fx;
+                dest.* = @intCast((u * (16 - fy) + v * fy + bias) >> 8);
+            }
         }
     }
     return out;
@@ -253,4 +263,22 @@ test "anisotropic scaling rounds even at double or quadruple height" {
     const uniform = try linear(a, src, 16, 8);
     defer uniform.deinit(a);
     try std.testing.expectEqual(0, uniform.row(1)[0]);
+}
+
+test "fractional linear interpolation preserves horizontal phase across strips" {
+    const a = std.testing.allocator;
+    const src = try GrayImage.init(a, 161, 1);
+    defer src.deinit(a);
+    for (src.pixels, 0..) |*v, x| v.* = @intCast(x);
+    const scaled = try linear(a, src, 321, 3);
+    defer scaled.deinit(a);
+
+    // A unit ramp returns the rounded position after truncation to
+    // sixteenths. The final interval repeats the last source sample.
+    for (0..3) |y| {
+        for (scaled.row(@intCast(y)), 0..) |v, x| {
+            const position = 16 * x * src.width / scaled.width;
+            try std.testing.expectEqual(@min(src.width - 1, (position + 8) / 16), v);
+        }
+    }
 }
