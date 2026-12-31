@@ -13,6 +13,8 @@ const Image = @import("../image/Image.zig");
 const binarize = @import("../preprocess/binarize.zig");
 const deskew = @import("../preprocess/deskew.zig");
 const types = @import("types.zig");
+const Point = @import("../preprocess/dewarp.zig").Point;
+const sloping = @import("sloping.zig");
 const film_frame = @import("../preprocess/film_frame.zig");
 
 pub const SegmentOptions = struct {
@@ -33,12 +35,28 @@ pub const AlignedPage = struct {
         if (self.degrees != 0) self.image.deinit(a);
     }
 
+    fn sourcePoint(self: AlignedPage, point: Point) Point {
+        if (self.degrees == 0) return point;
+        const r = self.degrees * (std.math.pi / 180.0);
+        const w: f32 = @floatFromInt(self.image.width);
+        const h: f32 = @floatFromInt(self.image.height);
+        const dx = point.x - w / 2;
+        const dy = point.y - h / 2;
+        return .{ .x = std.math.clamp(@cos(r) * dx - @sin(r) * dy + w / 2, 0, w), .y = std.math.clamp(@sin(r) * dx + @cos(r) * dy + h / 2, 0, h) };
+    }
+
+    fn restore(self: AlignedPage, line: *types.TextLine, x: u32, y: u32) void {
+        line.bbox.x += x;
+        line.bbox.y += y;
+        line.bbox = self.sourceBox(line.bbox);
+        if (line.boundary) |points| for (points) |*pt| {
+            pt.* = self.sourcePoint(.{ .x = pt.x + @as(f32, @floatFromInt(x)), .y = pt.y + @as(f32, @floatFromInt(y)) });
+        };
+    }
+
     /// Inverse of the center rotation. Enclose all four corners, rounding outward.
     pub fn sourceBox(self: AlignedPage, box: types.BBox) types.BBox {
         if (self.degrees == 0) return box;
-        const r = self.degrees * (std.math.pi / 180.0);
-        const c = @cos(r);
-        const s = @sin(r);
         const w: f32 = @floatFromInt(self.image.width);
         const h: f32 = @floatFromInt(self.image.height);
         var x0 = w;
@@ -47,10 +65,9 @@ pub const AlignedPage = struct {
         var y1: f32 = 0;
         for ([_]u32{ box.x, box.x + box.w }) |x| {
             for ([_]u32{ box.y, box.y + box.h }) |y| {
-                const dx = @as(f32, @floatFromInt(x)) - w / 2;
-                const dy = @as(f32, @floatFromInt(y)) - h / 2;
-                const px = c * dx - s * dy + w / 2;
-                const py = s * dx + c * dy + h / 2;
+                const point = self.sourcePoint(.{ .x = @floatFromInt(x), .y = @floatFromInt(y) });
+                const px = point.x;
+                const py = point.y;
                 x0 = @min(x0, px);
                 x1 = @max(x1, px);
                 y0 = @min(y0, py);
@@ -91,15 +108,11 @@ pub fn segment(allocator: std.mem.Allocator, img: Image.GrayImage, opts: Segment
         var result = try segmentAligned(allocator, exposure, opts);
         result.width = img.width;
         result.height = img.height;
-        for (result.lines) |*line| {
-            line.bbox.x += frame.x;
-            line.bbox.y += frame.y;
-            line.bbox = aligned.sourceBox(line.bbox);
-        }
+        for (result.lines) |*line| aligned.restore(line, frame.x, frame.y);
         return result;
     }
     const result = try segmentAligned(allocator, aligned.image, opts);
-    for (result.lines) |*line| line.bbox = aligned.sourceBox(line.bbox);
+    for (result.lines) |*line| aligned.restore(line, 0, 0);
     return result;
 }
 
@@ -172,7 +185,10 @@ fn segmentAligned(allocator: std.mem.Allocator, img: Image.GrayImage, opts: Segm
             }
         }.before);
     }
-    for (lines.items, 0..) |*l, i| l.id = @intCast(i);
+    for (lines.items, 0..) |*l, i| {
+        l.id = @intCast(i);
+        if (l.boundary) |points| sloping.fit(points, &l.bbox, bin.height);
+    }
 
     return .{
         .width = seg_src.width,
@@ -1691,6 +1707,7 @@ fn separateSlopingLines(a: std.mem.Allocator, bin: Image.GrayImage, opts: Segmen
             // the page in the same direction, unlike a thickening stem.
             var count: usize = 0;
             var descending = false;
+            var displacement: f32 = 0;
             var last_left: usize = 0;
             var last_right: usize = 0;
             for (storage[h .. 2 * h], 0..) |gap, dy| {
@@ -1704,12 +1721,16 @@ fn separateSlopingLines(a: std.mem.Allocator, bin: Image.GrayImage, opts: Segmen
                     break;
                 }
                 descending = left < right;
+                displacement += @as(f32, @floatFromInt(right)) - @as(f32, @floatFromInt(left));
                 last_left = gap.top + left;
                 last_right = gap.top + right;
                 local[count] = @intCast(dy);
                 count += 1;
             }
             if (count < 2) continue;
+            // The centers of the outer strips are two thirds of a
+            // paragraph width apart. Fit one slope to all accepted gaps.
+            const slope = displacement / @as(f32, @floatFromInt(2 * third * count));
             const pitch = local[count - 1] - local[count - 2];
             const next = local[count - 1] +| pitch;
             const closing = if (next < h) closingLine(bin, box, last_left, last_right, pitch, opts, local[count..]) else null;
@@ -1724,6 +1745,18 @@ fn separateSlopingLines(a: std.mem.Allocator, bin: Image.GrayImage, opts: Segmen
                 line.* = .{ .id = 0, .bbox = .{ .x = box.x, .y = box.y + local[i], .w = box.w, .h = end - local[i] }, .direction = opts.direction };
             }
             if (closing) |tail| children[children.len - 1].bbox = tail;
+            const run = lines.items[index..][0 .. count + 1];
+            const left_x: f32 = @floatFromInt(box.x);
+            const right_x: f32 = @floatFromInt(box.x + box.w);
+            const rise = slope * (right_x - left_x) * 0.5;
+            for (run, 0..) |*line, i| {
+                if (closing != null and i == count) break;
+                const b = line.bbox;
+                const top = @as(f32, @floatFromInt(b.y)) + if (i == 0) @abs(rise) else 0;
+                const bottom = @as(f32, @floatFromInt(b.y + b.h)) - if (i == count) @abs(rise) else 0;
+                if (bottom - top < @as(f32, @floatFromInt(opts.min_line_height))) continue;
+                line.boundary = try a.dupe(Point, &.{ .{ .x = left_x, .y = top - rise }, .{ .x = right_x, .y = top + rise }, .{ .x = right_x, .y = bottom + rise }, .{ .x = left_x, .y = bottom - rise } });
+            }
         }
     }
 }
@@ -3270,4 +3303,35 @@ test "a continuous stem below a sloping row is not a closing line" {
     for (80..145) |y| @memset(page.rowMut(@intCast(y))[20..60], 0);
     var scratch: [150]u32 = undefined;
     try std.testing.expect(closingLine(page, .{ .x = 0, .y = 0, .w = 300, .h = 150 }, 70, 80, 40, .{}, &scratch) == null);
+}
+
+test "sloping paragraph owns each boundary through partial allocation and frame translation" {
+    const a = std.testing.allocator;
+    var mask = try Image.GrayImage.initFill(a, 300, 130, 255);
+    defer mask.deinit(a);
+    for (0..300) |x| for (0..4) |i| {
+        const top = i * 30 + x / 20;
+        for (top..top + 20) |y| mask.set(@intCast(x), @intCast(y), 0);
+    };
+    try std.testing.checkAllAllocationFailures(a, struct {
+        fn run(alloc: std.mem.Allocator, img: Image.GrayImage) !void {
+            var lines: std.ArrayList(types.TextLine) = .empty;
+            defer {
+                for (lines.items) |l| l.deinit(alloc);
+                lines.deinit(alloc);
+            }
+            try lines.append(alloc, .{ .id = 0, .bbox = .{ .x = 0, .y = 0, .w = 300, .h = 124 } });
+            try separateSlopingLines(alloc, img, .{}, &lines);
+            try std.testing.expectEqual(4, lines.items.len);
+            const page = AlignedPage{ .image = img };
+            for (lines.items) |*l| {
+                const p = l.boundary orelse return error.MissingBoundary;
+                try std.testing.expect(p[1].y > p[0].y);
+                const before = p[0];
+                page.restore(l, 13, 19);
+                try std.testing.expectEqual(before.x + 13, p[0].x);
+                try std.testing.expectEqual(before.y + 19, p[0].y);
+            }
+        }
+    }.run, .{mask});
 }

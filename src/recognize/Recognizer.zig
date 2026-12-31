@@ -11,6 +11,7 @@ const binarize = @import("../preprocess/binarize.zig");
 const dewarp = @import("../preprocess/dewarp.zig");
 const card_strip = @import("../preprocess/card_strip.zig");
 const seg_types = @import("../segment/types.zig");
+const sloping = @import("../segment/sloping.zig");
 const pageseg = @import("../segment/pageseg.zig");
 const blla = @import("../segment/blla.zig");
 const Network = @import("../model/Network.zig").Network;
@@ -4257,9 +4258,11 @@ fn projectWordBoxes(
 
 fn processLine(a: std.mem.Allocator, models: []const *const Network, work: Image.GrayImage, line: seg_types.TextLine, idx: usize, opts: ReadOptions, soft: ?Image.GrayImage, raw: ?Image.GrayImage) !?LineReading {
     const b = line.bbox;
-    const whole = line.baseline == null and b.x == 0 and b.y == 0 and b.w == work.width and b.h == work.height;
+    const whole = line.baseline == null and line.boundary == null and b.x == 0 and b.y == 0 and b.w == work.width and b.h == work.height;
     const cropped = if (line.baseline) |bl|
         try dewarp.dewarpBaseline(a, work, bl, @as(f32, @floatFromInt(b.h)) * 0.72, @as(f32, @floatFromInt(b.h)) * 0.28, opts.target_height)
+    else if (line.boundary) |points|
+        try sloping.crop(a, work, points, b)
     else if (whole) work else try work.crop(a, b.x, b.y, b.w, b.h);
     defer if (!whole) cropped.deinit(a);
     if (opts.mode == .line or opts.preprocess != .none)
@@ -4441,7 +4444,10 @@ pub fn recognizeImage(
     for (0..n_lines) |idx| {
         var lr = line_results[idx] orelse continue;
         lr.bbox = aligned.sourceBox(lr.bbox);
-        for (lr.words) |*word| word.bbox = aligned.sourceBox(word.bbox);
+        for (lr.words) |*word| {
+            if (seg.lines[idx].boundary) |points| sloping.bounds(points, &word.bbox, work.height);
+            word.bbox = aligned.sourceBox(word.bbox);
+        }
         try final_lines_list.append(allocator, lr);
         line_results[idx] = null;
         if (lr.raw_text.len > 0) {
