@@ -915,3 +915,33 @@ WER versus 21.06% and 68.87% native. Neither engine produced an exact
 page. Zig took 2.88 and 3.24 s with 49.1 and 50.6 MiB peaks. Native
 took 3.35 s with a 147.6 MiB host process peak. This completes the
 middle TIFF sample. These two scans now enter development.
+
+### Marginal ink across word spaces
+
+Commit ec9c45f measures the support of small marks separately from a
+neighboring word. It retains a wider grouping for fields and detached
+punctuation. A single tighter gap threshold removed an ellipsis on
+Bebel 0176 and was rejected. The final version kept the Bebel boxes.
+
+Across 55 development scans, 322 of 1,854 boxes changed. Matches to
+1,945 annotations rose from 1,535 to 1,550 at IoU 0.50 and from 868 to
+922 at 0.75. No page lost matches at either threshold. Run the automatic
+reader without deskew on **all 48 pages whose boxes changed**, with the
+same model and settings as above. These are paired development results.
+
+| Metric | Before | After | Pages improved / tied / worse |
+|---|---:|---:|---:|
+| Character edits over 73,634 | 22,287 (30.27%) | 21,831 (29.65%) | 39 / 3 / 6 |
+| Word edits over 12,353 | 9,116 (73.80%) | 9,007 (72.91%) | 32 / 9 / 7 |
+| Exact pages | 0 | 0 | 0 / 48 / 0 |
+| Total reader seconds | 143.16 | 152.31 | |
+| Peak child MiB | 80.0 | 80.0 | |
+
+The six character regressions were Estor (+11), Boeschenstain (+7),
+Heyden (+5), Reinkingk 0151 (+5), Trota (+3) and Basilius (+2).
+Inspection of the crop edges on all nine pages with either metric worse
+showed specks, margin rules and background. No missing word was apparent.
+On Estor, two trims removed only one or two ink pixels, yet changed
+readings within the retained words. Investigate input alignment sensitivity.
+The gain of 456 net edits includes all 33 extra errors on those six pages.
+See also [held-out Korean receipt fields](korie.md#marginal-specks-near-word-spaces).

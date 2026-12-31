@@ -187,3 +187,22 @@ both revisions. Zig had 454 character edits (25.14%), 253 word edits
 crops were scored. Seconds and peak MiB were 14.47 and 25.4 before,
 16.01 and 23.4 after, and 5.61 and 59.2 for native. These measurements
 come from a shared host. Offsets 4, 6, 7 and 9 remain unused.
+
+## Marginal specks near word spaces
+
+The grouping change after 68ca76e moved boxes on seven of 1,095
+development fields across offsets 0, 5, 8, 3, 1 and 2. Re-reading those
+fields gave the same total of 151 character errors. Two fields gained
+one character error each, two lost one each, and word errors fell by one.
+Neither reader produced an exact field among the seven. The two regressions
+involved a two-pixel speck and a chain of small specks at the right edge.
+The crop change also changes the network's input width and alignment.
+
+Offset 4 was held out until this version was built. Use the same model,
+archive and auto reader as above. All 172 fields across 64 receipts were
+included. Every receipt score was unchanged. Zig had 711 edits over
+1,869 characters (38.04% CER), 281 word errors over 340 words (82.65% WER)
+and 35 exact fields. Native had 1,145 edits (61.26% CER), 421 word errors
+(123.82% WER) and 18 exact fields. Zig took 23.35 and 18.71 s with 29.8
+and 33.2 MiB peaks. Native took 3.02 s with a 63.6 MiB host process peak.
+Host load varied. Offsets 6, 7 and 9 remain unused.

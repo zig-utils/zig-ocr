@@ -4,13 +4,14 @@ This work uses independent scans and tensor comparisons. Keep the
 [636-scan evaluation](scans.md) separate. Use the same image files, model,
 settings and references on both sides of each comparison.
 
-## Priorities after recovering shaded paper
+## Priorities after tightening line margins
 
-1. **Horizontal crop support.** On [Vespucci and Wecker](ocrd.md#crop-diagnostics-on-vespucci-and-wecker)
-   replacing the horizontal bounds alone removed 136 character errors.
-   Separate specks across word spaces without losing detached punctuation
-   or field labels. On [Pistoris](ocrd.md#shaded-paper), 595 remaining
-   edits include two false detections on the top edge of the shadow.
+1. **Skew and merged paragraphs.** Boeschenstain 0002 falls from 2,779
+   edits to 808 with deskew. Recheck the projection objective on pages
+   with dark scanner frames before changing any defaults. On [Pistoris](ocrd.md#shaded-paper)
+   two false detections remain on the top edge of the shadow.
+   [Tighter margins](ocrd.md#marginal-ink-across-word-spaces) saved 456
+   net character edits but exposed recognition sensitivity to small shifts.
    [Reinkingk 0151](ocrd.md#marginal-notes-on-reinkingk) improved from
    1,044 to 896 edits versus 588 native. Check where its body lines merge.
    On [Praetorius 0132](ocrd.md#interrupted-rules-and-short-lines)
