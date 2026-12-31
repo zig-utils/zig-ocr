@@ -873,6 +873,10 @@ fn compressWideWhitespaceGaps(allocator: std.mem.Allocator, img: Image.GrayImage
     return out;
 }
 
+fn stripQuality(contrast: f64, has_ink: bool) u8 {
+    return @intFromFloat(std.math.clamp(contrast * 0.6 + (if (has_ink) @as(f64, 30.0) else @as(f64, 0.0)), 0.0, 100.0));
+}
+
 fn normalizeAndTrim(allocator: std.mem.Allocator, img: Image.GrayImage, target_height: u32, compress_gaps: bool) !struct { image: Image.GrayImage, quality: u8 } {
     const flat = try flattenAndNormalize(allocator, img);
     const norm = flat.image;
@@ -917,7 +921,7 @@ fn normalizeAndTrim(allocator: std.mem.Allocator, img: Image.GrayImage, target_h
     const pad_x: u32 = @max(18, @as(u32, @intFromFloat(@as(f64, @floatFromInt(compact.height)) * 0.16)));
     const padded = try compact.pad(allocator, pad_x, pad_y, pad_x, pad_y, 255);
 
-    const quality: u8 = @intFromFloat(std.math.clamp(contrast * 0.6 + (if (first_x != null) @as(f64, 30.0) else @as(f64, 0.0)), 0.0, 100.0));
+    const quality = stripQuality(contrast, first_x != null);
 
     if (target_height > 0 and padded.height > target_height) {
         defer padded.deinit(allocator);
@@ -1445,6 +1449,101 @@ test "printed label requires two aligned isolated dots with adjacent lettering a
     }
 }
 
+// Strong, regularly printed fields can already have the context needed
+// by the recognizer. Padding a second time reduces the pitch at model
+// height. A faint cross stroke can then share a column with its stem.
+fn spacedField(img: Image.GrayImage) ?f64 {
+    const w = img.width;
+    const h = img.height;
+    if (h < 18 or w < 2 * h) return null;
+    const low = img.percentile(1);
+    if (low > 95) return null;
+    const high = img.percentile(90);
+    if (high - low < 128) return null;
+    const mid: u8 = @intFromFloat(@ceil((high + low) / 2));
+
+    // Allow isolated specks outside the cap line, not an adjacent row.
+    var top = h;
+    var bottom: u32 = 0;
+    var outside: u32 = 0;
+    var trailing: u32 = 0;
+    for (0..h) |y| {
+        var ink: u32 = 0;
+        for (img.row(@intCast(y))) |pixel| ink += @intFromBool(pixel < mid);
+        if (ink * 24 < w) {
+            if (top == h) outside += ink else trailing += ink;
+            continue;
+        }
+        // Two rows with matching pitches still need band isolation.
+        if (ink * 4 >= 3 * w or (bottom != 0 and bottom < y)) return null;
+        top = @min(top, @as(u32, @intCast(y)));
+        bottom = @intCast(y + 1);
+        trailing = 0;
+    }
+    const cap = bottom -| top;
+    if (2 * cap < h or 6 * @min(top, h - bottom) < cap or
+        100 * @as(u64, outside + trailing) > cap * cap) return null;
+
+    // A dotted rule or neighboring mark beyond the first or last
+    // impression can look like punctuation after resampling.
+    const gutter = cap / 8;
+    for (top..bottom) |y| {
+        const row = img.row(@intCast(y));
+        for (row[0..gutter], row[w - gutter ..]) |left, right| {
+            if (@min(left, right) < mid) return null;
+        }
+    }
+
+    // Measure the advance from occupied columns. Join a narrow detached
+    // piece only if both pieces still fit inside one glyph.
+    const Run = struct {
+        start: u32,
+        end: u32,
+
+        fn center(run: @This()) f32 {
+            return @as(f32, @floatFromInt(run.start + run.end)) / 2;
+        }
+    };
+    var cells: [24]Run = undefined;
+    var count: usize = 0;
+    var start: u32 = 0;
+    for (0..w + 1) |i| {
+        const x: u32 = @intCast(i);
+        var ink: u32 = 0;
+        if (x < w) {
+            for (top..bottom) |y| ink += @intFromBool(img.at(x, @intCast(y)) < mid);
+        }
+        if (ink * 6 >= cap) continue;
+        if (start < x) {
+            if (count > 0) {
+                const prev = cells[count - 1];
+                if (5 * (start - prev.end) < cap and 4 * (x - prev.start) <= 3 * cap) {
+                    count -= 1;
+                    start = prev.start;
+                }
+            }
+            if (count == cells.len) return null;
+            cells[count] = .{ .start = start, .end = x };
+            count += 1;
+        }
+        start = x + 1;
+    }
+    if (count < 4) return null;
+    const first = cells[0].center();
+    const last = cells[count - 1].center();
+    const pitch = (last - first) / @as(f32, @floatFromInt(count - 1));
+    const height: f32 = @floatFromInt(cap);
+    if (pitch * 2 < height or pitch > height or first > pitch or
+        @as(f32, @floatFromInt(w)) - last > pitch) return null;
+    for (cells[0..count], 0..) |cell, i| {
+        const width: f32 = @floatFromInt(cell.end - cell.start);
+        if (4 * width < pitch or width > pitch) return null;
+        const expected = first + pitch * @as(f32, @floatFromInt(i));
+        if (6 * @abs(cell.center() - expected) > pitch) return null;
+    }
+    return high - low;
+}
+
 /// Full archival card-strip preprocessing pipeline.
 pub fn cleanCardStrip(allocator: std.mem.Allocator, src: Image.GrayImage, opts: Options) !CleanResult {
     if (isSliver(src.width, src.height, opts.min_crop_width, opts.min_aspect_ratio)) {
@@ -1472,6 +1571,31 @@ pub fn cleanCardStrip(allocator: std.mem.Allocator, src: Image.GrayImage, opts: 
         cur.deinit(allocator);
         cur = next;
         trimmed_right_rule = true;
+    }
+
+    // Repeated feet can cover more than half a row without forming
+    // a continuous rule. Check the grid before masking that row.
+    if (spacedField(cur)) |contrast| {
+        if (opts.suppress_dotted_baseline) suppressDottedBaseline(&cur, bg);
+        const height = cur.height;
+        if (opts.target_height > 0 and height > opts.target_height) {
+            const width = @max(1, (cur.width * opts.target_height + height / 2) / height);
+            const scaled = try cur.resizeLanczos3(allocator, width, opts.target_height);
+            cur.deinit(allocator);
+            cur = scaled;
+        }
+        return .{
+            .ok = true,
+            .reason = .none,
+            .image = cur,
+            .orig_w = src.width,
+            .orig_h = src.height,
+            .out_w = cur.width,
+            .out_h = cur.height,
+            .band_y0 = 0,
+            .band_y1 = height,
+            .quality_score = stripQuality(contrast, true),
+        };
     }
 
     maskHorizontalBars(&cur, bg);
@@ -1925,4 +2049,59 @@ test "right divider: cut at the outer edge of a slanted rule after a tall letter
     defer clipped.deinit(a);
     try std.testing.expectEqual(482, clipped.width);
     try std.testing.expectEqual(25, clipped.at(342, 120));
+}
+
+test "a single row of evenly spaced impressions keeps its existing margins and faint strokes" {
+    const a = std.testing.allocator;
+    for ([_]u32{ 1, 2 }) |scale| {
+        var img = try Image.GrayImage.initFill(a, 180 * scale, 60 * scale, 239);
+        defer img.deinit(a);
+        for (0..6) |i| {
+            const x = (i * 30 + 5) * scale;
+            for (10 * scale..50 * scale) |y| {
+                const row = img.rowMut(@intCast(y));
+                @memset(row[x..][0 .. 5 * scale], 25);
+                @memset(row[x + 15 * scale ..][0 .. 5 * scale], 25);
+                if (y < 14 * scale or y >= 46 * scale) @memset(row[x..][0 .. 20 * scale], 25);
+                if (i == 2 and y == 35 * scale) @memset(row[x..][0 .. 20 * scale], 144);
+            }
+        }
+        const cleaned = try cleanCardStrip(a, img, .{});
+        defer cleaned.image.?.deinit(a);
+        try std.testing.expectEqual(img.height, cleaned.out_h);
+        try std.testing.expectEqual(img.width, cleaned.out_w);
+        try std.testing.expectEqualSlices(u8, img.pixels, cleaned.image.?.pixels);
+    }
+}
+
+test "regular spacing alone cannot establish a clean single field" {
+    const a = std.testing.allocator;
+    var img = try Image.GrayImage.initFill(a, 210, 60, 240);
+    defer img.deinit(a);
+    for (0..7) |i| {
+        for (10..50) |y| @memset(img.rowMut(@intCast(y))[i * 30 + 8 ..][0..14], 40);
+    }
+    try std.testing.expect(spacedField(img) != null);
+    const clipped = try img.crop(a, 0, 9, img.width, 51);
+    defer clipped.deinit(a);
+    try std.testing.expect(spacedField(clipped) == null);
+    const reduced = try cleanCardStrip(a, img, .{ .target_height = 48 });
+    defer reduced.image.?.deinit(a);
+    try std.testing.expectEqual(48, reduced.out_h);
+
+    @memset(img.rowMut(5)[20..190], 40);
+    try std.testing.expect(spacedField(img) == null);
+    @memset(img.rowMut(5), 240);
+    for (0..2) |side| {
+        const x: u32 = if (side == 0) 3 else img.width - 4;
+        img.rowMut(47)[x] = 60;
+        try std.testing.expect(spacedField(img) == null);
+        img.rowMut(47)[x] = 240;
+    }
+    var stacked = try img.clone(a);
+    defer stacked.deinit(a);
+    for (26..34) |y| @memset(stacked.rowMut(@intCast(y)), 240);
+    try std.testing.expect(spacedField(stacked) == null);
+    for (10..50) |y| @memset(img.rowMut(@intCast(y))[68..82], 240);
+    try std.testing.expect(spacedField(img) == null);
 }
