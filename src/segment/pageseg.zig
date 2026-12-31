@@ -220,17 +220,19 @@ fn segmentAligned(allocator: std.mem.Allocator, img: Image.GrayImage, opts: Segm
         lines.deinit(allocator);
     }
 
+    var drawings: std.ArrayList(types.BBox) = .empty;
+    defer drawings.deinit(allocator);
     var card_gap: ?u32 = null;
     switch (opts.mode) {
         .block, .column => {
-            try extractHorizontalProjectionLines(allocator, bin, 0, bin.width, 0, bin.height, opts, &lines);
+            try extractHorizontalProjectionLines(allocator, bin, 0, bin.width, 0, bin.height, opts, .{ .lines = &lines });
         },
         .sparse => {
             try extractSparseComponentLines(allocator, bin, opts, &lines);
         },
         .auto, .multi => {
             card_gap = film_frame.compactCardGap(seg_src, bin);
-            try xyCutRecursive(allocator, &bin, 0, bin.width, 0, bin.height, 0, opts, &lines);
+            try xyCutRecursive(allocator, &bin, 0, bin.width, 0, bin.height, 0, opts, .{ .lines = &lines, .drawings = if (opts.mode == .auto) &drawings else null });
             if (opts.mode == .multi) {
                 try extractSparseComponentLines(allocator, bin, opts, &lines);
             }
@@ -251,6 +253,24 @@ fn segmentAligned(allocator: std.mem.Allocator, img: Image.GrayImage, opts: Segm
     if (opts.mode != .sparse) {
         try separateSlopingLines(allocator, bin, opts, &lines);
         if (slope == 0 and opts.mode != .multi) try suppressInterlineNoise(allocator, seg_src, bin, &lines);
+        // Keep the original projection, pitch and neighboring ink samples
+        // until splitting and noise detection finish. Discard only lines
+        // contained in a drawing, before padding enters adjacent rows.
+        if (drawings.items.len != 0) {
+            var count: usize = 0;
+            for (lines.items) |line| {
+                for (drawings.items) |box| {
+                    if (containsBox(box, line.bbox)) {
+                        line.deinit(allocator);
+                        break;
+                    }
+                } else {
+                    lines.items[count] = line;
+                    count += 1;
+                }
+            }
+            lines.shrinkRetainingCapacity(count);
+        }
         // Recorded runs are in the original, unsheared coordinate system.
         const kept = try padDetectedLines(allocator, bin, opts, lines.items, if (slope == 0) erased.items else &.{});
         lines.shrinkRetainingCapacity(kept);
@@ -1688,6 +1708,11 @@ test "row projection agrees with scalar counts across unaligned spans and tails"
     }
 }
 
+const ProjectionOutput = struct {
+    lines: *std.ArrayList(types.TextLine),
+    drawings: ?*std.ArrayList(types.BBox) = null,
+};
+
 fn xyCutRecursive(
     allocator: std.mem.Allocator,
     bin: *Image.GrayImage,
@@ -1697,7 +1722,7 @@ fn xyCutRecursive(
     y1: u32,
     depth: u32,
     opts: SegmentOptions,
-    out: *std.ArrayList(types.TextLine),
+    out: ProjectionOutput,
 ) anyerror!void {
     if (x1 <= x0 + opts.min_line_width or y1 <= y0 + opts.min_line_height) return;
 
@@ -2412,6 +2437,111 @@ fn separateSlopingLines(a: std.mem.Allocator, bin: Image.GrayImage, opts: Segmen
     }
 }
 
+// A woodcut can have many projection valleys, just like a paragraph.
+// Test whether one connected drawing spans the valleys. Flood only
+// components crossing the middle row, storing one bit per candidate
+// pixel and keeping only pending horizontal spans on the stack.
+const DrawingFlood = struct {
+    const Run = struct { y: u32, left: u32, right: u32 };
+    bin: Image.GrayImage,
+    x0: u32,
+    y0: u32,
+    width: u32,
+    height: u32,
+    seen: std.bit_set.Dynamic,
+    stack: std.ArrayList(Run) = .empty,
+
+    fn rowAt(self: *const DrawingFlood, y: u32) []const u8 {
+        return self.bin.row(self.y0 + y)[self.x0..][0..self.width];
+    }
+
+    fn scan(self: *DrawingFlood, a: std.mem.Allocator, y: u32, left: u32, right: u32) !void {
+        const row = self.rowAt(y);
+        const offset = @as(usize, y) * self.width;
+        var x = left;
+        while (x < right) {
+            if (row[x] != 0 or self.seen.isSet(offset + x)) {
+                x += 1;
+                continue;
+            }
+            // A run is always marked in full when it is first reached.
+            var l = x;
+            while (l > 0 and row[l - 1] == 0) l -= 1;
+            while (x < self.width and row[x] == 0) x += 1;
+            self.seen.setRangeValue(.{ .start = offset + l, .end = offset + x }, true);
+            try self.stack.append(a, .{ .y = y, .left = l, .right = x });
+        }
+    }
+
+    fn dominant(self: *DrawingFlood, a: std.mem.Allocator, total: u64) !bool {
+        var left = self.width;
+        var right: u32 = 0;
+        var top = self.height;
+        var bottom: u32 = 0;
+        var area: u64 = 0;
+        var turns: usize = 0;
+        while (self.stack.pop()) |run| {
+            const y = run.y;
+            const l = run.left;
+            const r = run.right;
+            area += r - l;
+            top = @min(top, y);
+            bottom = @max(bottom, y + 1);
+            left = @min(left, l);
+            right = @max(right, r);
+            // A run endpoint continuing straight down from the previous
+            // scanline adds no turn. Frames and grids have long straight edges.
+            if (y > 0) {
+                const row = self.rowAt(y - 1);
+                if (l > 0 and row[l - 1] == row[l]) turns += 1;
+                if (r < self.width and row[r - 1] == row[r]) turns += 1;
+            }
+            for ([_]u32{ y -% 1, y + 1 }) |ny| {
+                if (ny < self.height) try self.scan(a, ny, l -| 1, @min(r + 1, self.width));
+            }
+        }
+        const width = right - left;
+        const height = bottom - top;
+        return height * 8 >= 7 * self.height and width * 3 >= @max(self.height, self.width) and area * 3 >= total * 2 and turns > 2 * (width + height);
+    }
+};
+
+fn isDrawing(a: std.mem.Allocator, bin: Image.GrayImage, x0: u32, y0: u32, w: u32, h: u32, total: u64) !bool {
+    var flood = DrawingFlood{ .bin = bin, .x0 = x0, .y0 = y0, .width = w, .height = h, .seen = try std.bit_set.Dynamic.initEmpty(a, @as(usize, w) * h) };
+    defer flood.seen.deinit(a);
+    defer flood.stack.deinit(a);
+    for (0..w) |x| {
+        try flood.scan(a, h / 2, @intCast(x), @intCast(x + 1));
+        if (flood.stack.items.len != 0 and try flood.dominant(a, total)) return true;
+    }
+    return false;
+}
+
+fn findDrawings(a: std.mem.Allocator, region: ProjectionRegion, rows: []const u32, min_ink: u32, min_height: u32, drawings: *std.ArrayList(types.BBox)) !void {
+    const width = region.x1 - region.x0;
+    // Skip line-sized bands. Wide, shallow engravings and tall plates
+    // share the same connectivity test.
+    const minimum = @as(usize, min_height) * 16;
+    if (rows.len < minimum) return;
+    var i: usize = 0;
+    while (i < rows.len) {
+        if (rows[i] < min_ink) {
+            i += 1;
+            continue;
+        }
+        const start = i;
+        var total: u64 = 0;
+        while (i < rows.len and rows[i] >= min_ink) : (i += 1) {
+            total += rows[i];
+        }
+        const h = i - start;
+        if (h < minimum) continue;
+        if (try isDrawing(a, region.bin, region.x0, @intCast(region.y0 + start), width, @intCast(h), total)) {
+            try drawings.append(a, .{ .x = region.x0, .w = width, .y = @intCast(region.y0 + start), .h = @intCast(h) });
+        }
+    }
+}
+
 fn extractHorizontalProjectionLines(
     allocator: std.mem.Allocator,
     bin: Image.GrayImage,
@@ -2420,8 +2550,9 @@ fn extractHorizontalProjectionLines(
     y0: u32,
     y1: u32,
     opts: SegmentOptions,
-    out: *std.ArrayList(types.TextLine),
+    result: ProjectionOutput,
 ) !void {
+    const out = result.lines;
     const h = y1 - y0;
     const row_ink = try allocator.alloc(u32, h);
     defer allocator.free(row_ink);
@@ -2433,6 +2564,7 @@ fn extractHorizontalProjectionLines(
 
     const min_ink: u32 = @max(2, (x1 - x0) / 110);
     const region = ProjectionRegion{ .bin = bin, .x0 = x0, .x1 = x1, .y0 = y0 };
+    if (result.drawings) |d| try findDrawings(allocator, region, row_ink, min_ink, opts.min_line_height, d);
     separateLineBodies(row_ink, min_ink, opts.min_line_height, region);
     const initial = out.items.len;
     var dy: u32 = 0;
@@ -2961,7 +3093,7 @@ fn padDetectedLines(allocator: std.mem.Allocator, bin: Image.GrayImage, opts: Se
 fn projectColumn(allocator: std.mem.Allocator, bin: Image.GrayImage, opts: SegmentOptions, a: u32, b: u32, top: u32, bottom: u32) !std.ArrayList(types.TextLine) {
     var column: std.ArrayList(types.TextLine) = .empty;
     errdefer column.deinit(allocator);
-    try extractHorizontalProjectionLines(allocator, bin, @min(a, b), @max(a, b), top, bottom, opts, &column);
+    try extractHorizontalProjectionLines(allocator, bin, @min(a, b), @max(a, b), top, bottom, opts, .{ .lines = &column });
     if (column.items.len >= 3) try splitMergedDoubleLines(allocator, bin, opts, &column);
     const kept = try padDetectedLines(allocator, bin, opts, column.items, &.{});
     column.shrinkRetainingCapacity(kept);
@@ -3531,13 +3663,13 @@ test "projection preserves expanding margins and counts the final row at the rul
         @memset(page.rowMut(@intCast(y))[x..][0..170], 0);
         page.rowMut(@intCast(y))[0] = 0;
     }
-    try extractHorizontalProjectionLines(a, page, 5, 219, 2, 14, .{}, &lines);
+    try extractHorizontalProjectionLines(a, page, 5, 219, 2, 14, .{}, .{ .lines = &lines });
     try std.testing.expectEqual(1, lines.items.len);
     try std.testing.expectEqual(types.BBox{ .x = 10, .y = 6, .w = 200, .h = 8 }, lines.items[0].bbox);
 
     lines.clearRetainingCapacity();
     page.rowMut(13)[39] = 0;
-    try extractHorizontalProjectionLines(a, page, 5, 219, 2, 14, .{}, &lines);
+    try extractHorizontalProjectionLines(a, page, 5, 219, 2, 14, .{}, .{ .lines = &lines });
     try std.testing.expectEqual(0, lines.items.len);
 }
 
@@ -3737,7 +3869,7 @@ test "a broken sloping rule separates a spanning title from divided columns" {
         for (lines.items) |line| line.deinit(a);
         lines.deinit(a);
     }
-    try xyCutRecursive(a, &mask, 0, mask.width, 0, mask.height, 0, .{}, &lines);
+    try xyCutRecursive(a, &mask, 0, mask.width, 0, mask.height, 0, .{}, .{ .lines = &lines });
     try std.testing.expectEqual(5, lines.items.len);
     try std.testing.expect(lines.items[0].bbox.w >= 280);
     try std.testing.expect(lines.items[1].bbox.x < 300);
@@ -3810,7 +3942,7 @@ test "xy cut keeps a wide word space and tall stem in one line" {
             for (12..132) |y| @memset(mask.rowMut(@intCast(y))[246..254], 0);
         }
         lines.clearRetainingCapacity();
-        try xyCutRecursive(a, &mask, 0, mask.width, 0, mask.height, 0, .{}, &lines);
+        try xyCutRecursive(a, &mask, 0, mask.width, 0, mask.height, 0, .{}, .{ .lines = &lines });
         try std.testing.expectEqual(1, lines.items.len);
         try std.testing.expectEqual(476, lines.items[0].bbox.w);
     }
@@ -3828,7 +3960,7 @@ test "xy cut keeps staggered columns with no shared blank row" {
     }
     var lines: std.ArrayList(types.TextLine) = .empty;
     defer lines.deinit(a);
-    try xyCutRecursive(a, &mask, 0, mask.width, 0, mask.height, 0, .{}, &lines);
+    try xyCutRecursive(a, &mask, 0, mask.width, 0, mask.height, 0, .{}, .{ .lines = &lines });
     try std.testing.expectEqual(4, lines.items.len);
     try std.testing.expect(lines.items[1].bbox.x < lines.items[2].bbox.x);
 }
@@ -3847,7 +3979,7 @@ test "aligned stems inside dense words do not erase or divide two lines" {
     }
     var lines: std.ArrayList(types.TextLine) = .empty;
     defer lines.deinit(a);
-    try xyCutRecursive(a, &mask, 0, mask.width, 0, mask.height, 0, .{}, &lines);
+    try xyCutRecursive(a, &mask, 0, mask.width, 0, mask.height, 0, .{}, .{ .lines = &lines });
     try std.testing.expectEqual(2, lines.items.len);
     for (lines.items) |line| {
         try std.testing.expectEqual(400, line.bbox.w);
@@ -3874,7 +4006,7 @@ test "projection distinguishes a widening stem from equal-count offset ascenders
         }
         var lines: std.ArrayList(types.TextLine) = .empty;
         defer lines.deinit(a);
-        try extractHorizontalProjectionLines(a, mask, 40, 120, 8, 92, .{}, &lines);
+        try extractHorizontalProjectionLines(a, mask, 40, 120, 8, 92, .{}, .{ .lines = &lines });
         try std.testing.expectEqual(@as(usize, if (joined) 1 else 3), lines.items.len);
     }
 }
@@ -3942,7 +4074,7 @@ test "a repeated word space is narrower than other gaps in the same rows" {
         }
         var lines: std.ArrayList(types.TextLine) = .empty;
         defer lines.deinit(a);
-        try xyCutRecursive(a, &mask, 0, mask.width, 0, mask.height, 0, .{ .suppress_rules = false }, &lines);
+        try xyCutRecursive(a, &mask, 0, mask.width, 0, mask.height, 0, .{ .suppress_rules = false }, .{ .lines = &lines });
         if (height == 50) {
             try std.testing.expectEqual(2, lines.items.len);
             try std.testing.expectEqual(496, lines.items[0].bbox.w);
@@ -4049,7 +4181,7 @@ test "a centered heading interrupts both reading directions at a break in the di
 
         var lines: std.ArrayList(types.TextLine) = .empty;
         defer lines.deinit(a);
-        try xyCutRecursive(a, &mask, 0, 600, 0, 420, 0, .{ .direction = direction }, &lines);
+        try xyCutRecursive(a, &mask, 0, 600, 0, 420, 0, .{ .direction = direction }, .{ .lines = &lines });
         try std.testing.expectEqual(11, lines.items.len);
         try std.testing.expectEqual(direction == .horizontal_lr, lines.items[4].bbox.x < 300);
         try std.testing.expectEqual(direction == .horizontal_lr, lines.items[6].bbox.x > 300);
@@ -4746,7 +4878,7 @@ test "projection follows stems through shallow valleys without joining adjacent 
         @memset(row[639..643], 0);
         if (y < 25 or y >= 32) @memset(row[630..637], 0);
     }
-    try extractHorizontalProjectionLines(a, img, 0, img.width, 0, img.height, .{}, &lines);
+    try extractHorizontalProjectionLines(a, img, 0, img.width, 0, img.height, .{}, .{ .lines = &lines });
     try std.testing.expectEqual(1, lines.items.len);
     try std.testing.expectEqual(34, lines.items[0].bbox.h);
 
@@ -4758,7 +4890,7 @@ test "projection follows stems through shallow valleys without joining adjacent 
         @memset(row[651..659], 0);
     }
     lines.clearRetainingCapacity();
-    try extractHorizontalProjectionLines(a, img, 0, img.width, 0, img.height, .{}, &lines);
+    try extractHorizontalProjectionLines(a, img, 0, img.width, 0, img.height, .{}, .{ .lines = &lines });
     try std.testing.expectEqual(2, lines.items.len);
 }
 
@@ -4773,12 +4905,12 @@ test "a vertical divider spanning both labels does not bridge their gap" {
         @memset(row[612..620], 0);
         if ((y >= 12 and y < 25) or (y >= 32 and y < 46)) @memset(row[632..644], 0);
     }
-    try extractHorizontalProjectionLines(a, img, 0, img.width, 0, img.height, .{}, &lines);
+    try extractHorizontalProjectionLines(a, img, 0, img.width, 0, img.height, .{}, .{ .lines = &lines });
     try std.testing.expectEqual(2, lines.items.len);
 
     // The lower label may end at the boundary of a subregion.
     lines.clearRetainingCapacity();
-    try extractHorizontalProjectionLines(a, img, 0, img.width, 0, 46, .{}, &lines);
+    try extractHorizontalProjectionLines(a, img, 0, img.width, 0, 46, .{}, .{ .lines = &lines });
     try std.testing.expectEqual(2, lines.items.len);
 }
 
@@ -5177,4 +5309,63 @@ test "interline noise needs local ink evidence and preserves small type and foot
         try std.testing.expectEqual(expected.len, lines.items.len);
         for (lines.items, expected) |line, id| try std.testing.expectEqual(id, line.id);
     }
+}
+
+test "connected drawings separate text blocks but grids and separate type survive" {
+    const a = std.testing.allocator;
+    var bin = try Image.GrayImage.initFill(a, 300, 260, 255);
+    defer bin.deinit(a);
+    const Kind = enum { hatching, grid, type };
+    for (std.enums.values(Kind)) |kind| {
+        @memset(bin.pixels, 255);
+        // Offset block with a caption above and below. Cross-hatching
+        // connects through diagonals while a table has straight edges.
+        var rows: [230]u32 = @splat(0);
+        for (&rows, 0..) |*ink, y| {
+            const row = bin.rowMut(@intCast(13 + y))[26..266];
+            if (y < 16 or y >= 214) {
+                @memset(row[30..205], 0);
+            } else if (y >= 35 and y < 195) {
+                for (20..220) |x| {
+                    const marked = switch (kind) {
+                        .hatching => (x + y) % 16 < 2 or (x + 208 - y) % 16 < 2,
+                        .grid => x % 16 < 2 or y % 16 < 2,
+                        .type => (x % 14 < 5 and (y + x / 14) % 16 < 12),
+                    };
+                    if (marked) row[x] = 0;
+                }
+            }
+            ink.* = @intCast(std.mem.countScalar(u8, row, 0));
+        }
+        var drawings: std.ArrayList(types.BBox) = .empty;
+        defer drawings.deinit(a);
+        try findDrawings(a, .{ .bin = bin, .x0 = 26, .x1 = 266, .y0 = 13 }, &rows, 2, 6, &drawings);
+        try std.testing.expectEqual(@as(usize, @intFromBool(kind == .hatching)), drawings.items.len);
+        if (kind == .hatching) try std.testing.expectEqual(types.BBox{ .x = 26, .y = 48, .w = 240, .h = 160 }, drawings.items[0]);
+    }
+}
+
+test "auto layout omits a wide engraving and preserves its flanking captions" {
+    const a = std.testing.allocator;
+    var page = try Image.GrayImage.initFill(a, 640, 260, 240);
+    defer page.deinit(a);
+    for (0..page.height) |y| {
+        const row = page.rowMut(@intCast(y));
+        for (40..600) |x| {
+            if ((y >= 18 and y < 42) or (y >= 218 and y < 242)) {
+                if (x % 20 < 12) row[x] = 24;
+            } else if (y >= 70 and y < 190) {
+                if ((x + y) % 18 < 4 or (x + 198 - y) % 18 < 4) row[x] = 24;
+            }
+        }
+    }
+    const auto = try segment(a, page, .{});
+    defer auto.deinit(a);
+    try std.testing.expectEqual(@as(usize, 2), auto.lines.len);
+    for (auto.lines, [_]u32{ 18, 218 }) |line, y| {
+        try std.testing.expect(containsBox(line.bbox, .{ .x = 40, .y = y, .w = 552, .h = 24 }));
+    }
+    const explicit = try segment(a, page, .{ .mode = .block });
+    defer explicit.deinit(a);
+    try std.testing.expect(explicit.lines.len > auto.lines.len);
 }
