@@ -162,3 +162,28 @@ spread under concurrent load precludes a speedup claim.
 
 The next layout issue is whitespace splitting short wrapped fields into
 columns. Offsets 2, 4, 6, 7 and 9 remain unused.
+
+## Aligned spaces in wrapped fields
+
+A word space can occupy the same horizontal position in successive
+lines. Commit 4197925 compares a candidate gutter to the widest interior
+gap on each band of text spanning the cut. A gap at least as wide as the
+line is tall still separates groups. Short endings entirely on one side
+of the gap supply no evidence either way. This restored both previously
+regressed addresses on offset 5. Their edit counts went from 21 and 15
+to 5 and 7, below the original 15 and 14.
+
+With the same commands on offsets 0, 5, 8, 3, 1 and 2, the combined
+development and evaluation set has 383 receipts and 1,095 crops. Against
+3638fdc, character edits fell from 3,214 to 3,184 over 11,040 characters
+(29.11% to 28.84%). Word edits fell from 1,527 to 1,520 over 2,017 words
+(75.71% to 75.36%). Exact crops remained at 266. Five receipts improved
+and none regressed. All 446 boxes on the same 12 historical pages matched.
+
+Offset 2 was the fresh comparison. All 64 receipts scored identically on
+both revisions. Zig had 454 character edits (25.14%), 253 word edits
+(77.37%) and 47 exact crops out of 185. Native had 938 (51.94%), 367
+(112.23%) and 26 exact crops. Two Leptonica box warnings occurred and all
+crops were scored. Seconds and peak MiB were 14.47 and 25.4 before,
+16.01 and 23.4 after, and 5.61 and 59.2 for native. These measurements
+come from a shared host. Offsets 4, 6, 7 and 9 remain unused.
