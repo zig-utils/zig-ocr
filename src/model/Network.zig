@@ -196,7 +196,7 @@ pub const Network = struct {
         var prng = std.Random.DefaultPrng.init(seed);
         const rng = prng.random();
 
-        var layers: std.ArrayList(Layer) = .empty;
+        var layers = try std.ArrayList(Layer).initCapacity(allocator, parsed.layers.len);
         errdefer {
             for (layers.items) |*l| l.deinit(allocator);
             layers.deinit(allocator);
@@ -206,7 +206,7 @@ pub const Network = struct {
         var cur_c: usize = if (parsed.height == 1 and parsed.channels > 3) parsed.channels else parsed.channels;
         var cur_h: usize = if (parsed.height == 0) 48 else parsed.height;
 
-        for (parsed.layers) |ls| {
+        for (parsed.layers, parsed.owned_names) |ls, *name| {
             switch (ls) {
                 .conv2d => |c| {
                     const spec = ops.Conv2dSpec{
@@ -223,12 +223,13 @@ pub const Network = struct {
                     };
                     const wlen = c.out_c * cur_c * c.kh * c.kw;
                     const weight = try allocator.alloc(f32, wlen);
+                    errdefer allocator.free(weight);
                     initXavierUniform(rng, weight, cur_c * c.kh * c.kw, c.out_c * c.kh * c.kw);
                     const bias = try allocator.alloc(f32, c.out_c);
                     @memset(bias, 0.0);
 
-                    try layers.append(allocator, .{ .conv2d = .{
-                        .name = try allocator.dupe(u8, c.name),
+                    layers.appendAssumeCapacity(.{ .conv2d = .{
+                        .name = name.*,
                         .spec = spec,
                         .transposed = c.transposed,
                         .weight = weight,
@@ -240,8 +241,8 @@ pub const Network = struct {
                     cur_h = if (c.transposed) cur_h * c.sy else spec.padding(cur_h, 1).oh;
                 },
                 .maxpool => |m| {
-                    try layers.append(allocator, .{ .maxpool = .{
-                        .name = try allocator.dupe(u8, m.name),
+                    layers.appendAssumeCapacity(.{ .maxpool = .{
+                        .name = name.*,
                         .kh = m.kh,
                         .kw = m.kw,
                         .sy = m.sy,
@@ -251,11 +252,12 @@ pub const Network = struct {
                 },
                 .groupnorm => |g| {
                     const gamma = try allocator.alloc(f32, cur_c);
+                    errdefer allocator.free(gamma);
                     @memset(gamma, 1.0);
                     const beta = try allocator.alloc(f32, cur_c);
                     @memset(beta, 0.0);
-                    try layers.append(allocator, .{ .groupnorm = .{
-                        .name = try allocator.dupe(u8, g.name),
+                    layers.appendAssumeCapacity(.{ .groupnorm = .{
+                        .name = name.*,
                         .num_groups = g.num_groups,
                         .gamma = gamma,
                         .beta = beta,
@@ -264,16 +266,16 @@ pub const Network = struct {
                     } });
                 },
                 .dropout => |d| {
-                    try layers.append(allocator, .{ .dropout = .{
-                        .name = try allocator.dupe(u8, d.name),
+                    layers.appendAssumeCapacity(.{ .dropout = .{
+                        .name = name.*,
                         .p = d.p,
                         .dim = d.dim,
                     } });
                 },
                 .reshape => |r| {
                     if (r.part_b != 0 and r.part_b != cur_h) return error.UnsupportedLayer;
-                    try layers.append(allocator, .{ .reshape = .{
-                        .name = try allocator.dupe(u8, r.name),
+                    layers.appendAssumeCapacity(.{ .reshape = .{
+                        .name = name.*,
                         .collapse_height_to_channels = true,
                     } });
                     cur_c = cur_c * cur_h;
@@ -281,6 +283,7 @@ pub const Network = struct {
                 },
                 .lstm => |l| {
                     var fwd = try rnn.LstmWeights.init(allocator, cur_c, l.hidden);
+                    errdefer fwd.deinit(allocator);
                     initXavierUniform(rng, fwd.w_ih, cur_c, l.hidden);
                     initXavierUniform(rng, fwd.w_hh, l.hidden, l.hidden);
                     @memset(fwd.b_ih, 0.0);
@@ -299,8 +302,8 @@ pub const Network = struct {
                         bwd = bw;
                     }
 
-                    try layers.append(allocator, .{ .lstm = .{
-                        .name = try allocator.dupe(u8, l.name),
+                    layers.appendAssumeCapacity(.{ .lstm = .{
+                        .name = name.*,
                         .dir = l.dir,
                         .axis = l.axis,
                         .summarize = l.summarize,
@@ -315,12 +318,13 @@ pub const Network = struct {
                 .output => |o| {
                     const out_c = if (o.classes > 1) o.classes else @max(2, codec.numClasses());
                     const weight = try allocator.alloc(f32, out_c * cur_c);
+                    errdefer allocator.free(weight);
                     initXavierUniform(rng, weight, cur_c, out_c);
                     const bias = try allocator.alloc(f32, out_c);
                     @memset(bias, 0.0);
 
-                    try layers.append(allocator, .{ .linear = .{
-                        .name = try allocator.dupe(u8, o.name),
+                    layers.appendAssumeCapacity(.{ .linear = .{
+                        .name = name.*,
                         .in_c = cur_c,
                         .out_c = out_c,
                         .weight = weight,
@@ -332,10 +336,14 @@ pub const Network = struct {
                     cur_c = out_c;
                 },
             }
+            // The completed layer now owns the parser's name allocation.
+            name.* = &.{};
         }
 
+        const spec = try allocator.dupe(u8, spec_str);
+        errdefer allocator.free(spec);
         return .{
-            .vgsl_spec = try allocator.dupe(u8, spec_str),
+            .vgsl_spec = spec,
             .input_height = parsed.height,
             .input_width = parsed.width,
             .input_channels = parsed.channels,
@@ -1111,4 +1119,18 @@ test "forward releases intermediate activations on every allocation failure" {
             }
         }.exercise, .{ &net, x, training });
     }
+}
+
+test "VGSL loading releases partial layers and transfers names only on success" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn exercise(a: std.mem.Allocator) !void {
+            var codec = try Codec.initFromAlphabet(a, &.{}, .nfc);
+            var net = Network.initFromVgsl(a, "[1,8,0,1 Cr3,3,4 Mp2,2 Gn2 Do0.1,2 S1(1x0)1,3 Lbx4 O{old}1c{head}4]", codec, 42) catch |err| {
+                codec.deinit(a);
+                return err;
+            };
+            defer net.deinit(a);
+            try std.testing.expectEqualStrings("head", net.layers[6].linear.name);
+        }
+    }.exercise, .{});
 }

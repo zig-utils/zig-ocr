@@ -176,17 +176,20 @@ pub fn parse(allocator: std.mem.Allocator, raw_spec: []const u8) !ParsedVgsl {
         // Skip bare grouping tokens if present in simple sequential specs.
         if (std.mem.eql(u8, tok, "[") or std.mem.eql(u8, tok, "]") or std.mem.eql(u8, tok, "(") or std.mem.eql(u8, tok, ")")) continue;
 
+        try owned_names.ensureUnusedCapacity(allocator, 1);
         const parsed = try parseToken(allocator, tok, idx);
-        try owned_names.append(allocator, parsed.owned_name);
+        owned_names.appendAssumeCapacity(parsed.owned_name);
         try layers.append(allocator, parsed.spec);
     }
 
+    const specs = try layers.toOwnedSlice(allocator);
+    errdefer allocator.free(specs);
     return .{
         .batch = batch,
         .height = height,
         .width = width,
         .channels = channels,
-        .layers = try layers.toOwnedSlice(allocator),
+        .layers = specs,
         .owned_names = try owned_names.toOwnedSlice(allocator),
     };
 }
@@ -212,11 +215,10 @@ fn parseToken(allocator: std.mem.Allocator, tok: []const u8, idx: usize) !struct
     // Output layer: supports both Kraken 7 `O{name}(1|2)(c|l|s)<classes>` and `O(1|2)(c|l|s)[{name}]<classes>`
     if (tok[0] == 'O' and tok.len >= 4) {
         var rest = tok[1..];
-        var name: ?[]u8 = null;
-        errdefer if (name) |n| allocator.free(n);
+        var name: ?[]const u8 = null;
         if (rest.len > 0 and rest[0] == '{') {
             const close = std.mem.indexOfScalar(u8, rest, '}') orelse return error.InvalidVgsl;
-            name = try allocator.dupe(u8, rest[1..close]);
+            name = rest[1..close];
             rest = rest[close + 1 ..];
         }
         if (rest.len < 3) return error.InvalidVgsl;
@@ -225,14 +227,15 @@ fn parseToken(allocator: std.mem.Allocator, tok: []const u8, idx: usize) !struct
         rest = rest[2..];
         if (rest.len > 0 and rest[0] == '{') {
             const close = std.mem.indexOfScalar(u8, rest, '}') orelse return error.InvalidVgsl;
-            if (name) |old| allocator.free(old);
-            name = try allocator.dupe(u8, rest[1..close]);
+            name = rest[1..close];
             rest = rest[close + 1 ..];
         }
-        const final_name = name orelse try std.fmt.allocPrint(allocator, "O{d}{c}_{d}", .{ dim, kind, idx });
-        name = final_name;
         const classes = std.fmt.parseInt(usize, rest, 10) catch return error.InvalidVgsl;
         if (classes == 0 or classes > 65_536) return error.InvalidVgsl;
+        const final_name = if (name) |n|
+            try allocator.dupe(u8, n)
+        else
+            try std.fmt.allocPrint(allocator, "O{d}{c}_{d}", .{ dim, kind, idx });
         return .{ .spec = .{ .output = .{ .name = final_name, .dim = dim, .kind = kind, .classes = classes } }, .owned_name = final_name };
     }
 
