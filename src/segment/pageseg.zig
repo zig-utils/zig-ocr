@@ -272,7 +272,12 @@ fn segmentAligned(allocator: std.mem.Allocator, img: Image.GrayImage, opts: Segm
             lines.shrinkRetainingCapacity(count);
         }
         // Recorded runs are in the original, unsheared coordinate system.
-        const kept = try padDetectedLines(allocator, bin, opts, lines.items, if (slope == 0) .{ .gray = seg_src, .erased = erased.items } else .{});
+        var evidence: PaddingEvidence = if (slope == 0) .{ .gray = seg_src, .erased = erased.items } else .{};
+        var gutters: std.ArrayList(InitialGutter) = .empty;
+        defer gutters.deinit(allocator);
+        if (opts.mode == .auto) try separateInitials(allocator, bin, opts, &lines, &gutters);
+        evidence.gutters = gutters.items;
+        const kept = try padDetectedLines(allocator, bin, opts, lines.items, evidence);
         lines.shrinkRetainingCapacity(kept);
     }
 
@@ -2607,6 +2612,128 @@ fn extractHorizontalProjectionLines(
     }
 }
 
+const InitialGutter = struct { first: usize, end: usize, cut: u32 };
+
+const Initial = struct {
+    box: types.BBox,
+    count: usize,
+    cut: u32,
+};
+
+// A drop capital fills the valleys between several lines. Look for
+// uninterrupted ink in both projections on the leading side of a
+// vertical gutter, then confirm independent rows on the other side.
+fn findInitial(a: std.mem.Allocator, bin: Image.GrayImage, group: []const types.TextLine, columns: []bool, left: u32, right: u32) !?Initial {
+    // Do not replace fitted polygons.
+    for (group) |line| if (line.boundary != null) return null;
+    const first = group[0].bbox;
+    const mid = left + (right - left) / 2;
+    @memset(columns[left..mid], false);
+    var y = first.y;
+    var result: ?Initial = null;
+    for (group, 1..) |line, n| {
+        const stop = line.bbox.y + line.bbox.h;
+        const h = stop - first.y;
+        if (h / 2 >= mid - left) break;
+        while (y < stop) : (y += 1) {
+            for (columns[left..mid], bin.row(y)[left..mid]) |*occupied, pixel| occupied.* = occupied.* or pixel == 0;
+        }
+        if (n < 3) continue;
+        var begin = left;
+        while (begin < mid and !columns[begin]) begin += 1;
+        var x = begin;
+        while (x < mid and columns[x]) x += 1;
+        const w = x - begin;
+        if (x == mid or w < h / 2 or w > 2 * h) continue;
+        var total: u64 = 0;
+        for (first.y..stop) |row| {
+            const ink = std.mem.countScalar(u8, bin.row(@intCast(row))[begin..x], 0);
+            if (ink == 0) break;
+            total += ink;
+        } else {
+            if (!try isDrawing(a, bin, begin, first.y, w, h, total)) continue;
+            var gap_end = x;
+            while (gap_end < mid and !columns[gap_end]) gap_end += 1;
+            result = .{ .box = .{ .x = begin, .w = w, .y = first.y, .h = h }, .count = n, .cut = x + (gap_end - x) / 2 };
+        }
+    }
+    return result;
+}
+
+// A touching leading glyph in each line can move the first blank
+// column past those glyphs. Reject a cut whose inner edge follows
+// the text rows and leaves all their intervening gaps empty.
+fn followsRows(bin: Image.GrayImage, x: u32, rows: []const types.TextLine) bool {
+    var bottom = rows[0].bbox.y;
+    var gaps: usize = 0;
+    for (rows) |row| {
+        const b = row.bbox;
+        if (bottom < b.y) {
+            for (bottom..b.y) |y| if (bin.row(@intCast(y))[x] == 0) return false;
+            gaps += 1;
+        }
+        bottom = b.y + b.h;
+        for (b.y..bottom) |y| {
+            if (bin.row(@intCast(y))[x] == 0) break;
+        } else return false;
+    }
+    return gaps >= 2;
+}
+
+fn separateInitials(a: std.mem.Allocator, bin: Image.GrayImage, opts: SegmentOptions, lines: *std.ArrayList(types.TextLine), gutters: *std.ArrayList(InitialGutter)) !void {
+    if (opts.direction != .horizontal_lr or lines.items.len < 3) return;
+    var columns: std.ArrayList(bool) = .empty;
+    defer columns.deinit(a);
+    var i: usize = 0;
+    while (i + 2 < lines.items.len) {
+        const first = lines.items[i].bbox;
+        var end = i + 1;
+        var bottom = first.y + first.h;
+        var left = first.x;
+        var right = first.x + first.w;
+        while (end < lines.items.len) : (end += 1) {
+            const b = lines.items[end].bbox;
+            if (b.y < bottom or b.y > bottom + 1 or b.x >= right or b.x + b.w <= left) break;
+            left = @min(left, b.x);
+            right = @max(right, b.x + b.w);
+            bottom = b.y + b.h;
+        }
+        const start = i;
+        i = end;
+        if (end - start < 3) continue;
+        try columns.resize(a, bin.width);
+        const initial = try findInitial(a, bin, lines.items[start..end], columns.items, left, right) orelse continue;
+        const cap = initial.box;
+        const count = initial.count;
+        if (cap.w < opts.min_line_width) continue;
+        const x = cap.x + cap.w;
+        var body_end = x;
+        for (lines.items[start..][0..count]) |line| body_end = @max(body_end, line.bbox.x + line.bbox.w);
+        if (body_end == x) continue;
+        var replacement: std.ArrayList(types.TextLine) = .empty;
+        defer replacement.deinit(a);
+        try replacement.append(a, .{ .bbox = cap, .direction = opts.direction, .id = 0 });
+        // Project again without the initial. If fewer rows survive,
+        // keep the existing vertical cuts and remove only the initial.
+        try extractHorizontalProjectionLines(a, bin, x, body_end, cap.y, cap.y + cap.h, opts, .{ .lines = &replacement });
+        if (replacement.items.len <= count) {
+            replacement.shrinkRetainingCapacity(1);
+            for (lines.items[start..][0..count]) |old| {
+                const b = old.bbox;
+                const stop = b.x + b.w;
+                if (stop <= x) continue;
+                var ink: usize = 0;
+                for (b.y..b.y + b.h) |y| ink += std.mem.countScalar(u8, bin.row(@intCast(y))[x..stop], 0);
+                if (ink != 0) try appendTightLine(a, bin, x, stop, b.y, b.y + b.h, ink, opts, &replacement);
+            }
+        }
+        if (replacement.items.len < 4 or followsRows(bin, x - 1, replacement.items[1..])) continue;
+        try gutters.append(a, .{ .first = start, .end = start + replacement.items.len, .cut = initial.cut });
+        try lines.replaceRange(a, start, count, replacement.items);
+        i = end - count + replacement.items.len;
+    }
+}
+
 fn appendTightLine(
     allocator: std.mem.Allocator,
     bin: Image.GrayImage,
@@ -2984,11 +3111,12 @@ fn weakInterline(src: Image.GrayImage, bin: Image.GrayImage, b: types.BBox, abov
     return pairs * 4 < ink;
 }
 
-const RuleEvidence = struct {
+const PaddingEvidence = struct {
+    gutters: []const InitialGutter = &.{},
     gray: ?Image.GrayImage = null,
     erased: []const RuleRun = &.{},
 
-    fn matches(self: RuleEvidence, bin: Image.GrayImage, b: types.BBox, columns: []InkSpan) bool {
+    fn matches(self: PaddingEvidence, bin: Image.GrayImage, b: types.BBox, columns: []InkSpan) bool {
         if (b.w < @max(80, bin.width / 4) or b.h > b.w / 20) return false;
         const interior = b.y != 0 and b.y + b.h != bin.height;
         // A rule can be continuous before suppression and look like
@@ -3078,14 +3206,14 @@ fn fadedRule(gray: Image.GrayImage, b: types.BBox, columns: []const InkSpan) boo
         maximum >= 20 * b.h and support * 4 >= 3 * columns.len;
 }
 
-fn padDetectedLines(allocator: std.mem.Allocator, bin: Image.GrayImage, opts: SegmentOptions, lines: []types.TextLine, evidence: RuleEvidence) !usize {
+fn padDetectedLines(allocator: std.mem.Allocator, bin: Image.GrayImage, opts: SegmentOptions, lines: []types.TextLine, evidence: PaddingEvidence) !usize {
     if (lines.len == 0) return 0;
     const spans = try allocator.alloc(InkSpan, bin.width);
     defer allocator.free(spans);
     var previous: InkSpan = .{};
     var cut_top = false;
     var kept: usize = 0;
-    for (lines) |*l| {
+    for (lines, 0..) |*l, index| {
         const bx0 = l.bbox.x;
         const by0 = l.bbox.y;
         const bx1 = @min(bin.width, l.bbox.x + l.bbox.w);
@@ -3161,9 +3289,17 @@ fn padDetectedLines(allocator: std.mem.Allocator, bin: Image.GrayImage, opts: Se
         }
         const eff_pad_x: u32 = @max(opts.pad_px, @min(16, lh / 3));
         const eff_pad_y: u32 = @max(opts.pad_px, linePaddingY(lh));
-        const px0 = if (tx0 > eff_pad_x) tx0 - eff_pad_x else 0;
+        var px0 = if (tx0 > eff_pad_x) tx0 - eff_pad_x else 0;
         const py0 = if (ty0 > eff_pad_y) ty0 - eff_pad_y else 0;
-        const px1 = @min(bin.width, tx1 + eff_pad_x);
+        var px1 = @min(bin.width, tx1 + eff_pad_x);
+        // Keep padding inside the blank separator. Even a thin
+        // slice of an initial can decode as punctuation.
+        for (evidence.gutters) |g| {
+            if (index < g.first) break;
+            if (index >= g.end) continue;
+            if (index == g.first) px1 = @min(px1, g.cut) else px0 = @max(px0, g.cut);
+            break;
+        }
         const py1 = @min(bin.height, ty1 + eff_pad_y);
         l.bbox = .{ .x = px0, .y = py0, .w = px1 - px0, .h = py1 - py0 };
         // Suppress only a fragment already included in the neighboring
@@ -5534,5 +5670,52 @@ test "a faded rule needs aligned grayscale ink between real horizontal strokes" 
         lines[0] = .{ .id = 0, .bbox = b };
         const kept = try padDetectedLines(a, mask, .{}, &lines, .{ .gray = gray });
         try std.testing.expectEqual(@as(usize, @intFromBool(kind != .rule)), kept);
+    }
+}
+
+test "a connected initial spans paired rows without entering their padding" {
+    const a = std.testing.allocator;
+    var bin = try Image.GrayImage.initFill(a, 420, 176, 255);
+    defer bin.deinit(a);
+    const Kind = enum { initial, grid, touching, separate, blank };
+    for (std.enums.values(Kind)) |kind| {
+        @memset(bin.pixels, 255);
+        for (0..144) |y| {
+            const row = bin.rowMut(@intCast(y + 16));
+            for (0..144) |x| {
+                const ink = switch (kind) {
+                    .grid => x % 16 < 2 or y % 16 < 2,
+                    .separate => (x + y) % 16 < 3,
+                    else => (x + y) % 16 < 3 or (x + 160 - y) % 16 < 3,
+                };
+                if (ink) row[x + 12] = 0;
+            }
+            if (kind == .touching) @memset(row[155..164], 0);
+            if (kind != .blank and y % 24 >= 4 and y % 24 < 20) {
+                for (158..398) |x| if ((x - 158) % 16 < 10) {
+                    row[x] = 0;
+                };
+            }
+        }
+        var lines: std.ArrayList(types.TextLine) = .empty;
+        defer lines.deinit(a);
+        var gutters: std.ArrayList(InitialGutter) = .empty;
+        defer gutters.deinit(a);
+        for (0..3) |i| try lines.append(a, .{ .id = 0, .bbox = .{ .x = 12, .y = @intCast(16 + 48 * i), .w = 386, .h = 48 } });
+        try separateInitials(a, bin, .{}, &lines, &gutters);
+        if (kind != .initial) {
+            try std.testing.expectEqual(3, lines.items.len);
+            try std.testing.expectEqual(0, gutters.items.len);
+            continue;
+        }
+        try std.testing.expectEqual(7, try padDetectedLines(a, bin, .{}, lines.items, .{ .gutters = gutters.items }));
+        const cap = lines.items[0].bbox;
+        try std.testing.expect(cap.x <= 12 and cap.y <= 16 and cap.y + cap.h >= 160);
+        try std.testing.expect(cap.x + cap.w >= 156 and cap.x + cap.w <= 158);
+        for (lines.items[1..7], 0..) |line, i| {
+            const box = line.bbox;
+            try std.testing.expect(box.x >= cap.x + cap.w and box.x <= 158);
+            try std.testing.expect(box.y <= 20 + i * 24 and box.y + box.h >= 36 + i * 24);
+        }
     }
 }
