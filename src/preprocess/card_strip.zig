@@ -1351,13 +1351,17 @@ fn boundedMargin(length: u32, span: u32, requested: u32) u32 {
 
 // Examine the original rows only. The background above and below them
 // is synthetic and may be shorter than the requested probe.
-fn clearPageLineEdges(allocator: std.mem.Allocator, work: Image.GrayImage, probe: u32) !void {
+fn originalRows(work: Image.GrayImage, probe: u32) Image.GrayImage {
     const height = work.height - 2 * probe;
-    var line = Image.GrayImage{
+    return .{
         .width = work.width,
         .height = height,
         .pixels = work.pixels[probe * work.width ..][0 .. height * work.width],
     };
+}
+
+fn clearPageLineEdges(allocator: std.mem.Allocator, work: Image.GrayImage, probe: u32) !void {
+    var line = originalRows(work, probe);
     try clearClippedLine(allocator, &line, false);
     try clearClippedLine(allocator, &line, true);
 }
@@ -1368,23 +1372,22 @@ pub fn cleanSegmentedPageLineDetailed(allocator: std.mem.Allocator, src: Image.G
     // Strip any edge-flush vertical column divider (`|`, `||`) before padding/contrast stretch.
     const bg = src.percentile(88.0);
     const bg_u8: u8 = @intFromFloat(std.math.clamp(@round(bg), 0.0, 255.0));
-    var work = try src.clone(allocator);
+    // Allocate the probe rows with the working copy. Divider coverage
+    // is measured on the original height, before the dot probe.
+    const probe = boundedMargin(src.height, src.width, 8);
+    var work = try src.pad(allocator, 0, probe, 0, probe, bg_u8);
     defer work.deinit(allocator);
-    if (bg >= 110.0) eraseEdgeVerticalDividers(&work, bg);
-
-    // Pad top/bottom with background so edge-adjacent dotted rules have full vertical probe room.
-    const probe = boundedMargin(work.height, work.width, 8);
-    const padded_work = try work.pad(allocator, 0, probe, 0, probe, bg_u8);
-    work.deinit(allocator);
-    work = padded_work;
+    if (bg >= 110.0) {
+        var line = originalRows(work, probe);
+        eraseEdgeVerticalDividers(&line, bg);
+    }
 
     if (bg >= 110.0 and work.width >= 64 and work.height >= 20) {
         eraseIsolated2DDots(&work, bg);
     }
 
     // Fast LUT contrast stretch with soft white-floor knee (mottled paper -> pure 255 white).
-    const p_low = work.percentile(1.5);
-    const p_high = work.percentile(88.0);
+    const p_low, const p_high = work.percentiles(2, .{ 1.5, 88.0 });
     const contrast = p_high - p_low;
     if (contrast < 16.0) {
         return null;
@@ -1437,12 +1440,14 @@ pub fn cleanSegmentedPageLineDetailed(allocator: std.mem.Allocator, src: Image.G
         return null;
     }
 
-    const cropped = try work.crop(allocator, min_x, min_y, ink_w, ink_h);
-    defer cropped.deinit(allocator);
-
     const pad_x = boundedMargin(ink_w, ink_h, @max(10, (ink_h * 20) / 100));
     const pad_y = boundedMargin(ink_h, ink_w + 2 * pad_x, @max(6, (ink_h * 22) / 100));
-    return .{ .image = try cropped.pad(allocator, pad_x, pad_y, pad_x, pad_y, 255), .origin_x = min_x, .origin_y = min_y -| probe, .pad_x = pad_x, .pad_y = pad_y };
+    var image = try Image.GrayImage.initFill(allocator, ink_w + 2 * pad_x, ink_h + 2 * pad_y, 255);
+    for (0..ink_h) |dy| {
+        const y: u32 = @intCast(dy);
+        @memcpy(image.rowMut(pad_y + y)[pad_x..][0..ink_w], work.row(min_y + y)[min_x..][0..ink_w]);
+    }
+    return .{ .image = image, .origin_x = min_x, .origin_y = min_y -| probe, .pad_x = pad_x, .pad_y = pad_y };
 }
 
 /// Identify the printed colon at the end of a clipped form heading.
@@ -2460,4 +2465,35 @@ test "form leaders require isolated regular dots before a separate letter" {
             if (variant != 5) try std.testing.expectEqual(48, img.at(word, 16 * s));
         }
     }
+}
+
+test "segmented page cleaning fits the probe and result buffers" {
+    const a = std.testing.allocator;
+    var src = try Image.GrayImage.initFill(a, 160, 40, 241);
+    defer src.deinit(a);
+    // The divider covers 80% of the source but only 57% with probe
+    // rows included. A separate stroke defines each horizontal bound.
+    for (4..36) |y| @memset(src.rowMut(@intCast(y))[0..3], 36);
+    for (8..32) |y| {
+        const row = src.rowMut(@intCast(y));
+        @memset(row[20..30], 36);
+        @memset(row[130..140], 36);
+    }
+    var storage: [160 * 56 + 140 * 36]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&storage);
+    const clean = (try cleanSegmentedPageLineDetailed(fixed.allocator(), src)).?;
+    defer clean.image.deinit(fixed.allocator());
+    try std.testing.expectEqual(20, clean.origin_x);
+    try std.testing.expectEqual(8, clean.origin_y);
+    try std.testing.expectEqual(10, clean.pad_x);
+    try std.testing.expectEqual(6, clean.pad_y);
+    try std.testing.expectEqual(140, clean.image.width);
+    try std.testing.expectEqual(36, clean.image.height);
+    for (clean.image.pixels, 0..) |v, i| {
+        const x = i % 140;
+        const y = i / 140;
+        const ink = y >= 6 and y < 30 and ((x >= 10 and x < 20) or (x >= 120 and x < 130));
+        try std.testing.expectEqual(@as(u8, if (ink) 0 else 255), v);
+    }
+    try std.testing.expectEqual(36, src.at(0, 10));
 }
