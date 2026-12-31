@@ -288,3 +288,32 @@ RSS was 42.4 and 40.8 MiB before versus 35.3 MiB both times after.
 Retired instructions fell from 5.19 and 5.14 billion to 5.06 and 5.05
 billion. Elapsed times were 1.25 and 0.52 s before versus 1.22 and
 0.54 s after, with no clear wall-time advantage.
+
+## Binary line alignment cost
+
+For the Kraken binary strip path, compare the scalar per-point division
+with integer runs of identical vertical shifts. Mirror the column index
+for a negative slope to preserve half-pixel rounding. The search keeps
+the same foreground sampling phase even when a row ends partway through
+a sample interval. Use direct evaluation for strips wider than the sample
+count. This also avoids a signed 32-bit overflow in the old numerator.
+
+Take the rectangular bounds of detections at least five times as wide as
+high from Reinkingk 0151, Boeschenstain 0002, Wecker 0017, Hohberg 0009
+and Alberti 0007 (including the two rotated Alberti views). Binarize
+at gray < 140. For each of the 224 crops also apply nearest-neighbor
+shears of both signs with a total rise of the smaller of one quarter
+height and one thirty-second width, rounded down. Invert the negative
+view. Compare alignment decisions, signed rises and all returned pixels
+byte for byte. All 672 results were identical. Eight original crops
+and 102 stress views returned a correction.
+
+Load each original PNG once and run alignment four times, hashing the
+result each time. In a ReleaseFast run bracketed by two optimized runs,
+instructions retired fell from 15.55 billion to 9.61–9.64 billion and
+user CPU from 1.85 s to 1.56–1.57 s. Elapsed times were 2.56 s and
+2.15–2.42 s under varying load. Process peak memory footprint varied
+from 3.77 to 4.06 MiB across the optimized runs versus 3.94 MiB before.
+For the 217 crops reaching the search, maximum requested scratch space
+for points, histogram and shifts fell from 192,812 to 99,290 bytes.
+The measurements exclude recognition. Tesseract does not use this path.
