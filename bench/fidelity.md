@@ -811,3 +811,52 @@ All full transcripts had errors. The half-size gap of 530 characters
 is the largest. Check alignment and line coverage there before
 attributing it to resolution loss. At original scale measure the
 effect of the existing optional deskew on this revision.
+
+### Clipped outer bodies at reduced resolution
+
+Compare with `8cb3fb1` on the same nine Pinder views. Optional
+deskew estimated 1.3° at 50%, 100% and 150%. It produced 439,
+406 and 382 character edits and 291, 264 and 256 word edits
+respectively before this change. Keep deskew opt-in.
+
+At half size two bands starting at y=607 and 698 contain three
+lines each. The last body in the right third clears the local
+mean for only five pixels. The usual six-pixel requirement loses
+that entire strip's contribution. After the center strip confirms
+a paragraph, reconsider a side strip with only one valley if
+a partial body reaches the horizontal cut. Keep the full height
+requirement on interior runs.
+
+An experiment reconsidering established paragraphs also extended
+a short line through a faint mark. This cost nine character edits
+on a transformed Heyden 0013 control at 75%. Preserving those
+paragraphs restored its layout and transcript (208 edits).
+All 12 views at 50% and 75% of the original Boeschenstain 0002,
+Heyden 0013, Silesius 0021, Wecker 0017, Alberti 0007 and
+Praetorius Syntagma 0017 kept their layouts.
+
+| Pinder scale | Matches at 0.5 / 0.75 IoU | Character edits | Word edits | Native edits |
+|---|---:|---:|---:|---:|
+| 50% | 30 / 23 → 36 / 27 | 891 → 543 | 300 → 277 | 361 / 247 |
+| 75% | 33 / 27 → 36 / 28 | 693 → 532 | 302 → 292 | 352 / 236 |
+
+These two resampled views of one development page went from
+32.66% to 22.16% CER and 76.98% to 72.76% WER. Native scored
+14.70% and 61.76%. No page was exact. Restoring six rows in
+total raised elapsed time from 13.16 to 19.97 s under load,
+user CPU from 7.38 to 8.90 s, instructions from 75.36 to 89.19
+billion and peak RSS from 33.36 to 36.78 MiB.
+
+The seven other scales, all 97 development layouts, 19 deskewed
+views and 1,786 KORIE fields stayed unchanged. Compare the 182
+remaining half-size edits over native against the 78-edit gap
+with deskew. Measure short endings separately from full lines.
+
+A separate synthetic margin probe reproduced a pair-splitting
+failure. With 720 px of text in a 1,200 px band at 40 px pitch,
+a detached six-column mark 10 px tall at x=1140 prevents a split
+that succeeds at nine pixels. Check post-padding coverage as well
+as the count. In a sweep across widths and slopes, 106 of 112
+split pairs with a detached mark of height 1–16 lost it from
+both polygons. Some are isolated specks. Distinguish type from
+noise before broadening crops.
