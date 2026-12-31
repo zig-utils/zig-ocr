@@ -560,7 +560,7 @@ fn suppressFormRules(allocator: std.mem.Allocator, bin: *Image.GrayImage, window
     const min_h_run: u32 = @max(80, w / 4);
     // Erase only full-page vertical border rules (>= h/3) here; card-level center dividers
     // (`|`, `||`, `|||`, ~950-1150px tall on 3780px 1-up/2-up frames) stay 100% intact for
-    // the exact 15-slope Hough detector & eraser in `xyCutRecursive()` so partial erasure
+    // the tilted Hough detector & eraser in `xyCutRecursive()` so partial erasure
     // never drops them into a gap between straight-rule removal and tilted-divider detection.
     const min_v_run = verticalRuleLength(h);
     const max_v_thickness: u32 = 12;
@@ -826,10 +826,44 @@ fn splitMergedDoubleLines(
     }
 }
 
+// Accumulate the sampled, dilated mask along one candidate slope.
+// At most 200 binary samples contribute to each byte.
+fn dividerPeak(votes: []u8, thin_dil: []const u8, slope: i32) struct { x: usize, count: u8 } {
+    const span = votes.len;
+    const n_s = thin_dil.len / span;
+    const denom: i32 = @intCast(n_s - 1);
+    @memset(votes, 0);
+    for (0..n_s) |s| {
+        const shift: i32 = @intCast(@divTrunc(@as(i64, slope) * @as(i64, @intCast(s)), denom));
+        const src = thin_dil[s * span .. (s + 1) * span];
+        const dst = votes[@abs(@min(shift, 0))..];
+        const row = src[@abs(@max(shift, 0))..];
+        const len = @min(dst.len, row.len);
+        var x: usize = 0;
+        while (x + 16 <= len) : (x += 16) {
+            const acc: @Vector(16, u8) = dst[x..][0..16].*;
+            const add: @Vector(16, u8) = row[x..][0..16].*;
+            dst[x..][0..16].* = acc + add;
+        }
+        while (x < len) : (x += 1) dst[x] += row[x];
+    }
+
+    // Find peak column for this slope.
+    var pk_v: u8 = 0;
+    var pk_x: usize = 0;
+    for (0..span) |xt| {
+        if (votes[xt] > pk_v) {
+            pk_v = votes[xt];
+            pk_x = xt;
+        }
+    }
+    return .{ .x = pk_x, .count = pk_v };
+}
+
 // Expand through the shoulders of each peak, but require separate
 // bars of a double/triple rule to have independent divider support.
 // Otherwise the text on either side can be mistaken for extra bars.
-fn dividerBounds(votes: []const u16, peak: usize, min_votes: u16) struct { start: usize, end: usize } {
+fn dividerBounds(votes: []const u8, peak: usize, min_votes: u8) struct { start: usize, end: usize } {
     const shoulder = @as(u32, votes[peak]) * 40 / 100;
     const lo = peak -| 20;
     const hi = @min(votes.len, peak + 21);
@@ -1154,8 +1188,7 @@ fn xyCutRecursive(
             const max_speck: u32 = @min(5, @max(1, active_h / 250));
             const center_rx: i64 = @intCast(rx_lo + active_w / 2);
 
-            // 1. Exact tilted vertical-divider detection & erasure (15-slope Hough/Radon scan
-            //    covering +/- 2.5 deg): detects single `|` and double `||` column dividers on
+            // 1. Exact tilted vertical-divider detection & erasure (Hough/Radon scan): detects single `|` and double `||` column dividers on
             //    tilted 2-up microfilm index cards even when a stray word crosses the rule,
             //    erases ONLY thin vertical rule strokes along the exact tilted path `x(y)`,
             //    and splits Left and Right columns cleanly around the divider!
@@ -1205,12 +1238,18 @@ fn xyCutRecursive(
                     }
                 }
 
-                const votes = try allocator.alloc(u16, span);
+                // Each sample contributes at most one vote, with at most 200 samples.
+                const votes = try allocator.alloc(u8, span);
                 defer allocator.free(votes);
-                const max_tilt: i32 = @intCast(@min(@as(u32, 28), active_w / 24));
-                const denom: i32 = @intCast(@max(@as(usize, 1), n_s - 1));
+                // Slope is the horizontal displacement over the active height.
+                // Cover about 2.5 degrees even on high-resolution pages, keeping
+                // the original range on short cards and the width safety bound.
+                const initial: i32 = @intCast(@min(28, active_w / 24));
+                const reach = @min(active_h / 23, active_w / 24);
+                const max_tilt: i32 = @intCast(reach / 4 * 4);
+                const denom: i32 = @intCast(n_s - 1);
 
-                const min_votes: u16 = @intCast((n_s * 45 + 99) / 100);
+                const min_votes: u8 = @intCast((n_s * 45 + 99) / 100);
                 var best_peak: usize = 0;
                 var best_x_off: usize = 0;
                 var best_slope: i32 = 0;
@@ -1219,80 +1258,68 @@ fn xyCutRecursive(
                 var best_div_sc: i64 = -1;
                 var found_div = false;
 
-                var slope: i32 = -max_tilt;
-                while (slope <= max_tilt) : (slope += 4) {
-                    @memset(votes, 0);
-                    for (0..n_s) |s| {
-                        const shift: i32 = @divTrunc(slope * @as(i32, @intCast(s)), denom);
-                        const src = thin_dil[s * span .. (s + 1) * span];
-                        const start_x: usize = if (shift < 0) @intCast(-shift) else 0;
-                        const end_x: usize = if (shift > 0) (if (span > @as(usize, @intCast(shift))) span - @as(usize, @intCast(shift)) else 0) else span;
-                        for (start_x..end_x) |xt| {
-                            const xi: usize = @intCast(@as(i32, @intCast(xt)) + shift);
-                            votes[xt] += src[xi];
+                // Keep a validated near-vertical divider. Wider searches can
+                // move a valid cut toward unrelated strokes in the text.
+                for ([_]i32{ initial, max_tilt }, 0..) |limit, pass| {
+                    if (pass != 0 and (found_div or limit <= initial)) break;
+                    var slope: i32 = -limit;
+                    while (slope <= limit) : (slope += 4) {
+                        if (limit > initial and @abs(slope) <= initial) continue;
+                        const candidate = dividerPeak(votes, thin_dil, slope);
+                        const pk_v = candidate.count;
+                        const pk_x = candidate.x;
+                        if (pk_v < min_votes) continue;
+
+                        const bars = dividerBounds(votes, pk_x, min_votes);
+                        const bar_lo = bars.start;
+                        const bar_hi = bars.end;
+                        if (bar_hi - bar_lo > 32) continue;
+
+                        // Ink balance check around midpoint of the tilted divider.
+                        const mid_top = (bar_lo + bar_hi) / 2;
+                        const mid_rx_i: i32 = @as(i32, @intCast(lo + mid_top)) + @divTrunc(slope, 2);
+                        if (mid_rx_i <= @as(i32, @intCast(rx_lo)) or mid_rx_i >= @as(i32, @intCast(rx_hi))) continue;
+                        const mid_rx: u32 = @intCast(mid_rx_i);
+                        const left_ink = pref[mid_rx];
+                        const right_ink = total_ink - left_ink;
+                        if (left_ink * 100 < total_ink * 18 or right_ink * 100 < total_ink * 18) continue;
+
+                        const dist: i64 = @intCast(@abs(@as(i64, @intCast(mid_rx)) - center_rx));
+                        const sc = @as(i64, @intCast(pk_v)) * 8 - @divTrunc(dist * 2, @max(1, @as(i64, @intCast(active_w / 100))));
+                        if (!found_div or sc > best_div_sc) {
+                            found_div = true;
+                            best_div_sc = sc;
+                            best_peak = pk_x;
+                            best_x_off = mid_top;
+                            best_slope = slope;
+                            best_bar_lo = bar_lo;
+                            best_bar_hi = bar_hi;
                         }
                     }
 
-                    // Find peak column for this slope.
-                    var pk_v: u16 = 0;
-                    var pk_x: usize = 0;
-                    for (0..span) |xt| {
-                        if (votes[xt] > pk_v) {
-                            pk_v = votes[xt];
-                            pk_x = xt;
+                    // Validate the dominant stroke before erasing anything. A
+                    // divider needs a clear margin one bar-width wide on both
+                    // sides in the same rows that voted for it. Independent
+                    // projection minima also occur between aligned letters.
+                    if (found_div) {
+                        const margin = best_bar_hi + 1 - best_bar_lo;
+                        var clear: usize = 0;
+                        for (0..n_s) |s| {
+                            const shift: i32 = @intCast(@divTrunc(@as(i64, best_slope) * @as(i64, @intCast(s)), denom));
+                            const peak = @as(i32, @intCast(best_peak)) + shift;
+                            if (peak < 0 or peak >= span or thin_dil[s * span + @as(usize, @intCast(peak))] == 0) continue;
+                            const base: usize = @intCast(@as(i32, @intCast(x0 + lo)) + shift);
+                            const left = base + best_bar_lo;
+                            const right = base + best_bar_hi + 1;
+                            if (left < x0 + margin or right + margin > x1) continue;
+                            const dy: u32 = @intCast(s * (active_h - 1) / (n_s - 1));
+                            const row = bin.row(ay0 + dy);
+                            if (std.mem.indexOfScalar(u8, row[left - margin .. left], 0) != null or
+                                std.mem.indexOfScalar(u8, row[right .. right + margin], 0) != null) continue;
+                            clear += 1;
                         }
+                        found_div = clear >= min_votes;
                     }
-                    if (pk_v < min_votes) continue;
-
-                    const bars = dividerBounds(votes, pk_x, min_votes);
-                    const bar_lo = bars.start;
-                    const bar_hi = bars.end;
-                    if (bar_hi - bar_lo > 32) continue;
-
-                    // Ink balance check around midpoint of the tilted divider.
-                    const mid_top = (bar_lo + bar_hi) / 2;
-                    const mid_rx_i: i32 = @as(i32, @intCast(lo + mid_top)) + @divTrunc(slope, 2);
-                    if (mid_rx_i <= @as(i32, @intCast(rx_lo)) or mid_rx_i >= @as(i32, @intCast(rx_hi))) continue;
-                    const mid_rx: u32 = @intCast(mid_rx_i);
-                    const left_ink = pref[mid_rx];
-                    const right_ink = total_ink - left_ink;
-                    if (left_ink * 100 < total_ink * 18 or right_ink * 100 < total_ink * 18) continue;
-
-                    const dist: i64 = @intCast(@abs(@as(i64, @intCast(mid_rx)) - center_rx));
-                    const sc = @as(i64, @intCast(pk_v)) * 8 - @divTrunc(dist * 2, @max(1, @as(i64, @intCast(active_w / 100))));
-                    if (!found_div or sc > best_div_sc) {
-                        found_div = true;
-                        best_div_sc = sc;
-                        best_peak = pk_x;
-                        best_x_off = mid_top;
-                        best_slope = slope;
-                        best_bar_lo = bar_lo;
-                        best_bar_hi = bar_hi;
-                    }
-                }
-
-                // Validate the dominant stroke before erasing anything. A
-                // divider needs a clear margin one bar-width wide on both
-                // sides in the same rows that voted for it. Independent
-                // projection minima also occur between aligned letters.
-                if (found_div) {
-                    const margin = best_bar_hi + 1 - best_bar_lo;
-                    var clear: usize = 0;
-                    for (0..n_s) |s| {
-                        const shift = @divTrunc(best_slope * @as(i32, @intCast(s)), denom);
-                        const peak = @as(i32, @intCast(best_peak)) + shift;
-                        if (peak < 0 or peak >= span or thin_dil[s * span + @as(usize, @intCast(peak))] == 0) continue;
-                        const base: usize = @intCast(@as(i32, @intCast(x0 + lo)) + shift);
-                        const left = base + best_bar_lo;
-                        const right = base + best_bar_hi + 1;
-                        if (left < x0 + margin or right + margin > x1) continue;
-                        const dy: u32 = @intCast(s * (active_h - 1) / (n_s - 1));
-                        const row = bin.row(ay0 + dy);
-                        if (std.mem.indexOfScalar(u8, row[left - margin .. left], 0) != null or
-                            std.mem.indexOfScalar(u8, row[right .. right + margin], 0) != null) continue;
-                        clear += 1;
-                    }
-                    found_div = clear >= min_votes;
                 }
 
                 if (found_div) {
@@ -1317,7 +1344,7 @@ fn xyCutRecursive(
                         for (section_top..section_end) |y_u| {
                             const y: u32 = @intCast(y_u);
                             const dy: i32 = @intCast(y - ay0);
-                            const shift: i32 = @divTrunc(best_slope * dy, ah_denom);
+                            const shift: i32 = @intCast(@divTrunc(@as(i64, best_slope) * dy, ah_denom));
                             const c_lo_i: i32 = @as(i32, @intCast(x0 + lo + best_bar_lo)) + shift - 4;
                             const c_hi_i: i32 = @as(i32, @intCast(x0 + lo + best_bar_hi)) + shift + 5;
                             const c_lo: u32 = @intCast(@max(@as(i32, @intCast(x0)), c_lo_i));
@@ -2441,7 +2468,7 @@ test "pageseg drops isolated sloping rules but keeps underlined text" {
 test "divider bounds exclude nearby text outside a double rule" {
     // The outer peaks exceed the shoulder threshold but are too sparse
     // to be dividers. Both bars have weak edges and a strong core.
-    const votes = [_]u16{ 37, 34, 0, 27, 60, 26, 0, 25, 45, 30, 0, 39, 42 };
+    const votes = [_]u8{ 37, 34, 0, 27, 60, 26, 0, 25, 45, 30, 0, 39, 42 };
     const bounds = dividerBounds(&votes, 4, 45);
     try std.testing.expectEqual(3, bounds.start);
     try std.testing.expectEqual(9, bounds.end);
@@ -2954,4 +2981,58 @@ test "disconnected list bullets in an inset margin survive curved rule removal" 
     var counts: [960]u32 = undefined;
     maskBindingShadow(&mask, 31, true, &counts);
     for (0..30) |i| try std.testing.expectEqual(0, mask.at(122, @intCast(i * 20 + 2)));
+}
+
+test "a two-degree divider still splits tall pages in either direction" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |reverse| {
+        var page = try Image.GrayImage.initFill(a, 1600, 1680, 245);
+        defer page.deinit(a);
+
+        // A 64 px sweep at this resolution leaves no wide vertical gutter.
+        for (40..1640) |y| {
+            const dx = (y - 40) / 25;
+            const x = if (reverse) 832 - dx else 768 + dx;
+            @memset(page.rowMut(@intCast(y))[x..][0..3], 15);
+        }
+        for (0..26) |line| {
+            const top = 60 + line * 60;
+            for (top..top + 24) |y| {
+                const row = page.rowMut(@intCast(y));
+                for (0..7) |word| {
+                    @memset(row[60 + word * 100 ..][0..70], 20);
+                    @memset(row[850 + word * 100 ..][0..70], 20);
+                }
+            }
+        }
+        const seg = try segment(a, page, .{});
+        defer seg.deinit(a);
+        try std.testing.expectEqual(52, seg.lines.len);
+        for (seg.lines[0..26], seg.lines[26..]) |left, right| {
+            try std.testing.expect(left.bbox.x + left.bbox.w < 768);
+            try std.testing.expect(right.bbox.x > 834);
+        }
+    }
+}
+
+test "vector divider votes match scalar projections at both edges" {
+    const width = 73;
+    const samples = 200;
+    var mask: [samples * width]u8 = undefined;
+    for (&mask, 0..) |*value, i| value.* = @intFromBool(i % 7 != 0);
+    for ([_]i32{ -40, -4, 0, 4, 40 }) |slope| {
+        var votes: [width]u8 = undefined;
+        const peak = dividerPeak(&votes, &mask, slope);
+        var expected: [width]u8 = @splat(0);
+        for (0..samples) |s| {
+            const shift = @divTrunc(slope * @as(i32, @intCast(s)), samples - 1);
+            for (&expected, 0..) |*v, x| {
+                const xi = @as(i32, @intCast(x)) + shift;
+                if (xi >= 0 and xi < width) v.* += mask[s * width + @as(usize, @intCast(xi))];
+            }
+        }
+        try std.testing.expectEqualSlices(u8, &expected, &votes);
+        try std.testing.expectEqual(std.mem.max(u8, &expected), peak.count);
+        try std.testing.expectEqual(peak.count, votes[peak.x]);
+    }
 }
