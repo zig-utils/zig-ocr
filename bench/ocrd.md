@@ -2315,3 +2315,33 @@ its small marginal notes from body text. Check the remaining
 fragmented initials on Estor and Glauber against the same negative
 controls. A clean cut alone did not establish connectivity. Check
 initial recognition in page context separately from line crops.
+
+### Padding and line cleaner cost
+
+At c7535d4 Bohse's isolated initial read D on the original box, the
+tight crop and the contrast-stretched tight crop. Adding the cleaner's
+white margins to the stretched crop gave `=Z` in raw line mode.
+Native raw also changed from `Dv.` to `[|`. Justi's tight stretched
+initial read N in Zig and A in native, changing to F and R with padding.
+Page and isolated line decoding still differ.
+
+Removing all final cleaner margins in an experimental build on the
+six illustration development pages and four grid pages (Bebel 0176,
+Brenz 0046, Euler 0031 and Kant 0020) changed CER from 22.68% to
+21.94% (12,225 characters), WER from 52.52% to 50.60% (1,828 words)
+and left zero exact pages. Character edits increased on Justi (+11),
+Bebel (+3) and Kant (+56). Instructions rose from 198.08 to 315.66
+billion, user CPU from 18.66 to 29.86 s, elapsed from 23.39 to 36.75 s
+and peak RSS went from 78.83 to 78.25 MiB. Rejected. The next scale
+comparison should separate model-side context and alternate body-scale
+inference from the cleaner's synthetic margins.
+
+7ebbf3a retains margins. It removes two intermediate image copies
+and computes both contrast ranks from one histogram. Comparing 302
+detected rectangles across 13 development scans yielded byte-identical
+cleaned pixels, rejection decisions, origins and margins. A separate
+replay decoded each PNG once, cleaned each crop 16 times and hashed
+all outputs. In revised, earlier, earlier, revised order the mean
+instruction count fell from 38.86 to 36.63 billion and user CPU
+from 3.33 to 3.14 s. Peak RSS was 5.94 vs 5.67 MiB. Elapsed time
+was noisy (4.38 and 4.00 s earlier, 6.88 and 3.74 s revised).
