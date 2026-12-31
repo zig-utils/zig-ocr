@@ -318,6 +318,8 @@ fn runLstmBatch(
     const rec_heap = if (g4 > rec_stack.len) try allocator.alloc(f32, g4) else null;
     defer if (rec_heap) |rh| allocator.free(rh);
     const rec = if (rec_heap) |rh| rh else rec_stack[0..g4];
+    const prepared = if (use_q8_hh) gemm.prepareRecurrent(allocator, seq_len, H, w.w_hh_q8.?.weights) else null;
+    defer if (prepared) |buf| allocator.free(buf);
 
     for (0..b_seq) |b| {
         @memset(c_prev, 0.0);
@@ -332,7 +334,7 @@ fn runLstmBatch(
                 @memset(rec, 0.0);
             } else if (use_q8_hh) {
                 const q = w.w_hh_q8.?;
-                gemm.matmulInt8NT(1, g4, H, h_prev, q.weights, q.scales, null, rec);
+                gemm.recurrentProduct(h_prev, q.weights, prepared, q.scales, rec);
             } else {
                 gemm.sgemm(false, true, 1, g4, H, 1.0, h_prev, H, w.w_hh, H, 0.0, rec, g4);
             }

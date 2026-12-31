@@ -1416,3 +1416,116 @@ test "INT8 gate tiles and trailing rows match scalar signed dot products exactly
         }
     }
 }
+
+test "packed recurrent gates preserve signed matrix products and decline unsupported plans" {
+    const a = std.testing.allocator;
+    var x: [512]f32 = undefined;
+    var scales: [2048]f32 = undefined;
+    var expected: [2048]f32 = undefined;
+    var actual: [2048]f32 = undefined;
+    var rng = std.Random.DefaultPrng.init(182);
+    const random = rng.random();
+    for (&scales) |*s| s.* = random.float(f32) * 0.25;
+    try std.testing.expect(prepareRecurrent(a, 31, 64, &.{}) == null);
+    try std.testing.expect(prepareRecurrent(a, 32, 63, &.{}) == null);
+    try std.testing.expect(prepareRecurrent(a, 32, 528, &.{}) == null);
+    try std.testing.expect(prepareRecurrent(a, 32, 64, &.{}) == null);
+    for ([_]usize{ 16, 48, 64, 96, 128, 384, 512 }) |k| {
+        const n = 4 * k;
+        const w = try a.alloc(i8, n * k);
+        defer a.free(w);
+        random.bytes(std.mem.sliceAsBytes(w));
+        @memset(w[0..k], -128);
+        const gates = prepareRecurrent(a, 32, k, w);
+        if (!has_arm_dotprod) {
+            try std.testing.expect(gates == null);
+            continue;
+        }
+        defer a.free(gates.?);
+        var no_memory = std.heap.FixedBufferAllocator.init(&.{});
+        try std.testing.expect(prepareRecurrent(no_memory.allocator(), 32, k, w) == null);
+        for (0..4) |trial| {
+            for (x[0..k]) |*v| v.* = switch (trial) {
+                0 => 0,
+                1 => -1,
+                2 => 1e-15,
+                else => random.float(f32) * 2 - 1,
+            };
+            matmulInt8NT(1, n, k, x[0..k], w, scales[0..n], null, expected[0..n]);
+            recurrentProduct(x[0..k], w, gates, scales[0..n], actual[0..n]);
+            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected[0..n]), std.mem.sliceAsBytes(actual[0..n]));
+        }
+    }
+}
+
+/// For a long single sequence, transpose the hidden-state weights once.
+/// Each SDOT lane then accumulates a distinct output, with no horizontal
+/// reduction. Scratch is bounded at 1 MiB and optional on allocation failure.
+pub fn prepareRecurrent(a: std.mem.Allocator, steps: usize, h: usize, w: []const i8) ?[]i8 {
+    if (!has_arm_dotprod or steps < 32 or h < 16 or h > 512 or h % 16 != 0 or w.len != 4 * h * h) return null;
+    const scratch = a.alloc(i8, w.len) catch return null;
+    packGate(32, h, w, scratch);
+    return scratch;
+}
+
+pub fn recurrentProduct(x: []const f32, w: []const i8, prepared: ?[]const i8, scales: []const f32, y: []f32) void {
+    if (comptime has_arm_dotprod) {
+        if (prepared) |buf| {
+            gate(32, x, buf, scales, y);
+            return;
+        }
+    }
+    matmulInt8NT(1, y.len, x.len, x, w, scales, null, y);
+}
+
+const ByteGroup = @Vector(16, i8);
+inline fn laneProduct(comptime lane: usize, value: DotLanes, weights: ByteGroup, input: ByteGroup) DotLanes {
+    var output = value;
+    asm ("sdot %[output].4s, %[weights].16b, %[input].4b[" ++ "0123"[lane .. lane + 1] ++ "]"
+        : [output] "+w" (output),
+        : [input] "w" (input),
+          [weights] "w" (weights),
+    );
+    return output;
+}
+fn packGate(comptime tile: usize, k: usize, w: []const i8, dst: []i8) void {
+    std.debug.assert(k > 0 and k % 16 == 0 and w.len % (k * tile) == 0 and w.len == dst.len);
+    var base: usize = 0;
+    while (base < w.len) : (base += tile * k) {
+        var p: usize = 0;
+        while (p < k) : (p += 4) {
+            inline for (0..tile) |col| {
+                dst[base + p * tile + 4 * col ..][0..4].* = w[base + col * k + p ..][0..4].*;
+            }
+        }
+    }
+}
+noinline fn gate(comptime tile: usize, x: []const f32, weights: []const i8, scales: []const f32, y: []f32) void {
+    const k = x.len;
+    std.debug.assert(has_arm_dotprod and k <= 2048 and k >= 16 and k % 16 == 0 and y.len % tile == 0 and weights.len == k * y.len);
+    var buf: [2048]i8 = undefined;
+    const xscale = quantizeRowToI8(x, buf[0..k]) orelse {
+        @memset(y, 0);
+        return;
+    };
+    const FV = @Vector(4, f32);
+    var j: usize = 0;
+    while (j < y.len) : (j += tile) {
+        var sum: [tile / 4]DotLanes = @splat(@splat(0));
+        var p: usize = 0;
+        while (p < k) : (p += 16) {
+            const v: ByteGroup = buf[p..][0..16].*;
+            const base = j * k + p * tile;
+            inline for (0..4) |lane| {
+                inline for (0..tile / 4) |b| {
+                    const w: ByteGroup = weights[base + lane * 4 * tile + b * 16 ..][0..16].*;
+                    sum[b] = laneProduct(lane, sum[b], w, v);
+                }
+            }
+        }
+        inline for (0..tile / 4) |b| {
+            const sc: FV = scales[j + 4 * b ..][0..4].*;
+            y[j + 4 * b ..][0..4].* = @as(FV, @floatFromInt(sum[b])) * (sc * @as(FV, @splat(xscale))) + @as(FV, @splat(0));
+        }
+    }
+}
