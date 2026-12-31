@@ -2450,6 +2450,15 @@ fn closingLine(bin: Image.GrayImage, box: types.BBox, left: usize, right: usize,
     return .{ .x = box.x + lo, .w = hi - lo, .y = box.y + y, .h = box.h - y };
 }
 
+fn projectStrip(bin: Image.GrayImage, x: u32, y: u32, width: u32, opts: SegmentOptions, local: []u32, part: []LocalGap) LocalGap {
+    @memset(part, .{});
+    for (local, 0..) |*v, dy| {
+        const row = bin.row(y + @as(u32, @intCast(dy)));
+        v.* = @intCast(std.mem.countScalar(u8, row[x..][0..width], 0));
+    }
+    return separateLineBodies(local, @max(2, width / 110), opts.min_line_height, .{ .bin = bin, .x0 = x, .x1 = x + width, .y0 = y, .gaps = part });
+}
+
 fn projectStrips(bin: Image.GrayImage, box: types.BBox, opts: SegmentOptions, local: []u32, storage: []LocalGap, pairs: *[3]LocalGap) bool {
     const h = local.len;
     const third = box.w / 3;
@@ -2458,12 +2467,7 @@ fn projectStrips(bin: Image.GrayImage, box: types.BBox, opts: SegmentOptions, lo
     for ([_]u32{ 1, 0, 2 }) |i| {
         const x = box.x + i * third;
         const part = storage[i * h ..][0..h];
-        @memset(part, .{});
-        for (local, 0..) |*v, dy| {
-            const row = bin.row(box.y + @as(u32, @intCast(dy)));
-            v.* = @intCast(std.mem.countScalar(u8, row[x..][0..third], 0));
-        }
-        pairs[i] = separateLineBodies(local, @max(2, third / 110), opts.min_line_height, .{ .bin = bin, .x0 = x, .x1 = x + third, .y0 = box.y, .gaps = part });
+        pairs[i] = projectStrip(bin, x, box.y, third, opts, local, part);
         if (LocalGap.first(part) == null) return false;
     }
     return true;
@@ -3648,14 +3652,76 @@ fn projectColumn(allocator: std.mem.Allocator, bin: Image.GrayImage, opts: Segme
     return column;
 }
 
+// A short marginal note may obscure just one interline valley.
+// Require two independently measured grids. At the gutter their
+// valleys must be offset, otherwise this can be a table or word gap.
+fn splitNotedPair(a: std.mem.Allocator, bin: Image.GrayImage, opts: SegmentOptions, lines: *std.ArrayList(types.TextLine), start: usize, end: usize, x: u32, outer: u32, left: bool) !bool {
+    const last = lines.items[end - 1];
+    if (last.boundary != null or last.baseline != null) return false;
+    var b = last.bbox;
+    const top = lines.items[start].bbox.y;
+    const bottom = b.y + b.h;
+    const margin = paddedMarginY(b.h, opts.pad_px);
+    if (b.y == 0 or bottom == bin.height or margin >= b.h -| margin) return false;
+    b.y += margin;
+    b.h -= 2 * margin;
+    clipAt(&b, x, !left);
+    var body: std.ArrayList(types.TextLine) = .empty;
+    defer {
+        for (body.items) |l| l.deinit(a);
+        body.deinit(a);
+    }
+    try body.append(a, .{ .id = 0, .bbox = b, .direction = opts.direction });
+    try separateSlopingLines(a, bin, opts, &body);
+    if (body.items.len != 2 or body.items[0].boundary == null or body.items[1].boundary == null) return false;
+    const height = bottom - top;
+    const rows = try a.alloc(u32, height);
+    defer a.free(rows);
+    const gaps = try a.alloc(LocalGap, height);
+    defer a.free(gaps);
+    const lo = @min(x, outer);
+    const w = @max(x, outer) - lo;
+    const pair = projectStrip(bin, lo, top, w, opts, rows, gaps);
+    // Both note bodies belong alongside the merged lines. The
+    // preceding padded crop may already contain the top of a note,
+    // but a previous row of text must retain its own ending.
+    if (pair.bottom == 0 or top + pair.top < last.bbox.y) return false;
+    const cut = top + @as(u32, @intCast(LocalGap.first(gaps).?));
+    // The fitted strip may exclude a margin. Evaluate the valley
+    // at the gutter itself, where the two grids meet.
+    for (body.items) |*line| sloping.fit(line.boundary.?, &line.bbox, bin.height);
+    const points = body.items[0].boundary.?;
+    const pitch = points[3].y - points[0].y;
+    const offset = points[if (left) 3 else 2].y - @as(f32, @floatFromInt(cut));
+    if (@abs(offset) < pitch / 4) return false;
+    if (top < last.bbox.y) {
+        for (lo..lo + w) |col| {
+            if (supportedColumn(bin, col, top, last.bbox.y, @max(1, margin))) return false;
+        }
+    }
+
+    var notes = [_]types.TextLine{
+        .{ .id = 0, .direction = opts.direction, .bbox = .{ .x = lo, .y = top, .w = w, .h = cut - top } },
+        .{ .id = 0, .direction = opts.direction, .bbox = .{ .x = lo, .y = cut, .w = w, .h = bottom - cut } },
+    };
+    if (try padDetectedLines(a, bin, opts, &notes, .{}) != 2) return false;
+    for (&notes) |*note| clipAt(&note.bbox, x, left);
+    try lines.ensureUnusedCapacity(a, 3);
+    for (lines.items[start .. end - 1]) |*l| clipAt(&l.bbox, x, !left);
+    lines.replaceRangeAssumeCapacity(end - 1, 1, body.items);
+    body.clearRetainingCapacity();
+    lines.insertSliceAssumeCapacity(end + 1, &notes);
+    return true;
+}
+
 // A marginal annotation can carry too little ink for a two-column cut.
 // Look for a justified edge followed by a run of wider lines. Require a
 // persistent gutter at the old edge and a denser, independent line grid
 // outside it. An indented paragraph or table field shares the body pitch.
 fn separateMarginalia(allocator: std.mem.Allocator, bin: Image.GrayImage, opts: SegmentOptions, lines: *std.ArrayList(types.TextLine)) !void {
     const items = lines.items;
-    if (items.len < 9 or (opts.direction != .horizontal_lr and opts.direction != .horizontal_rl)) return;
-    for (3..items.len - 5) |start| {
+    if (items.len < 5 or (opts.direction != .horizontal_lr and opts.direction != .horizontal_rl)) return;
+    for (3..items.len - 1) |start| {
         const first = items[start].bbox;
         const h = items[start - 1].bbox.h;
         if (h < opts.min_line_height) continue;
@@ -3709,7 +3775,30 @@ fn separateMarginalia(allocator: std.mem.Allocator, bin: Image.GrayImage, opts: 
                 }
                 bottom = b.y + b.h;
             }
-            if (end - start < 6 or @abs(@as(i64, outer) - low) > bin.width / 4) continue;
+            if (end == start or @abs(@as(i64, outer) - low) > bin.width / 4) continue;
+            const short = end - start < 6;
+            var pair_end = start;
+            if (short) {
+                // Unlike a long annotation, a single pair cannot
+                // establish a column on its own. Require the justified
+                // edge to resume immediately after the tall band.
+                if (end == items.len) continue;
+                // A protruding mark can also widen the next crop.
+                // Locate the sole tall band and leave later rows intact.
+                for (items[start..end], start..) |line, i| {
+                    if (line.bbox.h < h + h / 2) continue;
+                    if (pair_end != start) {
+                        pair_end = start;
+                        break;
+                    }
+                    pair_end = i + 1;
+                }
+                if (pair_end == start) continue;
+                const next = items[end].bbox;
+                const edge = if (left) next.x else next.x + next.w;
+                if (next.y <= items[end - 1].bbox.y or next.y > bottom + h or
+                    edge < low -| h / 4 or edge > high + h / 4) continue;
+            }
             // Allow at most one stray ink pixel per row of type.
             // Prefer the middle of a blank run over either glyph edge.
             const ink = try allocator.alloc(u32, hi - lo);
@@ -3724,6 +3813,10 @@ fn separateMarginalia(allocator: std.mem.Allocator, bin: Image.GrayImage, opts: 
             var to = from + 1;
             while (to < ink.len and ink[to] == min) to += 1;
             const x = lo + @as(u32, @intCast((from + to) / 2));
+            if (short) {
+                if (min == 0 and try splitNotedPair(allocator, bin, opts, lines, start, pair_end, x, outer, left)) return;
+                continue;
+            }
             var notes = try projectColumn(allocator, bin, opts, x, outer, first.y, bottom);
             defer notes.deinit(allocator);
             const n = notes.items.len;
@@ -4133,6 +4226,98 @@ test "pageseg separates regular lines even when every row gap contains ink" {
         try std.testing.expect(l.bbox.y <= center and l.bbox.y + l.bbox.h > center);
         try std.testing.expect(l.bbox.y + l.bbox.h < center + 30);
         try std.testing.expect(l.bbox.x <= 12 and l.bbox.x + l.bbox.w >= 204);
+    }
+}
+
+test "short marginal notes need a gutter and a valley independent of both sloping rows" {
+    const a = std.testing.allocator;
+    var mask = try Image.GrayImage.initFill(a, 1200, 640, 255);
+    defer mask.deinit(a);
+    const Kind = enum { offset, aligned, continuous, single, earlier, later };
+    for ([_]bool{ false, true }) |left| {
+        for (std.enums.values(Kind)) |kind| {
+            @memset(mask.pixels, 255);
+            var lines: std.ArrayList(types.TextLine) = .empty;
+            defer {
+                for (lines.items) |l| l.deinit(a);
+                lines.deinit(a);
+            }
+            for (0..5) |i| {
+                const width: u32 = if (i == 3) 1124 else 920;
+                try lines.append(a, .{ .id = 0, .bbox = .{
+                    .x = if (left) 1184 - width else 16,
+                    .y = @intCast(if (i == 3) 178 else if (i < 3) 60 * i else 60 * (i + 1)),
+                    .w = width,
+                    .h = if (i == 3) 120 else 60,
+                } });
+            }
+            for (0..900) |u| {
+                if (u % 30 >= 20) continue;
+                const x: u32 = @intCast(if (left) 1179 - u else 20 + u);
+                for ([_]usize{ 183, 231 }) |y| {
+                    const top = y + u / 30;
+                    for (top..top + 28) |v| mask.set(x, @intCast(v), 0);
+                }
+            }
+            const first: usize = if (kind == .aligned) 214 else 186;
+            for (0..2) |i| {
+                if (kind == .single and i == 1) break;
+                for (950..1130) |u| {
+                    if (u % 20 >= 12) continue;
+                    const x: u32 = @intCast(if (left) 1199 - u else u);
+                    const top = first + i * 48;
+                    for (top..top + 26) |v| mask.set(x, @intCast(v), 0);
+                }
+            }
+            if (kind == .continuous) {
+                const x: usize = if (left) 240 else 900;
+                for (212..218) |v| @memset(mask.rowMut(@intCast(v))[x..][0..60], 0);
+            }
+            if (kind == .later) {
+                var later = lines.items[3];
+                later.bbox.y = 288;
+                later.bbox.h = 60;
+                lines.items[4].bbox.y = 342;
+                try lines.insert(a, 4, later);
+                for (300..330) |y| mask.set(if (left) 100 else 1099, @intCast(y), 0);
+            }
+            if (kind == .earlier) {
+                // A narrow upright from an earlier line must not be
+                // clipped off and transferred to the note.
+                var earlier = lines.items[3];
+                earlier.bbox.y = 150;
+                earlier.bbox.h = 30;
+                try lines.insert(a, 3, earlier);
+                for (150..167) |y| mask.set(if (left) 199 else 1000, @intCast(y), 0);
+            }
+            if (kind == .offset and !left) {
+                try std.testing.checkAllAllocationFailures(a, struct {
+                    fn trial(alloc: std.mem.Allocator, img: Image.GrayImage, original: []const types.TextLine) !void {
+                        var copy: std.ArrayList(types.TextLine) = .empty;
+                        defer {
+                            for (copy.items) |l| l.deinit(alloc);
+                            copy.deinit(alloc);
+                        }
+                        try copy.appendSlice(alloc, original);
+                        try separateMarginalia(alloc, img, .{}, &copy);
+                        try std.testing.expectEqual(8, copy.items.len);
+                    }
+                }.trial, .{ mask, @as([]const types.TextLine, lines.items) });
+            }
+            try separateMarginalia(a, mask, .{}, &lines);
+            if (kind != .offset and kind != .later) {
+                try std.testing.expectEqual(@as(usize, if (kind == .earlier) 6 else 5), lines.items.len);
+                continue;
+            }
+            try std.testing.expectEqual(@as(usize, if (kind == .later) 9 else 8), lines.items.len);
+            if (kind == .later) try std.testing.expectEqual(1124, lines.items[7].bbox.w);
+            for (lines.items[3..5], lines.items[5..7]) |body, note| {
+                try std.testing.expect(body.boundary != null and note.boundary == null);
+                const b = body.bbox;
+                const n = note.bbox;
+                try std.testing.expect(if (left) n.x + n.w <= b.x else b.x + b.w <= n.x);
+            }
+        }
     }
 }
 
