@@ -1504,11 +1504,12 @@ const LineBody = struct {
         unreachable;
     }
 
-    fn separate(a: LineBody, b: LineBody, c: LineBody, rows: []u32, region: ProjectionRegion) void {
-        const left = a.valley(b, rows, region) orelse return;
-        const right = b.valley(c, rows, region) orelse return;
+    fn separate(a: LineBody, b: LineBody, c: LineBody, rows: []u32, region: ProjectionRegion) bool {
+        const left = a.valley(b, rows, region) orelse return false;
+        const right = b.valley(c, rows, region) orelse return false;
         rows[left] = 0;
         rows[right] = 0;
+        return true;
     }
 };
 
@@ -1536,22 +1537,28 @@ fn separateLineBodies(rows: []u32, min_ink: u32, min_height: u32, region: Projec
             // middle body. An isolated tall heading supplies no pitch.
             const predicted = (a.center() + body.center()) / 2;
             if (predicted >= b.start and predicted < b.end) {
-                a.separate(b, body, rows, region);
+                _ = a.separate(b, body, rows, region);
             } else {
                 // A short line can be entirely below the paragraph mean.
                 // Test the intermediate position only when one measured
                 // pitch fits twice, and require a full core and both valleys.
                 const pitch = b.center() - a.center();
                 const mid = (b.center() + body.center()) / 2;
-                const start_mid = mid -| min_height / 2;
-                const end_mid = start_mid + min_height;
+                // Scale the core with the neighboring print. A fixed
+                // pixel tolerance loses the same line at higher DPI.
+                const core_height = @max(min_height, @min(b.end - b.start, body.end - body.start) / 2);
+                const start_mid = mid -| core_height / 2;
+                const end_mid = start_mid + core_height;
                 const expected = b.center() + pitch;
                 if (start_mid >= b.end and end_mid <= body.start and
                     expected >= start_mid and expected < end_mid)
                 {
                     const core = rows[start_mid..end_mid];
                     if (core.len != 0 and std.mem.min(u32, core) >= min_ink) {
-                        b.separate(.{ .start = start_mid, .end = end_mid, .peak = std.mem.max(u32, core) }, body, rows, region);
+                        const short = LineBody{ .start = start_mid, .end = end_mid, .peak = std.mem.max(u32, core) };
+                        // The confirmed short line is the previous neighbor
+                        // for the next triplet. Skipping it doubles the pitch.
+                        if (b.separate(short, body, rows, region)) prev = short;
                     }
                 }
             }
@@ -2144,6 +2151,33 @@ test "pageseg keeps short paragraph endings on the measured line grid" {
     defer layout.deinit(a);
     try std.testing.expectEqual(6, layout.lines.len);
     try std.testing.expect(layout.lines[3].bbox.w < page.width / 2);
+}
+
+test "confirmed paragraph endings supply pitch for the following pair" {
+    const a = std.testing.allocator;
+    var page = try Image.GrayImage.initFill(a, 200, 290, 255);
+    defer page.deinit(a);
+    var rows: [290]u32 = @splat(0);
+    // The short third line falls below mean ink and starts six pixels
+    // earlier than extrapolation from the first pair predicts.
+    for ([_]usize{ 10, 74, 132, 190, 248 }, 0..) |top, i| {
+        const width: u32 = if (i == 2) 32 else 180;
+        for (top..top + 32) |y| {
+            @memset(page.rowMut(@intCast(y))[0..width], 0);
+            rows[y] = width;
+        }
+    }
+    // Overlapping descenders and ascenders bridge the last two gaps.
+    for ([_]usize{ 164, 222 }) |top| {
+        for (top..top + 26) |y| {
+            const x: usize = if (y < top + 13) 4 else 20;
+            @memset(page.rowMut(@intCast(y))[x..][0..4], 0);
+            rows[y] = 4;
+        }
+    }
+    separateLineBodies(&rows, 2, 6, .{ .bin = page, .x0 = 0, .x1 = page.width, .y0 = 0 });
+    try std.testing.expectEqual(0, std.mem.min(u32, rows[164..190]));
+    try std.testing.expectEqual(0, std.mem.min(u32, rows[222..248]));
 }
 
 test "pageseg keeps large block lettering joined by straight stems" {
