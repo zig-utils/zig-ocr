@@ -495,3 +495,37 @@ the median line height was 51. Keeping that evidence for descendants
 recovered repeated lines. Carrying it through every deep separator
 also split a large title on Heyden and increased rectangular crop
 errors from 210 to 226. That variant was rejected.
+
+### Five further held-out pages
+
+Before inspecting these scans, freeze the same two builds used for
+the recursive split comparison. Select middle TIFFs in volume positions
+25–30 at the pinned revision. Hilbert's `0380_B` has no matching XML.
+Verify each TIFF and PAGE file against its upstream Git blob. Run
+`bench/ocrd_pages.py` in default mode with the same fast Fraktur model
+on the five pairs. Hohberg 0009 and 0601 are in parts 1 and 2 respectively.
+
+| Page | Baseline edits | Revised edits | Native edits | Baseline word errors | Revised word errors | Native word errors |
+|---|---:|---:|---:|---:|---:|---:|
+| hohberg_georgica01_1682_0009 | 530 | 530 | 239 | 225 | 225 | 177 |
+| hohberg_georgica01_1682_0601 | 2,849 | 2,831 | 2,212 | 763 | 765 | 613 |
+| huebner_handbuch_1696_0015 | 195 | 195 | 191 | 77 | 77 | 60 |
+| justi_abhandlung01_1758_0133 | 390 | 390 | 262 | 167 | 167 | 117 |
+| kant_aufklaerung_1784_0020 | 279 | 279 | 216 | 96 | 96 | 111 |
+
+Over 11,207 characters, CER was 37.86%, 37.70% and 27.84%. Over 1,756
+words, WER was 75.63%, 75.74% and 61.39%. No exact pages. Reader times
+were 23.97, 24.12 and 17.31 s. The interleaved run peaked at 75.6 MiB
+across Zig children and 225.6 MiB in the Python process hosting native
+Tesseract. Default matches rose from 188 to 190 of 246 at 0.50 and
+83 to 84 at 0.75. Detections rose from 245 to 246.
+
+The two additional word errors on Hohberg 0601 warrant a reading-order
+fix. The only changed output was a merged line replaced by two lines
+matching PAGE lines 62 and 63 (zero-based) at IoU 0.73 and 0.81.
+Against their own annotations the lines improved from 104 to 25 edits
+and 21 to 14 word errors. They occur at output indices 46–47 because
+the reader traverses the entire left column before the upper right
+paragraph. The page contains a spanning section heading between two
+pairs of columns. Keep the corrected split and the original whole-page
+scores. Treat these scans as development examples from now on.
