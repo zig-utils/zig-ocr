@@ -2248,10 +2248,42 @@ fn strokeSupport(bin: Image.GrayImage, start: u32, end: u32, group: InkSpan, col
     return @max(cols, rows);
 }
 
+// A cropped line above or below the main line can leave just the
+// tips of several letters. Require every separate ink run to meet
+// the cut edge. Preserve a lone mark or any intact interior run.
+fn cutThroughRuns(columns: []const InkSpan, edge: u32) bool {
+    var runs: usize = 0;
+    var x: usize = 0;
+    while (x < columns.len) {
+        if (columns[x].bottom == 0) {
+            x += 1;
+            continue;
+        }
+        var cut = false;
+        while (x < columns.len and columns[x].bottom != 0) : (x += 1) {
+            cut = cut or (columns[x].top <= edge and edge < columns[x].bottom);
+        }
+        if (!cut) return false;
+        runs += 1;
+    }
+    return runs > 1;
+}
+
+fn containsBox(outer: types.BBox, inner: types.BBox) bool {
+    return inner.x >= outer.x and inner.x + inner.w <= outer.x + outer.w and
+        inner.y >= outer.y and inner.y + inner.h <= outer.y + outer.h;
+}
+
+fn linePaddingY(height: u32) u32 {
+    return @min(12, height / 4);
+}
+
 fn padDetectedLines(allocator: std.mem.Allocator, bin: Image.GrayImage, opts: SegmentOptions, lines: []types.TextLine) !usize {
     if (lines.len == 0) return 0;
     const spans = try allocator.alloc(InkSpan, bin.width);
     defer allocator.free(spans);
+    var previous: InkSpan = .{};
+    var cut_top = false;
     var kept: usize = 0;
     for (lines) |*l| {
         const bx0 = l.bbox.x;
@@ -2327,12 +2359,29 @@ fn padDetectedLines(allocator: std.mem.Allocator, bin: Image.GrayImage, opts: Se
             continue;
         }
         const eff_pad_x: u32 = @max(opts.pad_px, @min(16, lh / 3));
-        const eff_pad_y: u32 = @max(opts.pad_px, @min(12, lh / 4));
+        const eff_pad_y: u32 = @max(opts.pad_px, linePaddingY(lh));
         const px0 = if (tx0 > eff_pad_x) tx0 - eff_pad_x else 0;
         const py0 = if (ty0 > eff_pad_y) ty0 - eff_pad_y else 0;
         const px1 = @min(bin.width, tx1 + eff_pad_x);
         const py1 = @min(bin.height, ty1 + eff_pad_y);
         l.bbox = .{ .x = px0, .y = py0, .w = px1 - px0, .h = py1 - py0 };
+        // Suppress only a fragment already included in the neighboring
+        // crop, entirely outside its ink and within its natural padding.
+        if (kept != 0) {
+            const prev = lines[kept - 1];
+            if (cut_top and previous.bottom <= ty0 and ty0 <= linePaddingY(lh) and containsBox(l.bbox, prev.bbox)) {
+                prev.deinit(allocator);
+                kept -= 1;
+            } else if (ty1 == bin.height and ty0 >= previous.bottom and
+                bin.height - previous.bottom <= linePaddingY(previous.height()) and containsBox(prev.bbox, l.bbox) and
+                cutThroughRuns(spans[tx0..tx1], bin.height - 1))
+            {
+                l.deinit(allocator);
+                continue;
+            }
+        }
+        cut_top = ty0 == 0 and cutThroughRuns(spans[tx0..tx1], 0);
+        previous = .{ .top = ty0, .bottom = ty1 };
         lines[kept] = l.*;
         kept += 1;
     }
@@ -3934,4 +3983,28 @@ test "dashed rules tolerate narrow dropouts without joining punctuation" {
         group[13] = .{};
     }
     try std.testing.expect(!dashedRule(&spans, 7));
+}
+
+test "padding excludes wholly clipped neighboring tips but keeps complete marks" {
+    const a = std.testing.allocator;
+    for ([_]bool{ true, false }) |top| {
+        for ([_]bool{ true, false }) |clipped| {
+            var bin = try Image.GrayImage.initFill(a, 300, 80, 255);
+            defer bin.deinit(a);
+            const main_y: u32 = if (top) 9 else 11;
+            const edge_y: u32 = if (top) 0 else 74;
+            for (main_y..main_y + 60) |y| @memset(bin.rowMut(@intCast(y))[10..290], 0);
+            for (edge_y..edge_y + 6) |y| {
+                const row = bin.rowMut(@intCast(y));
+                @memset(row[50..60], 0);
+                if (clipped or (y != 0 and y != 79)) @memset(row[95..105], 0);
+            }
+            const body: types.TextLine = .{ .id = 2, .bbox = .{ .x = 10, .y = main_y, .w = 280, .h = 60 } };
+            const tips: types.TextLine = .{ .id = 1, .bbox = .{ .x = 50, .y = edge_y, .w = 55, .h = 6 } };
+            var lines = if (top) [_]types.TextLine{ tips, body } else [_]types.TextLine{ body, tips };
+            const kept = try padDetectedLines(a, bin, .{}, &lines);
+            try std.testing.expectEqual(@as(usize, if (clipped) 1 else 2), kept);
+            try std.testing.expectEqual(2, lines[if (top and !clipped) @as(usize, 1) else 0].id);
+        }
+    }
 }
