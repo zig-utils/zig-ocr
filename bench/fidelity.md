@@ -933,3 +933,69 @@ Compare the two short paragraph endings and the lower paragraph
 against deskewed crops. Preserve the handwritten note as a
 separate region when investigating the printed body. It is
 visible in the image and absent from the page reference.
+
+### Short endings after a horizontal cut
+
+Compare `b791076` to `4c0c49b`. When a line slopes down, the
+last word of a paragraph can sit below its beginning and alongside
+its end. A narrow final line may leave only one of three vertical
+strips with two text bodies. Measure the interval to the preceding
+row in all three strips. Check for a separate body on the predicted
+grid and a valley over its own width. Leave the preceding row intact.
+
+In the 97 development views, seven original layouts changed.
+These are results on those seven only, with automatic segmentation,
+one thread and beam one using the same German Fraktur model.
+
+| Scan | Character edits before → after | Word edits before → after |
+|---|---:|---:|
+| Basilius 0023 | 154 → 133 | 81 → 79 |
+| Boeschenstain 0002 | 1131 → 1020 | 485 → 475 |
+| Calvi 0013 | 319 → 296 | 122 → 115 |
+| Hohberg 0601 | 1155 → 1125 | 537 → 526 |
+| Reinkingk 0017 | 458 → 449 | 234 → 232 |
+| Wecker 0017 | 373 → 368 | 261 → 265 |
+| Pinder 0045 | 508 → 488 | 288 → 288 |
+
+CER fell from 24.81% to 23.49% and WER from 71.31% to 70.31%.
+Native Tesseract scored 27.96% and 65.59%. On Wecker the last
+body line became more legible and the signature got its own crop,
+but decoded as “As”. Extra words from the digitization footer
+remain. On Hohberg the reference combines two visible rows at
+y=2865–2973 with the short ending first. Keep the original scores
+and the visible reading order. With deskew enabled this was the
+only change among 19 views, saving 10 character and three word
+edits while losing one match at 0.75 IoU.
+
+Across the seven pages elapsed time was 41.41 and 62.53 s under
+variable load. User CPU was 26.90 and 26.24 s, retired instructions
+261.50 and 266.36 billion and peak RSS 65.06 and 59.69 MiB.
+Two alternating runs of PNG decode and segmentation alone on the
+same four controls as the short-note test took 8.85–8.87 billion
+instructions before and 8.87–8.88 billion after.
+
+Pinder gained one match at 0.5 IoU on each of nine scales.
+Of 12 other resized controls only Boeschenstain and Wecker
+changed at 50% and 75%. Across these two scales for all three
+books CER fell from 26.31% to 24.72% and WER from 76.10% to
+75.46%. Native scored 15.95% and 65.78%. All 1,786 KORIE field
+layouts and 72 rendered line counts stayed unchanged.
+
+### Held-out short endings
+
+Use cached PAGE metadata for previously unread TIFFs in the same
+OCR-D snapshot and verify both blob IDs. Within each text region
+look for a line wider than half the page followed by a line less
+than one third its width with both y bounds advancing. Rank by
+maximum vertical overlap divided by the shorter height. Take the
+first three distinct volumes. These are new scans of previously
+sampled books. Freeze the selection before inspecting the images.
+
+Bohse 0007, Estor 0819 and Weigel 0112 all retained identical
+layouts and transcripts. On 3,076 characters and 492 words,
+both Zig versions scored 24.84% CER and 60.77% WER against
+21.68% and 53.05% native. No complete page was exact in any
+comparison above. The new set shows no measured transfer gain.
+Prioritize Weigel's 109 extra character errors over native and
+the 15 unmatched lines on Estor. Treat both as development pages
+after inspecting them.
