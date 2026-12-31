@@ -1133,3 +1133,56 @@ The two views nevertheless went from 14 and 15 detections to 41 and 46,
 adding 1,054 and 1,157 character errors. Boxes span the dark film border
 inside the synthetic white padding and cross rows of show-through.
 Separate this border failure from angle estimation.
+
+## Partial film inside white padding
+
+Compare `04719ff` with `63f1a65`. On the Arnold −1.5° view after
+correction, a 52-pixel white margin crossed the top film bar on both
+sides. The border mask interpreted those crossings as paper. A row of
+254-valued pixels ran to the edge of the otherwise white canvas. The scan
+also lacks a right-hand film bar. The exposure detector now allows one
+quantization step of variation in the white canvas. If the four-sided
+test fails, two adjacent continuous dark bars can establish the exposure.
+The original counter-tolerant test for stacked cards is unchanged.
+
+Repeat the ten-view rotation stress test above with `--deskew`.
+Character edits fell from 8,030 to 5,164 (70.20% to 45.15% CER), word
+errors from 2,018 to 1,607 (116.51% to 92.78% WER). Both Arnold and
+both Aventinus views improved, six tied and none was exact. Arnold went
+from 41 and 46 detections to 15 and 11 versus 13 references. Runs took
+36.98 and 40.83 s with peaks of 102.0 and 75.4 MiB. The ten default
+layouts, 55 original pages, 11 corrected layouts and six first TIFF
+layouts were unchanged. Native is still well ahead on the rotated set.
+
+### Padding without rotation
+
+For a separate geometry check, add 64 white pixels on all four edges
+with `ImageOps.expand(image, 64, 255)` on the 55-page set. Restrict this
+diagnostic to the 19 images with solid adjacent film bars as defined by
+the new detector. Subtract 64 from x and y before comparing ordered boxes
+to the unpadded layout. The previous reader reproduced one of 19 layouts
+exactly. The new reader reproduced all 19.
+
+For full recognition use the first five qualifying pages in filename
+order, with the same Fraktur model and auto mode without deskew.
+All five improved over the previous Zig reader. No exact pages.
+The sample has 11,271 characters and 1,932 words.
+
+| Page | Previous edits | New edits | Native edits |
+| --- | ---: | ---: | ---: |
+| Arnold 0114 | 3,071 | 2,220 | 3,285 |
+| Blumenbach 0048 | 356 | 43 | 36 |
+| Dannhauer 0113 | 1,263 | 979 | 304 |
+| Estor 0119 | 572 | 316 | 104 |
+| Heyden 0013 | 237 | 178 | 117 |
+
+| Reader | CER | Word errors / WER | Seconds | Peak MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Previous | 48.79% | 1,603 / 82.97% | 26.29 | 65.3 |
+| New | 33.15% | 1,272 / 65.84% | 16.17 | 65.3 |
+| Native Tesseract | 34.12% | 1,204 / 62.32% | 17.54 | 198.7 |
+
+The aggregate CER advantage over native comes entirely from Arnold,
+the largest page. Native won the other four and the overall word score.
+Peaks are process high-water marks for the CLI children and the native
+Python host. Single runs under variable load give limited timing evidence.

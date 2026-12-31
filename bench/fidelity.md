@@ -4,12 +4,15 @@ This work uses independent scans and tensor comparisons. Keep the
 [636-scan evaluation](scans.md) separate. Use the same image files, model,
 settings and references on both sides of each comparison.
 
-## Priorities after local alignment
+## Priorities after partial film recovery
 
-1. **Skew and merged paragraphs.** [Arnold 0010](ocrd.md#rotation-stress-test-on-five-volumes)
-   at ±1.5° gained 2,211 errors with deskew despite correct angles.
-   Trace the inset film border and the bleed-through rows. Alberti +1.5°
-   collapsed to one box. [Boeschenstain 0002](ocrd.md#local-alignment-at-recognition-time)
+1. **Skew and merged paragraphs.** [Partial film recovery](ocrd.md#partial-film-inside-white-padding)
+   saved 2,866 edits on the ten deskewed views. The remaining 5,164
+   still exceed native's 2,363. Trace the one-box failure on Alberti
+   +1.5° and why both corrected Aepinus views exceed 500 edits versus
+   106 and 121 native. Compare the same line crops on Dannhauer 0113
+   (979 edits versus 304 native) before and after masking show-through.
+   [Boeschenstain 0002](ocrd.md#local-alignment-at-recognition-time)
    fell from 2,779 to 1,316 edits versus 808 with deskew. Local alignment
    improved matches at 0.75 from 19 to 27 of 45.
    [Hohberg 0601](ocrd.md#divider-stability-under-rotation)
