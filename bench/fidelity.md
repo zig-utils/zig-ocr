@@ -14,10 +14,14 @@ settings and references on both sides of each comparison.
    saved 384 edits on four original pages. On Dannhauer 0113 changing
    the crop from detected rectangles to annotated polygons saves 196
    edits on 28 matched lines. The native raw line advantage on those
-   polygons is 58 edits. Check the broken parallel binding shadows
-   outside the left printed rule and the wide false lines at the top
-   and bottom before changing recognition. The page still trails native
-   by 488 edits on the original and 366 at +1°. Check the merged lines
+   polygons is 58 edits.
+   [Exposure-relative binding detection](ocrd.md#measuring-binding-shadows-on-the-exposure)
+   saved 196 edits on two originals and 203 across three tilted views.
+   Investigate the 670-edit combined deficit on Dannhauer 0121 and
+   Hohberg 0011 with matched inputs. On Dannhauer 0113 the two rules
+   around the heading survive as false lines. The top rule loses 94
+   occupied columns during straight-rule removal. Check stroke
+   continuity before partial removal. Check the merged lines
    beside the drop capital on Arnold 0010.
    Removing a calibration strip exposed a median-height dependency
    and cost two line matches despite lower CER. Profile the additional

@@ -1358,3 +1358,71 @@ errors from 580 to 571. The eight changed readings across these
 checks all improved in both measures.
 After rebasing onto `ea9a4c0`, all eight transcriptions matched
 the pre-rebase results byte for byte.
+
+## Measuring binding shadows on the exposure
+
+Compare against `ccb660d` with the [pinned model](#binding-shadows).
+The binding detector counted erased film rows against shadow coverage.
+Rotation also moved its search window onto white canvas. On Dannhauer
+0113 at +1°, white wedges at both edges made a dark separator look
+like a shadow on contiguous paper. The resulting boxes included the
+library credit and calibration scale.
+
+Use the paper rows for binding coverage, exclude exterior white
+padding from separator crossings on confirmed film, and measure the
+edge band from the exposure on tilted frames. Keep the full scan
+threshold for vertical dividers. A partial fix using only paper height
+raised errors on that rotation from 694 to 741. Correcting the separator
+alone on top of that still gave 684 character errors and 275 word
+errors, ten more word errors than the baseline.
+
+Only two of 55 original ordered layouts changed. The six first TIFF
+and 11 deskew controls retained their ordered boxes, as did all 19
+white padding comparisons after undoing the translation.
+
+| Changed original | Matches at 0.50 | Matches at 0.75 | Character edits | Word edits |
+| --- | ---: | ---: | ---: | ---: |
+| Dannhauer 0113 | 28 → 31 | 17 → 23 | 819 → 634 | 283 → 227 |
+| Luther 0029 | 24 → 26 | 22 → 24 | 244 → 233 | 173 → 169 |
+
+The two affected originals have 3,133 characters and 551 words.
+No page was exact. This is a change-selected comparison.
+
+| Reader | CER | WER | Seconds | Peak MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Before | 33.93% | 82.76% | 5.66 | 52.6 |
+| After | 27.67% | 71.87% | 4.16 | 57.7 |
+| Native Tesseract | 18.80% | 64.07% | 4.50 | 261.8 |
+
+Of ten ±1° views and ten ±1.5° views (the latter also run with
+deskew), three readings changed. All three improved on both measures.
+
+| View | Character edits | Word edits |
+| --- | ---: | ---: |
+| Dannhauer 0113 +1° | 694 → 511 | 265 → 240 |
+| Ballenstedt 00003 −1.5° | 432 → 423 | 133 → 131 |
+| Aepinus 0006 +1.5° with deskew | 207 → 196 | 109 → 95 |
+
+### Additional page controls
+
+Select Aepinus 0021, Dannhauer 0121, Luther 0003 and Hohberg 0011
+(teil2) before scoring. Use TIFF and PAGE XML from the same pinned
+collection with the default page scorer. These are new scans from
+previously sampled volumes, so they test page transfer within volumes.
+
+The four pages contain 9,110 characters and 1,525 words. All four
+ordered layouts and transcriptions were unchanged. No page was exact.
+
+| Reader | Character edits / CER | Word edits / WER | Seconds | Peak MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Before | 2,523 / 27.69% | 1,094 / 71.74% | 14.20 | 72.5 |
+| After | 2,523 / 27.69% | 1,094 / 71.74% | 12.33 | 75.4 |
+| Native Tesseract | 1,929 / 21.17% | 921 / 60.39% | 10.54 | 217.2 |
+
+The new Zig runs used a small driver calling `recognizeImage` with
+the same model and one worker after full CLI builds were killed.
+The two changed original transcriptions matched the intermediate
+CLI run exactly. Host contention, driver differences and native
+in-process memory accounting preclude speed or memory conclusions.
+Dannhauer 0121 and Hohberg 0011 account for 670 more character errors
+than native, partly offset by gains on the other two pages.
