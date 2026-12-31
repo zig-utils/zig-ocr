@@ -993,8 +993,83 @@ fn suppressFormRules(allocator: std.mem.Allocator, bin: *Image.GrayImage, window
     maskBindingShadow(&view, window, false, run_start, gray, paper.right_trim);
 }
 
-/// If a detected line box is > 2.15x the median line height, check its middle 50%
-/// horizontal ink projection for a clear valley and split it into two lines.
+fn supportedColumn(bin: Image.GrayImage, x: usize, top: u32, bottom: u32, minimum: u32) bool {
+    var ink: u32 = 0;
+    for (top..bottom) |y| {
+        ink += @intFromBool(bin.row(@intCast(y))[x] == 0);
+        if (ink >= minimum) return true;
+    }
+    return false;
+}
+
+// Two short lines separated horizontally can overlap vertically at
+// their ascenders and descenders. Find the widest gutter between
+// supported columns, ignoring scattered specks. Compare the two
+// half-maximum row projections independently so a short line need
+// not reach a fixed fraction of the wider line's peak.
+fn staggeredPair(bin: Image.GrayImage, b: types.BBox, typical_height: u32) ?[2]types.BBox {
+    var gap: u32 = 0;
+    var first: u32 = 0;
+    var end_left: u32 = 0;
+    var start_right: u32 = 0;
+    var last: u32 = 0;
+    for (b.x..b.x + b.w) |x| {
+        if (!supportedColumn(bin, x, b.y, b.y + b.h, typical_height / 4)) continue;
+        const col: u32 = @intCast(x);
+        if (last == 0) first = col else if (col - last > gap) {
+            gap = col - last;
+            end_left = last;
+            start_right = col;
+        }
+        last = col + 1;
+    }
+    if (gap < typical_height) return null;
+    var boxes: [2]types.BBox = undefined;
+    var cores: [2]InkSpan = undefined;
+    for ([_]u32{ first, start_right }, [_]u32{ end_left, last }, &cores) |left, right, *core| {
+        var peak: u32 = 0;
+        for (b.y..b.y + b.h) |y| peak = @max(peak, @as(u32, @intCast(std.mem.countScalar(u8, bin.row(@intCast(y))[left..right], 0))));
+        if (peak < typical_height / 2) return null;
+        core.* = .{};
+        for (b.y..b.y + b.h) |y| {
+            const count = std.mem.countScalar(u8, bin.row(@intCast(y))[left..right], 0);
+            if (count * 2 >= peak) core.include(.{ .top = @intCast(y), .bottom = @intCast(y + 1) });
+        }
+        if (core.height() * 2 < typical_height) return null;
+    }
+    if (cores[0].top > cores[1].top) std.mem.swap(InkSpan, &cores[0], &cores[1]);
+    if (cores[0].bottom > cores[1].top) return null;
+
+    // The widest gap may separate two fields on the same lower row.
+    // Recover the horizontal extent across the entire band for each body.
+    for (cores, &boxes, 0..) |core, *box, index| {
+        var left = last;
+        var right = first;
+        for (first..last) |x| {
+            if (!supportedColumn(bin, x, core.top, core.bottom, typical_height / 4)) continue;
+            left = @min(left, @as(u32, @intCast(x)));
+            right = @intCast(x + 1);
+        }
+        if (right <= left) return null;
+        // Shared columns would mix the two bodies when we recover tips.
+        if (index == 1 and left < boxes[0].x + boxes[0].w and right > boxes[0].x) return null;
+        var span = core;
+        for (b.y..b.y + b.h) |y| {
+            if (std.mem.countScalar(u8, bin.row(@intCast(y))[left..right], 0) >= typical_height / 4) span.include(.{ .top = @intCast(y), .bottom = @intCast(y + 1) });
+        }
+        box.* = .{ .x = left, .w = right - left, .y = span.top, .h = span.height() };
+    }
+    for (&boxes) |*box| {
+        const start = @max(b.x, box.x -| typical_height / 2);
+        const end = @min(b.x + b.w, box.x + box.w + typical_height / 2);
+        box.x = start;
+        box.w = end - start;
+    }
+    return boxes;
+}
+
+/// Split tall bands at projection valleys, then check unresolved
+/// pairs for horizontal separation and disjoint text bodies.
 fn splitMergedDoubleLines(
     allocator: std.mem.Allocator,
     bin: Image.GrayImage,
@@ -1022,7 +1097,7 @@ fn splitMergedDoubleLines(
         const l = lines.items[i];
         const inherited = i < stack_end;
         const candidate = i >= children_end and l.bbox.h < split_thresh;
-        const threshold = if (inherited or candidate) med_h + med_h / 2 else split_thresh;
+        const threshold = med_h + med_h / 2;
         if (l.bbox.h < threshold or l.bbox.h < 24) {
             i += 1;
             continue;
@@ -1093,6 +1168,20 @@ fn splitMergedDoubleLines(
                 } else if (!deep) {
                     stack_end = i + 2;
                 }
+                continue;
+            }
+        }
+        if (h < split_thresh and x1 - x0 >= 2 * med_h) {
+            if (staggeredPair(bin, .{ .x = x0, .y = y0, .w = x1 - x0, .h = h }, med_h)) |boxes| {
+                if (@min(boxes[0].h, boxes[1].h) < opts.min_line_height or @min(boxes[0].w, boxes[1].w) < opts.min_line_width) {
+                    i += 1;
+                    continue;
+                }
+                try lines.insert(allocator, i + 1, .{ .id = 0, .bbox = boxes[1], .direction = l.direction });
+                lines.items[i].bbox = boxes[0];
+                children_end = @max(i + 2, children_end + 1);
+                if (inherited) stack_end += 1;
+                i += 2;
                 continue;
             }
         }
@@ -4510,4 +4599,61 @@ test "deskew source bounds keep detached marks and exclude adjacent rows inside 
         const edge = region.page.sourceBox(.{ .x = 70, .y = 35, .w = 1, .h = 1 });
         try std.testing.expect(line.bbox.y <= edge.y);
     }
+}
+
+test "staggered text bodies can overlap at their tips in either horizontal order" {
+    const a = std.testing.allocator;
+    var mask = try Image.GrayImage.initFill(a, 240, 76, 255);
+    defer mask.deinit(a);
+    const b: types.BBox = .{ .x = 0, .y = 0, .w = 240, .h = 76 };
+    for ([_]bool{ false, true }) |reverse| {
+        @memset(mask.pixels, 255);
+        const upper: usize = if (reverse) 160 else 10;
+        const lower: usize = if (reverse) 10 else 160;
+        for (0..32) |y| @memset(mask.rowMut(@intCast(y))[upper..][0..70], 0);
+        for (32..43) |y| @memset(mask.rowMut(@intCast(y))[upper..][0..12], 0);
+        for (35..44) |y| @memset(mask.rowMut(@intCast(y))[lower..][0..12], 0);
+        for (44..76) |y| @memset(mask.rowMut(@intCast(y))[lower..][0..25], 0);
+        const boxes = staggeredPair(mask, b, 40).?;
+        try std.testing.expectEqual(reverse, boxes[0].x > boxes[1].x);
+        try std.testing.expectEqual(43, boxes[0].h);
+        try std.testing.expectEqual(35, boxes[1].y);
+        for (0..32) |y| @memset(mask.rowMut(@intCast(y))[lower..][0..25], 0);
+        try std.testing.expect(staggeredPair(mask, b, 40) == null);
+    }
+}
+
+test "staggered crossbars in a stretched word do not constitute separate lines" {
+    const a = std.testing.allocator;
+    var mask = try Image.GrayImage.initFill(a, 180, 72, 255);
+    defer mask.deinit(a);
+    for (0..72) |y| {
+        const row = mask.rowMut(@intCast(y));
+        @memset(row[10..22], 0);
+        @memset(row[130..142], 0);
+        if (y < 18) @memset(row[10..62], 0);
+        if (y >= 54) @memset(row[130..180], 0);
+    }
+    try std.testing.expect(staggeredPair(mask, .{ .x = 0, .y = 0, .w = 180, .h = 72 }, 40) == null);
+}
+
+test "a wide gap inside the lower line does not attach its first field to the upper line" {
+    const a = std.testing.allocator;
+    var mask = try Image.GrayImage.initFill(a, 360, 192, 255);
+    defer mask.deinit(a);
+    for (0..34) |y| @memset(mask.rowMut(@intCast(y))[4..134], 0);
+    for (40..76) |y| {
+        const row = mask.rowMut(@intCast(y));
+        @memset(row[157..180], 0);
+        @memset(row[310..346], 0);
+    }
+    var lines: std.ArrayList(types.TextLine) = .empty;
+    defer lines.deinit(a);
+    for ([_]u32{ 0, 90, 145 }) |y| try lines.append(a, .{ .id = 0, .bbox = .{ .x = 0, .y = y, .w = 360, .h = if (y == 0) 76 else 40 } });
+    try splitMergedDoubleLines(a, mask, .{}, &lines);
+    try std.testing.expectEqual(4, lines.items.len);
+    const upper = lines.items[0].bbox;
+    const lower = lines.items[1].bbox;
+    try std.testing.expect(upper.x + upper.w <= 157 and upper.h == 34);
+    try std.testing.expect(lower.x <= 157 and lower.x + lower.w >= 346 and lower.y == 40);
 }
