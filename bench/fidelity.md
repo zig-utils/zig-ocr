@@ -259,3 +259,18 @@ from 546 to 528 ms. A separate timed pair reported 6.14 versus 5.96
 billion retired instructions and 35.5 versus 37.1 MiB peak RSS.
 The column buffer is smaller but the process peak did not improve.
 These measurements exclude recognition.
+
+## NLBin storage
+
+Threshold the flattened raster in place after querying both percentiles
+from a single histogram. The fixed-buffer regression allows one raster
+plus column storage. All 75 historical controls matched the previous
+output pixel hashes under default NLBin settings. The default page
+segmenter uses Sauvola, so this saving applies to explicit NLBin calls.
+
+Using the three PNGs from the projection check, decode each, run NLBin
+and hash its pixels with Wyhash. In two pairs in opposite order, peak
+RSS was 42.4 and 40.8 MiB before versus 35.3 MiB both times after.
+Retired instructions fell from 5.19 and 5.14 billion to 5.06 and 5.05
+billion. Elapsed times were 1.25 and 0.52 s before versus 1.22 and
+0.54 s after, with no clear wall-time advantage.

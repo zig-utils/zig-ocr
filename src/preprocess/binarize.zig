@@ -126,14 +126,11 @@ pub fn sauvola(allocator: std.mem.Allocator, img: Image.GrayImage, opts: Sauvola
 /// Normalize illumination against a local background before applying
 /// percentile contrast scaling and thresholding.
 pub fn nlbin(allocator: std.mem.Allocator, img: Image.GrayImage, opts: NlbinOptions) !Image.GrayImage {
-    const flat = try localFilter(allocator, img, opts);
-    defer flat.deinit(allocator);
-
-    const lo = flat.percentile(opts.lo_percentile);
-    const hi = flat.percentile(opts.hi_percentile);
+    // Once both ranks are known the flattened raster can be thresholded
+    // in place. The source image remains owned by the caller.
+    const out = try localFilter(allocator, img, opts);
+    const lo, const hi = out.percentiles(2, .{ opts.lo_percentile, opts.hi_percentile });
     const span = hi - lo;
-
-    var out = try Image.GrayImage.init(allocator, img.width, img.height);
     if (span < 10.0) {
         // Nearly uniform / blank frame -> all white paper.
         @memset(out.pixels, 255);
@@ -141,8 +138,8 @@ pub fn nlbin(allocator: std.mem.Allocator, img: Image.GrayImage, opts: NlbinOpti
     }
 
     const cutoff = lo + span * @as(f64, opts.threshold);
-    for (flat.pixels, 0..) |px, i| {
-        out.pixels[i] = if (@as(f64, @floatFromInt(px)) <= cutoff) 0 else 255;
+    for (out.pixels) |*px| {
+        px.* = if (@as(f64, @floatFromInt(px.*)) <= cutoff) 0 else 255;
     }
     return out;
 }
@@ -189,8 +186,8 @@ test "adaptive filters preserve two columns and a bold stamp within row-sized sc
         }
     }
 
-    // Room for the output, a flattened image for nlbin and column sums.
-    var storage: [2 * w * h + 16 * w + 16]u8 = undefined;
+    // Room for one output raster and the larger of the two column buffers.
+    var storage: [w * h + 16 * w + 16]u8 = undefined;
     inline for (.{ true, false }) |adaptive| {
         var fba = std.heap.FixedBufferAllocator.init(&storage);
         const a = fba.allocator();

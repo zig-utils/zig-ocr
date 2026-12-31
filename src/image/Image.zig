@@ -128,6 +128,11 @@ pub const GrayImage = struct {
     /// Exact percentile (0..100) computed in O(N + 256) via 4-way unrolled histogram
     /// (avoids store-to-load stalls on uniform white paper runs — ~3x faster, bit-exact).
     pub fn percentile(self: GrayImage, p: f64) f64 {
+        return self.percentiles(1, .{p})[0];
+    }
+
+    /// Query several ranks in caller order with a single pass over pixels.
+    pub fn percentiles(self: GrayImage, comptime count: usize, ranks: [count]f64) [count]f64 {
         var h0: [256]u64 = @splat(0);
         var h1: [256]u64 = @splat(0);
         var h2: [256]u64 = @splat(0);
@@ -143,7 +148,12 @@ pub const GrayImage = struct {
         while (i < px.len) : (i += 1) h0[px[i]] += 1;
         var hist: [256]u64 = undefined;
         for (0..256) |v| hist[v] = h0[v] + h1[v] + h2[v] + h3[v];
-        const n = self.pixels.len;
+        var result: [count]f64 = undefined;
+        for (ranks, &result) |p, *value| value.* = histogramPercentile(&hist, self.pixels.len, p);
+        return result;
+    }
+
+    fn histogramPercentile(hist: *const [256]u64, n: usize, p: f64) f64 {
         if (n == 0) return 0.0;
         const clamped = std.math.clamp(p, 0.0, 100.0);
         const rank = (clamped / 100.0) * @as(f64, @floatFromInt(n - 1));
@@ -659,4 +669,11 @@ test "Lanczos one-axis resize leaves adjacent stripes independent" {
             try std.testing.expectEqual(value, taller.at(@intCast(index), @intCast(i)));
         }
     }
+}
+
+test "batched percentiles preserve rank order, interpolation and clamping" {
+    var pixels = [_]u8{ 255, 10, 30, 0, 150, 50 };
+    const img: GrayImage = .{ .pixels = &pixels, .width = 3, .height = 2 };
+    const values = img.percentiles(6, .{ 110, 50, 10, -1, 50, 70 });
+    try std.testing.expectEqualSlices(f64, &.{ 255, 40, 5, 0, 40, 100 }, &values);
 }
