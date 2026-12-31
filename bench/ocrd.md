@@ -1771,3 +1771,49 @@ characters and 494 to 482 words. None regressed or was exact. One
 of 1,786 KORIE fields changed. A clipped pair of marks after 600
 stopped producing a colon. Character errors fell from 16 to 15 and
 word errors from 11 to ten on that field.
+
+## Matched line diagnostics on three word-error regressions against native
+
+Use the three largest word gaps from the 43 originals in the previous
+comparison. Match annotation and detection rectangles one to one in
+descending IoU order at 0.50 or higher, breaking ties by decreasing
+reference and detection index. This gives 31/45 Boeschenstain lines,
+50/61 Reinkingk lines and 32/37 Wecker lines. The counts agree with
+maximum cardinality on each page. Keep the same 113 pairs, 6,787
+characters and 1,194 words for every comparison. Read each annotated
+polygon on white and its corresponding detected rectangle independently.
+This diagnostic omits unmatched lines, reading order and polygon-based
+alignment of detected lines. Keep the complete page scores above.
+
+| Reader | Polygon char / word errors | Exact lines | Rectangle char / word errors | Exact lines |
+| --- | ---: | ---: | ---: | ---: |
+| Zig greedy | 1,272 / 897 | 6 | 1,608 / 935 | 2 |
+| Zig beam 5 | 1,253 / 880 | 6 | 1,618 / 933 | 2 |
+| Native Tesseract raw line | 947 / 735 | 5 | 1,377 / 847 | 6 |
+| Native Tesseract single line | 2,916 / 904 | 6 | 2,941 / 895 | 8 |
+| Zig greedy with experimental area filter | 1,265 / 899 | 6 | 1,614 / 935 | 2 |
+| Same filter with sharpening | 1,297 / 904 | 6 | 1,633 / 942 | 2 |
+
+Zig greedy took 24.5 and 28.3 seconds on the two sets, beam five 28.0
+and 30.2, native raw 3.6 and 4.2. Child peaks reached 41.6 MiB for
+Zig and the native host reached 114.5 MiB. One worker, one batch per
+page, same deu_latf model. Zig includes process startup and model
+loading per batch. Native uses tesserocr. Compare quality separately
+for the two native segmentation modes.
+
+On Reinkingk alone the two Zig greedy readings cost 424 and 608
+characters versus 263 and 494 in native raw mode. Across all three
+pages, RapidFuzz character edit operations counted 341 deleted spaces
+and ten inserted spaces on Zig polygons versus 287 and 12 in native
+raw mode. Beam five reduced deletions to 325 but raised insertions to
+16. On rectangles beam five raised space insertions from 43 to 72.
+
+A separate prototype quantized area boundaries to sixteenths of a
+source pixel and copied the top-left sample near the bottom and right
+edges. Compare the area filter alone against Leptonica pixScaleAreaMap,
+then with its 3×3 unsharp mask against pixScale. On the 54 KORIE offset
+seven fields taller than 48/0.7, scale to 48 rows and nearest proportional
+width. Both comparisons matched all 354,912 grayscale pixels. This does
+not cover every reduction ratio or the rest of the input transform.
+Neither variant improved the combined rectangle scores. Keep the
+existing filter and greedy default.
