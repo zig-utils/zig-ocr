@@ -821,6 +821,45 @@ fn aboveDivider(bin: *Image.GrayImage, left: u32, right: u32, top: u32, bottom: 
     return top;
 }
 
+// A centered heading can interrupt a column rule. Look for a band
+// between two clear breaks in the gutter. Require ink through the rule
+// and into both columns, with whitespace farther out on both sides.
+fn nextDividerTitle(bin: Image.GrayImage, left: u32, right: u32, top: u32, bottom: u32, lo: u32, hi: u32, gutter: u32, min_h: u32) ?struct { top: u32, bottom: u32, left: u32, right: u32 } {
+    if (lo <= left or hi >= right or min_h == 0) return null;
+    const margin = @min(lo - left, right - hi) / 4;
+    if (margin <= gutter) return null;
+    const start = lo - margin * 3;
+    const end = hi + margin * 3;
+    var y = top;
+    var band: ?u32 = null;
+    while (y < bottom) {
+        const pixels = bin.row(y);
+        if (std.mem.indexOfScalar(u8, pixels[lo - gutter .. hi + gutter], 0) != null) {
+            y += 1;
+            continue;
+        }
+        const gap = y;
+        while (y < bottom and std.mem.indexOfScalar(u8, bin.row(y)[lo - gutter .. hi + gutter], 0) == null) y += 1;
+        if (y - gap < min_h) continue;
+        if (band) |first| {
+            var across: u32 = 0;
+            var clear: u32 = 0;
+            for (first..gap) |row| {
+                const ink = bin.row(@intCast(row));
+                if (std.mem.indexOfScalar(u8, ink[start .. start + gutter], 0) != null or
+                    std.mem.indexOfScalar(u8, ink[end - gutter .. end], 0) != null) continue;
+                clear += 1;
+                if (std.mem.indexOfScalar(u8, ink[lo - gutter .. lo], 0) != null and
+                    std.mem.indexOfScalar(u8, ink[lo..hi], 0) != null and
+                    std.mem.indexOfScalar(u8, ink[hi .. hi + gutter], 0) != null) across += 1;
+            }
+            if (across >= min_h and clear == gap - first) return .{ .top = first, .bottom = gap, .left = start, .right = end };
+        }
+        band = y;
+    }
+    return null;
+}
+
 // A space in a single line can be as wide as a column gutter, and
 // a glyph stem can vote like a full-height divider. Check each side
 // separately since staggered columns may have no shared blank row.
@@ -1181,38 +1220,53 @@ fn xyCutRecursive(
                     // Erase thin vertical rule strokes along the exact tilted corridor [bar_lo-4 .. bar_hi+4]
                     // on `bin` so NEITHER child column ever includes residual `|` / `||` bars!
                     const ah_denom: i32 = @intCast(@max(@as(u32, 1), active_h - 1));
-                    for (body_top..ay1) |y_u| {
-                        const y: u32 = @intCast(y_u);
-                        const dy: i32 = @intCast(y - ay0);
-                        const shift: i32 = @divTrunc(best_slope * dy, ah_denom);
-                        const c_lo_i: i32 = @as(i32, @intCast(x0 + lo + best_bar_lo)) + shift - 4;
-                        const c_hi_i: i32 = @as(i32, @intCast(x0 + lo + best_bar_hi)) + shift + 5;
-                        const c_lo: u32 = @intCast(@max(@as(i32, @intCast(x0)), c_lo_i));
-                        const c_hi: u32 = @intCast(@min(@as(i32, @intCast(x1)), c_hi_i));
-                        const mrow = bin.rowMut(y);
-                        var cx = c_lo;
-                        while (cx < c_hi) {
-                            if (mrow[cx] != 0) {
-                                cx += 1;
-                                continue;
+                    var section_top = body_top;
+                    while (section_top < ay1) {
+                        const title = nextDividerTitle(bin.*, ax0, ax1, section_top, ay1, gap_left, gap_right, min_gutter, opts.min_line_height);
+                        const section_end = if (title) |heading| heading.top else ay1;
+                        for (section_top..section_end) |y_u| {
+                            const y: u32 = @intCast(y_u);
+                            const dy: i32 = @intCast(y - ay0);
+                            const shift: i32 = @divTrunc(best_slope * dy, ah_denom);
+                            const c_lo_i: i32 = @as(i32, @intCast(x0 + lo + best_bar_lo)) + shift - 4;
+                            const c_hi_i: i32 = @as(i32, @intCast(x0 + lo + best_bar_hi)) + shift + 5;
+                            const c_lo: u32 = @intCast(@max(@as(i32, @intCast(x0)), c_lo_i));
+                            const c_hi: u32 = @intCast(@min(@as(i32, @intCast(x1)), c_hi_i));
+                            const mrow = bin.rowMut(y);
+                            var cx = c_lo;
+                            while (cx < c_hi) {
+                                if (mrow[cx] != 0) {
+                                    cx += 1;
+                                    continue;
+                                }
+                                var rs = cx;
+                                while (rs > x0 and (cx - rs) <= max_rule_t and mrow[rs - 1] == 0) rs -= 1;
+                                var re = cx + 1;
+                                while (re < x1 and (re - rs) <= max_rule_t and mrow[re] == 0) re += 1;
+                                if (re - rs <= max_rule_t) {
+                                    @memset(mrow[rs..re], 255);
+                                }
+                                cx = re;
                             }
-                            var rs = cx;
-                            while (rs > x0 and (cx - rs) <= max_rule_t and mrow[rs - 1] == 0) rs -= 1;
-                            var re = cx + 1;
-                            while (re < x1 and (re - rs) <= max_rule_t and mrow[re] == 0) re += 1;
-                            if (re - rs <= max_rule_t) {
-                                @memset(mrow[rs..re], 255);
-                            }
-                            cx = re;
                         }
-                    }
 
-                    if (opts.direction == .horizontal_rl) {
-                        try xyCutRecursive(allocator, bin, split_x, ax1, body_top, ay1, 2, opts, out);
-                        try xyCutRecursive(allocator, bin, ax0, split_x, body_top, ay1, 2, opts, out);
-                    } else {
-                        try xyCutRecursive(allocator, bin, ax0, split_x, body_top, ay1, 2, opts, out);
-                        try xyCutRecursive(allocator, bin, split_x, ax1, body_top, ay1, 2, opts, out);
+                        if (opts.direction == .horizontal_rl) {
+                            try xyCutRecursive(allocator, bin, split_x, ax1, section_top, section_end, 2, opts, out);
+                            try xyCutRecursive(allocator, bin, ax0, split_x, section_top, section_end, 2, opts, out);
+                        } else {
+                            try xyCutRecursive(allocator, bin, ax0, split_x, section_top, section_end, 2, opts, out);
+                            try xyCutRecursive(allocator, bin, split_x, ax1, section_top, section_end, 2, opts, out);
+                        }
+                        const heading = title orelse break;
+                        // Preserve marginal notes separated from the title by clear gutters.
+                        const edges = if (opts.direction == .horizontal_rl)
+                            [4]u32{ ax1, heading.right, heading.left, ax0 }
+                        else
+                            [4]u32{ ax0, heading.left, heading.right, ax1 };
+                        for (edges[0..3], edges[1..]) |a, b| {
+                            try extractHorizontalProjectionLines(allocator, bin.*, @min(a, b), @max(a, b), heading.top, heading.bottom, opts, out);
+                        }
+                        section_top = heading.bottom;
                     }
                     return;
                 }
@@ -2321,4 +2375,61 @@ test "overlapping stack retains valley evidence for both children only within th
         }
         try std.testing.expectEqual(40, lines.items[count].bbox.h);
     }
+}
+
+test "a centered heading interrupts both reading directions at a break in the divider" {
+    const a = std.testing.allocator;
+    for ([_]types.TextDirection{ .horizontal_lr, .horizontal_rl }) |direction| {
+        var mask = try Image.GrayImage.initFill(a, 600, 420, 255);
+        defer mask.deinit(a);
+        for (10..410) |y| {
+            if (y >= 170 and y < 250) continue;
+            @memset(mask.rowMut(@intCast(y))[299..302], 0);
+        }
+        for ([_]usize{ 30, 120, 270, 360 }) |start| {
+            for (start..start + 18) |y| {
+                const row = mask.rowMut(@intCast(y));
+                @memset(row[30..260], 0);
+                @memset(row[340..570], 0);
+            }
+        }
+        for (194..222) |y| @memset(mask.rowMut(@intCast(y))[170..430], 0);
+
+        // Separate marginalia must stay on their respective sides.
+        for (198..216) |y| {
+            const row = mask.rowMut(@intCast(y));
+            @memset(row[30..70], 0);
+            @memset(row[530..570], 0);
+        }
+
+        var lines: std.ArrayList(types.TextLine) = .empty;
+        defer lines.deinit(a);
+        try xyCutRecursive(a, &mask, 0, 600, 0, 420, 0, .{ .direction = direction }, &lines);
+        try std.testing.expectEqual(11, lines.items.len);
+        try std.testing.expectEqual(direction == .horizontal_lr, lines.items[4].bbox.x < 300);
+        try std.testing.expectEqual(direction == .horizontal_lr, lines.items[6].bbox.x > 300);
+        try std.testing.expectEqual(260, lines.items[5].bbox.w);
+        try std.testing.expectEqual(0, mask.at(300, 202));
+        for ([_]usize{ 0, 7 }) |i| {
+            try std.testing.expectEqual(direction == .horizontal_lr, lines.items[i].bbox.x < 300);
+            try std.testing.expectEqual(direction == .horizontal_lr, lines.items[i + 2].bbox.x > 300);
+            try std.testing.expect(lines.items[i + 1].bbox.y > lines.items[i + 2].bbox.y);
+        }
+    }
+}
+
+test "a damaged divider between two columns does not imply a spanning heading" {
+    const a = std.testing.allocator;
+    var mask = try Image.GrayImage.initFill(a, 600, 200, 255);
+    defer mask.deinit(a);
+    for (0..200) |y| {
+        if (y < 70 or y >= 130) @memset(mask.rowMut(@intCast(y))[299..302], 0);
+    }
+    for (88..112) |y| {
+        const row = mask.rowMut(@intCast(y));
+        @memset(row[30..290], 0);
+        @memset(row[310..570], 0);
+        @memset(row[299..302], 0);
+    }
+    try std.testing.expect(nextDividerTitle(mask, 30, 570, 0, 200, 299, 302, 20, 6) == null);
 }
