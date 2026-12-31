@@ -754,6 +754,36 @@ fn aboveDivider(bin: *Image.GrayImage, left: u32, right: u32, top: u32, bottom: 
     return top;
 }
 
+// A space in a single line can be as wide as a column gutter, and
+// a glyph stem can vote like a full-height divider. Check each side
+// separately since staggered columns may have no shared blank row.
+fn singleBand(bin: Image.GrayImage, x0: u32, x1: u32, y0: u32, y1: u32, min_height: u32) ?InkSpan {
+    if (x1 <= x0) return null;
+    const min_ink = @max(2, (x1 - x0) / 110);
+    var band: ?InkSpan = null;
+    var run: u32 = 0;
+    for (y0..y1) |y| {
+        const row = bin.row(@intCast(y))[x0..x1];
+        var ink: u32 = 0;
+        for (row) |pixel| {
+            if (pixel == 0) ink += 1;
+            if (ink >= min_ink) break;
+        }
+        run = if (ink >= min_ink) run + 1 else 0;
+        if (run < @max(1, min_height)) continue;
+        if (band != null and band.?.bottom != y) return null;
+        const bottom: u32 = @intCast(y + 1);
+        band = .{ .top = bottom - run, .bottom = bottom };
+    }
+    return band;
+}
+
+fn sameRow(bin: Image.GrayImage, left: u32, gap_left: u32, gap_right: u32, right: u32, top: u32, bottom: u32, min_height: u32) bool {
+    const a = singleBand(bin, left, gap_left, top, bottom, min_height) orelse return false;
+    const b = singleBand(bin, gap_right, right, top, bottom, min_height) orelse return false;
+    return a.top < b.bottom and b.top < a.bottom;
+}
+
 fn xyCutRecursive(
     allocator: std.mem.Allocator,
     bin: *Image.GrayImage,
@@ -1021,6 +1051,15 @@ fn xyCutRecursive(
                 }
 
                 if (found_div) {
+                    const ax0 = x0 + rx_lo;
+                    const ax1 = x0 + rx_hi;
+                    const split_rx: u32 = @intCast(@as(i32, @intCast(lo + best_x_off)) + @divTrunc(best_slope, 2));
+                    const split_x = x0 + split_rx;
+                    // Exclude the full horizontal sweep of the tilted rule.
+                    const gap_left = (x0 + lo + @as(u32, @intCast(best_bar_lo))) -| @as(u32, @intCast(-@min(0, best_slope)));
+                    const gap_right = x0 + lo + @as(u32, @intCast(best_bar_hi)) + @as(u32, @intCast(@max(0, best_slope))) + 1;
+                    if (sameRow(bin.*, ax0, gap_left, gap_right, ax1, ay0, ay1, opts.min_line_height))
+                        return extractHorizontalProjectionLines(allocator, bin.*, x0, x1, y0, y1, opts, out);
                     const body_top = aboveDivider(bin, x0 + rx_lo, x0 + rx_hi, ay0, ay1, @intCast(x0 + lo + best_x_off), opts.min_line_height, min_gutter);
                     if (body_top > ay0) try extractHorizontalProjectionLines(allocator, bin.*, x0 + rx_lo, x0 + rx_hi, ay0, body_top, opts, out);
                     // Erase thin vertical rule strokes along the exact tilted corridor [bar_lo-4 .. bar_hi+4]
@@ -1052,10 +1091,6 @@ fn xyCutRecursive(
                         }
                     }
 
-                    const ax0 = x0 + rx_lo;
-                    const ax1 = x0 + rx_hi;
-                    const split_rx: u32 = @intCast(@as(i32, @intCast(lo + best_x_off)) + @divTrunc(best_slope, 2));
-                    const split_x = x0 + split_rx;
                     if (opts.direction == .horizontal_rl) {
                         try xyCutRecursive(allocator, bin, split_x, ax1, body_top, ay1, 2, opts, out);
                         try xyCutRecursive(allocator, bin, ax0, split_x, body_top, ay1, 2, opts, out);
@@ -1114,6 +1149,8 @@ fn xyCutRecursive(
             if (best_mid) |split_x| {
                 const ax0 = x0 + rx_lo;
                 const ax1 = x0 + rx_hi;
+                if (sameRow(bin.*, ax0, split_x, split_x, ax1, ay0, ay1, opts.min_line_height))
+                    return extractHorizontalProjectionLines(allocator, bin.*, x0, x1, y0, y1, opts, out);
                 if (opts.direction == .horizontal_rl) {
                     try xyCutRecursive(allocator, bin, split_x, ax1, ay0, ay1, 2, opts, out);
                     try xyCutRecursive(allocator, bin, ax0, split_x, ay0, ay1, 2, opts, out);
@@ -1904,4 +1941,43 @@ test "a narrow text column and a dense edge without a gutter survive shadow mask
     maskBindingShadow(&mask, 31, false);
     try std.testing.expectEqual(0, mask.at(25, 60));
     try std.testing.expectEqual(0, mask.at(360, 80));
+}
+
+test "xy cut keeps a wide word space and tall stem in one line" {
+    const a = std.testing.allocator;
+    var mask = try Image.GrayImage.initFill(a, 500, 144, 255);
+    defer mask.deinit(a);
+    for (12..132) |y| {
+        const row = mask.rowMut(@intCast(y));
+        @memset(row[12..205], 0);
+        @memset(row[295..488], 0);
+    }
+    var lines: std.ArrayList(types.TextLine) = .empty;
+    defer lines.deinit(a);
+    for (0..2) |pass| {
+        if (pass == 1) {
+            for (12..132) |y| @memset(mask.rowMut(@intCast(y))[246..254], 0);
+        }
+        lines.clearRetainingCapacity();
+        try xyCutRecursive(a, &mask, 0, mask.width, 0, mask.height, 0, .{}, &lines);
+        try std.testing.expectEqual(1, lines.items.len);
+        try std.testing.expectEqual(476, lines.items[0].bbox.w);
+    }
+    try std.testing.expectEqual(0, mask.row(60)[250]);
+}
+
+test "xy cut keeps staggered columns with no shared blank row" {
+    const a = std.testing.allocator;
+    var mask = try Image.GrayImage.initFill(a, 500, 100, 255);
+    defer mask.deinit(a);
+    for (0..100) |y| {
+        const row = mask.rowMut(@intCast(y));
+        if (y < 30 or (y >= 50 and y < 80)) @memset(row[12..205], 0);
+        if ((y >= 20 and y < 50) or y >= 70) @memset(row[295..488], 0);
+    }
+    var lines: std.ArrayList(types.TextLine) = .empty;
+    defer lines.deinit(a);
+    try xyCutRecursive(a, &mask, 0, mask.width, 0, mask.height, 0, .{}, &lines);
+    try std.testing.expectEqual(4, lines.items.len);
+    try std.testing.expect(lines.items[1].bbox.x < lines.items[2].bbox.x);
 }
