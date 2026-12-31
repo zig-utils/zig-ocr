@@ -244,8 +244,8 @@ fn isolatedEndpoint(row: []const u8, window: u32, left: bool) ?usize {
 
 // A curved rule may move outside the edge band or have text inside
 // its fixed gutter. Locate the most strongly supported corridor using
-// one vote per row. Require a majority of actual rows, without filling
-// dropouts or combining strokes in different parts of the margin.
+// one vote per row. Measure the span between votes, bridging at most
+// one thresholding window per gap.
 fn maskCurvedRule(bin: *Image.GrayImage, window: u32, left: bool, counts: []u32) void {
     const limit = bin.width / 4;
     @memset(counts[0..limit], 0);
@@ -264,9 +264,29 @@ fn maskCurvedRule(bin: *Image.GrayImage, window: u32, left: bool, counts: []u32)
             start = i + 1 -| window;
         }
     }
-    // On short crops two aligned letter stems can occupy a majority
-    // of rows without reaching the minimum vertical rule length.
-    if (best <= bin.height / 2 or best < verticalRuleLength(bin.height)) return;
+    // Don't infer more length from dropouts than from observations.
+    // On small strips insist on the full minimum rule length.
+    if (best < verticalRuleLength(bin.height / 2)) return;
+    if (best <= bin.height / 2) {
+        // Sparse evidence must include a stroke longer than a dot is
+        // wide. Equally spaced list markers can span an entire page.
+        var covered: u64 = 0;
+        var previous: ?struct { x: usize, y: usize } = null;
+        var run: u32 = 0;
+        var longest: u32 = 0;
+        for (0..bin.height) |y| {
+            const x = isolatedEndpoint(bin.row(@intCast(y)), window, left) orelse continue;
+            if (x < start or x >= start + window) continue;
+            if (previous) |prev| {
+                covered += @min(y - prev.y, window);
+                if (y != prev.y + 1 or @max(x, prev.x) - @min(x, prev.x) > 1) run = 0;
+            } else covered = 1;
+            run += 1;
+            longest = @max(run, longest);
+            previous = .{ .x = x, .y = y };
+        }
+        if (longest <= max_h_thickness or covered * 4 < @as(u64, bin.height) * 3) return;
+    }
     for (0..bin.height) |y| {
         const row = bin.rowMut(@intCast(y));
         const x = isolatedEndpoint(row, window, left) orelse continue;
@@ -2646,4 +2666,39 @@ test "two short rows ending in isolated stems do not form a curved rule" {
         try std.testing.expectEqual(0, row[x]);
         try std.testing.expectEqual(0, row[719 - x]);
     }
+}
+
+test "curved rule evidence distinguishes dispersed dropouts from a compact margin mark" {
+    const a = std.testing.allocator;
+    var mask = try Image.GrayImage.initFill(a, 960, 600, 255);
+    defer mask.deinit(a);
+    // Same number and thickness of observations on both sides. Only
+    // the left stroke persists across the page.
+    for (0..150) |i| {
+        mask.set(@intCast(120 + i / 10), @intCast((i / 10) * 40 + i % 10), 0);
+        mask.set(@intCast(840 - i / 10), @intCast(225 + i), 0);
+    }
+    var counts: [960]u32 = undefined;
+    maskBindingShadow(&mask, 31, true, &counts);
+    maskBindingShadow(&mask, 31, false, &counts);
+    for (0..150) |i| {
+        try std.testing.expectEqual(255, mask.at(@intCast(120 + i / 10), @intCast((i / 10) * 40 + i % 10)));
+        try std.testing.expectEqual(0, mask.at(@intCast(840 - i / 10), @intCast(225 + i)));
+    }
+}
+
+test "disconnected list bullets in an inset margin survive curved rule removal" {
+    const a = std.testing.allocator;
+    var mask = try Image.GrayImage.initFill(a, 960, 600, 255);
+    defer mask.deinit(a);
+    for (0..30) |i| {
+        for (0..5) |dy| {
+            const row = mask.rowMut(@intCast(i * 20 + dy));
+            @memset(row[120..125], 0);
+            @memset(row[180..700], 0);
+        }
+    }
+    var counts: [960]u32 = undefined;
+    maskBindingShadow(&mask, 31, true, &counts);
+    for (0..30) |i| try std.testing.expectEqual(0, mask.at(122, @intCast(i * 20 + 2)));
 }
