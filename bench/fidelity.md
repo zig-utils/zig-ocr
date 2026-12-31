@@ -4,19 +4,21 @@ This work uses independent scans and tensor comparisons. Keep the
 [636-scan evaluation](scans.md) separate. Use the same image files, model,
 settings and references on both sides of each comparison.
 
-## Priorities after the input decoder changes
+## Priorities after the interrupted rule and line spacing changes
 
-1. **Line input fidelity.** On [Praetorius 0132](ocrd.md#independent-tiff-volumes-4954)
-   Zig made 723 character errors versus 319 native despite 29 of 39
-   line matches at IoU 0.75. Check reading order and compare normalized
-   inputs, vertical padding and recognition on matched lines. On Luz the
-   [margin fixes](ocrd.md#faint-margin-rules-with-gaps) reduced edits
-   from 416 to 358, still well above the native 139.
+1. **Separate marginal notes.** On [Reinkingk 0151](ocrd.md#independent-tiff-volumes-5560)
+   Zig made 1,044 character errors against 588 native. Only 29 of 61
+   annotations matched at 0.50. The reader appends smaller side notes
+   to body lines and includes the scanner target. Compare the local
+   line spacing in the two regions and check PAGE reading order.
+   On [Praetorius 0132](ocrd.md#interrupted-rules-and-short-lines)
+   edits fell from 723 to 439 versus 319 native. On 33 matched lines
+   the detected rectangles cost Zig 85 more edits than the polygons.
 2. **Separate adjacent lines and illustrations.** On Praetorius 0020,
    only 13 of 46 lines matched at 0.50. Trace the transition from full
    width to columns. On Luther 1526, all 19 lines matched at 0.50 but
    there were 39 detections. Measure insertions from the illustrations.
-   Reserve TIFF positions 55 onward for further independent comparisons.
+   Reserve TIFF positions 61 onward for further independent comparisons.
 3. **Recognition after cropping.** On annotated TIFF polygons Arnold alone
    contributed 771/1431 character edits and 584/1033 word edits. Compare
    the native and Zig inputs on matched crops before changing the decoder.

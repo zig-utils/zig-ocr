@@ -759,3 +759,51 @@ WER versus 27.64% and 68.57% native. No exact pages. Zig took 18.08
 and 19.23 s with 53.6 and 60.1 MiB peaks. Native took 11.76 s with a
 286.1 MiB peak in the host process. These scans enter development
 after this comparison.
+
+### Interrupted rules and short lines
+
+Praetorius 0132 is now a development page. On its 33 detections with IoU
+at least 0.50 (2,378 characters and 391 words), compare direct line
+recognition with Tesseract RAW_LINE using the same model. For the polygon
+comparison use the corresponding PAGE crops only as an input diagnostic.
+
+| Input | Zig edits | Native edits | Zig word errors | Native word errors | Exact Zig / native |
+|---|---:|---:|---:|---:|---:|
+| Detected rectangles | 347 | 281 | 279 | 248 | 1 / 0 |
+| Annotated polygons | 262 | 262 | 246 | 218 | 1 / 0 |
+
+A broken rule under the running header generated 134 spurious characters.
+Following aligned strokes across short gaps removed that detection and
+kept all 33 matches including 29 at IoU 0.75. The other 41 development
+pages and 1,095 KORIE development fields retained identical boxes.
+On the whole page CER fell from 27.18% to 22.11% (723 to 588 edits),
+WER from 70.28% to 69.12% (305 to 300), neither exact. Single runs took
+4.49 and 3.39 s with 54.1 and 61.1 MiB peaks. Host load varied.
+
+The next change uses the height of neighboring line bodies to test for a
+short paragraph ending and retains the inferred position after validating
+both valleys. Two merged pairs separated on Praetorius 0132, increasing
+matches from 33 to 37 of 39 at 0.50 and from 29 to 30 at 0.75. Character
+errors fell from 588 to 439 (16.50% CER) and word errors from 300 to 287
+(66.13% WER). No exact page. Runtime was 3.77 s and peak RSS 61.5 MiB.
+The other 41 pages, the five below and 1,095 receipt fields kept their
+boxes. The five pages below also kept their recognition scores.
+
+### Independent TIFF volumes 55–60
+
+Five middle TIFFs had matching PAGE files. Volume 59 lacked a same-stem
+XML. Verify the five pairs against the pinned Git blobs and score as above.
+The interrupted rule change left every score unchanged.
+
+| TIFF stem | Zig edits | Native edits | Zig word errors | Native word errors |
+|---|---:|---:|---:|---:|
+| reinkingk_policey_1653_0017 | 785 | 707 | 250 | 225 |
+| reinkingk_policey_1653_0151 | 1044 | 588 | 355 | 274 |
+| rhegius_artzney_1529_0014 | 271 | 239 | 128 | 118 |
+| rollenhagen_reysen_1603_0011 | 213 | 304 | 98 | 98 |
+| sachs_drey_1553_0011 | 209 | 191 | 142 | 134 |
+
+Over 7,397 characters and 1,210 words, Zig scored 34.09% CER and 80.41%
+WER versus 27.43% and 70.17% native. No exact pages. Zig took 11.51
+and 15.20 s with 61.7 and 54.1 MiB peaks. Native took 10.72 s with a
+210.0 MiB host process peak. These scans now enter development.
