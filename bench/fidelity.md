@@ -6,23 +6,30 @@ settings and references on both sides of each comparison.
 
 ## Priorities after the input decoder changes
 
-1. **Line geometry and reading order.** On the [six OCR-D TIFFs](ocrd.md#independent-geometry-check)
-   only 235/325 reference lines have a detection at IoU 0.50, with 140 at
-   0.75. The [next eleven annotated TIFFs](ocrd.md#second-independent-geometry-check)
-   give 238/349 at 0.50 and 122/349 at 0.75 after binding suppression.
-   Prioritize skewed paragraphs, marginal notes and diagram labels.
-   Check both overlap thresholds and score the resulting text in page order.
-2. **Recognition after cropping.** On annotated TIFF polygons Arnold alone
+1. **Separate margin artifacts from text.** The [26-page comparison](ocrd.md#vertical-ink-support-in-distant-groups)
+   reduced character errors by 291 by measuring occupied rows. On the
+   [next five scans](ocrd.md#independent-tiff-volumes-3742), Luz still
+   contributed 416 edits versus 139 native. Measure the left margin
+   independently of each line, including broken vertical strokes well
+   inside the scan. Check faint text, aligned punctuation and marginalia
+   before suppressing any components.
+2. **Separate adjacent lines and illustrations.** On Meyfart 27 detections
+   covered 37 reference lines and none reached IoU 0.75. Check vertical
+   padding against the unpadded projection and preserve accents and
+   catchwords. On Luther 1526, all 19 lines matched at 0.50 but there
+   were 39 detections. Trace insertions from the two large illustrations.
+   Reserve TIFF positions 43 onward for further independent comparisons.
+3. **Recognition after cropping.** On annotated TIFF polygons Arnold alone
    contributed 771/1431 character edits and 584/1033 word edits. Compare
    the native and Zig inputs on matched crops before changing the decoder.
    Keep raw greedy scores separate from retries and lexical decoding.
-3. **Compact inference.** [Native-input replay](tess_layers.md) gives
+4. **Compact inference.** [Native-input replay](tess_layers.md) gives
    exact recurrent outputs on English and Fraktur in an experimental
    implementation. On the Fraktur page, 462/4904 frame winners still
    differ when starting from the original image. Replaying native inputs
    increased greedy character edits. Keep the prototype out of the
    default reader pending stronger page results and lower conversion cost.
-4. **Resampling cost.** After streaming the intermediate rows, 364 real
+5. **Resampling cost.** After streaming the intermediate rows, 364 real
    line resizes had identical output hashes and used about 23% fewer
    instructions. On four large synthetic resizes median peak RSS fell
    from about 100 MiB to 18 MiB, with roughly 6% more instructions.

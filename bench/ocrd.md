@@ -598,3 +598,69 @@ but only 13 at 0.75. On Kistler, the median right edge of matched lines
 extends 374 pixels beyond the annotation. Investigate distant fragments
 and compare page scores before and after tightening line boxes. Keep
 these scans for development after this initial evaluation.
+
+### Vertical ink support in distant groups
+
+Compare `3c20ad2` with `e816a77` on Arnold and all 25 annotated pages
+from TIFF volume positions 7–36. Use the pinned fast Fraktur model and
+`bench/ocrd_pages.py` in default mode. Preserve every page, including the
+ones with diagrams, drop capitals and marginal notes. A pair of dots
+on different rows used to count as a stroke spanning their full vertical
+separation. The revised line trimmer counts rows that actually contain
+ink when a group has too few occupied columns to survive on width alone.
+
+| Metric | Before | After |
+|---|---:|---:|
+| Character edits / 44,881 | 14,454 (32.21%) | 14,163 (31.56%) |
+| Word errors / 7,367 | 5,134 (69.69%) | 5,064 (68.74%) |
+| Exact pages | 0 | 0 |
+| Line matches at 0.50 / 1,029 | 787 | 799 |
+| Line matches at 0.75 / 1,029 | 450 | 473 |
+| Reader wall time | 69.69 s | 74.70 s |
+| Peak child RSS | 75.09 MiB | 74.95 MiB |
+
+Of 966 detections, 105 changed bounds. Character errors fell on 21
+pages and rose by two on Calvi, where a decorated initial was recognized
+differently and word errors fell by one. Heyden, Hohberg 0009 and
+Lohenstein each gained one word error and improved by 3, 22 and 2
+characters respectively. To check for clipping, intersect each removed
+area with the PAGE polygon whose bounding box had the highest IoU
+with the old detection. No removed pixels below intensity 128 belonged
+to that polygon. This diagnostic can miss faint text or misassigned
+lines. Page scores above use the original transcription throughout.
+
+All 1,095 KORIE development boxes were unchanged. With six interleaved
+runs per build of a segmentation-only CLI on Kistler, Lohenstein and
+Glauber, median instructions retired increased by less than 0.1% on
+each scan. Wall time for the reader also includes recognition on the
+changed crops and varied with host load.
+
+### Independent TIFF volumes 37–42
+
+At the same pinned revision, the middle TIFF of `nn_besuch_1780`
+has no same-stem PAGE file. The other five pairs were verified against
+their repository blobs. Use the same builds and model as for vertical
+ink support. Native runs use Tesseract 5.5.4 with automatic layout.
+
+| TIFF stem | Before edits | After edits | Native edits | Before word errors | After word errors | Native word errors |
+|---|---:|---:|---:|---:|---:|---:|
+| luther_auszlegunge_1520_0029 | 282 | 276 | 258 | 184 | 184 | 156 |
+| luther_babstum_1526_0011 | 264 | 264 | 203 | 99 | 99 | 78 |
+| luz_blitz_1784_0020 | 490 | 416 | 139 | 189 | 165 | 100 |
+| meyfart_rhetorica_1634_0022 | 489 | 501 | 316 | 145 | 147 | 105 |
+| nn_historia_1500_0009 | 422 | 407 | 297 | 207 | 202 | 172 |
+
+Over 5,913 characters and 1,011 words, CER was 32.93%, 31.52% and
+20.51% respectively. WER was 81.50%, 78.83% and 60.44%. There were
+no exact pages. Elapsed times were 8.65, 11.55 and 8.77 s with peak
+RSS of 42.6, 41.0 and 190.5 MiB. Line matches rose from 115 to 119
+at 0.50 and 53 to 61 at 0.75 out of 147 annotations, with 154 boxes
+in both runs. No page lost matches at either threshold.
+
+Meyfart regressed by 12 edits and two word errors. Only boxes 13,
+23 and 26 changed (zero-based). Their right edges moved left by 44,
+104 and 58 px, retaining the last annotated characters in all three
+crops. Inspection shows parts of neighboring lines in the vertical
+padding and a frame line far to the left. The second crop still includes
+a wide blank interval after the last word, and the third mixes a
+catchword with the preceding line. Keep these cases for development.
