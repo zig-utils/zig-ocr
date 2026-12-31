@@ -17,8 +17,13 @@ settings and references on both sides of each comparison.
    polygons is 58 edits.
    [Exposure-relative binding detection](ocrd.md#measuring-binding-shadows-on-the-exposure)
    saved 196 edits on two originals and 203 across three tilted views.
-   Investigate the 670-edit combined deficit on Dannhauer 0121 and
-   Hohberg 0011 with matched inputs. On Dannhauer 0113 the two rules
+   [Matched line inputs](ocrd.md#binding-strokes-crossing-the-gutter)
+   attribute 564 extra Zig errors to switching from polygons to detected
+   rectangles on 77 paired lines. Finding a consistent gutter saved
+   342 page errors across Dannhauer 0121 and Meyfart 0022. Hohberg
+   0011 still loses 252 edits on rectangle inputs. Inspect its second
+   interrupted edge stroke after clearing the first one. On Dannhauer
+   0113 the two rules
    around the heading survive as false lines. The top rule loses 94
    occupied columns during straight-rule removal. Check stroke
    continuity before partial removal. Check the merged lines

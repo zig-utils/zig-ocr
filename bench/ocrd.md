@@ -1426,3 +1426,48 @@ CLI run exactly. Host contention, driver differences and native
 in-process memory accounting preclude speed or memory conclusions.
 Dannhauer 0121 and Hohberg 0011 account for 670 more character errors
 than native, partly offset by gains on the other two pages.
+
+## Binding strokes crossing the gutter
+
+At `7304675`, pair the detected rectangles with PAGE lines by
+descending overlap, each used at most once, at IoU ≥ 0.50. Compare
+the paired reference polygon crops and plain detected rectangles
+using the same line readers as above. The rectangles exclude the
+page reader's later cleanup. These measurements isolate crop effects
+and exclude unpaired lines.
+
+| Page | Pairs | Zig polygon / rectangle edits | Tesseract raw polygon / rectangle edits |
+| --- | ---: | ---: | ---: |
+| Dannhauer 0121 | 38 | 295 / 607 | 261 / 504 |
+| Hohberg 0011 | 39 | 333 / 585 | 316 / 506 |
+
+On Dannhauer the second binding stroke wanders across the nominal
+98-pixel band. Only 41% of paper rows have edge ink and a clear
+49-pixel gutter there. Moving the boundary to 105 gives 84%.
+For dense margins that fail the original isolation check, search up
+to one vertical stroke width inward. Require a single offset with
+a full clear gutter on at least three quarters of the paper rows.
+Keep the original check against cutting through ink.
+
+Two layouts changed across 55 original scans and the four additional
+page controls. Both readings improved. No changed page was exact.
+The six first TIFFs, 11 deskew controls and 30 rotated readings
+retained their ordered boxes.
+
+| Page | Matches at 0.75 | Character edits | Word edits | Native character / word edits |
+| --- | ---: | ---: | ---: | ---: |
+| Dannhauer 0121 | 21 → 30 | 754 → 539 | 326 → 282 | 408 / 254 |
+| Meyfart 0022 | 3 → 14 | 463 → 336 | 146 → 113 | 316 / 105 |
+
+The four additional pages now serve as development controls. CER
+fell from 27.69% to 25.33% and WER from 71.74% to 68.85%, with zero
+exact pages throughout. The full page reads took 12.33 and 15.40
+seconds, peaking at 75.4 and 75.6 MiB. Meyfart took 1.98 and 1.73
+seconds with a 38.7 MiB peak in both runs.
+
+On Dannhauer 0121, Meyfart 0022 and Luther 0029, four alternating
+segmentation trials gave median CPU times of 0.641 and 0.710 seconds
+for the three pages together. Eight more paired trials gave 0.831
+and 0.840 seconds, with median elapsed times of 1.193 and 1.138
+seconds. The search adds work on crowded edges. The host was under
+memory pressure and these timings do not establish a throughput gain.
