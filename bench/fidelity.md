@@ -660,3 +660,33 @@ strip one dense body breaks into two runs separated by one row.
 Check stroke continuity before joining any fragments. Keep the
 double rule and single-line controls and measure the cost of the
 extra line reads separately from segmentation.
+
+### Fragmented bodies inside sloping lines
+
+On Syntagma 0017, one row in the left strip at y=1811 had
+122 ink pixels against a strip mean of 123. Of these 102 reached
+both adjacent rows. Treating the two shoulders as separate
+bodies lost the paragraph pitch. Apply the existing continuous
+stroke check before counting local bodies. An actual blank
+row still prevents this join.
+
+The first and last fitted crops were then only 31.7 and 30.7 px
+high at a 63 px pitch. Recover the adjacent pitch if a horizontal
+cut would enter the central half pitch around a measured body
+center. On the binary mask, the two polygons now contain 22,642
+and 19,069 ink pixels, up from 13,259 and 11,328. The middle
+polygon stayed at 22,042. Extending every outer crop to one pitch
+instead added eight character edits on Boeschenstain. Reject that
+variant.
+
+Relative to `e967f30`, Syntagma matches at 0.5 / 0.75 IoU rose
+from 31 / 26 to 34 / 29 of 37. With the same auto page protocol,
+character edits fell from 756 to 571 (31.91% → 24.10%) and word
+edits from 285 to 272 (80.06% → 76.40%). Native had 428 and 235,
+respectively. No exact pages. Elapsed time rose from 6.51 to
+8.43 s under load, user CPU from 3.78 to 3.84 s and instructions
+from 35.66 to 37.99 billion. Peak RSS fell from 51.22 to 42.30 MiB.
+
+The other 93 development layouts, 19 deskewed views and 1,786
+KORIE field layouts were unchanged. Inspect the remaining pair
+at y=1561. Its last strip extends well past the end of the type.
