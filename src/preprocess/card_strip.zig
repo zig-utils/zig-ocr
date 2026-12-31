@@ -89,6 +89,25 @@ pub fn trimFilmEdge(allocator: std.mem.Allocator, img: Image.GrayImage) !struct 
     return .{ .image = try img.clone(allocator), .trimmed = false };
 }
 
+// Grain or a dotted baseline can align with a numeral. Look for a
+// short run in the margin and ink in the next band inward. A slanted
+// rule can reach each row in a different column of the stroke.
+fn ruleAtMargin(img: Image.GrayImage, left: u32, right: u32, thresh: u8, edge: u32, comptime bottom: bool) bool {
+    const support = @min(edge, @max(3, edge / 5));
+    var run: u32 = 0;
+    for (0..@min(img.height, 2 * edge)) |offset| {
+        const y = if (bottom) img.height - 1 - offset else offset;
+        const ink = std.mem.min(u8, img.row(@intCast(y))[left..right]) < thresh;
+        if (offset >= edge) {
+            if (run < support) return false;
+            if (ink) return true;
+        } else if (run < support) {
+            run = if (ink) run + 1 else 0;
+        }
+    }
+    return false;
+}
+
 fn removeRightColumnRuleOpt(allocator: std.mem.Allocator, img: Image.GrayImage, bg: f64) !?Image.GrayImage {
     const w = img.width;
     const h = img.height;
@@ -125,14 +144,8 @@ fn removeRightColumnRuleOpt(allocator: std.mem.Allocator, img: Image.GrayImage, 
         const left = start_x + off;
         while (off < span and dark_counts[off] >= min_dark) off += 1;
         const right = start_x + off;
-        var top = false;
-        var bottom = false;
-        for (0..edge) |y| {
-            for (img.row(@intCast(y))[left..right]) |px| top = top or px < thresh;
-            for (img.row(@intCast(h - 1 - y))[left..right]) |px| bottom = bottom or px < thresh;
-            if (top and bottom) break;
-        }
-        if (!top or !bottom) continue;
+        if (!ruleAtMargin(img, left, right, thresh, edge, false) or
+            !ruleAtMargin(img, left, right, thresh, edge, true)) continue;
         const cut_x = left -| 8;
         if (cut_x >= (w * 35) / 100) return try img.crop(allocator, 0, 0, cut_x, h);
         break;
@@ -2103,6 +2116,38 @@ test "segmented line margins share the pixel budget across axes" {
     try std.testing.expectEqual(8, boundedMargin(120, 400, 8));
 }
 
+test "right divider: specks cannot extend a glyph to the opposite margin" {
+    const a = std.testing.allocator;
+    for ([_]u32{ 1, 2 }) |scale| {
+        for ([_]bool{ true, false }) |flip| {
+            var img = try Image.GrayImage.initFill(a, 360 * scale, 104 * scale, 210);
+            defer img.deinit(a);
+            for (0..img.height) |y| {
+                const row = img.rowMut(@intCast(y));
+                const r = (if (flip) img.height - 1 - y else y) / scale;
+                // A descender aligns with a stamp. A single grain reaches
+                // into the far margin, with a clear gap below the stamp.
+                if (r < 24 or (r >= 28 and r < 89)) @memset(row[258 * scale .. 265 * scale], 35);
+                if (r == 100) @memset(row[262 * scale .. 263 * scale], 125);
+                if (r >= 28 and r < 89) @memset(row[302 * scale .. 314 * scale], 40);
+            }
+            const kept = try removeRightColumnRuleOpt(a, img, 210);
+            defer if (kept) |crop| crop.deinit(a);
+            try std.testing.expect(kept == null);
+
+            // An interrupted rule still anchors both margins.
+            for (0..img.height) |y| {
+                if (y / scale >= 40 and y / scale < 56) continue;
+                @memset(img.rowMut(@intCast(y))[340 * scale .. 343 * scale], 55);
+            }
+            const clipped = (try removeRightColumnRuleOpt(a, img, 210)).?;
+            defer clipped.deinit(a);
+            try std.testing.expectEqual(340 * scale - 8, clipped.width);
+            try std.testing.expectEqual(40, clipped.at(305 * scale, 50 * scale));
+        }
+    }
+}
+
 test "right divider: preserve a final stem above a separate stroke at both scales" {
     const a = std.testing.allocator;
     for ([_]u32{ 1, 2 }) |scale| {
@@ -2131,6 +2176,48 @@ test "right divider: preserve a final stem above a separate stroke at both scale
         defer clipped.deinit(a);
         try std.testing.expectEqual(302 * scale - 8, clipped.width);
     }
+}
+
+test "right divider: scattered grains cannot supply the missing margin of a broad stem" {
+    const a = std.testing.allocator;
+    var img = try Image.GrayImage.initFill(a, 320, 96, 198);
+    defer img.deinit(a);
+    for (0..86) |y| @memset(img.rowMut(@intCast(y))[210..224], 40);
+    for ([_]u32{ 86, 87, 89, 90, 92, 93, 95 }) |y| img.rowMut(y)[215] = 152;
+    const kept = try removeRightColumnRuleOpt(a, img, 198);
+    defer if (kept) |crop| crop.deinit(a);
+    try std.testing.expect(kept == null);
+
+    // A faint straight rule begins inside the band and may end there too.
+    for (3..93) |y| @memset(img.rowMut(@intCast(y))[265..268], 159);
+    const clipped = try removeRightColumnRuleOpt(a, img, 198);
+    defer if (clipped) |crop| crop.deinit(a);
+    try std.testing.expect(clipped != null);
+    try std.testing.expectEqual(257, clipped.?.width);
+}
+
+test "right divider: keep a tall numeral separated from a dotted baseline" {
+    const a = std.testing.allocator;
+    var img = try Image.GrayImage.initFill(a, 320, 96, 198);
+    defer img.deinit(a);
+    for (0..81) |y| @memset(img.rowMut(@intCast(y))[209..216], 30);
+    for (91..95) |y| @memset(img.rowMut(@intCast(y))[210..214], 120);
+    const kept = try removeRightColumnRuleOpt(a, img, 198);
+    defer if (kept) |crop| crop.deinit(a);
+    try std.testing.expect(kept == null);
+}
+
+test "right divider: retain a real rule that begins just inside the margin" {
+    const a = std.testing.allocator;
+    var img = try Image.GrayImage.initFill(a, 640, 320, 245);
+    defer img.deinit(a);
+    // The first and last few rows of the rule faded during copying.
+    // Its solid interior continues well into both edge bands.
+    for (14..306) |y| @memset(img.rowMut(@intCast(y))[400..405], 35);
+    const clipped = try removeRightColumnRuleOpt(a, img, 245);
+    defer if (clipped) |crop| crop.deinit(a);
+    try std.testing.expect(clipped != null);
+    try std.testing.expectEqual(392, clipped.?.width);
 }
 
 test "right divider: cut at the outer edge of a slanted rule after a tall letter" {
