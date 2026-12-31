@@ -249,3 +249,30 @@ a shared host. Zig line recovered 16 additional exact fields overall
 and took longer than auto. Investigate which differences come from
 segmentation versus the line reader before changing defaults.
 Offset 9 remains unused.
+
+## Worn receipt separators
+
+Offset 7 now enters development. On one field a double dashed rule
+generated two spurious text lines. The dashes occupied about 31
+columns with gaps of four to seven columns, but isolated one-column
+dropouts broke some dashes. After the ordinary pitch test fails, retry
+with one-column gaps bridged where the adjoining strokes touch in
+projection. Count only occupied columns and require a solid run
+longer than the mark height to protect groups of dots.
+
+Compare with `b53f731`. Ordered boxes and boundaries changed on two
+of 1,612 fields across offsets 0 through 8. Both changes removed only
+printed separators. All 75 historical layout controls were unchanged.
+Read the two affected partitions in auto mode as above.
+
+| Offset | Character edits / CER | Word edits / WER | Exact fields | Seconds | Peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 0 before | 530 / 29.94% | 238 / 79.33% | 44/168 | 12.54 | 50.0 |
+| 0 after | 530 / 29.94% | 238 / 79.33% | 44/168 | 11.38 | 51.4 |
+| 7 before | 526 / 33.72% | 245 / 90.07% | 50/171 | 8.00 | 31.9 |
+| 7 after | 428 / 27.44% | 219 / 80.51% | 50/171 | 8.01 | 31.3 |
+
+One receipt improved and none regressed. All 98 character and 26 word
+errors saved came from that one receipt. The candidate executable
+included only the CLI read command because full builds were killed
+under load. Do not infer a speedup from these timings.
