@@ -11,6 +11,12 @@ const canvas_white = std.math.maxInt(u8) - 1;
 // canvas in dark-bar projections turns an entire frame into one text line.
 // Only remove the canvas after confirming the film geometry.
 pub fn bounds(img: GrayImage) ?BBox {
+    return (detect(img) orelse return null).box;
+}
+
+pub const Frame = struct { box: BBox, tilted: bool = false };
+
+pub fn detect(img: GrayImage) ?Frame {
     if (img.width < 160 or img.height < 160) return null;
     var top: u32 = 0;
     while (top < img.height and std.mem.min(u8, img.row(top)) >= canvas_white) top += 1;
@@ -32,7 +38,7 @@ pub fn bounds(img: GrayImage) ?BBox {
         right = x;
         if (left == 0 or right == img.width) return null;
     }
-    if (exposure(img, left, right, top, bottom)) |frame| return frame;
+    if (exposure(img, left, right, top, bottom)) |frame| return .{ .box = frame };
     const width = right - left;
     if (width < 160) return null;
     // A scan can be cropped through one or two sides of the film.
@@ -44,9 +50,96 @@ pub fn bounds(img: GrayImage) ?BBox {
     const x1 = right - dx / 2;
     const y0 = top + dy / 2;
     const y1 = bottom - dy / 2;
-    if (!solid(img, x0, x1, y0, top + dy) and !solid(img, x0, x1, bottom - dy, y1)) return null;
-    if (!solid(img, x0, left + dx, y0, y1) and !solid(img, right - dx, x1, y0, y1)) return null;
-    return .{ .x = left, .y = top, .w = width, .h = height };
+    const frame = BBox{ .x = left, .y = top, .w = width, .h = height };
+    if ((solid(img, x0, x1, y0, top + dy) or solid(img, x0, x1, bottom - dy, y1)) and
+        (solid(img, x0, left + dx, y0, y1) or solid(img, right - dx, x1, y0, y1))) return .{ .box = frame };
+
+    // Rotated film has white wedges inside its axis-aligned bounds.
+    // Two adjoining bars must follow perpendicular straight edges.
+    const sides = [_]?Edge{ traceBar(img, frame, false, false), traceBar(img, frame, false, true) };
+    const caps = [_]?Edge{ traceBar(img, frame, true, false), traceBar(img, frame, true, true) };
+    for (sides) |s| {
+        const side = s orelse continue;
+        for (caps) |c| {
+            const cap = c orelse continue;
+            // Each displacement is the difference of two rounded samples.
+            if (@abs(side.slope + cap.slope) > side.error_bound + cap.error_bound) continue;
+            if (side.slope != 0 and cap.slope != 0 and !side.broken and !cap.broken) return .{ .box = frame, .tilted = true };
+            // A short interruption is ambiguous unless two unbroken
+            // parallel edges corroborate the perpendicular bar.
+            if (parallel(sides) or parallel(caps)) return .{ .box = frame, .tilted = cap.slope != 0 and side.slope != 0 };
+        }
+    }
+    return null;
+}
+
+const Edge = struct { slope: f64, error_bound: f64, broken: bool };
+
+fn parallel(pair: [2]?Edge) bool {
+    const a = pair[0] orelse return false;
+    const b = pair[1] orelse return false;
+    return !a.broken and !b.broken and @abs(a.slope - b.slope) <= a.error_bound + b.error_bound;
+}
+
+fn edgePixel(img: GrayImage, box: BBox, comptime horizontal: bool, i: u32, j: u32) u8 {
+    return if (horizontal) img.at(box.x + i, box.y + j) else img.at(box.x + j, box.y + i);
+}
+
+// Measure the middle half of an edge to avoid the adjoining corners.
+// Interpolate between its endpoints. Quantizing each intersection to
+// a pixel can move the measured edge by one pixel from that line.
+fn traceBar(img: GrayImage, box: BBox, comptime horizontal: bool, far: bool) ?Edge {
+    const length = if (horizontal) box.w else box.h;
+    const span = if (horizontal) box.h else box.w;
+    // The inner half of a film bar must still be thicker than a form
+    // rule on small scans. Keep the existing 12-pixel minimum.
+    const depth = @max(12, span / 90);
+    const start = length / 4;
+    const end = length - start;
+    var first: u32 = 0;
+    var last: u32 = 0;
+    for ([_]u32{ start, end }) |i| {
+        var inset: u32 = 0;
+        while (inset < span / 3 and edgePixel(img, box, horizontal, i, if (far) span - 1 - inset else inset) >= canvas_white) inset += 1;
+        if (inset == span / 3) return null;
+        if (i == start) first = inset else last = inset;
+    }
+    if (first == last) {
+        // A straight edge must reach the bounds at both ends. A
+        // marginal mark can otherwise enlarge the apparent canvas.
+        if (first != 0) return null;
+        const inset = @max(12, length / 45) / 2;
+        for ([_]u32{ inset, length - inset - 1 }) |i| {
+            if (edgePixel(img, box, horizontal, i, if (far) span - depth else depth - 1) >= canvas_white) return null;
+        }
+    } else {
+        // Extrapolate to the nearer corner. Rounding at both sample
+        // points permits at most two pixels of positive intercept.
+        if (@min(first, last) > 2 + @max(first, last) / 3) return null;
+    }
+    var breaks: u32 = 0;
+    const distance: f64 = @floatFromInt(end - start);
+    const slope = (@as(f64, @floatFromInt(last)) - @as(f64, @floatFromInt(first))) / distance;
+    for (start..end + 1) |i| {
+        const pos = @as(f64, @floatFromInt(first)) + slope * @as(f64, @floatFromInt(i - start));
+        const predicted: u32 = @intFromFloat(@round(pos));
+        const along: u32 = @intCast(i);
+        // Bracket the transition rather than scanning the white
+        // triangle on every row.
+        if (predicted >= 2) {
+            const outer = predicted - 2;
+            if (edgePixel(img, box, horizontal, along, if (far) span - 1 - outer else outer) < canvas_white) return null;
+        }
+        for (predicted + 2..predicted + depth) |j| {
+            const offset: u32 = @intCast(j);
+            if (edgePixel(img, box, horizontal, along, if (far) span - 1 - offset else offset) >= 145) {
+                breaks += 1;
+                if (breaks >= depth) return null;
+                break;
+            }
+        }
+    }
+    return .{ .slope = if (far) -slope else slope, .error_bound = 1 / distance, .broken = breaks != 0 };
 }
 
 fn solid(img: GrayImage, x0: u32, x1: u32, y0: u32, y1: u32) bool {
@@ -174,6 +267,11 @@ test "film frame: preserve marginal ink, blank pages and ordinary table headings
     }
     try std.testing.expect(bounds(page) == null);
     for (66..275) |y| {
+        @memset(page.rowMut(@intCast(y))[50..56], 10);
+        @memset(page.rowMut(@intCast(y))[384..390], 10);
+    }
+    try std.testing.expect(bounds(page) == null);
+    for (66..275) |y| {
         @memset(page.rowMut(@intCast(y))[50..81], 10);
         @memset(page.rowMut(@intCast(y))[359..390], 10);
     }
@@ -251,6 +349,11 @@ test "partial film on resampled canvas needs adjoining solid bars" {
         // A gap in the side bar makes a table or heading ambiguous.
         @memset(sheet.rowMut(150)[x..][0..30], 230);
         try std.testing.expect(bounds(sheet) == null);
+        const opposite: usize = if (top) 310 else 40;
+        for (opposite..opposite + 30) |y| @memset(sheet.rowMut(@intCast(y))[50..430], 15);
+        try std.testing.expectEqual(frame, bounds(sheet).?);
+        for (150..165) |y| @memset(sheet.rowMut(@intCast(y))[x..][0..30], 230);
+        try std.testing.expect(bounds(sheet) == null);
     };
 }
 
@@ -279,4 +382,49 @@ test "a padded cropped film keeps the unpadded line boxes in source coordinates"
         b.y += 30;
         try std.testing.expectEqual(b, after.bbox);
     }
+}
+
+test "tilted film inside white canvas has no rectangular dark projection" {
+    const a = std.testing.allocator;
+    var sheet = try GrayImage.initFill(a, 640, 500, 255);
+    defer sheet.deinit(a);
+    for (70..430) |y| {
+        @memset(sheet.rowMut(@intCast(y))[80..560], 230);
+        @memset(sheet.rowMut(@intCast(y))[80..108], 15);
+    }
+    for (70..96) |y| @memset(sheet.rowMut(@intCast(y))[80..560], 15);
+    for ([_]usize{ 170, 300 }) |y0| for (y0..y0 + 14) |y| {
+        @memset(sheet.rowMut(@intCast(y))[170..260], 15);
+        @memset(sheet.rowMut(@intCast(y))[275..375], 15);
+    };
+    for ([_]f32{ -4, 4 }) |angle| {
+        const rotated = try @import("deskew.zig").rotateDegrees(a, sheet, angle, 255);
+        defer rotated.deinit(a);
+        try std.testing.expect(bounds(rotated) != null);
+        const result = try @import("../segment/pageseg.zig").segment(a, rotated, .{ .mode = .column });
+        defer result.deinit(a);
+        try std.testing.expectEqual(2, result.lines.len);
+        for (result.lines, [_]u32{ 177, 307 }) |line, y| {
+            const b = line.bbox;
+            try std.testing.expect(b.y <= y and b.y + b.h > y);
+            try std.testing.expect(b.x > 120 and b.x + b.w < 420);
+            const points = line.boundary orelse return error.MissingBoundary;
+            try std.testing.expect((points[1].y - points[0].y) * angle > 0);
+            try std.testing.expectEqual(@as(f32, @floatFromInt(b.x)), points[0].x);
+            try std.testing.expectEqual(@as(f32, @floatFromInt(b.x + b.w)), points[1].x);
+        }
+    }
+}
+
+test "oblique strokes must belong to perpendicular film edges" {
+    const a = std.testing.allocator;
+    var sheet = try GrayImage.initFill(a, 480, 380, 255);
+    defer sheet.deinit(a);
+    // Both edges drift in the same direction, as on a skewed table.
+    for (40..340) |y| for (50..430) |x| {
+        const left = 50 + (y - 40) / 16;
+        const top = 40 + (x - 50) / 16;
+        if (x >= left and y >= top) sheet.set(@intCast(x), @intCast(y), if (x < left + 24 or y < top + 24) 10 else 230);
+    };
+    try std.testing.expect(bounds(sheet) == null);
 }

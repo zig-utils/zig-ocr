@@ -102,21 +102,49 @@ pub fn segment(allocator: std.mem.Allocator, img: Image.GrayImage, opts: Segment
 
     const aligned = try prepareDeskew(allocator, img, opts.auto_deskew);
     defer aligned.deinit(allocator);
-    if (film_frame.bounds(aligned.image)) |frame| {
+    if (film_frame.detect(aligned.image)) |film| {
+        const frame = film.box;
         const exposure = try aligned.image.crop(allocator, frame.x, frame.y, frame.w, frame.h);
         defer exposure.deinit(allocator);
-        var result = try segmentAligned(allocator, exposure, opts);
+        var result = try segmentAligned(allocator, exposure, opts, if (film.tilted) .tilted else .straight);
         result.width = img.width;
         result.height = img.height;
         for (result.lines) |*line| aligned.restore(line, frame.x, frame.y);
         return result;
     }
-    const result = try segmentAligned(allocator, aligned.image, opts);
+    const result = try segmentAligned(allocator, aligned.image, opts, .none);
     for (result.lines) |*line| aligned.restore(line, 0, 0);
     return result;
 }
 
-fn segmentAligned(allocator: std.mem.Allocator, img: Image.GrayImage, opts: SegmentOptions) !types.Segmentation {
+fn shearOffset(x: u32, center: f32, slope: f32) i32 {
+    return @intFromFloat(@round(slope * (@as(f32, @floatFromInt(x)) + 0.5 - center)));
+}
+
+// Move strips of equal displacement in place, copying toward the
+// vacated rows. No scratch raster and no interpolation of binary ink.
+fn shearMask(bin: *Image.GrayImage, slope: f32) void {
+    const center = @as(f32, @floatFromInt(bin.width)) * 0.5;
+    var x: u32 = 0;
+    while (x < bin.width) {
+        const start = x;
+        const d = shearOffset(x, center, slope);
+        x += 1;
+        while (x < bin.width and shearOffset(x, center, slope) == d) x += 1;
+        if (d == 0) continue;
+        const offset = @min(bin.height, @abs(d));
+        for (0..bin.height) |j| {
+            const i: u32 = @intCast(j);
+            const y = if (d > 0) i else bin.height - 1 - i;
+            const row = bin.rowMut(y)[start..x];
+            if (i < bin.height - offset) {
+                @memcpy(row, bin.row(if (d > 0) y + offset else y - offset)[start..x]);
+            } else @memset(row, 255);
+        }
+    }
+}
+
+fn segmentAligned(allocator: std.mem.Allocator, img: Image.GrayImage, opts: SegmentOptions, film: enum { none, straight, tilted }) !types.Segmentation {
     const seg_src = img;
     // Fast O(1) integral-image Sauvola binarization (scale window to page resolution
     // so thick 300-DPI stamped digits like `6703343` never hollow out).
@@ -127,13 +155,24 @@ fn segmentAligned(allocator: std.mem.Allocator, img: Image.GrayImage, opts: Segm
     // Remove solid dark microfilm/scanner borders and border-connected black frames
     // (including embedded frame-counter margins like `0500`/`0900`) before layout analysis!
     if (bin.width >= 160 and bin.height >= 160) {
-        try maskDarkPageBorders(allocator, seg_src, &bin);
+        try maskDarkPageBorders(allocator, seg_src, &bin, film != .none);
     }
 
     // Erase solid horizontal & vertical form rules on the segmentation mask so table
     // dividers and card borders never glue columns or lines together!
     if (opts.suppress_rules and bin.width >= 120 and bin.height >= 80) {
         try suppressFormRules(allocator, &bin, 2 * sauvola_rad + 1);
+    }
+
+    // A rotated frame need not share the angle of the printed text.
+    // Measure the surviving ink, then shift only the binary layout mask.
+    var slope: f32 = 0;
+    if (film == .tilted and opts.mode != .sparse) {
+        const angle = try deskew.estimateSkewDegrees(allocator, bin, 5);
+        if (@abs(angle) > 0.35) {
+            slope = @tan(angle * (std.math.pi / 180.0));
+            shearMask(&bin, slope);
+        }
     }
 
     var lines: std.ArrayList(types.TextLine) = .empty;
@@ -187,6 +226,15 @@ fn segmentAligned(allocator: std.mem.Allocator, img: Image.GrayImage, opts: Segm
     }
     for (lines.items, 0..) |*l, i| {
         l.id = @intCast(i);
+        if (slope != 0) {
+            const b = l.bbox;
+            const x: f32 = @floatFromInt(b.x);
+            const y: f32 = @floatFromInt(b.y);
+            const r: f32 = @floatFromInt(b.x + b.w);
+            const end: f32 = @floatFromInt(b.y + b.h);
+            if (l.boundary == null) l.boundary = try allocator.dupe(Point, &.{ .{ .x = x, .y = y }, .{ .x = r, .y = y }, .{ .x = r, .y = end }, .{ .x = x, .y = end } });
+            for (l.boundary.?) |*p| p.y += slope * (p.x - @as(f32, @floatFromInt(bin.width)) * 0.5);
+        }
         if (l.boundary) |points| sloping.fit(points, &l.bbox, bin.height);
     }
 
@@ -425,7 +473,7 @@ fn paperSpan(gray: Image.GrayImage, comptime rows: bool, lo: u32, hi: u32, count
 /// Detect and erase solid dark scanner / microfilm borders surrounding a bright page
 /// (including white film-counter digits embedded inside dark top/bottom borders and
 /// tilted dark corner wedges touching the paper edge). Safe no-op on white-margin pages!
-fn maskDarkPageBorders(allocator: std.mem.Allocator, gray: Image.GrayImage, bin: *Image.GrayImage) !void {
+fn maskDarkPageBorders(allocator: std.mem.Allocator, gray: Image.GrayImage, bin: *Image.GrayImage, embedded: bool) !void {
     const w = gray.width;
     const h = gray.height;
     const bg = gray.percentile(85.0);
@@ -455,7 +503,9 @@ fn maskDarkPageBorders(allocator: std.mem.Allocator, gray: Image.GrayImage, bin:
     if (right_x - left_x <= w * 35 / 100) return;
 
     const trimmed_any = (top_y > 0 or bot_y < h or left_x > 0 or right_x < w);
-    if (!trimmed_any) return;
+    // A verified film edge can touch the bounding rectangle only
+    // at its corners and escape both axis projections. Flood it too.
+    if (!trimmed_any and !embedded) return;
 
     // Inset slightly (12px) past anti-aliased paper edge shadows when a dark border was present.
     const inset: u32 = 12;
@@ -2321,7 +2371,7 @@ test "page borders preserve enclosed shadows but reject one-sided frame crossing
             var mask = try Image.GrayImage.initFill(a, 320, 320, 255);
             defer mask.deinit(a);
             for ([_]u32{ 10, 60, 105, 180 }) |i| mask.set(i, i, 0);
-            try maskDarkPageBorders(a, gray, &mask);
+            try maskDarkPageBorders(a, gray, &mask, false);
             try std.testing.expectEqual(255, mask.row(10)[10]);
             try std.testing.expectEqual(@as(u8, if (enclosed) 0 else 255), mask.row(60)[60]);
             try std.testing.expectEqual(@as(u8, if (enclosed) 0 else 255), mask.row(105)[105]);
@@ -3334,4 +3384,20 @@ test "sloping paragraph owns each boundary through partial allocation and frame 
             }
         }
     }.run, .{mask});
+}
+
+test "layout shear maps pixel centers in either direction and clears vacated rows" {
+    const a = std.testing.allocator;
+    var mask = try Image.GrayImage.init(a, 11, 4);
+    defer mask.deinit(a);
+    for ([_]f32{ -1, 1 }) |slope| {
+        for (mask.pixels, 0..) |*p, i| p.* = @intCast(i);
+        shearMask(&mask, slope);
+        for (0..4) |y| for (0..11) |x| {
+            const delta = @as(i32, @intCast(x)) - 5;
+            const source = @as(i32, @intCast(y)) + if (slope > 0) delta else -delta;
+            const expected: u8 = if (source < 0 or source >= 4) 255 else @intCast(@as(usize, @intCast(source)) * 11 + x);
+            try std.testing.expectEqual(expected, mask.at(@intCast(x), @intCast(y)));
+        };
+    }
 }
