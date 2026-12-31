@@ -396,3 +396,17 @@ targeted check does not establish an accuracy gain. Two alternating
 decoder replay runs per build averaged 8.06 and 8.15 billion retired
 instructions, 1.04 and 1.00 s user time, with peak RSS 22.6 and
 21.5 MiB. Elapsed time ranged from 1.13 to 2.66 s.
+
+### Deferring codec transitions
+
+The legal extension check already determines whether a prefix can
+finish. Without a lexicon, only surviving new prefixes need the full
+list of active codec states. A matching live child already has it.
+
+Compared with c5bbb4e, all 108 multi-ID probe outputs for chi_sim,
+jpn and kor matched byte for byte. The same held for 108 additional
+hin, ben and tam decodes. In three alternating small-build runs per
+version on the first group, median instructions fell from 2.512 to
+2.016 billion (19.7%), user time from 0.31 to 0.26 s and elapsed time
+from 0.41 to 0.32 s. Peak RSS was 20.7 and 20.9 MiB. This measures
+decoding on synthetic logits, excluding image inference.
