@@ -4,15 +4,21 @@ This work uses independent scans and tensor comparisons. Keep the
 [636-scan evaluation](scans.md) separate. Use the same image files, model,
 settings and references on both sides of each comparison.
 
-## Priorities after tilted film recovery
+## Priorities after border and rule recovery
 
 1. **Show-through, column layout and merged paragraphs.**
    [Tilted film recovery](ocrd.md#tilted-film-and-enclosed-calibration-strips)
    saved 3,233 default and 1,755 deskewed edits on ten views. The
-   remaining 3,443 and 3,409 still exceed native's 2,363. First compare
-   identical crops on Dannhauer 0113 before and after masking
-   show-through. It trails by 601 edits at +1° and 675 without rotation.
-   Check the merged lines beside the drop capital on Arnold 0010.
+   remaining 3,443 and 3,409 still exceed native's 2,363 on that run.
+   [Tracing the printed rules](ocrd.md#drifting-borders-and-broken-rules)
+   saved 384 edits on four original pages. On Dannhauer 0113 changing
+   the crop from detected rectangles to annotated polygons saves 196
+   edits on 28 matched lines. The native raw line advantage on those
+   polygons is 58 edits. Check the broken parallel binding shadows
+   outside the left printed rule and the wide false lines at the top
+   and bottom before changing recognition. The page still trails native
+   by 488 edits on the original and 366 at +1°. Check the merged lines
+   beside the drop capital on Arnold 0010.
    Removing a calibration strip exposed a median-height dependency
    and cost two line matches despite lower CER. Profile the additional
    recognition time on recovered rows. Inspect how often an entire

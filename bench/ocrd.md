@@ -1278,3 +1278,83 @@ The last comparison interleaved the Zig executables. The child RSS
 high-water mark accumulates across both, so 86.4 MiB describes the
 pair. Native uses the host process. The larger drop in default runtime
 on these five than on the development pages needs a controlled replay.
+
+## Drifting borders and broken rules
+
+Compare against `314063f` on the [original layout grid](#automatic-line-detection).
+A long, nearly vertical stroke on Dannhauer moved by about 25 pixels
+over 2,100 rows. No one column had the required run length. Track the
+centers of thin runs after column detection, sharing the horizontal
+rule walker. Reject sparse or steep trails and retain thick crossings.
+Dropping the stroke can leave only flecks. Previously such a band
+expanded back to the full untrimmed width.
+
+A separate failure on Hohberg 0009 came from an isolated bottom rule.
+At −1° the stroke occupied 98% of the columns. Long continuous pieces
+alone accounted for 92%. Short fragments between those pieces vetoed
+the entire detection. They must still align with their neighbors but
+contribute no support toward the 90% minimum. The vertical change
+alone cost 16 edits there and the recognizer emitted 125 characters
+from the bottom rule. Keep the entire transcription in the score.
+
+### Line-crop diagnostic on Dannhauer 0113
+
+Use the 28 one-to-one matches at IoU 0.50, processing candidate pairs
+in descending IoU order. Read the original PAGE polygons with
+`bench.ocrd.crop`, then the corresponding detected rectangles without
+polygon masking. Use the unmodified transcription of each matched
+line. The rectangles are from the vertical trace pass. Zig uses the
+same width-one line batch as `bench.ocrd`. This diagnostic omits
+unmatched boxes and uses line mode instead of the page reader.
+There are 1,745 characters and 307 words. No exact lines.
+
+| Reader | Polygon edits / word errors | Rectangle edits / word errors |
+| --- | ---: | ---: |
+| Zig | 289 / 220 | 485 / 255 |
+| Tesseract single line | 233 / 179 | 526 / 231 |
+| Tesseract raw line | 231 / 183 | 384 / 224 |
+
+Changing the crop cost Zig 196 edits. The gap to native raw line on
+identical polygon inputs was 58 edits. Several rectangle readings begin
+with repeated vertical bars, and their boxes extend to x = 0 across
+the binding. Two more broken strokes sit outside the printed border.
+
+### Geometry and page recognition
+
+Only four of the 55 original ordered box lists changed. These four
+pages contain 10,660 reference characters and 1,735 words. No page
+was exact. Read the four in default auto mode with the Fraktur model.
+The subset is selected for changed layout, so these numbers describe
+the impact of the change, not an independent engine ranking.
+
+| Page | Matches at 0.50 | Matches at 0.75 | Edits before | Edits after | Native edits |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Dannhauer 0113 | 23 → 28 | 5 → 17 | 979 | 819 | 331 |
+| Hohberg 0009 | 25 → 25 | 15 → 15 | 483 | 389 | 239 |
+| Hohberg 0601 | 107 → 107 | 89 → 93 | 1,321 | 1,195 | 2,212 |
+| Luther 0029 | 23 → 24 | 21 → 22 | 248 | 244 | 258 |
+
+| Reader | Edits / CER | Word errors / WER | Seconds | Peak MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Before | 3,031 / 28.43% | 1,261 / 72.68% | 17.70 | 76.5 |
+| After | 2,647 / 24.83% | 1,206 / 69.51% | 16.38 | 67.7 |
+| Native Tesseract | 3,040 / 28.52% | 1,143 / 65.88% | 11.35 | 261.8 |
+
+All four Zig readings improved on both measures. Native had fewer
+word errors overall. Peak memory covers child processes for Zig and
+the Python host for native. Single timings on a busy host vary.
+
+The ten ±1.5° layouts and six first TIFF controls retained their
+ordered boxes. Of the ten ±1° development and follow-up views above,
+three changed. Default edits fell from 929 to 694 on Dannhauer +1°,
+595 to 488 on Hohberg −1° and 369 to 356 on Luther −1°. On those
+three CER fell from 37.45% to 30.43% and WER from 85.64% to 80.41%.
+Native reached 17.55% and 63.87%. None was exact. Zig took 11.70
+and 13.11 seconds with process peaks of 86.4 and 85.8 MiB.
+
+One of the 11 deskewed controls changed. Hohberg 0601 went from 124
+boxes to 122. Character errors fell from 1,356 to 1,307 and word
+errors from 580 to 571. The eight changed readings across these
+checks all improved in both measures.
+After rebasing onto `ea9a4c0`, all eight transcriptions matched
+the pre-rebase results byte for byte.
