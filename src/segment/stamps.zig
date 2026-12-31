@@ -66,15 +66,24 @@ fn findPeak(sums: []const f32, y: u32, opts: Options) Peak {
             offsets[i] = (@as(u32, @intCast(i)) * step + 1) / 2;
             factors[i - 1] = 1 / @as(f32, @floatFromInt(offsets[i] - offsets[i - 1] - 3));
         }
-        var x: u32 = 1;
-        while (x + offsets[opts.min_cells] + 2 < sums.len) : (x += 1) {
+        var x: u32 = 0;
+        while (x + offsets[opts.min_cells] < sums.len) : (x += 1) {
             var score: f32 = 0;
             for (1..opts.max_cells + 1) |i| {
                 const a = x + offsets[i - 1];
                 const b = x + offsets[i];
-                if (b + 2 >= sums.len) break;
+                if (b >= sums.len) break;
                 const ink = (sums[b - 1] - sums[a + 2]) * factors[i - 1];
-                const edge = (sums[b + 2] - sums[b - 1] + sums[a + 2] - sums[a - 1]) / 6;
+                // A complete cell can touch the region boundary. Average the
+                // visible edge samples only, without borrowing neighboring ink.
+                const edge = if (a > 0 and b + 2 < sums.len)
+                    (sums[b + 2] - sums[b - 1] + sums[a + 2] - sums[a - 1]) / 6
+                else blk: {
+                    const left = a -| 1;
+                    const right = @min(b + 2, sums.len - 1);
+                    const n = right - b + 1 + (a + 2 - left);
+                    break :blk (sums[right] - sums[b - 1] + sums[a + 2] - sums[left]) / @as(f32, @floatFromInt(n));
+                };
                 const value = @min(7.5, ink) - 1.9 * @max(0, edge);
                 if (value < 1.15) break;
                 score += value;
@@ -244,4 +253,31 @@ test "stamps: blank and invalid regions" {
     opts.max_cells = 8;
     opts.region.w = std.math.maxInt(u32);
     try std.testing.expectError(error.InvalidArgument, detect(a, img, opts));
+}
+
+test "stamps: an exact field crop need not include extra horizontal margins" {
+    const a = std.testing.allocator;
+    for ([_]u32{ 1, 2 }) |scale| {
+        var img = try GrayImage.initFill(a, 144 * scale, 48 * scale, 255);
+        defer img.deinit(a);
+        for (0..img.height) |y| {
+            if (y / scale < 14 or y / scale >= 34) continue;
+            for (0..img.width) |x| {
+                const col = (x / scale) % 16;
+                if (col >= 2 and col < 14) img.set(@intCast(x), @intCast(y), 20);
+            }
+        }
+        // The two neighboring glyphs are outside the requested field.
+        const runs = try detect(a, img, .{
+            .region = .{ .x = 16 * scale, .y = 0, .w = 112 * scale, .h = img.height },
+            .pitch = 16 * scale,
+        });
+        defer a.free(runs);
+        try std.testing.expectEqual(1, runs.len);
+        try std.testing.expectEqual(7, runs[0].count);
+        try std.testing.expectEqual(16 * scale, runs[0].x);
+        try std.testing.expectEqual(@as(f32, @floatFromInt(16 * scale)), runs[0].pitch);
+        try std.testing.expectEqual(0, runs[0].before[75]);
+        try std.testing.expectEqual(0, runs[0].after[75]);
+    }
 }

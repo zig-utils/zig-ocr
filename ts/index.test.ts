@@ -182,6 +182,22 @@ it('locates fixed-pitch cells, preserves context and validates bounds', () => {
   expect(() => segmentStampBytes(png, { ...opts, minCells: 10 })).toThrow(OcrError)
 })
 
+it('keeps the full stamp span when either end meets the field boundary', () => {
+  for (const count of [5, 6, 7, 8]) {
+    const png = makeSyntheticGrayPng(192, 48, (x, y) =>
+      y >= 14 && y < 34 && x >= 32 && x < 32 + 16 * count && x % 16 >= 2 && x % 16 < 15 ? 20 : 255)
+    for (const [left, right] of [[0, 0], [16, 0], [0, 16]] as const) {
+      const opts = { x: 32 - left, y: 0, width: left + 16 * count + right, height: 48, pitch: 16 }
+      const [run] = segmentStampBytes(png, opts)
+      expect(run!.cells.length).toBe(count)
+      expect(run!.x).toBe(32)
+      expect(run!.pitch).toBe(16)
+      expect(run!.cells[0]![75]).toBeGreaterThan(120)
+      expect(run!.cells[count - 1]![75]).toBeGreaterThan(120)
+    }
+  }
+})
+
 it('measures vertical ink only in the requested rectangle', () => {
   const png = makeSyntheticGrayPng(7, 6, (x, y) =>
     y < 2 || y > 4 ? 0 : x === 3 ? 100 : x === 4 ? 210 : 255)

@@ -98,7 +98,7 @@ for (const { x, y, cells } of lines)
   console.log(x, y, cells.length)
 ```
 
-The detector returns the strongest run per horizontal band, up to 16 bands. The detector ranks standard-contrast bands first, then faded bands. Contrast adjustment affects detection only. Each result includes the left edge, vertical centre, fitted pitch and a relative score for ranking. Each cell is a 10 by 14 row-major array of ink intensities, with zero for white. The `before` and `after` cells give a classifier context for detecting a clipped number. Printed labels can also produce periodic runs. Verify candidate digits against the scan.
+The detector returns the strongest run per horizontal band, up to 16 bands. The detector ranks standard-contrast bands first, then faded bands. Contrast adjustment affects detection only. Each result includes the left edge, vertical centre, fitted pitch and a relative score for ranking. Each cell is a 10 by 14 row-major array of ink intensities, with zero for white. The `before` and `after` cells give a classifier context for detecting a clipped number. A complete cell can touch either horizontal edge of the supplied rectangle. Samples outside the rectangle carry zero ink, so an empty context cell at an edge cannot rule out a longer number. Printed labels can also produce periodic runs. Verify candidate digits against the scan.
 
 The same detector is available as `ocr.segment.stamps.detect` in Zig and `ocr_segment_stamps_bytes_v1` in C. Both use a working pitch of 16 pixels and cap the rescaled region at 4 million pixels, 4096 wide and 8192 high.
 
