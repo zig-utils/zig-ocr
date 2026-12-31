@@ -999,3 +999,39 @@ comparison above. The new set shows no measured transfer gain.
 Prioritize Weigel's 109 extra character errors over native and
 the 15 unmatched lines on Estor. Treat both as development pages
 after inspecting them.
+
+### Narrow gaps around calibration cards
+
+Compare `c22f51c` with `6e32931`. Weigel 0112 is now a development
+page. Its film gap measured 59 rows against a 65-row bar threshold.
+In 41 consecutive rows no pixel reached paper brightness. Accept
+a shorter gap only if both ends of the scan and the gap have a
+fully dark core, the shorter side is small enough to be an insert
+and its peak bright extent is substantially narrower. Test both
+axes, both directions, a full-width rule, a shadow, an open edge
+and two substantial leaves.
+
+Four of 100 original and transformed development layouts changed.
+Each lost two or three spurious lines. On Arnold 0114 the adjusted
+paper extent also moved body boxes. At 0.5 IoU all 141 matches
+remained, at 0.75 matches fell from 121 to 117. Investigate the
+right edge of its second column separately from card detection.
+On Weigel 0112 only the three card readings disappeared. At all
+seven tested scales from 33% to 125% no line remained on the
+card. None of the 19 deskewed controls or 1,786 receipt field
+layouts changed.
+
+| Scan | Character edits before → after | Word edits before → after | Native edits |
+|---|---:|---:|---:|
+| Arnold 0010 | 270 → 241 | 49 → 45 | 125 / 43 |
+| Arnold 0114 | 2328 → 2294 | 758 → 755 | 3132 / 841 |
+| Weigel 0016 | 342 → 275 | 171 → 159 | 259 / 147 |
+| Weigel 0112 | 298 → 238 | 157 → 148 | 189 / 127 |
+
+Across just these four scans CER fell from 34.94% to 32.89%
+and WER from 70.15% to 68.42%. Native scored 39.98% and 71.57%,
+with its aggregate dominated by Arnold 0114. Native had fewer
+errors on the other three. No page was exact. Wall time was
+16.94 and 20.70 s under load, user CPU 13.32 and 13.02 s,
+retired instructions 133.63 and 129.62 billion and peak RSS
+47.91 and 50.09 MiB.
