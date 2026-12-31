@@ -1323,6 +1323,40 @@ fn expansionCut(region: ProjectionRegion, h: u32, cut: u32, typical: u32, revers
     return cut;
 }
 
+// At a short row beside a descender, the lightest row can be
+// inside a hollow letter. Count the ink pixels on both sides of
+// each cut that touch across it, including diagonal contacts.
+// Require fewer such pixels in total than in the lightest row.
+fn sparseCut(region: ProjectionRegion, h: u32, typical: u32, valley: u32, ink: u32) ?u32 {
+    const margin = typical / 2;
+    const lo = @max(margin, valley -| typical / 4);
+    const hi = @min(h - margin, valley + typical / 4);
+    var fewest = ink;
+    var cut: ?u32 = null;
+    var dy = lo;
+    while (dy <= hi and fewest != 0) : (dy += 1) {
+        const y = region.y0 + dy;
+        const above = region.bin.row(y - 1)[region.x0..region.x1];
+        const below = region.bin.row(y)[region.x0..region.x1];
+        var crossing: u32 = 0;
+        for (above, below, 0..) |a, b, x| {
+            if (a == 0 and b == 0) {
+                crossing += 2;
+            } else if (a == 0 or b == 0) {
+                const other = if (a == 0) below else above;
+                if ((x > 0 and other[x - 1] == 0) or (x + 1 < other.len and other[x + 1] == 0)) crossing += 1;
+            }
+            if (crossing >= fewest) break;
+        } else {
+            fewest = crossing;
+            cut = dy;
+        }
+    }
+    const boundary = cut orelse return null;
+    if (!region.hasBody(0, boundary, typical / 4) or !region.hasBody(boundary, h, typical / 4)) return null;
+    return boundary;
+}
+
 /// Split tall bands at projection valleys, then check unresolved
 /// pairs for horizontal separation and disjoint text bodies.
 fn splitMergedDoubleLines(
@@ -1404,13 +1438,20 @@ fn splitMergedDoubleLines(
             weaker >= h and min_ink * 100 <= weaker * 28 and
             (min_ink == 0 or !region.bridged(min_dy - quarter, min_dy + quarter, min_ink)) and
             region.hasBody(0, min_dy, quarter) and region.hasBody(min_dy, h, quarter);
-        if (peak > 4 and (pair or (h >= split_thresh and deep) or (overlap and (stacked or (inherited and fits))))) {
-            const boundary = if (!stacked and i >= children_end and deep and min_ink * 100 > weaker * 28) expansionCut(region, h, min_dy, med_h, upper > lower) else min_dy;
+        // Recover short rows only within a confirmed overlapping
+        // stack. An isolated heading can have the same projection.
+        const standard = pair or (h >= split_thresh and deep) or (overlap and (stacked or (inherited and fits)));
+        const short = if (!standard and inherited and weaker >= med_h and min_ink * 100 <= weaker * 28)
+            sparseCut(region, h, med_h, min_dy, min_ink)
+        else
+            null;
+        if (peak > 4 and (standard or short != null)) {
+            const boundary = short orelse if (!stacked and i >= children_end and deep and min_ink * 100 > weaker * 28) expansionCut(region, h, min_dy, med_h, upper > lower) else min_dy;
             // The onset of wider type estimates the extent of the narrow
             // row. In touching lines this need not be a clean separator.
             // Keep the wider crop through the original valley when the
             // new boundary still crosses a majority of the valley ink.
-            const shared = boundary != min_dy and region.bridged(boundary - 1, boundary + 1, min_ink / 2 + 1);
+            const shared = short == null and boundary != min_dy and region.bridged(boundary - 1, boundary + 1, min_ink / 2 + 1);
             const top_h = if (shared and upper > lower) min_dy else boundary;
             const split_y = y0 + if (shared and upper < lower) min_dy else boundary;
             const bot_h = y1 - split_y;
@@ -5947,6 +5988,43 @@ test "a pair below the stack threshold needs separate substantial bodies" {
             try std.testing.expectEqual(36, lines.items[1].bbox.y);
         } else {
             try std.testing.expectEqual(3, lines.items.len);
+        }
+    }
+}
+
+test "short row in an overlapping stack splits before a hollow glyph" {
+    const a = std.testing.allocator;
+    var mask = try Image.GrayImage.initFill(a, 192, 192, 255);
+    defer mask.deinit(a);
+    for ([_]bool{ false, true }) |deep| {
+        for ([_]bool{ false, true }) |connected| {
+            @memset(mask.pixels, 255);
+            for (0..103) |y| @memset(mask.rowMut(@intCast(y)), 0);
+            @memset(mask.rowMut(77)[if (deep) @as(usize, 0) else 72..], 255);
+            // The descender ends against a short row. A connected
+            // stem instead continues into the hollow shape below.
+            // With three common columns, the diagonal contacts
+            // on both edges account for the rest of the valley.
+            const stop: usize = if (connected) 43 else 41;
+            for (103..109) |y| @memset(mask.rowMut(@intCast(y))[24..stop], 0);
+            for (109..128) |y| {
+                const row = mask.rowMut(@intCast(y));
+                @memset(row[40..88], 0);
+                if (y >= 112 and y < 116) @memset(row[44..84], 255);
+            }
+            var lines: std.ArrayList(types.TextLine) = .empty;
+            defer lines.deinit(a);
+            for ([_]u32{ 0, 128, 160 }) |y| {
+                try lines.append(a, .{ .id = 0, .bbox = .{ .x = 0, .y = y, .w = mask.width, .h = if (y == 0) 128 else 32 } });
+            }
+            try splitMergedDoubleLines(a, mask, .{}, &lines);
+            if (deep or connected) {
+                try std.testing.expectEqual(4, lines.items.len);
+            } else {
+                try std.testing.expectEqual(5, lines.items.len);
+                try std.testing.expectEqual(109, lines.items[2].bbox.y);
+                try std.testing.expectEqual(19, lines.items[2].bbox.h);
+            }
         }
     }
 }
