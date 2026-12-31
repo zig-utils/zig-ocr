@@ -860,3 +860,46 @@ as the count. In a sweep across widths and slopes, 106 of 112
 split pairs with a detached mark of height 1–16 lost it from
 both polygons. Some are isolated specks. Distinguish type from
 noise before broadening crops.
+
+### Fitting sloping pairs across a margin
+
+When the first projection fails, estimate the printed span from
+groups of columns whose ink extends over more than one pitch.
+Keep the full search width for padding. In the extrapolated pair,
+assign each pixel center to its fitted strip before measuring
+stroke support.
+
+The 540 synthetic bands used both horizontal directions, five
+body widths, three slopes and nine detached mark heights. Correct
+splits rose from 164 to 180 of 180 sloping pairs. All 270 single
+rows and 90 flat pairs stayed unsplit by this pass. Of 128
+detached marks on sloping pairs, 28 were fully inside the upper
+polygon, up from six. None entered the lower one. Eighty marks
+were at or below the existing quarter-pitch threshold. The other
+20 losses were in pairs that already had a complete projection.
+
+A separate rendered control used two English lines at 41 px
+pitch, with a detached digit on either end of the first row,
+four fonts at 36 px and rotations of ±1°, ±1.5° and ±2°.
+With automatic layout and beam one, five merged readings became
+exact and the other 43 transcripts stayed identical.
+
+| Engine | CER | WER | Exact / 48 |
+|---|---:|---:|---:|
+| Before | 10.54% | 18.60% | 17 |
+| After | 1.44% | 8.18% | 22 |
+| Native Tesseract | 2.94% | 7.14% | 0 |
+
+On this control elapsed time rose from 11.31 to 12.14 s under
+load, user CPU from 4.07 to 4.18 s, instructions from 36.32 to
+40.59 billion and peak RSS from 34.47 to 35.89 MiB. Only the
+Praetorius layout changed in 97 development views. Its text
+was identical. Nine Pinder scales, 12 additional resized views
+and 1,786 KORIE fields retained their layouts.
+
+Applying sloping padding to every paragraph pulled marginal
+text into the body on reduced Pinder views, adding nine character
+edits at 50% and 75% combined. Refitting successful pairs also
+lost a 0.75 overlap match on Arnold. Both variants were rejected.
+Prioritize separating marginal notes from body lines before
+extending mark recovery to complete projections.
