@@ -1288,6 +1288,41 @@ fn staggeredPair(bin: Image.GrayImage, b: types.BBox, typical_height: u32) ?[2]t
     return boxes;
 }
 
+// A narrow line can be much lighter than the adjacent wide line.
+// A valley relative only to the higher peak can be inside a digit.
+// Locate the wide line from ink on both sides of the narrow one.
+fn expansionCut(region: ProjectionRegion, h: u32, cut: u32, typical: u32, reverse: bool) u32 {
+    const end = if (reverse) h - cut else cut;
+    var left = region.x1;
+    var right = region.x0;
+    for (0..end) |i| {
+        const dy: u32 = @intCast(i);
+        const row = region.bin.row(region.y0 + if (reverse) h - 1 - dy else dy);
+        if (std.mem.findScalar(u8, row[region.x0..left], 0)) |x| left = region.x0 + @as(u32, @intCast(x));
+        if (std.mem.findScalarLast(u8, row[right..region.x1], 0)) |x| right += @intCast(x + 1);
+    }
+    if (left >= right or left - region.x0 < typical or region.x1 - right < typical) return cut;
+    left -= typical / 2;
+    right += typical / 2;
+    const quarter = typical / 4;
+    var start: u32 = end;
+    var dy = end;
+    while (dy < h) : (dy += 1) {
+        const row = region.bin.row(region.y0 + if (reverse) h - 1 - dy else dy);
+        const l = std.mem.countScalar(u8, row[region.x0..left], 0);
+        const r = std.mem.countScalar(u8, row[right..region.x1], 0);
+        if (l + r < quarter) {
+            if (start != dy) return cut;
+            start += 1;
+            if (start - end > typical / 2) return cut;
+            continue;
+        }
+        if (dy == start and (l == 0 or r == 0)) return cut;
+        if (dy + 1 - start >= quarter) return if (reverse) h - start else start;
+    }
+    return cut;
+}
+
 /// Split tall bands at projection valleys, then check unresolved
 /// pairs for horizontal separation and disjoint text bodies.
 fn splitMergedDoubleLines(
@@ -1370,8 +1405,14 @@ fn splitMergedDoubleLines(
             (min_ink == 0 or !region.bridged(min_dy - quarter, min_dy + quarter, min_ink)) and
             region.hasBody(0, min_dy, quarter) and region.hasBody(min_dy, h, quarter);
         if (peak > 4 and (pair or (h >= split_thresh and deep) or (overlap and (stacked or (inherited and fits))))) {
-            const split_y = y0 + min_dy;
-            const top_h = split_y - y0;
+            const boundary = if (!stacked and i >= children_end and deep and min_ink * 100 > weaker * 28) expansionCut(region, h, min_dy, med_h, upper > lower) else min_dy;
+            // The onset of wider type estimates the extent of the narrow
+            // row. In touching lines this need not be a clean separator.
+            // Keep the wider crop through the original valley when the
+            // new boundary still crosses a majority of the valley ink.
+            const shared = boundary != min_dy and region.bridged(boundary - 1, boundary + 1, min_ink / 2 + 1);
+            const top_h = if (shared and upper > lower) min_dy else boundary;
+            const split_y = y0 + if (shared and upper < lower) min_dy else boundary;
             const bot_h = y1 - split_y;
             if (top_h >= opts.min_line_height and bot_h >= opts.min_line_height) {
                 lines.items[i].bbox.h = top_h;
@@ -5930,4 +5971,43 @@ test "fitted rule core follows sloping pressure changes and rejects crossing str
         span.* = if (x % 24 == 12) .{} else .{ .top = 40, .bottom = 45 };
     }
     try std.testing.expect(!fittedRuleCore(&spans));
+}
+
+test "a narrow row stays intact when the wider row has a much higher peak" {
+    const a = std.testing.allocator;
+    var mask = try Image.GrayImage.initFill(a, 320, 220, 255);
+    defer mask.deinit(a);
+    const Growth = enum { touching, separate, one, brief };
+    for ([_]bool{ false, true }) |reverse| {
+        for (std.enums.values(Growth)) |growth| {
+            @memset(mask.pixels, 255);
+            for (0..82) |i| {
+                const y: u32 = @intCast(12 + if (reverse) 81 - i else i);
+                const row = mask.rowMut(y);
+                // The waist is shallow relative to the narrow line
+                // but deep relative to the wide one.
+                for (0..4) |k| {
+                    const start = 110 + 24 * k;
+                    @memset(row[start..][0..if (i == 35) @as(usize, 8) else 12], 0);
+                }
+                if (i >= 50 and (growth != .brief or i == 50 or i >= 62)) {
+                    if (growth == .separate) @memset(row[110..200], 255);
+                    if (growth != .one) @memset(row[20..110], 0);
+                    @memset(row[200..300], 0);
+                }
+            }
+            var lines: std.ArrayList(types.TextLine) = .empty;
+            defer lines.deinit(a);
+            try lines.append(a, .{ .id = 0, .bbox = .{ .x = 20, .w = 280, .y = 12, .h = 82 } });
+            for ([_]u32{ 110, 160 }) |y| try lines.append(a, .{ .id = 0, .bbox = .{ .x = 20, .w = 280, .y = y, .h = 32 } });
+            try splitMergedDoubleLines(a, mask, .{}, &lines);
+            try std.testing.expectEqual(4, lines.items.len);
+            const valley: u32 = if (reverse) 46 else 35;
+            const onset: u32 = if (reverse) 32 else 50;
+            const narrow = if (growth == .separate or growth == .touching) onset else valley;
+            const wide = if (growth == .separate) onset else valley;
+            try std.testing.expectEqual(if (reverse) wide else narrow, lines.items[0].bbox.h);
+            try std.testing.expectEqual(12 + if (reverse) narrow else wide, lines.items[1].bbox.y);
+        }
+    }
 }
