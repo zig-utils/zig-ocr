@@ -126,3 +126,39 @@ versus 63.21 billion, using 4.44 versus 5.01 CPU seconds and 47.2 versus
 Next investigate dashed separators on receipts (offset 3), then whitespace
 cuts inside wrapped addresses (both regressions in offset 5). Continue to
 reserve offsets 1, 2, 4, 6, 7 and 9 for independent evaluation.
+
+## Dashed separators
+
+The offset 3 loss came from a line of printed dashes that produced
+a long spurious transcription. Commit 3638fdc checks the width, spacing
+and thickness of isolated dash runs when rule suppression is enabled.
+It allows clipping at either end. The check preserved the same 446 boxes
+on the 12 historical pages above. A row consisting entirely of regularly
+spaced long dashes can be visually indistinguishable from a separator.
+
+| Offset | Engine | CER | WER | Exact crops | Seconds | Peak MiB |
+|---|---|---:|---:|---:|---:|---:|
+| 0 | 3638fdc | 27.57% | 76.33% | 44/168 | 11.53 | 50.0 |
+| 5 | 3638fdc | 29.98% | 74.93% | 44/203 | 17.40 | 23.9 |
+| 8 | 3638fdc | 31.85% | 71.26% | 41/169 | 15.62 | 36.8 |
+| 3 | 3638fdc | 29.95% | 77.43% | 45/195 | 13.77 | 26.4 |
+| 1 | 00c25dc | 37.24% | 86.10% | 45/175 | 9.03 | 22.5 |
+| 1 | d463828 | 30.14% | 77.04% | 45/175 | 16.87 | 27.2 |
+| 1 | 3638fdc | 30.14% | 77.04% | 45/175 | 14.83 | 26.1 |
+| 1 | Native | 48.28% | 104.53% | 25/175 | 3.92 | 55.1 |
+
+The separator change alone removed 187 character and 65 word errors
+from four receipts. The offset 3 regression became a one-edit improvement.
+Across the original 735 crops, the cumulative change from 00c25dc reduced
+CER from 36.20% to 29.83% and WER from 86.46% to 74.98%. Exact crops
+increased from 170 to 174. Of 255 receipts, 22 improved, 231 tied and two
+regressed by one and six edits on the wrapped addresses described above.
+
+Offset 1 was held out until the separator change was implemented. All
+64 receipt scores were identical with and without that change. The earlier
+divider and stem fixes improved seven receipts and regressed none here.
+Native emitted a Leptonica box warning. All crops were scored. The timing
+spread under concurrent load precludes a speedup claim.
+
+The next layout issue is whitespace splitting short wrapped fields into
+columns. Offsets 2, 4, 6, 7 and 9 remain unused.
