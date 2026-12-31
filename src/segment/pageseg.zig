@@ -2564,6 +2564,54 @@ fn fittingInset(bin: Image.GrayImage, box: types.BBox, pitch: u32, comptime reve
     return if (offset - last <= pitch) start else offset;
 }
 
+fn stripBoundary(a: std.mem.Allocator, span: types.BBox, top: f32, bottom: f32, rise: f32) ![]Point {
+    const left: f32 = @floatFromInt(span.x);
+    const right: f32 = @floatFromInt(span.x + span.w);
+    return a.dupe(Point, &.{
+        .{ .x = left, .y = top - rise },
+        .{ .x = right, .y = top + rise },
+        .{ .x = right, .y = bottom + rise },
+        .{ .x = left, .y = bottom - rise },
+    });
+}
+
+// A short ending may share a horizontal band with the low end of
+// the preceding line. Borrow one adjacent row to measure the slope
+// and pitch, without moving its already established boundary.
+fn trailingRow(bin: Image.GrayImage, prev: types.BBox, box: types.BBox, opts: SegmentOptions, rows: []u32, gaps: []LocalGap) ?struct {
+    line: types.BBox,
+    top: u32,
+    pitch: u32,
+    rise: f32,
+} {
+    if (prev.h < opts.min_line_height or box.h < prev.h + prev.h / 2 or box.h > prev.h * 2) return null;
+    const offset = box.y -| prev.y;
+    if (offset < prev.h or offset - prev.h > prev.h / 4) return null;
+    if (@abs(@as(i64, box.x) - prev.x) > prev.h or @abs(@as(i64, box.x + box.w) - (prev.x + prev.w)) > prev.h) return null;
+    var region = box;
+    region.y = prev.y;
+    region.h += offset;
+    const third = box.w / 3;
+    var pairs: [3]LocalGap = undefined;
+    var cuts: [3]u32 = undefined;
+    for ([_]u32{ 1, 0, 2 }) |i| {
+        const part = gaps[0..region.h];
+        _ = projectStrip(bin, box.x + i * third, prev.y, third, opts, rows[0..region.h], part, false);
+        cuts[i] = @intCast(LocalGap.first(part) orelse return null);
+        // A wide ending may itself register in this strip. The
+        // first valley still measures the two full-width rows.
+        pairs[i] = part[cuts[i]];
+    }
+    const mid = cuts[1];
+    if (mid <= @min(cuts[0], cuts[2]) or mid >= @max(cuts[0], cuts[2])) return null;
+    const end = mid + (pairs[1].bottom - pairs[1].top);
+    const pitch = pairPitch(pairs, end, cuts[0] < cuts[2]) orelse return null;
+    if (@abs(@as(i64, mid) - offset) > pitch / 4 or end >= region.h) return null;
+    const tail = closingLine(bin, region, cuts[0], cuts[2], pitch, opts, rows) orelse return null;
+    const slope = (@as(f32, @floatFromInt(cuts[2])) - @as(f32, @floatFromInt(cuts[0]))) / @as(f32, @floatFromInt(2 * third));
+    return .{ .line = tail, .top = prev.y + mid, .pitch = pitch, .rise = slope * @as(f32, @floatFromInt(box.w)) * 0.5 };
+}
+
 // A sloping paragraph can have no horizontal valley at all. Search
 // residual bands after conventional splits so local evidence cannot
 // move an existing boundary or change the median used to split stacks.
@@ -2572,7 +2620,8 @@ fn separateSlopingLines(a: std.mem.Allocator, bin: Image.GrayImage, opts: Segmen
     var max_h: usize = 0;
     for (lines.items) |line| max_h = @max(max_h, line.bbox.h);
     if (max_h < minimum) return;
-    const projection = try a.alloc(u32, max_h);
+    // A closing line may borrow up to one band of preceding context.
+    const projection = try a.alloc(u32, 2 * max_h);
     defer a.free(projection);
     const gaps = try a.alloc(LocalGap, 3 * max_h);
     defer a.free(gaps);
@@ -2587,6 +2636,13 @@ fn separateSlopingLines(a: std.mem.Allocator, bin: Image.GrayImage, opts: Segmen
         const local = projection[0..h];
         var span = box;
         if (!projectStrips(bin, span, opts, local, storage, &pairs)) {
+            const ending = if (index > 0) trailingRow(bin, lines.items[index - 1].bbox, box, opts, projection, gaps) else null;
+            if (ending) |tail| {
+                try lines.insert(a, index + 1, .{ .id = 0, .bbox = tail.line, .direction = opts.direction });
+                lines.items[index].bbox.h = tail.top + tail.pitch - box.y;
+                lines.items[index].boundary = try stripBoundary(a, box, @floatFromInt(tail.top), @floatFromInt(tail.top + tail.pitch), tail.rise);
+                continue;
+            }
             // The middle strip can show two lines while an outer
             // strip mostly covers the margin. Repartition the supported
             // span at the measured pitch. Keep the full ink search box.
@@ -2646,9 +2702,7 @@ fn separateSlopingLines(a: std.mem.Allocator, bin: Image.GrayImage, opts: Segmen
             }
             if (closing) |tail| children[children.len - 1].bbox = tail;
             const run = lines.items[index..][0 .. count + 1];
-            const left_x: f32 = @floatFromInt(span.x);
-            const right_x: f32 = @floatFromInt(span.x + span.w);
-            const rise = slope * (right_x - left_x) * 0.5;
+            const rise = slope * @as(f32, @floatFromInt(span.w)) * 0.5;
             for (run, 0..) |*line, i| {
                 if (closing != null and i == count) break;
                 const b = line.bbox;
@@ -2671,7 +2725,7 @@ fn separateSlopingLines(a: std.mem.Allocator, bin: Image.GrayImage, opts: Segmen
                         bottom = top + @as(f32, @floatFromInt(pitch));
                 }
                 if (bottom - top < @as(f32, @floatFromInt(opts.min_line_height))) continue;
-                line.boundary = try a.dupe(Point, &.{ .{ .x = left_x, .y = top - rise }, .{ .x = right_x, .y = top + rise }, .{ .x = right_x, .y = bottom + rise }, .{ .x = left_x, .y = bottom - rise } });
+                line.boundary = try stripBoundary(a, span, top, bottom, rise);
             }
         }
     }
@@ -5473,6 +5527,52 @@ test "parallel rules cannot establish a two-line paragraph" {
     try lines.append(a, .{ .id = 0, .bbox = .{ .x = 0, .y = 0, .w = mask.width, .h = mask.height } });
     try separateSlopingLines(a, mask, .{}, &lines);
     try std.testing.expectEqual(1, lines.items.len);
+}
+
+test "a sloping line can share a band with a short ending after a horizontal cut" {
+    const a = std.testing.allocator;
+    var mask = try Image.GrayImage.initFill(a, 600, 90, 255);
+    defer mask.deinit(a);
+    const Kind = enum { ending, centered, absent, stem, unrelated };
+    for ([_]bool{ false, true }) |mirror| {
+        for (std.enums.values(Kind)) |kind| {
+            @memset(mask.pixels, 255);
+            for (0..600) |x| {
+                if (x % 30 >= 18) continue;
+                const col: u32 = @intCast(if (mirror) 599 - x else x);
+                const top = 2 + x / 50;
+                for ([_]usize{ 0, 30 }) |offset| {
+                    for (top + offset..top + offset + 16) |y| mask.set(col, @intCast(y), 0);
+                }
+                if (kind == .absent) continue;
+                if (kind == .centered) {
+                    if (x < 255 or x >= 345) continue;
+                } else if (x >= 120) continue;
+                const start = if (kind == .stem) top + 46 else top + 60;
+                for (start..top + 76) |y| mask.set(col, @intCast(y), 0);
+            }
+            var lines: std.ArrayList(types.TextLine) = .empty;
+            defer {
+                for (lines.items) |line| line.deinit(a);
+                lines.deinit(a);
+            }
+            const prev = types.BBox{ .x = 0, .y = 0, .w = if (kind == .unrelated) 240 else 600, .h = 32 };
+            try lines.append(a, .{ .id = 0, .bbox = prev });
+            try lines.append(a, .{ .id = 1, .bbox = .{ .x = 0, .y = 32, .w = 600, .h = 52 } });
+            try separateSlopingLines(a, mask, .{}, &lines);
+            try std.testing.expectEqual(prev, lines.items[0].bbox);
+            try std.testing.expect(lines.items[0].boundary == null);
+            if (kind == .ending or kind == .centered) {
+                try std.testing.expectEqual(3, lines.items.len);
+                const points = lines.items[1].boundary.?;
+                try std.testing.expectEqual(mirror, points[0].y > points[1].y);
+                const end = lines.items[2].bbox;
+                const center: u32 = if (kind == .centered) 300 else if (mirror) 540 else 60;
+                try std.testing.expect(end.x <= center and center < end.x + end.w and end.w < 200);
+                try std.testing.expect(end.y >= 48 and end.y <= 66);
+            } else try std.testing.expectEqual(2, lines.items.len);
+        }
+    }
 }
 
 test "a short closing line stays separate from the low end of the preceding row" {
