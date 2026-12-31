@@ -12,8 +12,13 @@ settings and references on both sides of each comparison.
    deficit on Blumenbach 0049 and the missing line on Basilius
    0023 (154 Zig errors against 127 native).
    [Connected illustrations](ocrd.md#connected-illustrations-in-automatic-layout)
-   saved 254 edits across five originals. Prioritize the fragmented
-   ornament and decorated initial on Estor 0007 (407 against 145).
+   saved 254 edits across five originals. [Fragmented engravings](ocrd.md#fragmented-engravings)
+   saved 245 edits across five more pages. Prioritize the remaining
+   197-edit deficit on Glauber 0032 and 170 on Estor 0007, where the
+   initial still interferes with the first paragraph. Investigate
+   nn_besuch 00001 (162 vs 101) for handwriting and ornament crops.
+   [Tilted rules](ocrd.md#tilted-rules-with-pressure-changes) saved
+   125 edits on Luz and Kant.
    Check Benner 0016 (280 against 127) for merged bands and neighboring ink.
    [Tilted film recovery](ocrd.md#tilted-film-and-enclosed-calibration-strips)
    saved 3,233 default and 1,755 deskewed edits on ten views. The
@@ -41,7 +46,8 @@ settings and references on both sides of each comparison.
    errors). The reference switches between paragraphs at unequal heights.
    [Vertical support](ocrd.md#vertical-support-at-line-margins) recovered
    the left edge of the Hohberg 0009 subtitle and saved 287 edits over
-   43 originals. Separate the ornament above the title. Trace the largest
+   43 originals. The ornament above the title is now separated.
+   Trace the largest
    remaining word gaps to native on Reinkingk 0151 (+76), Boeschenstain
    0002 (+63) and Wecker 0017 (+54) to line geometry or recognition.
    [Matched crops](ocrd.md#matched-line-diagnostics-on-three-word-error-regressions-against-native)
@@ -485,3 +491,40 @@ the entire small numeric row fell from 20/108 to zero. All five
 neighboring body lines remained. Both changes preserved the 75 layout
 controls, 11 later originals and 19 deskewed outputs. The interline
 change also preserved all 1,786 KORIE field layouts.
+
+### Narrow rows next to wider print
+
+A minimum in the row ink projection can lie inside intact digits
+when the other row has a much higher peak. Check the onset of ink
+on both sides before choosing a cut. Moving the boundary for both
+rows regressed two synthetic pages. Retaining the original wide
+crop where most of the valley ink still crosses the proposed cut
+removed those regressions.
+
+Render eight digits at 78 pixels over a 47 pixel line, using PIL
+text cropped to its ink bounds, ink 34 on paper 242. Repeat the
+body four more times at fixed pitch. Vary the gap between the
+digits and first line from overlap to clear separation.
+
+* Times New Roman, Arial Bold, Arial Narrow and Courier New numbers
+  over Times New Roman or Arial Bold, gaps −10, −5, 0, 4 and 12.
+  Six of 40 narrow boxes clipped ink, now zero. Flipping the layouts
+  vertically reduced five misses to zero.
+* Georgia, Tahoma, Trebuchet MS and Verdana Bold over Georgia Bold
+  or Tahoma, gaps −8, −3, 0, 3 and 10. Two misses in 40, now zero.
+
+Score only the ten changed upright pages against the complete
+synthetic text, including all repeated lines. Use the same
+tessdata_best English weights for Zig and native (SHA-256
+`8280aed0782fe27257a68ea10fe7ef324ca0f8d85bd2fd145d1c2b560bcb66ba`).
+Character edits fell from 99 to 66 in 2,180 characters and word
+edits from 35 to 30 in 370 words. Six pages improved, four stayed
+level. Exact numbers increased from four to seven and exact pages
+from zero to one. Native had 173 character edits, 38 word edits,
+one exact number and zero exact pages. Instructions fell from
+25.73 to 25.29 billion, user CPU from 2.72 to 2.67 s and elapsed
+from 4.92 to 3.97 s. Peak RSS rose from 34.69 to 35.27 MiB.
+
+All 91 development layouts, 19 deskewed views and 1,786 KORIE
+field layouts stayed unchanged. A gain on historical stamps is
+unverified. Test original scans separately from synthetic coverage.
