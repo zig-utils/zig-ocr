@@ -2031,3 +2031,52 @@ runs elapsed time was 10.01 and 9.61 s, user CPU 8.64 and 8.13 s,
 peak RSS 58.3 and 61.3 MiB and retired instructions 126.48 and
 126.51 billion. An earlier trial that expanded through occupied
 columns without checking continuity added a stray dash on Luther.
+
+## Facing pages and variable-width printer's rules
+
+The following comparisons use the same pinned deu_latf model in automatic
+layout with one thread and greedy decoding. Compare 9ba3390 with the
+layout changes in 3a668f3, measured before merging e868134. Use the
+same XML transcription order throughout. On Ballenstedt 00010 that
+order puts the bottom passage before the body, unlike both readers.
+
+A facing page on Ballenstedt extended the line boxes past the binding.
+Its paper passed the scanner-bed brightness threshold. On framed scans
+with one open side, look for a darker margin separated from the main
+leaf by an uninterrupted clear strip and a bright gutter. Cutting each
+row independently cost five edits on Euler 0031. The continuous cut
+left it unchanged. Removing adjacent ink exposed a broken horizontal
+rule on Huebner, costing 15 character errors. Measuring long black
+runs across the band handles a stroke whose thickness varies with
+printing pressure. Mirrored shadow, bright paper, crossing stroke and
+dense separated character tests exercise these distinctions.
+
+| Changed page | Deskew | IoU ≥ 0.50 | IoU ≥ 0.75 | Character edits | Word edits |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Ballenstedt 00010 | off | 26 → 30 | 6 → 30 | 589 → 413 | 187 → 128 |
+| Ballenstedt 00003 | off | 28 | 13 → 25 | 418 → 377 | 124 → 103 |
+| Huebner 0015 | off | 19 → 22 | 11 → 14 | 183 → 113 | 72 → 63 |
+| Hohberg 0601 | on | 103 | 77 | 1,205 → 1,157 | 557 → 556 |
+| Praetorius 0132 | on | 36 | 36 | 507 → 378 | 273 → 270 |
+
+The last two pages each lost one unmatched detection. Outside these
+changes, the other 73 of 75 original and rotated layouts, 17 of 19
+deskewed layouts and 1,786 KORIE fields matched. Ballenstedt 00010
+was inspected separately. On the five changed inputs CER fell from
+23.15% to 19.45% (12,537 characters) and WER from 61.89% to 57.14%
+(1,960 words). None were exact. Alternating runs took 14.03 and
+15.13 s elapsed, 12.80 and 11.55 s user time, 85.0 and 78.1 MiB
+peak RSS and 204.34 and 178.43 billion retired instructions.
+
+### Independent page check after fixing the layout
+
+Continue the four-page selection above with the last eligible unseen
+TIFF in each of the next four volumes. These are Basilius 0023,
+Bebel 0186, Benner 0016 and Bernd 0066. All four Zig transcripts were
+identical across builds. CER was 847/3,541 and WER 319/573, against
+334 and 197 edits for native Tesseract. Neither reader had an exact
+page. Zig elapsed time was 5.99 and 4.71 s, user time 4.27 and 4.30 s,
+peak RSS 64.3 and 65.4 MiB and retired instructions 62.51 and 62.50
+billion. The largest remaining gaps are Bernd (294 vs 67 characters),
+Benner (280 vs 127) and Basilius (239 vs 127). Compare line geometry
+and matched inputs on Bernd first. These pages now enter development.
