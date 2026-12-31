@@ -598,15 +598,16 @@ fn cmdSegment(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
     }
     const img = try loadImagePathOrStdin(allocator, io, img_path.?);
     defer img.deinit(allocator);
-    const aligned = try ocr.segment.pageseg.prepareDeskew(allocator, img, auto_deskew and (mode != .line or seg_path != null));
-    defer aligned.deinit(allocator);
     const seg = if (seg_path) |path| blk: {
+        const aligned = try ocr.segment.pageseg.prepareDeskew(allocator, img, auto_deskew);
+        defer aligned.deinit(allocator);
         var net = try ocr.model.hub.loadFromFile(allocator, io, path);
         defer net.deinit(allocator);
-        break :blk try ocr.segment.blla.segmentWithModel(allocator, &net, aligned.image, 0.3);
-    } else try ocr.segment.pageseg.segment(allocator, aligned.image, .{ .mode = mode });
+        const result = try ocr.segment.blla.segmentWithModel(allocator, &net, aligned.image, 0.3);
+        for (result.lines) |*line| line.bbox = aligned.sourceBox(line.bbox);
+        break :blk result;
+    } else try ocr.segment.pageseg.segment(allocator, img, .{ .mode = mode, .auto_deskew = auto_deskew });
     defer seg.deinit(allocator);
-    for (seg.lines) |*line| line.bbox = aligned.sourceBox(line.bbox);
     try out.print("{{\"width\":{d},\"height\":{d},\"segmentation_fallback\":{},\"lines\":[", .{ seg.width, seg.height, seg.neural_fallback });
     for (seg.lines, 0..) |l, idx| {
         if (idx > 0) try out.writeAll(",");

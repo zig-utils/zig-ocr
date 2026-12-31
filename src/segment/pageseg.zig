@@ -106,16 +106,48 @@ pub fn segment(allocator: std.mem.Allocator, img: Image.GrayImage, opts: Segment
         const frame = film.box;
         const exposure = try aligned.image.crop(allocator, frame.x, frame.y, frame.w, frame.h);
         defer exposure.deinit(allocator);
-        var result = try segmentAligned(allocator, exposure, opts, if (film.tilted) .tilted else .straight);
-        result.width = img.width;
-        result.height = img.height;
-        for (result.lines) |*line| aligned.restore(line, frame.x, frame.y);
-        return result;
+        return segmentAligned(allocator, exposure, opts, .{ .page = aligned, .x = frame.x, .y = frame.y }, if (film.tilted) .tilted else .straight);
     }
-    const result = try segmentAligned(allocator, aligned.image, opts, .none);
-    for (result.lines) |*line| aligned.restore(line, 0, 0);
-    return result;
+    return segmentAligned(allocator, aligned.image, opts, .{ .page = aligned }, .none);
 }
+
+const PageRegion = struct {
+    page: AlignedPage,
+    x: u32 = 0,
+    y: u32 = 0,
+
+    fn restoreLine(self: PageRegion, line: *types.TextLine, bin: Image.GrayImage, opts: SegmentOptions) void {
+        const crop = line.bbox;
+        self.page.restore(line, self.x, self.y);
+        if (self.page.degrees == 0 or line.boundary != null or opts.mode == .sparse) return;
+
+        // A long rotated crop can pick up adjacent lines at both ends.
+        // Project only the ink rows assigned to this line, then restore
+        // the requested margin in source pixels. Keep the horizontal
+        // allowance for detached marks. At clipped edges the original
+        // padding is ambiguous, so include every surviving row.
+        const margin = if (crop.y == 0 or crop.y + crop.h == bin.height) 0 else paddedMarginY(crop.h, opts.pad_px);
+        var ink: InkSpan = .{};
+        for (crop.y + margin..crop.y + crop.h - margin) |y| {
+            const row = bin.row(@intCast(y))[crop.x .. crop.x + crop.w];
+            const left = std.mem.indexOfScalar(u8, row, 0) orelse continue;
+            const right = std.mem.lastIndexOfScalar(u8, row, 0).?;
+            // Affine extrema over a row occur at its two outer ink edges.
+            const band = self.page.sourceBox(.{
+                .x = self.x + crop.x + @as(u32, @intCast(left)),
+                .y = self.y + @as(u32, @intCast(y)),
+                .w = @intCast(right - left + 1),
+                .h = 1,
+            });
+            ink.include(.{ .top = band.y, .bottom = band.y + band.h });
+        }
+        if (ink.bottom == 0) return;
+        const box = &line.bbox;
+        const start = @max(box.y, ink.top -| opts.pad_px);
+        box.h = @min(box.y + box.h, ink.bottom +| opts.pad_px) - start;
+        box.y = start;
+    }
+};
 
 fn shearOffset(x: u32, center: f32, slope: f32) i32 {
     return @intFromFloat(@round(slope * (@as(f32, @floatFromInt(x)) + 0.5 - center)));
@@ -144,7 +176,7 @@ fn shearMask(bin: *Image.GrayImage, slope: f32) void {
     }
 }
 
-fn segmentAligned(allocator: std.mem.Allocator, img: Image.GrayImage, opts: SegmentOptions, film: enum { none, straight, tilted }) !types.Segmentation {
+fn segmentAligned(allocator: std.mem.Allocator, img: Image.GrayImage, opts: SegmentOptions, region: PageRegion, film: enum { none, straight, tilted }) !types.Segmentation {
     const seg_src = img;
     // Fast O(1) integral-image Sauvola binarization (scale window to page resolution
     // so thick 300-DPI stamped digits like `6703343` never hollow out).
@@ -239,11 +271,12 @@ fn segmentAligned(allocator: std.mem.Allocator, img: Image.GrayImage, opts: Segm
             for (l.boundary.?) |*p| p.y += slope * (p.x - @as(f32, @floatFromInt(bin.width)) * 0.5);
         }
         if (l.boundary) |points| sloping.fit(points, &l.bbox, bin.height);
+        region.restoreLine(l, bin, opts);
     }
 
     return .{
-        .width = seg_src.width,
-        .height = seg_src.height,
+        .width = region.page.image.width,
+        .height = region.page.image.height,
         .direction = opts.direction,
         .lines = try lines.toOwnedSlice(allocator),
     };
@@ -2378,8 +2411,16 @@ fn containsBox(outer: types.BBox, inner: types.BBox) bool {
         inner.y >= outer.y and inner.y + inner.h <= outer.y + outer.h;
 }
 
+const max_line_padding_y = 12;
+
 fn linePaddingY(height: u32) u32 {
-    return @min(12, height / 4);
+    return @min(max_line_padding_y, height / 4);
+}
+
+// Exact inverse for an unclipped crop. Ink height 4q+r (0 <= r < 4)
+// becomes 6q+r after padding, with the same lower and upper limits.
+fn paddedMarginY(height: u32, minimum: u32) u32 {
+    return @max(minimum, @min(max_line_padding_y, height / 6));
 }
 
 fn padDetectedLines(allocator: std.mem.Allocator, bin: Image.GrayImage, opts: SegmentOptions, lines: []types.TextLine) !usize {
@@ -4428,5 +4469,45 @@ test "an inset line before marginal notes does not hide the gutter or merge body
                 try std.testing.expect(if (left) note.x + note.w <= body.x else body.x + body.w <= note.x);
             }
         }
+    }
+}
+
+test "deskew recovers the assigned rows for all padding regimes" {
+    for (0..30) |m| {
+        const minimum: u32 = @intCast(m);
+        for (1..200) |h| {
+            const height: u32 = @intCast(h);
+            const pad = @max(minimum, linePaddingY(height));
+            try std.testing.expectEqual(pad, paddedMarginY(height + 2 * pad, minimum));
+        }
+    }
+}
+
+test "deskew source bounds keep detached marks and exclude adjacent rows inside the crop padding" {
+    const a = std.testing.allocator;
+    var mask = try Image.GrayImage.initFill(a, 320, 96, 255);
+    defer mask.deinit(a);
+    const page = try Image.GrayImage.initFill(a, 400, 180, 255);
+    defer page.deinit(a);
+    // Ink height 40, vertical padding 10. Neighbors enter both margins.
+    for ([_]u32{ 18, 77 }) |y| @memset(mask.rowMut(y), 0);
+    for (32..64) |y| @memset(mask.rowMut(@intCast(y))[25..295], 0);
+    mask.rowMut(28)[160] = 0;
+    mask.rowMut(67)[160] = 0;
+
+    for ([_]f32{ -2, 2 }) |angle| {
+        const region: PageRegion = .{ .page = .{ .image = page, .degrees = angle }, .x = 40, .y = 35 };
+        var line: types.TextLine = .{ .id = 0, .bbox = .{ .x = 12, .y = 18, .w = 296, .h = 60 } };
+        region.restoreLine(&line, mask, .{});
+        const body = region.page.sourceBox(.{ .x = 65, .y = 67, .w = 270, .h = 32 });
+        const marks = region.page.sourceBox(.{ .x = 200, .y = 63, .w = 1, .h = 40 });
+        try std.testing.expectEqual(@min(body.y, marks.y) - 4, line.bbox.y);
+        try std.testing.expectEqual(@max(body.y + body.h, marks.y + marks.h) + 4, line.bbox.y + line.bbox.h);
+
+        line.bbox = .{ .x = 12, .y = 0, .w = 296, .h = 30 };
+        mask.rowMut(0)[30] = 0;
+        region.restoreLine(&line, mask, .{});
+        const edge = region.page.sourceBox(.{ .x = 70, .y = 35, .w = 1, .h = 1 });
+        try std.testing.expect(line.bbox.y <= edge.y);
     }
 }
