@@ -64,6 +64,9 @@ int main(void) {
   const char *fixture = "src/model/fixtures/letter.safetensors";
   const char *image = "src/image/fixtures/bars.pgm";
   if (ocr_model_load_file_v1(fixture, strlen(fixture), &model) != ZIG_OCR_OK || *ocr_last_error_v1()) return 6;
+  if (ocr_model_cache_v1(NULL, 0) != ZIG_OCR_INVALID_ARGUMENT) return 70;
+  if (ocr_model_cache_v1(model, SIZE_MAX) != ZIG_OCR_INVALID_ARGUMENT) return 71;
+  if (ocr_model_cache_hits_v1(model) || ocr_model_cache_v1(model, 1024 * 1024) != ZIG_OCR_OK) return 72;
   const zig_ocr_model *models[] = {model};
   /* Only the original 16-byte prefix exists in this caller. */
   uint64_t legacy[2] = {0, 0};
@@ -78,6 +81,8 @@ int main(void) {
   const size_t n = fread(data, 1, sizeof data, fp);
   fclose(fp);
   if (ocr_recognize_bytes_v1(models, 1, data, n, NULL, &second) != ZIG_OCR_OK) return 9;
+  if (!ocr_model_cache_hits_v1(model)) return 73;
+  if (ocr_model_cache_v1(model, 0) != ZIG_OCR_OK || ocr_model_cache_hits_v1(model)) return 74;
   const uint64_t offsets[] = {0,0}, lengths[] = {n,n};
   char *json = NULL;
   size_t len = 0;

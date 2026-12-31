@@ -165,6 +165,11 @@ pub const ParamSlice = struct {
 };
 
 pub const Network = struct {
+    pub const InferenceCache = @import("InferenceCache.zig");
+
+    // Installed solely by the C handle while its weights are immutable.
+    // A copied network cannot hit the original owner's entries.
+    inference_cache: ?*InferenceCache = null,
     vgsl_spec: []u8,
     input_height: usize,
     input_width: usize,
@@ -768,6 +773,12 @@ pub const Network = struct {
         fopts: ForwardOptions,
     ) !ForwardOutput {
         const training = train_rng != null;
+        const memo = if (training) null else self.inference_cache;
+        const key = if (memo) |m| m.keyFor(self, input) else null;
+        if (key) |k| {
+            if (memo.?.lookup(allocator, k, input, fopts.parallel_bidir)) |copy|
+                return .{ .logits = copy, .cache = null };
+        }
         var cur = try input.clone(allocator);
         errdefer cur.deinit(allocator);
 
@@ -884,6 +895,7 @@ pub const Network = struct {
             }
         }
 
+        if (key) |k| memo.?.insert(k, input, fopts.parallel_bidir, cur);
         return .{
             .logits = cur,
             .cache = if (caches) |cs| .{ .items = cs } else null,

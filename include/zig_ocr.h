@@ -117,6 +117,12 @@ const char *ocr_last_error_v1(void);
 zig_ocr_status ocr_model_load_file_v1(const char *path, size_t path_len, zig_ocr_model **out_model);
 zig_ocr_status ocr_model_load_bytes_v1(const uint8_t *bytes, size_t len, const char *hint, size_t hint_len, zig_ocr_model **out_model);
 uint32_t ocr_model_classes_v1(const zig_ocr_model *model);
+/* Optional per-model input and logit storage. Disabled by default. Pass
+ * 0 to disable or at most 64 MiB for payloads plus fixed entry metadata.
+ * Set or reset only between calls with exclusive access to the model.
+ * Reconfiguring, quantizing or freeing the model releases all entries. */
+zig_ocr_status ocr_model_cache_v1(zig_ocr_model *model, size_t bytes);
+uint64_t ocr_model_cache_hits_v1(const zig_ocr_model *model);
 zig_ocr_status ocr_model_quantize_int8_v1(zig_ocr_model *model);
 zig_ocr_status ocr_model_info_v1(const zig_ocr_model *model, char **out_json, size_t *out_len);
 void ocr_model_free_v1(zig_ocr_model *model);

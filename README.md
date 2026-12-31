@@ -68,6 +68,26 @@ For TIFF input, `--all-pages` writes a JSON array, one TSV or CSV table with one
 
 Each nonblank JSONL input line supplies `{"path":"scan.png"}` for recognition or `{"src":"scan.png","dst":"clean.png"}` for preprocessing. Recognition batches require JSON output. The ordered `results` array includes a zero-based `index` and one-based source `line` for each job, including invalid jobs. Records at or above the 1 MiB reader capacity return `RecordTooLong`. At most two jobs per worker are buffered, with a maximum of 32 batch workers. Rejected strips report `ok=false` and `rejected_sliver=true` in recognition JSON. Bun exposes `rejectedSliver`. File batches in the v1 ABI use newline separators, so Bun rejects empty paths and paths containing CR, LF or NUL.
 
+### Repeating inference with a different decoder
+
+When reading a batch twice with different beam widths or lexicons, a resident model can retain the network output before decoding. Enable this only for a bounded group of related reads on a trusted machine.
+
+```ts
+import { OcrModel } from 'zig-ocr'
+
+using model = OcrModel.load('model.safetensors')
+model.setInferenceCache(16 * 1024 * 1024)
+const inputs = ['first.png', 'second.png']
+const first = model.recognizeBatchFiles(inputs, { mode: 'line', threads: 1, beamWidth: 1 })
+const second = model.recognizeBatchFiles(inputs, { mode: 'line', threads: 1, beamWidth: 5 })
+console.log(model.inferenceCacheHits)
+model.setInferenceCache(0)
+```
+
+Each hit saves one forward pass. The engine still reads and prepares each image and runs decoding and postprocessing. Reuse requires the same model handle, execution mode, tensor shape and every input byte. Entries include image data and logits in process memory. They are never written to disk by the cache.
+
+The default is zero. The limit covers input and output tensors together, up to 64 MiB per model, plus a fixed index for 512 entries and allocator overhead. Oldest entries leave first. Contended accesses and oversized inputs can miss. Setting the limit again, quantizing or closing the model releases all entries. Configure the model only between calls with exclusive access. In C use `ocr_model_cache_v1` and `ocr_model_cache_hits_v1`.
+
 ### Measuring spaces between letters
 
 Use `projectInkBytes` on an encoded page to measure the ink in each column of a line. The returned `Uint32Array` starts at the left edge of the rectangle. Each pixel contributes `max(white - gray, 0)` to its column. The default white level is 255. Lower it to ignore a pale background.

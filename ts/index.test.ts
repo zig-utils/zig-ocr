@@ -160,6 +160,32 @@ describe('deterministic recognition', () => {
     expect(model.recognizeBatchBytes([new Uint8Array()])[0]?.ok).toBe(false)
   })
 
+  it('reuses tensors across beam settings and clears the cache before quantization', () => {
+    using model = OcrModel.load(file)
+    const bytes = readFileSync(image)
+    const read = (beamWidth: number) => model.recognizeBytes(bytes, { mode: 'line', threads: 1, beamWidth })
+    const expected = read(5)
+    expect(model.inferenceCacheHits).toBe(0n)
+    for (const size of [-1, 0.5, NaN, 64 * 1024 * 1024 + 1])
+      expect(() => model.setInferenceCache(size)).toThrow(RangeError)
+    model.setInferenceCache(1024 * 1024)
+    read(1)
+    const initial = model.inferenceCacheHits
+    expect(read(5)).toEqual(expected)
+    expect(model.inferenceCacheHits > initial).toBe(true)
+    const items = model.recognizeBatchBytes([bytes, bytes, bytes], { threads: 2 })
+    expect(items.map(item => item.text)).toEqual(['a', 'a', 'a'])
+    model.quantizeInt8()
+    expect(model.inferenceCacheHits).toBe(0n)
+    const quantized = read(5)
+    expect(read(5)).toEqual(quantized)
+    expect(model.inferenceCacheHits).toBe(0n)
+    model.setInferenceCache(1)
+    expect(read(5)).toEqual(quantized)
+    expect(model.inferenceCacheHits).toBe(0n)
+    model.setInferenceCache(0)
+  })
+
   it('reports rejected strips consistently', () => {
     const model = OcrModel.load(file)
     const pixels = new TextEncoder().encode('P5\n1 1\n255\nx')

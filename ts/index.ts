@@ -84,6 +84,8 @@ const symbols = {
   ocr_model_load_file_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
   ocr_model_load_bytes_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
   ocr_model_classes_v1: { args: [FFIType.ptr], returns: FFIType.u32 },
+  ocr_model_cache_v1: { args: [FFIType.ptr, FFIType.u64], returns: FFIType.i32 },
+  ocr_model_cache_hits_v1: { args: [FFIType.ptr], returns: FFIType.u64 },
   ocr_model_quantize_int8_v1: { args: [FFIType.ptr], returns: FFIType.i32 },
   ocr_model_info_v1: { args: [FFIType.ptr, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
   ocr_model_free_v1: { args: [FFIType.ptr], returns: FFIType.void },
@@ -451,6 +453,19 @@ export class OcrModel {
 
   get numClasses(): number {
     return lib.symbols.ocr_model_classes_v1(this.handle)
+  }
+
+  /** Reset the per-model tensor cache. Zero disables it, as does quantization. */
+  setInferenceCache(bytes: number): void {
+    if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > 64 * 1024 * 1024)
+      throw new RangeError('Expected an inference cache size between 0 and 64 MiB')
+    const status = lib.symbols.ocr_model_cache_v1(this.handle, bytes)
+    if (status !== Status.ok) throw new OcrError(status, lastError())
+  }
+
+  /** Forward passes reused since the last reset. */
+  get inferenceCacheHits(): bigint {
+    return lib.symbols.ocr_model_cache_hits_v1(this.handle)
   }
 
   /** Apply in-place per-row symmetric INT8 quantization for faster SIMD inference. */

@@ -79,6 +79,11 @@ comptime {
 
 pub const ModelHandle = struct {
     net: ocr.model.Network.Network,
+
+    fn clearCache(m: *ModelHandle) void {
+        if (m.net.inference_cache) |cache| cache.destroy();
+        m.net.inference_cache = null;
+    }
 };
 
 const OwnedResult = struct {
@@ -194,10 +199,27 @@ export fn ocr_model_classes_v1(model: ?*const ModelHandle) u32 {
     return @intCast(m.net.codec.numClasses());
 }
 
+export fn ocr_model_cache_v1(model: ?*ModelHandle, bytes: usize) Status {
+    clearLastError();
+    const m = model orelse return failure(.invalid_argument);
+    if (bytes > 64 * 1024 * 1024) return failure(.invalid_argument);
+    const next = if (bytes == 0) null else ocr.model.Network.Network.InferenceCache.create(capiAllocator(), &m.net, bytes) catch return failure(.out_of_memory);
+    m.clearCache();
+    m.net.inference_cache = next;
+    return .ok;
+}
+
+export fn ocr_model_cache_hits_v1(model: ?*const ModelHandle) u64 {
+    const m = model orelse return 0;
+    const cache = m.net.inference_cache orelse return 0;
+    return cache.hits.load(.monotonic);
+}
+
 export fn ocr_model_quantize_int8_v1(model: ?*ModelHandle) Status {
     clearLastError();
     const m = model orelse return failure(.invalid_argument);
     const a = capiAllocator();
+    m.clearCache();
     m.net.quantizeInt8(a) catch |err| return mapError(err);
     m.net.dropRedundantFp32Weights(a);
     return .ok;
@@ -235,6 +257,7 @@ export fn ocr_model_info_v1(model: ?*const ModelHandle, out_json: ?*?[*]u8, out_
 export fn ocr_model_free_v1(model: ?*ModelHandle) void {
     const m = model orelse return;
     const a = capiAllocator();
+    m.clearCache();
     m.net.deinit(a);
     a.destroy(m);
 }
