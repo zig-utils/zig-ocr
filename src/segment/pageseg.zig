@@ -1692,18 +1692,48 @@ fn dashedRule(columns: []const InkSpan, height: usize) bool {
     return count >= 3 and longest - shortest <= height;
 }
 
-// A tilted solid rule can miss the row-wise run detector. Check stroke
-// continuity and thickness so text touching an underline survives.
+// A tilted or worn rule can miss row-wise run removal. Across a break
+// require the two ends to touch in projection, just as for adjacent
+// columns. Only bridge gaps between long strokes, never a row of dots.
+fn continuousRule(columns: []const InkSpan, height: usize) bool {
+    const max_thickness = @max(6, columns.len / 80);
+    var previous: InkSpan = .{};
+    var end: usize = 0;
+    var support: usize = 0;
+    var x: usize = 0;
+    while (x < columns.len) {
+        if (columns[x].bottom == 0) {
+            x += 1;
+            continue;
+        }
+        const start = x;
+        var run: InkSpan = .{};
+        while (x < columns.len and columns[x].bottom != 0) : (x += 1) {
+            const span = columns[x];
+            if (span.height() > max_thickness) return false;
+            if (x > start and !touches(columns[x - 1], span)) return false;
+            run.include(span);
+        }
+        const width = x - start;
+        // A marginal fleck may survive trimming when taller than the
+        // padding. It contributes no evidence for the stroke.
+        if ((start == 0 or x == columns.len) and width <= height / 4 and run.height() <= height / 2) continue;
+        if (width < 4 * height) return false;
+        if (end != 0 and (start - end > height or !touches(previous, columns[start]))) return false;
+        end = x;
+        previous = columns[end - 1];
+        support += width;
+    }
+    return support >= columns.len - columns.len / 10;
+}
+
+fn touches(a: InkSpan, b: InkSpan) bool {
+    return a.top <= b.bottom and b.top <= a.bottom;
+}
+
 fn isRuleBand(columns: []const InkSpan, page_width: u32, height: u32) bool {
     if (columns.len < @max(80, page_width / 4) or height > columns.len / 20) return false;
-    const max_thickness = @max(6, columns.len / 80);
-    var previous = columns[0];
-    for (columns) |span| {
-        if (span.height() == 0 or span.height() > max_thickness) return dashedRule(columns, height);
-        if (span.top > previous.bottom or previous.top > span.bottom) return false;
-        previous = span;
-    }
-    return true;
+    return continuousRule(columns, height) or dashedRule(columns, height);
 }
 
 fn padDetectedLines(allocator: std.mem.Allocator, bin: Image.GrayImage, opts: SegmentOptions, lines: []types.TextLine) !usize {
@@ -2380,6 +2410,24 @@ test "projection distinguishes a widening stem from equal-count offset ascenders
         try extractHorizontalProjectionLines(a, mask, 40, 120, 8, 92, .{}, &lines);
         try std.testing.expectEqual(@as(usize, if (joined) 1 else 3), lines.items.len);
     }
+}
+
+test "worn rules need long aligned strokes across irregular breaks" {
+    var spans: [320]InkSpan = @splat(.{});
+    @memset(spans[0..2], .{ .top = 5, .bottom = 9 });
+    for (20..320) |x| {
+        if (x == 96 or (x >= 145 and x < 150) or (x >= 260 and x < 263)) continue;
+        const top: u32 = @intCast(4 + x / 64);
+        spans[x] = .{ .top = top, .bottom = top + 4 };
+    }
+    try std.testing.expect(isRuleBand(&spans, 400, 8));
+    const saved = spans[150];
+    spans[150] = .{ .top = 11, .bottom = 12 };
+    try std.testing.expect(!isRuleBand(&spans, 400, 8));
+    spans[150] = saved;
+    // An upright touching a horizontal stroke may belong to text.
+    spans[210] = .{ .top = 4, .bottom = 12 };
+    try std.testing.expect(!isRuleBand(&spans, 400, 8));
 }
 
 test "isolated dashed rules tolerate clipped ends and retain punctuation" {
