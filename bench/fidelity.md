@@ -65,6 +65,12 @@ settings and references on both sides of each comparison.
    contributed 771/1431 character edits and 584/1033 word edits. Compare
    the native and Zig inputs on matched crops before changing the decoder.
    Keep raw greedy scores separate from retries and lexical decoding.
+   On [Korean fields](korie.md#clipped-fragments-inside-adjacent-crops)
+   suppressing clipped fragments saved 163 edits across 11 fields.
+   On offset 7, 93 fields with different auto and line outputs had
+   a single detected line. Their errors were 196 in auto and 140 in
+   line mode. Separate crop differences from reader preprocessing
+   before adjusting recognition.
 4. **Compact inference.** [Native-input replay](tess_layers.md) gives
    exact recurrent outputs on English and Fraktur in an experimental
    implementation. On the Fraktur page, 462/4904 frame winners still

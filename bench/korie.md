@@ -276,3 +276,32 @@ One receipt improved and none regressed. All 98 character and 26 word
 errors saved came from that one receipt. The candidate executable
 included only the CLI read command because full builds were killed
 under load. Do not infer a speedup from these timings.
+
+## Clipped fragments inside adjacent crops
+
+Twelve of 1,612 development fields on offsets 0 through 8 had a line
+box inside another line box. Eleven were fragments at the top or
+bottom of a crop. One was an interior mark. For the candidate,
+every separate ink run in a fragment must touch the same image edge.
+Keep single marks. Suppress a fragment only when the adjacent crop
+already contains it and its ink lies entirely within the natural
+padding outside the larger line's ink.
+
+This changed 11 fields. The interior mark and all 75 historical
+layout controls retained their boxes. Read the 11 affected fields
+in auto mode with the same Korean model, one worker and greedy
+decoding. Use raw text from the public C API on debug libraries built
+by the test suite. The sample has 211 characters and 37 words.
+
+| Reader | Character edits / CER | Word edits / WER | Exact fields |
+| --- | ---: | ---: | ---: |
+| Before | 194 / 91.94% | 56 / 151.35% | 0 |
+| After | 31 / 14.69% | 15 / 40.54% | 1 |
+| Native Tesseract auto | 154 / 72.99% | 42 / 113.51% | 0 |
+
+Nine fields improved, two had the same scores and none regressed.
+The baseline library returned the same raw text as the read command
+on every field. Debug elapsed times were 59.47 and 13.84 seconds.
+The cumulative child-process memory peak was 31.8 MiB after each.
+Native took 0.61 seconds with a 45.8 MiB host peak. The selection
+favors this change and debug timings do not predict release throughput.
