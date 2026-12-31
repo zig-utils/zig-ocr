@@ -974,20 +974,22 @@ fn splitMergedDoubleLines(
     std.mem.sort(u32, heights, {}, std.sort.asc(u32));
     const med_h = heights[heights.len / 2];
     if (med_h < 10) return;
-    // Only consider genuinely tall multi-line stacks (>= 2.15x median line height) so
-    // tall bold stamped membership numbers (65-80px vs 30px Fraktur labels) are NEVER
-    // sliced in half!
+    // A large stamped number can be nearly twice as tall as its
+    // neighbors. Require independent evidence of two bodies below
+    // the threshold for splitting a stack.
     const split_thresh = (med_h * 215) / 100;
 
     // Once a shallow valley has confirmed overlapping lines in a tall
     // stack, keep that evidence for both children. A deep gap alone can
     // separate unrelated blocks (e.g. a heading and a paragraph).
     var stack_end: usize = 0;
+    var children_end: usize = 0;
     var i: usize = 0;
     while (i < lines.items.len) {
         const l = lines.items[i];
         const inherited = i < stack_end;
-        const threshold = if (inherited) med_h + med_h / 2 else split_thresh;
+        const candidate = i >= children_end and l.bbox.h < split_thresh;
+        const threshold = if (inherited or candidate) med_h + med_h / 2 else split_thresh;
         if (l.bbox.h < threshold or l.bbox.h < 24) {
             i += 1;
             continue;
@@ -1006,16 +1008,21 @@ fn splitMergedDoubleLines(
         }
 
         var peak: u32 = 0;
+        var upper: u32 = 0;
+        var lower: u32 = 0;
         var min_ink: u32 = std.math.maxInt(u32);
         var min_dy: u32 = mid_lo;
         for (0..h) |dy| {
             const srow = bin.row(y0 + @as(u32, @intCast(dy)));
             const cnt: u32 = @intCast(std.mem.countScalar(u8, srow[x0..x1], 0));
-            if (cnt > peak) peak = cnt;
             if (dy >= mid_lo and dy <= mid_hi and cnt < min_ink) {
                 min_ink = cnt;
                 min_dy = @intCast(dy);
+                upper = peak;
+                lower = 0;
             }
+            peak = @max(peak, cnt);
+            lower = @max(lower, cnt);
         }
         const deep = min_ink * 100 <= peak * 28;
         const stacked = h >= (med_h * 330) / 100;
@@ -1024,7 +1031,17 @@ fn splitMergedDoubleLines(
         // variation in the valley position.
         const fits = @min(min_dy, h - min_dy) * 4 >= med_h * 3;
         const overlap = min_ink * 100 <= peak * 55;
-        if (peak > 4 and ((h >= split_thresh and deep) or (overlap and (stacked or (inherited and fits))))) {
+        // Treat only original bands as isolated pairs. A child of
+        // a stack already has a measured boundary and may be a
+        // fragment of a larger shape.
+        const region = ProjectionRegion{ .bin = bin, .x0 = x0, .x1 = x1, .y0 = y0 };
+        const quarter = med_h / 4;
+        const weaker = @min(upper, lower);
+        const pair = candidate and @min(min_dy, h - min_dy) >= med_h / 2 and
+            weaker >= h and min_ink * 100 <= weaker * 28 and
+            (min_ink == 0 or !region.bridged(min_dy - quarter, min_dy + quarter, min_ink)) and
+            region.hasBody(0, min_dy, quarter) and region.hasBody(min_dy, h, quarter);
+        if (peak > 4 and (pair or (h >= split_thresh and deep) or (overlap and (stacked or (inherited and fits))))) {
             const split_y = y0 + min_dy;
             const top_h = split_y - y0;
             const bot_h = y1 - split_y;
@@ -1037,6 +1054,7 @@ fn splitMergedDoubleLines(
                 });
                 // Insertions keep all descendants contiguous. Revisit the
                 // top child under the same conditions as the bottom one.
+                children_end = @max(i + 2, children_end + 1);
                 if (inherited) {
                     stack_end += 1;
                 } else if (!deep) {
@@ -1771,6 +1789,25 @@ const ProjectionRegion = struct {
     x0: u32,
     x1: u32,
     y0: u32,
+
+    // A tilted rule may have a strong horizontal peak but little
+    // vertical extent in any one column. Require at least half of
+    // occupied columns to span a quarter of the typical line height.
+    fn hasBody(region: ProjectionRegion, start: u32, end: u32, quarter: u32) bool {
+        var occupied: u32 = 0;
+        var tall: u32 = 0;
+        for (region.x0..region.x1) |x| {
+            var top = region.y0 + start;
+            const stop = region.y0 + end;
+            while (top < stop and region.bin.row(top)[x] != 0) top += 1;
+            if (top == stop) continue;
+            occupied += 1;
+            var bottom = stop;
+            while (bottom > top and region.bin.row(bottom - 1)[x] != 0) bottom -= 1;
+            tall += @intFromBool(bottom - top >= quarter);
+        }
+        return tall * 2 >= occupied;
+    }
 
     // A short label can fall below the page-wide ink threshold
     // between the shoulders of the same letters. Only bridge shallow
@@ -4200,4 +4237,69 @@ test "a vertical divider spanning both labels does not bridge their gap" {
     lines.clearRetainingCapacity();
     try extractHorizontalProjectionLines(a, img, 0, img.width, 0, 46, .{}, &lines);
     try std.testing.expectEqual(2, lines.items.len);
+}
+
+test "a pair below the stack threshold needs separate substantial bodies" {
+    const a = std.testing.allocator;
+    var mask = try Image.GrayImage.initFill(a, 240, 152, 255);
+    defer mask.deinit(a);
+    const Shape = enum { pair, stem, rule, weak };
+    for (std.enums.values(Shape)) |shape| {
+        @memset(mask.pixels, 255);
+        for (0..72) |y| {
+            const row = mask.rowMut(@intCast(y));
+            if (y == 36) {
+                @memset(row[0..12], 0);
+            } else if (y < 36) {
+                // A tilted border can have the same peak as a text row.
+                const width: usize = if (shape == .rule and y != 12) 24 else 160;
+                @memset(row[0..width], 0);
+            } else {
+                const left: usize = if (shape == .stem) 0 else 60;
+                const width: usize = if (shape == .weak) 40 else 100;
+                @memset(row[left..][0..width], 0);
+            }
+        }
+        var lines: std.ArrayList(types.TextLine) = .empty;
+        defer lines.deinit(a);
+        for ([_]u32{ 0, 72, 112 }) |y| {
+            try lines.append(a, .{
+                .id = 0,
+                .bbox = .{ .x = 0, .y = y, .w = mask.width, .h = if (y == 0) 72 else 40 },
+                .direction = .horizontal_lr,
+            });
+        }
+        try splitMergedDoubleLines(a, mask, .{}, &lines);
+        if (shape == .pair) {
+            try std.testing.expectEqual(4, lines.items.len);
+            try std.testing.expectEqual(36, lines.items[0].bbox.h);
+            try std.testing.expectEqual(36, lines.items[1].bbox.y);
+        } else {
+            try std.testing.expectEqual(3, lines.items.len);
+        }
+    }
+}
+
+test "a deep stack split does not reclassify isolated parts as new pairs" {
+    const a = std.testing.allocator;
+    var mask = try Image.GrayImage.initFill(a, 180, 224, 0);
+    defer mask.deinit(a);
+    @memset(mask.rowMut(72), 255);
+    // Each half would look like an independent pair in isolation.
+    for ([_]u32{ 36, 108 }) |y| {
+        @memset(mask.rowMut(y)[12..], 255);
+        @memset(mask.rowMut(y + 1)[0..12], 255);
+    }
+    var lines: std.ArrayList(types.TextLine) = .empty;
+    defer lines.deinit(a);
+    for ([_]u32{ 0, 144, 184 }) |y| {
+        try lines.append(a, .{
+            .id = 0,
+            .bbox = .{ .x = 0, .y = y, .w = mask.width, .h = if (y == 0) 144 else 40 },
+            .direction = .horizontal_lr,
+        });
+    }
+    try splitMergedDoubleLines(a, mask, .{}, &lines);
+    try std.testing.expectEqual(4, lines.items.len);
+    try std.testing.expectEqual(72, lines.items[1].bbox.h);
 }
