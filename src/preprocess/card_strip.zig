@@ -89,23 +89,33 @@ pub fn trimFilmEdge(allocator: std.mem.Allocator, img: Image.GrayImage) !struct 
     return .{ .image = try img.clone(allocator), .trimmed = false };
 }
 
-// Grain or a dotted baseline can align with a numeral. Look for a
-// short run in the margin and ink in the next band inward. A slanted
-// rule can reach each row in a different column of the stroke.
+// A stem can line up with a dotted baseline and isolated grains.
+// Look for sustained ink in both bands. A slanted rule may reach
+// each row in a different column of the stroke.
 fn ruleAtMargin(img: Image.GrayImage, left: u32, right: u32, thresh: u8, edge: u32, comptime bottom: bool) bool {
     const support = @min(edge, @max(3, edge / 5));
+    var outer = false;
     var run: u32 = 0;
     for (0..@min(img.height, 2 * edge)) |offset| {
         const y = if (bottom) img.height - 1 - offset else offset;
         const ink = std.mem.min(u8, img.row(@intCast(y))[left..right]) < thresh;
-        if (offset >= edge) {
-            if (run < support) return false;
-            if (ink) return true;
-        } else if (run < support) {
-            run = if (ink) run + 1 else 0;
+        if (offset == edge) run = 0;
+        run = if (ink) run + 1 else 0;
+        if (run >= support) {
+            if (offset >= edge) return outer;
+            outer = true;
         }
     }
     return false;
+}
+
+// A faded end may barely reach the outer band. In that case only
+// accept a stroke running continuously from one margin to the other.
+fn continuousRule(img: Image.GrayImage, left: u32, right: u32, thresh: u8, edge: u32) bool {
+    for (edge - 1..img.height - edge + 1) |y| {
+        if (std.mem.min(u8, img.row(@intCast(y))[left..right]) >= thresh) return false;
+    }
+    return true;
 }
 
 fn removeRightColumnRuleOpt(allocator: std.mem.Allocator, img: Image.GrayImage, bg: f64) !?Image.GrayImage {
@@ -120,13 +130,15 @@ fn removeRightColumnRuleOpt(allocator: std.mem.Allocator, img: Image.GrayImage, 
     const min_dark: u32 = @max(1, (h * 78) / 100);
     const edge = @max(1, h / 16);
 
-    // Cache-friendly row-major column counts across [start_x .. w).
-    const span = w - start_x;
+    // Count the inset as well, even for a divider at the search boundary.
+    const inset = 8;
+    const origin = start_x -| inset;
+    const span = w - origin;
     const dark_counts = try allocator.alloc(u32, span);
     defer allocator.free(dark_counts);
     @memset(dark_counts, 0);
     for (0..h) |y| {
-        const srow = img.pixels[y * img.width ..][start_x..w];
+        const srow = img.pixels[y * img.width ..][origin..w];
         for (srow, dark_counts) |px, *cnt| {
             if (px < thresh) cnt.* += 1;
         }
@@ -135,18 +147,34 @@ fn removeRightColumnRuleOpt(allocator: std.mem.Allocator, img: Image.GrayImage, 
     // Treat adjacent dense columns as one stroke. A slightly
     // slanted rule can reach each margin in a different column.
     // Cut before its leading edge, never through its darker center.
-    var off: u32 = 0;
+    var off = start_x - origin;
     while (off < span) {
         if (dark_counts[off] < min_dark) {
             off += 1;
             continue;
         }
-        const left = start_x + off;
+        const left = origin + off;
         while (off < span and dark_counts[off] >= min_dark) off += 1;
-        const right = start_x + off;
-        if (!ruleAtMargin(img, left, right, thresh, edge, false) or
-            !ruleAtMargin(img, left, right, thresh, edge, true)) continue;
-        const cut_x = left -| 8;
+        const right = origin + off;
+        if ((!ruleAtMargin(img, left, right, thresh, edge, false) or
+            !ruleAtMargin(img, left, right, thresh, edge, true)) and
+            !continuousRule(img, left, right, thresh, edge)) continue;
+        // Skip any faint fringe attached to the rule, then trim up to
+        // eight columns. Protect an upright after a clear gap. As in
+        // baseline cleanup, require a quarter-height body so isolated
+        // specks or a second faint fringe cannot shorten the inset.
+        var cut_x = left -| inset;
+        var gap = false;
+        var x = left;
+        while (x > cut_x) {
+            x -= 1;
+            if (dark_counts[x - origin] == 0) {
+                gap = true;
+            } else if (gap and dark_counts[x - origin] >= @max(1, h / 4)) {
+                cut_x = x + 1;
+                break;
+            }
+        }
         if (cut_x >= (w * 35) / 100) return try img.crop(allocator, 0, 0, cut_x, h);
         break;
     }
@@ -2243,6 +2271,82 @@ test "right divider: keep a tall numeral separated from a dotted baseline" {
     const kept = try removeRightColumnRuleOpt(a, img, 198);
     defer if (kept) |crop| crop.deinit(a);
     try std.testing.expect(kept == null);
+}
+
+test "right divider: isolated grain inside a dotted margin cannot extend a stem" {
+    const a = std.testing.allocator;
+    for ([_]bool{ true, false }) |flip| {
+        var img = try Image.GrayImage.initFill(a, 360, 96, 217);
+        defer img.deinit(a);
+        for (0..img.height) |y| {
+            const row = img.rowMut(@intCast(if (flip) img.height - 1 - y else y));
+            if (y < 84) @memset(row[224..229], 43);
+            if (y == 89) row[224] = 141;
+            if (y >= 92) @memset(row[224..227], 124);
+            if (y >= 20 and y < 77) @memset(row[282..290], 48);
+        }
+        const crop = try removeRightColumnRuleOpt(a, img, 217);
+        defer if (crop) |v| v.deinit(a);
+        try std.testing.expect(crop == null);
+    }
+}
+
+test "right divider: a continuous stroke reaching one row into each margin is enough" {
+    const a = std.testing.allocator;
+    var img = try Image.GrayImage.initFill(a, 360, 96, 217);
+    defer img.deinit(a);
+    for (5..91) |y| @memset(img.rowMut(@intCast(y))[340..344], 123);
+    const crop = try removeRightColumnRuleOpt(a, img, 217);
+    defer if (crop) |v| v.deinit(a);
+    try std.testing.expect(crop != null);
+    try std.testing.expectEqual(332, crop.?.width);
+}
+
+test "right divider: trim the gap without shaving the last digit" {
+    const a = std.testing.allocator;
+    for ([_]u32{ 340, 187 }) |left| {
+        for ([_]u32{ 2, 7, 8, 14 }) |gap| {
+            var img = try Image.GrayImage.initFill(a, 360, 96, 217);
+            defer img.deinit(a);
+            for (0..img.height) |y| {
+                const row = img.rowMut(@intCast(y));
+                @memset(row[left..][0..4], 123);
+                if (y >= 18 and y < 78) @memset(row[left - gap - 6 .. left - gap], 48);
+            }
+            const crop = (try removeRightColumnRuleOpt(a, img, 217)).?;
+            defer crop.deinit(a);
+            try std.testing.expectEqual(left - @min(gap, 8), crop.width);
+            try std.testing.expectEqual(48, crop.at(left - gap - 1, 32));
+        }
+    }
+}
+
+test "right divider: retain the inset for a faint fringe and grain beside the rule" {
+    const a = std.testing.allocator;
+    var img = try Image.GrayImage.initFill(a, 360, 96, 217);
+    defer img.deinit(a);
+    for (0..img.height) |y| {
+        const row = img.rowMut(@intCast(y));
+        @memset(row[340..344], 123);
+        if (y < 16) @memset(row[333..336], 167);
+        if (y == 57) row[338] = 126;
+    }
+    const crop = (try removeRightColumnRuleOpt(a, img, 217)).?;
+    defer crop.deinit(a);
+    try std.testing.expectEqual(332, crop.width);
+}
+
+test "right divider: do not crop a short strip at a broken column inside a digit" {
+    const a = std.testing.allocator;
+    var img = try Image.GrayImage.initFill(a, 204, 60, 230);
+    defer img.deinit(a);
+    for (0..img.height) |y| {
+        if (y == 3 or y == 4 or y == 18 or y == 35 or y == 50) continue;
+        img.rowMut(@intCast(y))[184] = 38;
+    }
+    const crop = try removeRightColumnRuleOpt(a, img, 230);
+    defer if (crop) |v| v.deinit(a);
+    try std.testing.expect(crop == null);
 }
 
 test "right divider: retain a real rule that begins just inside the margin" {
