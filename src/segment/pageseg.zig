@@ -976,6 +976,7 @@ fn xyCutRecursive(
                 const denom: i32 = @intCast(@max(@as(usize, 1), n_s - 1));
 
                 const min_votes: u16 = @intCast((n_s * 45 + 99) / 100);
+                var best_peak: usize = 0;
                 var best_x_off: usize = 0;
                 var best_slope: i32 = 0;
                 var best_bar_lo: usize = 0;
@@ -1013,22 +1014,6 @@ fn xyCutRecursive(
                     const bar_hi = bars.end;
                     if (bar_hi - bar_lo > 32) continue;
 
-                    // Flanking contrast check: real vertical dividers stand out cleanly against
-                    // quieter flanking space just outside [bar_lo..bar_hi], unlike dense text!
-                    var min_lf: u16 = pk_v;
-                    const lf_lo = if (bar_lo > 26) bar_lo - 26 else 0;
-                    const lf_hi = if (bar_lo > 3) bar_lo - 3 else 0;
-                    for (lf_lo..lf_hi) |fx| {
-                        if (votes[fx] < min_lf) min_lf = votes[fx];
-                    }
-                    var min_rf: u16 = pk_v;
-                    const rf_lo = @min(span, bar_hi + 4);
-                    const rf_hi = @min(span, bar_hi + 27);
-                    for (rf_lo..rf_hi) |fx| {
-                        if (votes[fx] < min_rf) min_rf = votes[fx];
-                    }
-                    if (@as(u32, min_lf) * 100 > @as(u32, pk_v) * 45 or @as(u32, min_rf) * 100 > @as(u32, pk_v) * 45) continue;
-
                     // Ink balance check around midpoint of the tilted divider.
                     const mid_top = (bar_lo + bar_hi) / 2;
                     const mid_rx_i: i32 = @as(i32, @intCast(lo + mid_top)) + @divTrunc(slope, 2);
@@ -1043,11 +1028,36 @@ fn xyCutRecursive(
                     if (!found_div or sc > best_div_sc) {
                         found_div = true;
                         best_div_sc = sc;
+                        best_peak = pk_x;
                         best_x_off = mid_top;
                         best_slope = slope;
                         best_bar_lo = bar_lo;
                         best_bar_hi = bar_hi;
                     }
+                }
+
+                // Validate the dominant stroke before erasing anything. A
+                // divider needs a clear margin one bar-width wide on both
+                // sides in the same rows that voted for it. Independent
+                // projection minima also occur between aligned letters.
+                if (found_div) {
+                    const margin = best_bar_hi + 1 - best_bar_lo;
+                    var clear: usize = 0;
+                    for (0..n_s) |s| {
+                        const shift = @divTrunc(best_slope * @as(i32, @intCast(s)), denom);
+                        const peak = @as(i32, @intCast(best_peak)) + shift;
+                        if (peak < 0 or peak >= span or thin_dil[s * span + @as(usize, @intCast(peak))] == 0) continue;
+                        const base: usize = @intCast(@as(i32, @intCast(x0 + lo)) + shift);
+                        const left = base + best_bar_lo;
+                        const right = base + best_bar_hi + 1;
+                        if (left < x0 + margin or right + margin > x1) continue;
+                        const dy: u32 = @intCast(s * (active_h - 1) / (n_s - 1));
+                        const row = bin.row(ay0 + dy);
+                        if (std.mem.indexOfScalar(u8, row[left - margin .. left], 0) != null or
+                            std.mem.indexOfScalar(u8, row[right .. right + margin], 0) != null) continue;
+                        clear += 1;
+                    }
+                    found_div = clear >= min_votes;
                 }
 
                 if (found_div) {
@@ -1980,4 +1990,26 @@ test "xy cut keeps staggered columns with no shared blank row" {
     try xyCutRecursive(a, &mask, 0, mask.width, 0, mask.height, 0, .{}, &lines);
     try std.testing.expectEqual(4, lines.items.len);
     try std.testing.expect(lines.items[1].bbox.x < lines.items[2].bbox.x);
+}
+
+test "aligned stems inside dense words do not erase or divide two lines" {
+    const a = std.testing.allocator;
+    var mask = try Image.GrayImage.initFill(a, 420, 160, 255);
+    defer mask.deinit(a);
+    for ([_]usize{ 12, 92 }) |start| {
+        for (start..start + 56) |y| {
+            const row = mask.rowMut(@intCast(y));
+            @memset(row[10..202], 0);
+            @memset(row[206..214], 0);
+            @memset(row[218..410], 0);
+        }
+    }
+    var lines: std.ArrayList(types.TextLine) = .empty;
+    defer lines.deinit(a);
+    try xyCutRecursive(a, &mask, 0, mask.width, 0, mask.height, 0, .{}, &lines);
+    try std.testing.expectEqual(2, lines.items.len);
+    for (lines.items) |line| {
+        try std.testing.expectEqual(400, line.bbox.w);
+        try std.testing.expectEqual(0, mask.at(210, line.bbox.y));
+    }
 }
