@@ -354,3 +354,26 @@ final consonants, classes 127 and 140. The final line readings differed.
 Inspect how the production line reader prepares and ranks alternate
 views, and how each decoder integrates rival alignment paths. A wider
 beam alone did not recover either line.
+
+### Linear interpolation against Leptonica
+
+For [KORIE](korie.md) offset 7 take the 117 original field images
+where scaling to 48 rows gives a height ratio of at least 0.7.
+Use the nearest integer proportional width. Compare
+`tesseract_scale.linear` directly with Leptonica's `pixScaleGrayLI`
+on the same 8-bit inputs, passing each output dimension divided by
+its source dimension to the native function. Unpack only valid bytes
+in each native row, accounting for word ordering. All 1,118,400
+pixels matched. This isolates the interpolator from page cleanup
+and the condensed-print width adjustment.
+
+At `0f80971`, cache 128 horizontal samples at a time, preserving
+the absolute index when computing each sixteenth-pixel position.
+The buffer uses 1,536 stack bytes. Decode each PNG once and repeat
+the resize and Wyhash pixel checksum 60 times. All hashes matched
+the previous implementation in small and fast builds. With Zig
+0.17.1 on ARM64, small builds went from 2.58 to 1.94–1.96 billion
+retired instructions, fast builds from 1.94–1.95 to 1.43–1.44
+billion. Fast user CPU time fell from 0.13 to 0.10 s. Across two
+runs per build, peak RSS was 3.0–3.1 MiB before and 2.9–3.2 MiB
+after. This measures a repeated kernel, not reader throughput.

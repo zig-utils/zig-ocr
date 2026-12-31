@@ -405,3 +405,28 @@ Load varied during the runs. Repeat offset 7 directly under
 and 2.85 versus 2.94 and 2.35 seconds. Instructions fell from
 44.82–44.89 to 41.14–41.23 billion. These runs do not establish
 a consistent wall-time improvement.
+
+## First input tensor after stem preservation
+
+Replay every field from receipts whose character error count changed
+in the preceding comparison. Hold segmentation fixed and use both
+versions of the divider detector. For each line, capture the cleaned
+image, the initial recognition view, the scaled pixels and the
+normalized tensor. Exclude alternate readings from this diagnosis.
+Compare the central half of each image and tensor horizontally,
+including all rows. This keeps most of the directly changed strokes
+outside the measurement.
+
+On the 13 regressing receipts, 19 lines changed. Every pair had
+identical cleaned dimensions, recognition view dimensions, scaled
+width and horizontal origin. The first change in the central half
+occurred during cleanup on two, recognition view preparation on nine
+and conversion to signed network input on six. Two retained identical
+central samples through all steps. None first differed during resampling.
+The largest central tensor RMS was 0.03934.
+
+On the improving receipts, 30 of 122 changed lines had different
+scaled widths. These counts are grouped by receipt and include
+individual fields with equal scores. The regression evidence points
+to contrast normalization or contextual predictions. It does not
+support changing the interpolation grid.
