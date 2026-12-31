@@ -129,6 +129,7 @@ fn segmentAligned(allocator: std.mem.Allocator, img: Image.GrayImage, opts: Segm
         lines.deinit(allocator);
     }
 
+    var card_gap: ?u32 = null;
     switch (opts.mode) {
         .block, .column => {
             try extractHorizontalProjectionLines(allocator, bin, 0, bin.width, 0, bin.height, opts, &lines);
@@ -137,6 +138,7 @@ fn segmentAligned(allocator: std.mem.Allocator, img: Image.GrayImage, opts: Segm
             try extractSparseComponentLines(allocator, bin, opts, &lines);
         },
         .auto, .multi => {
+            card_gap = film_frame.compactCardGap(seg_src, bin);
             try xyCutRecursive(allocator, &bin, 0, bin.width, 0, bin.height, 0, opts, &lines);
             if (opts.mode == .multi) {
                 try extractSparseComponentLines(allocator, bin, opts, &lines);
@@ -158,6 +160,15 @@ fn segmentAligned(allocator: std.mem.Allocator, img: Image.GrayImage, opts: Segm
         lines.shrinkRetainingCapacity(kept);
     }
 
+    // Preserve column order within each card, including right-to-left
+    // layouts, even if a single vertical cut spanned both cards.
+    if (card_gap) |cut| {
+        std.mem.sort(types.TextLine, lines.items, cut, struct {
+            fn before(y: u32, lhs: types.TextLine, rhs: types.TextLine) bool {
+                return lhs.bbox.y < y and rhs.bbox.y >= y;
+            }
+        }.before);
+    }
     for (lines.items, 0..) |*l, i| l.id = @intCast(i);
 
     return .{

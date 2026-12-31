@@ -28,6 +28,11 @@ pub fn bounds(img: GrayImage) ?BBox {
         right = x;
         if (left == 0 or right == img.width) return null;
     }
+    return exposure(img, left, right, top, bottom);
+}
+
+fn exposure(img: GrayImage, left: u32, right: u32, top: u32, bottom: u32) ?BBox {
+    const height = bottom - top;
     const width = right - left;
     if (width < 160) return null;
 
@@ -46,6 +51,47 @@ pub fn bounds(img: GrayImage) ?BBox {
         if (!hasBar(row[0 .. width / 3], bar) or !hasBar(row[width - width / 3 ..], bar)) return null;
     }
     return .{ .x = left, .y = top, .w = width, .h = height };
+}
+
+/// Identify the gap between stacked cards before column detection
+/// erases their dividers. Never cut or rescale the image here.
+pub fn compactCardGap(gray: GrayImage, mask: GrayImage) ?u32 {
+    const h = gray.height;
+    const w = gray.width;
+    // Taller pages already have a separate projection pass in XY cut.
+    if (mask.width != w or mask.height != h) return null;
+    if (h >= 1200 or h < 480 or w < 320 or w >= h) return null;
+    if (exposure(gray, 0, w, 0, h) == null) return null;
+
+    const specks = @max(2, w / 160);
+    var first: u32 = h;
+    var end: u32 = 0;
+    var best: u32 = 0;
+    var split: u32 = 0;
+    var above: u64 = 0;
+    var total: u64 = 0;
+    for (0..h) |i| {
+        const y: u32 = @intCast(i);
+        const count = std.mem.countScalar(u8, mask.row(y), 0);
+        if (count <= specks) continue;
+        first = @min(first, y);
+        const gap = y - end;
+        const mid = end + gap / 2;
+        // Require a substantial whitespace band near the physical
+        // midpoint. Ignore the outer margins and sparse blank backs.
+        if (gap > best and gap >= h / 20 and end >= h / 3 and y <= h - h / 3 and
+            mid >= h / 2 - h / 12 and mid <= h / 2 + h / 12)
+        {
+            best = gap;
+            split = mid;
+            above = total;
+        }
+        total += count;
+        end = y + 1;
+    }
+    if (split == 0 or first > h / 4 or end < h - h / 4) return null;
+    if (@min(above, total - above) * 5 < total) return null;
+    return split;
 }
 
 fn hasBar(row: []const u8, minimum: u32) bool {
@@ -112,4 +158,52 @@ test "film frame: preserve marginal ink, blank pages and ordinary table headings
     page.set(56, 6, 255);
     page.set(0, 225, 251);
     try std.testing.expect(bounds(page) == null);
+}
+
+test "film frame: finish the upper card before reading a second two-column card" {
+    const segment = @import("../segment/pageseg.zig").segment;
+    const a = std.testing.allocator;
+    var scan = try GrayImage.initFill(a, 640, 840, 18);
+    defer scan.deinit(a);
+    for (48..792) |y| @memset(scan.rowMut(@intCast(y))[60..580], 244);
+    for ([_]usize{ 94, 462 }) |top| {
+        for (0..7) |i| {
+            const y = top + 44 * i;
+            for (y..y + 16) |r| {
+                @memset(scan.rowMut(@intCast(r))[100..255], 14);
+                @memset(scan.rowMut(@intCast(r))[368..508], 14);
+            }
+        }
+    }
+    for ([_]bool{ false, true }) |rtl| {
+        const result = try segment(a, scan, .{ .direction = if (rtl) .horizontal_rl else .horizontal_lr });
+        defer result.deinit(a);
+        try std.testing.expectEqual(28, result.lines.len);
+        for (result.lines, 0..) |line, i| {
+            try std.testing.expectEqual(i >= 14, line.bbox.y > 420);
+            try std.testing.expectEqual((i % 14 >= 7) != rtl, line.bbox.x > 320);
+        }
+    }
+}
+
+test "film frame: require the film surround and substantial ink on both cards" {
+    const a = std.testing.allocator;
+    var gray = try GrayImage.initFill(a, 400, 600, 240);
+    defer gray.deinit(a);
+    var mask = try GrayImage.initFill(a, 400, 600, 255);
+    defer mask.deinit(a);
+    for ([_]usize{ 100, 350 }) |top| {
+        for (top..top + 150) |y| @memset(mask.rowMut(@intCast(y))[80..320], 0);
+    }
+    try std.testing.expect(compactCardGap(gray, mask) == null);
+    for (0..600) |y| {
+        const row = gray.rowMut(@intCast(y));
+        @memset(row[0..30], 20);
+        @memset(row[370..], 20);
+        if (y < 30 or y >= 570) @memset(row, 20);
+    }
+    try std.testing.expectEqual(300, compactCardGap(gray, mask).?);
+    // A counter or a stray line at the bottom is not a second card.
+    for (350..490) |y| @memset(mask.rowMut(@intCast(y)), 255);
+    try std.testing.expect(compactCardGap(gray, mask) == null);
 }
