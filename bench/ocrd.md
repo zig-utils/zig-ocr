@@ -1940,3 +1940,66 @@ both dense bodies to span half a typical line height removed it.
 Further work should separate illustration fragments from short lines
 on Heyden and measure the cost of missing spaces on correctly paired
 lines. Keep reading-order disagreements visible in the page scores.
+
+### Sampling height when the dense band fills the crop
+
+Using the same matched pairs and greedy deu_latf model, follow the first
+forward pass through centering, edge cleanup, contrast normalization,
+then cropping with synthetic vertical context. These diagnostics use
+the source ink polarity. The full reader can also retry other views.
+
+| Stage | Polygon char / word errors | Rectangle char / word errors |
+| --- | ---: | ---: |
+| Source tensor | 963 / 792 | 1,438 / 897 |
+| Center and clear edge islands | 963 / 792 | 1,438 / 897 |
+| Normalize contrast | 968 / 786 | 1,397 / 889 |
+| Crop and add vertical context | 1,399 / 923 | 1,778 / 974 |
+| Previous full reader | 1,272 / 897 | 1,608 / 935 |
+| Full reader at bf2cb61 | 1,015 / 822 | 1,441 / 903 |
+
+On source polygons, align greedy text to the reference with RapidFuzz.
+For 194 of 312 deleted spaces the maximum space logit minus blank
+logit in the intervening blank frames was below −5. Sum the likelihood
+ratios of all contiguous space runs over the all-blank path in each
+gap. Only five missing spaces had ratios above one, as did two other
+gaps. This restricted calculation leaves neighboring emissions fixed.
+It indicates limited evidence for recovering spaces solely at decoding.
+
+When the dense text body reaches both edges, adding margins based on
+that body reproduced the padded first view. Keep the original rows as
+the second scale. For the 113 annotated polygons CER fell from 18.74%
+to 14.96% and WER from 75.13% to 68.84%. For detected rectangles CER
+fell from 23.69% to 21.23% and WER from 78.31% to 75.63%. Exact lines
+remained six and two respectively. All three pages improved on both
+metrics in both views. Native raw still leads on both sets.
+
+Alternate builds 2710bd7 and bf2cb61 on positions 0, 7, 14 and so on
+per page and shape. The 36 readings matched the corresponding outputs
+from the larger runs. Elapsed time increased from 9.54 to 11.38 s,
+user CPU from 5.95 to 6.73 s, retired instructions from 98.45 to
+116.37 billion and peak RSS from 37.3 to 38.9 MiB. Measure how to
+avoid unnecessary second passes without dropping recovered text.
+
+#### Additional scans
+
+Before evaluation select the last sorted GT-PAGE TIFF in the first four
+alphabetical volumes with at least three TIFFs, a corresponding XML
+file and a previously unused final scan, excluding binary _B versions.
+Use the collection revision at the top of this file. The fixed set is
+Alberti 0009, Arnold 0115, Aventinus 0008 and Ballenstedt 00010.
+Take every fourth annotated line starting at zero. Use native raw
+for polygons and native automatic mode for pages. A wider trial using
+the original scale for all supported bodies was evaluated first. These
+scans are now development data. That trial added five errors across
+371 KORIE receipt fields and four on the sampled Aventinus lines.
+
+The final change preserved all 74 sampled line readings, four full
+page transcriptions and 371 single-line KORIE fields (offsets 0 and 5).
+
+| Set | Zig CER / WER | Native CER / WER | Exact Zig / native |
+| --- | ---: | ---: | ---: |
+| 74 polygons | 11.02% / 47.43% | 12.56% / 47.20% | 7 / 10 |
+| Four pages | 26.67% / 63.74% | 43.65% / 69.71% | 0 / 0 |
+
+Arnold accounts for the overall page advantage. On Ballenstedt Zig
+made 589 character and 187 word errors versus native 396 and 117.
