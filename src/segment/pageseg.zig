@@ -1593,6 +1593,66 @@ fn separateLineBodies(rows: []u32, min_ink: u32, min_height: u32, region: Projec
     }
 }
 
+// A short closing line may occur in only one strip. Follow the last
+// confirmed slope one pitch below it and measure columns with a body
+// of ink beyond that boundary, excluding descenders from the row above.
+fn closingLine(bin: Image.GrayImage, box: types.BBox, left: usize, right: usize, pitch: u32, opts: SegmentOptions, scratch: []u32) ?types.BBox {
+    const drift = @as(i64, @intCast(right)) - @as(i64, @intCast(left));
+    const third: i64 = box.w / 3;
+    // A second unaccounted row would be clipped to the width of
+    // the first. Project through the last row at the lower edge.
+    const bottom = @max(left, right) + 2 * @as(usize, pitch) + @abs(drift) / 4;
+    if (box.h > bottom) return null;
+    const quarter = pitch / 4;
+    if (quarter == 0) return null;
+    var lo = box.w;
+    var hi: u32 = 0;
+    var supported: u32 = 0;
+    for (0..box.w) |x| {
+        const offset = @as(i64, @intCast(x)) - @divTrunc(third, 2);
+        const boundary = @as(i64, @intCast(left)) + pitch + @divTrunc(offset * drift, 2 * third);
+        // The central half pitch excludes the valleys and any
+        // descenders extending slightly beyond the previous gap.
+        const start = @max(0, boundary + quarter);
+        const stop = @min(box.h, boundary + pitch - quarter);
+        if (stop < start + quarter) continue;
+        var ink: u32 = 0;
+        for (@as(usize, @intCast(start))..@as(usize, @intCast(stop))) |dy| {
+            if (bin.row(box.y + @as(u32, @intCast(dy)))[box.x + x] == 0) ink += 1;
+            if (ink >= quarter) break;
+        }
+        if (ink < quarter) continue;
+        supported += 1;
+        lo = @min(lo, @as(u32, @intCast(x)));
+        hi = @as(u32, @intCast(x)) + 1;
+    }
+    if (supported < opts.min_line_width or hi <= lo or (lo < third and hi > 2 * third)) return null;
+    // Require a real valley in the shorter span, using the same
+    // contrast and stroke-continuity checks as the paragraph splitter.
+    const center = @as(i64, @intCast(left)) + pitch + @divTrunc((@as(i64, lo) + hi - third) * drift, 4 * third);
+    if (center <= quarter or center + quarter >= box.h) return null;
+    const mid: u32 = @intCast(center);
+    const start = mid -| pitch;
+    const end = @min(mid +| pitch, box.h);
+    if (end - start > scratch.len) return null;
+    const rows = scratch[0 .. end - start];
+    for (rows, 0..) |*v, i| {
+        v.* = 0;
+        for (bin.row(box.y + start + @as(u32, @intCast(i)))[box.x + lo .. box.x + hi]) |px| v.* += @intFromBool(px == 0);
+    }
+    const a = LineBody{ .start = 0, .end = mid - start - quarter, .peak = std.mem.max(u32, rows[0 .. mid - start - quarter]) };
+    const b = LineBody{ .start = mid - start + quarter, .end = rows.len, .peak = std.mem.max(u32, rows[mid - start + quarter ..]) };
+    if (@min(a.peak, b.peak) < 2) return null;
+    const cut = a.valley(b, rows, .{ .bin = bin, .x0 = box.x + lo, .x1 = box.x + hi, .y0 = box.y + start }) orelse return null;
+    const y = start + @as(u32, @intCast(cut));
+    if (box.h - y < opts.min_line_height) return null;
+    // Leave a word space for detached punctuation. The normal ink
+    // bounds pass will tighten these edges before padding.
+    lo -|= pitch / 2;
+    hi = @min(box.w, hi +| (pitch / 2));
+    return .{ .x = box.x + lo, .w = hi - lo, .y = box.y + y, .h = box.h - y };
+}
+
 // A sloping paragraph can have no horizontal valley at all. Search
 // residual bands after conventional splits so local evidence cannot
 // move an existing boundary or change the median used to split stacks.
@@ -1631,6 +1691,8 @@ fn separateSlopingLines(a: std.mem.Allocator, bin: Image.GrayImage, opts: Segmen
             // the page in the same direction, unlike a thickening stem.
             var count: usize = 0;
             var descending = false;
+            var last_left: usize = 0;
+            var last_right: usize = 0;
             for (storage[h .. 2 * h], 0..) |gap, dy| {
                 if (gap.bottom == 0) continue;
                 const left = LocalGap.first(storage[gap.top..gap.bottom]) orelse continue;
@@ -1642,16 +1704,26 @@ fn separateSlopingLines(a: std.mem.Allocator, bin: Image.GrayImage, opts: Segmen
                     break;
                 }
                 descending = left < right;
+                last_left = gap.top + left;
+                last_right = gap.top + right;
                 local[count] = @intCast(dy);
                 count += 1;
             }
             if (count < 2) continue;
+            const pitch = local[count - 1] - local[count - 2];
+            const next = local[count - 1] +| pitch;
+            const closing = if (next < h) closingLine(bin, box, last_left, last_right, pitch, opts, local[count..]) else null;
+            if (closing != null) {
+                local[count] = next;
+                count += 1;
+            }
             const children = try lines.addManyAt(a, index + 1, count);
             lines.items[index].bbox.h = local[0];
             for (children, 0..) |*line, i| {
                 const end = if (i + 1 < count) local[i + 1] else box.h;
                 line.* = .{ .id = 0, .bbox = .{ .x = box.x, .y = box.y + local[i], .w = box.w, .h = end - local[i] }, .direction = opts.direction };
             }
+            if (closing) |tail| children[children.len - 1].bbox = tail;
         }
     }
 }
@@ -3154,4 +3226,48 @@ test "local projections separate sloping rows only with consistent drift" {
             try std.testing.expect(line.bbox.y <= center and line.bbox.y + line.bbox.h > center);
         }
     }
+}
+
+test "a short closing line stays separate from the low end of the preceding row" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |mirror| {
+        var page = try Image.GrayImage.initFill(a, 940, 240, 245);
+        defer page.deinit(a);
+        for (0..900) |x| {
+            if (x % 30 >= 20) continue;
+            const u = if (mirror) 899 - x else x;
+            for (0..5) |i| {
+                if (i == 4 and u >= 180) continue;
+                const top = 20 + u / 40 + i * 36;
+                for (top..top + 24) |y| page.set(@intCast(x + 20), @intCast(y), 15);
+            }
+        }
+        // The period is too small to vote for a column of body text.
+        const dot: usize = if (mirror) 725 else 204;
+        for (187..192) |y| @memset(page.rowMut(@intCast(y))[dot..][0..5], 15);
+        const seg = try segment(a, page, .{ .mode = .column });
+        defer seg.deinit(a);
+        try std.testing.expectEqual(5, seg.lines.len);
+        try std.testing.expect(seg.lines[3].bbox.w >= 890);
+        const last = seg.lines[4].bbox;
+        try std.testing.expect(last.x <= dot and last.x + last.w >= dot + 5);
+        try std.testing.expect(last.w >= 170 and last.w <= 220);
+        try std.testing.expect(last.y <= 164 and last.y + last.h >= 191);
+        if (mirror) {
+            try std.testing.expect(last.x <= 740 and last.x + last.w >= 910);
+        } else {
+            try std.testing.expect(last.x <= 20 and last.x + last.w >= 190);
+        }
+    }
+}
+
+test "a continuous stem below a sloping row is not a closing line" {
+    const a = std.testing.allocator;
+    var page = try Image.GrayImage.initFill(a, 300, 150, 255);
+    defer page.deinit(a);
+    // A solid stem extends across the predicted boundary at y=110.
+    // It has support below the gap but no valley within its own span.
+    for (80..145) |y| @memset(page.rowMut(@intCast(y))[20..60], 0);
+    var scratch: [150]u32 = undefined;
+    try std.testing.expect(closingLine(page, .{ .x = 0, .y = 0, .w = 300, .h = 150 }, 70, 80, 40, .{}, &scratch) == null);
 }
