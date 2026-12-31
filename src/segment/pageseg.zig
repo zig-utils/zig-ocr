@@ -160,6 +160,8 @@ fn segmentAligned(allocator: std.mem.Allocator, img: Image.GrayImage, opts: Segm
         lines.shrinkRetainingCapacity(kept);
     }
 
+    if (card_gap == null and (opts.mode == .auto or opts.mode == .multi)) try separateMarginalia(allocator, bin, opts, &lines);
+
     // Preserve column order within each card, including right-to-left
     // layouts, even if a single vertical cut spanned both cards.
     if (card_gap) |cut| {
@@ -1826,6 +1828,89 @@ fn padDetectedLines(allocator: std.mem.Allocator, bin: Image.GrayImage, opts: Se
     return kept;
 }
 
+// A marginal annotation can carry too little ink for a two-column cut.
+// Look for a justified edge followed by a run of wider lines. Require a
+// persistent gutter at the old edge and a denser, independent line grid
+// outside it. An indented paragraph or table field shares the body pitch.
+fn separateMarginalia(allocator: std.mem.Allocator, bin: Image.GrayImage, opts: SegmentOptions, lines: *std.ArrayList(types.TextLine)) !void {
+    const items = lines.items;
+    if (items.len < 9 or (opts.direction != .horizontal_lr and opts.direction != .horizontal_rl)) return;
+    for (3..items.len - 5) |start| {
+        const first = items[start].bbox;
+        const h = items[start - 1].bbox.h;
+        if (h < opts.min_line_height) continue;
+        for ([_]bool{ false, true }) |left| {
+            var low = bin.width;
+            var high: u32 = 0;
+            for (items[start - 3 .. start]) |l| {
+                const b = l.bbox;
+                const edge = if (left) b.x else b.x + b.w;
+                low = @min(low, edge);
+                high = @max(high, edge);
+            }
+            if (high - low > h / 4) continue;
+            // The padded edge may extend past the ink into the gutter.
+            const lo = if (left) low else low -| h / 2;
+            const hi = if (left) @min(bin.width, high + h / 2) else high;
+            if (lo >= hi) continue;
+            var end = start;
+            var outer: u32 = if (left) bin.width else 0;
+            var bottom = first.y;
+            while (end < items.len) : (end += 1) {
+                const b = items[end].bbox;
+                if (b.y < first.y or b.y > bottom + h or b.y + b.h <= bottom) break;
+                // Each line must contain body text on the inner side.
+                if (b.x >= lo or b.x + b.w <= hi) break;
+                if (left) {
+                    if (b.x + h / 2 >= low) break;
+                    outer = @min(outer, b.x);
+                } else {
+                    if (b.x + b.w <= high + h / 2) break;
+                    outer = @max(outer, b.x + b.w);
+                }
+                bottom = b.y + b.h;
+            }
+            if (end - start < 6 or @abs(@as(i64, outer) - low) > bin.width / 4) continue;
+            // Allow at most one stray ink pixel per row of type.
+            // Prefer the middle of a blank run over either glyph edge.
+            const ink = try allocator.alloc(u32, hi - lo);
+            defer allocator.free(ink);
+            @memset(ink, 0);
+            for (first.y..bottom) |y| {
+                for (bin.row(@intCast(y))[lo..hi], ink) |px, *n| n.* += @intFromBool(px == 0);
+            }
+            const min = std.mem.min(u32, ink);
+            if (min > end - start) continue;
+            const from = std.mem.indexOfScalar(u32, ink, min).?;
+            var to = from + 1;
+            while (to < ink.len and ink[to] == min) to += 1;
+            const x = lo + @as(u32, @intCast((from + to) / 2));
+            var notes: std.ArrayList(types.TextLine) = .empty;
+            defer notes.deinit(allocator);
+            try extractHorizontalProjectionLines(allocator, bin, @min(x, outer), @max(x, outer), first.y, bottom, opts, &notes);
+            if (notes.items.len >= 3) try splitMergedDoubleLines(allocator, bin, opts, &notes);
+            const n = try padDetectedLines(allocator, bin, opts, notes.items);
+            if (n * 4 < 5 * (end - start)) continue;
+            // Projection appends bare boxes. Insert before narrowing any
+            // body boxes so allocation failure leaves the original intact.
+            for (notes.items[0..n]) |*l| clipAt(&l.bbox, x, left);
+            try lines.insertSlice(allocator, end, notes.items[0..n]);
+            for (lines.items[start..end]) |*l| clipAt(&l.bbox, x, !left);
+            return;
+        }
+    }
+}
+
+fn clipAt(b: *types.BBox, x: u32, left: bool) void {
+    if (left) {
+        b.w = @min(b.x + b.w, x) - b.x;
+    } else {
+        const end = b.x + b.w;
+        b.x = @max(b.x, x);
+        b.w = end - b.x;
+    }
+}
+
 /// Sparse text detector (Tesseract `--psm 11` equivalent): groups dilated ink clusters
 /// into reading-order horizontal word/line spans.
 fn extractSparseComponentLines(
@@ -2133,6 +2218,50 @@ test "pageseg separates regular lines even when every row gap contains ink" {
         try std.testing.expect(l.bbox.y <= center and l.bbox.y + l.bbox.h > center);
         try std.testing.expect(l.bbox.y + l.bbox.h < center + 30);
         try std.testing.expect(l.bbox.x <= 12 and l.bbox.x + l.bbox.w >= 204);
+    }
+}
+
+test "marginal notes follow body text only with an independent pitch and clear gutter" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |left| {
+        for ([_]enum { notes, table, continuous }{ .notes, .table, .continuous }) |kind| {
+            var page = try Image.GrayImage.initFill(a, 320, 288, 255);
+            defer page.deinit(a);
+            var lines: std.ArrayList(types.TextLine) = .empty;
+            defer lines.deinit(a);
+            for (0..9) |i| {
+                const y: u32 = @intCast(i * 32);
+                const width: u32 = if (i < 3) 228 else 304;
+                try lines.append(a, .{ .id = 0, .direction = .horizontal_lr, .bbox = .{
+                    .x = if (left) 312 - width else 8,
+                    .y = y,
+                    .w = width,
+                    .h = 32,
+                } });
+                for (y + 4..y + 28) |row| {
+                    const pixels = page.rowMut(@intCast(row));
+                    const edge: usize = if (i >= 3 and kind == .continuous) 260 else 224;
+                    if (left) @memset(pixels[320 - edge .. 308], 0) else @memset(pixels[12..edge], 0);
+                }
+            }
+            // The outer field in a table shares the pitch of the main column.
+            const pitch: usize = if (kind == .table) 32 else 16;
+            for (0..192 / pitch) |i| {
+                const top = 96 + i * pitch + 3;
+                const x: usize = if (left) 16 else 248;
+                for (top..top + 10) |y| @memset(page.rowMut(@intCast(y))[x..][0..56], 0);
+            }
+            try separateMarginalia(a, page, .{}, &lines);
+            if (kind == .notes) {
+                try std.testing.expectEqual(21, lines.items.len);
+                const body = lines.items[3].bbox;
+                const note = lines.items[9].bbox;
+                try std.testing.expect(if (left) note.x + note.w <= body.x else body.x + body.w <= note.x);
+            } else {
+                try std.testing.expectEqual(9, lines.items.len);
+                try std.testing.expectEqual(304, lines.items[3].bbox.w);
+            }
+        }
     }
 }
 
