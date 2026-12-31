@@ -4,11 +4,12 @@ This work uses independent scans and tensor comparisons. Keep the
 [636-scan evaluation](scans.md) separate. Use the same image files, model,
 settings and references on both sides of each comparison.
 
-## Priorities after tightening line margins
+## Priorities after page edge correction
 
 1. **Skew and merged paragraphs.** Boeschenstain 0002 falls from 2,779
-   edits to 808 with deskew. Recheck the projection objective on pages
-   with dark scanner frames before changing any defaults. On [Pistoris](ocrd.md#shaded-paper)
+   edits to 808 with deskew. Trace [Hohberg 0601](ocrd.md#page-edges-during-deskew)
+   through the column cut at nearby angles. The projection experiment
+   also merged two pairs on Heyden. Keep deskew opt-in. On [Pistoris](ocrd.md#shaded-paper)
    two false detections remain on the top edge of the shadow.
    [Tighter margins](ocrd.md#marginal-ink-across-word-spaces) saved 456
    net character edits but exposed recognition sensitivity to small shifts.

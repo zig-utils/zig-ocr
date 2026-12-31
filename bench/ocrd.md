@@ -945,3 +945,30 @@ On Estor, two trims removed only one or two ink pixels, yet changed
 readings within the retained words. Investigate input alignment sensitivity.
 The gain of 456 net edits includes all 33 extra errors on those six pages.
 See also [held-out Korean receipt fields](korie.md#marginal-specks-near-word-spaces).
+
+### Page edges during deskew
+
+Page deskew now extends the nearest edge sample outside the source.
+Filling corners with white had generated high-contrast edges against
+dark film. Explicit fill in the general rotation API remains unchanged.
+
+On the 55 development pages, 11 rotated with the existing opt-in
+`--deskew` setting. Compare all 11, including unchanged predictions.
+At IoU 0.50 matches rose from 344 to 345 and at 0.75 from 168 to 170.
+Detected boxes fell from 439 to 438. Over 22,550 characters and 3,724
+words, edits fell from 5,195 to 5,086 (23.04% to 22.55% CER) and word
+errors from 2,505 to 2,496 (67.27% to 67.02% WER). No exact pages.
+Five pages improved in CER and five tied. Hohberg 0601 regressed by
+eight character edits and one word edit with unchanged match counts.
+A marginal mark became a separate reading and text within lines changed.
+Zig took 45.25 and 28.12 s with 77.1 MiB peaks under variable load.
+These timings do not establish a speedup.
+
+Two angle experiments remain outside production. Counting projection
+votes beyond the canvas corrected an off-center synthetic line from
+−1.6° to −3.4° for a slope of −1/16. With edge extension the combined
+change saved 545 character edits on the 16 affected pages, but Heyden
+lost 46 as pairs merged. Refining angles with full-resolution grayscale
+projection differences raised Hohberg 0601 from 1,348 to 4,317 edits.
+Investigate the stability of the column cut under small rotations before
+changing angle selection. Deskew remains opt-in.
