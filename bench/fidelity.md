@@ -903,3 +903,33 @@ edits at 50% and 75% combined. Refitting successful pairs also
 lost a 0.75 overlap match on Arnold. Both variants were rejected.
 Prioritize separating marginal notes from body lines before
 extending mark recovery to complete projections.
+
+### Short rows in overlapping stacks
+
+On the half-size Pinder development page, the last line of body
+text and the signature below it shared a 48 px band. The lightest
+row at y=1091 passed through the hollow capital. At y=1087 only
+six pixels on the two sides of the cut touched across it, counting
+diagonals. For a short row in a confirmed stack, check for this
+separation near the valley and require substantial type on both
+sides. Keep the existing cuts when they already resolve the stack.
+
+With 41 reference lines the half-size view went from 36 to 37
+matches at 0.5 IoU and 27 to 28 at 0.75. Page errors fell from
+543 to 499 of 2,425 characters (22.39% to 20.58% CER). Both had
+277 word errors out of 391 (70.84% WER). The signature itself
+still decoded incorrectly. Native Tesseract scored 14.89% CER
+and 63.17% WER. No transcript was exact.
+
+The extra line raised instructions from 47.92 to 48.59 billion.
+Elapsed time was 3.80 and 4.28 s, user CPU 3.34 and 3.63 s and
+peak RSS 39.23 and 40.36 MiB. The other eight scales, 12 resized
+controls, 97 development layouts, 19 deskewed views and 1,786
+KORIE fields were unchanged. Transfer to other short lines still
+needs independent measurement.
+
+The remaining half-size gap over native is 138 character edits.
+Compare the two short paragraph endings and the lower paragraph
+against deskewed crops. Preserve the handwritten note as a
+separate region when investigating the printed body. It is
+visible in the image and absent from the page reference.
