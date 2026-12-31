@@ -2282,3 +2282,36 @@ Repeating Glauber alone in revised, earlier, earlier, revised order
 gave 41.61 → 37.64 billion mean instructions, 3.28 → 3.10 s mean
 elapsed time, 2.93 → 2.82 s mean user CPU and 52.8 → 52.1 MiB
 maximum RSS. Elapsed times overlapped.
+
+### Connected initials in automatic layout
+
+Two development pages changed against f8ad8b3. The unconnected
+projection prototype also changed 11/75 controls and lost matches on
+several. Requiring a dominant connected drawing, a separator and
+independent text rows left all 75 unchanged. The 19 deskewed views,
+1,786 KORIE fields and 11 other recent development layouts also
+stayed fixed. The initial gets its own crop in reading order. The
+split is limited to horizontal left-to-right auto layout.
+
+| Page | Character errors before → after (native) | Word errors before → after (native) | Matched lines at IoU 0.50 / 0.75 |
+| --- | --- | --- | --- |
+| Justi 0031 | 272 → 226 (186) | 71 → 64 (49) | 17 → 20 / 11 → 12 |
+| Bohse 0009 | 161 → 93 (123) | 43 → 41 (46) | 7 → 14 / 6 → 9 |
+
+Across these two pages only, CER fell from 32.78% to 24.15% on
+1,321 characters and WER from 57% to 52.5% on 200 words. Native
+scored 23.39% and 47.5%. No exact pages. New boxes excluded two
+isolated pixels on Justi and 129 mask pixels on Bohse, with the
+largest clusters in the speckled right margin. Neither initial
+decoded correctly in the full-page run.
+
+Replaying each page in revised, earlier, earlier, revised order
+reproduced both transcripts. Mean totals per pair went from 22.40
+to 21.35 billion instructions, 2.29 to 2.19 s user CPU and 3.23 to
+3.23 s elapsed. Peak RSS went from 35.3 to 33.4 MiB.
+
+Next investigate the wide heading illustration on Justi and separate
+its small marginal notes from body text. Check the remaining
+fragmented initials on Estor and Glauber against the same negative
+controls. A clean cut alone did not establish connectivity. Check
+initial recognition in page context separately from line crops.
