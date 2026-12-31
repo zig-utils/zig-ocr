@@ -528,3 +528,59 @@ from 4.92 to 3.97 s. Peak RSS rose from 34.69 to 35.27 MiB.
 All 91 development layouts, 19 deskewed views and 1,786 KORIE
 field layouts stayed unchanged. A gain on historical stamps is
 unverified. Test original scans separately from synthetic coverage.
+
+### Margins around initials
+
+Compare `46f908b` and `7859c49` on the 91 development layouts.
+Sparse marks can precede an otherwise continuous engraved initial
+or follow it below a blank row. Check column counts against line
+pitch and keep the connected drawing and independent row tests.
+A narrow upright in the margin and a new row below the cap both
+veto the split in the regression fixture.
+
+Four layouts changed. Score the entire pages in auto mode with
+one thread and beam one. Use the same deu_latf weights in native
+Tesseract and Zig (SHA-256
+`7cd1b541e9d3884b9546a7d292c4f349cdb45ff646b4b43166dfc5099a8ad1a1`).
+
+| OCR-D page | Character edits before → after | Word edits before → after | Native character / word edits |
+|---|---:|---:|---:|
+| glauber_opera01_1658_0032 | 546 → 376 | 259 → 250 | 349 / 212 |
+| nn_vertrag_1525_0007 | 317 → 246 | 186 → 185 | 219 / 153 |
+| rollenhagen_reysen_1603_0011 | 190 → 173 | 89 → 88 | 304 / 98 |
+| trota_mordtbrenner_1540_0013 | 115 → 91 | 49 → 44 | 94 / 49 |
+
+Matches at 0.5 IoU rose from 87 to 96 of 111 lines and at
+0.75 from 47 to 64. No exact pages. On 5,262 characters and
+839 words, CER fell from 22.20% to 16.84% and WER from 69.49%
+to 67.58%. Native scored 18.36% and 61.03%. These pages were
+selected for changed geometry. The separate glyph can still be
+wrong, including an F for a nontext symbol on Trota.
+
+One small build run per page took 8.83 → 8.56 s elapsed,
+7.52 → 6.89 s user CPU and 88.74 → 83.29 billion instructions.
+Peak RSS was 59.09 → 51.97 MiB. Three of 19 deskewed views
+changed (Boeschenstain 0002, Glauber 0032 and Vertrag 0007).
+All three improved, with 1,785 → 1,370 character edits and
+915 → 892 word edits. All 1,786 KORIE field layouts agreed.
+
+After freezing the patch, order unseen OCR-D GT-PAGE XML/TIFF
+pairs at `379f597a8dada882e6c2e4f509dbf9fdf2ebffa1` by SHA-256 of
+the XML repository path. Take the first three with a TextLine
+and a drop-capital TextRegion. Check the Git blob IDs. Of 13
+metadata files examined, the qualifying pages were Praetorius
+Verrichtung 0110, Silesius Seelenlust 0010 and Praetorius
+Syntagma II 0017. This holds out scans, not authors.
+
+Only Syntagma improved (1,154 → 988 character edits and 309 →
+304 word edits). On 4,043 characters and 620 words, CER fell
+from 46.82% to 42.72% and WER from 87.90% to 87.10%. Native
+scored 21.22% and 71.77%. Zero exact pages. Elapsed time rose
+from 5.47 to 5.77 s, CPU went from 4.97 to 4.91 s, instructions
+from 75.14 to 75.93 billion and peak RSS from 54.98 to 56.06 MiB.
+
+Use these pages for development going forward. First localize
+the 560 character gap on Syntagma with identical crops, then
+inspect the Silesius header. Check spacing separately. RapidFuzz
+alignments on the three pages count 225 deleted ASCII spaces
+versus 94 in native output. Missing lines can also delete spaces.
