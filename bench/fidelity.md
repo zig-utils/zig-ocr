@@ -132,3 +132,56 @@ Neither reader reproduced those syllables. Zig also lost a space before
 an apostrophe and misread a syllable that native Tesseract got right.
 Those two errors persisted through width 12. Compare their native and
 Zig inputs and class trajectories before adjusting beam search.
+
+### Composing Korean syllables
+
+The [Tesseract recoder](https://github.com/tesseract-ocr/tesseract/blob/5.5.4/src/ccutil/unicharcompress.cpp)
+decomposes Hangul into initial, vowel and final classes. It removes
+unused class numbers, so final IDs can skip Unicode components. The
+pinned Korean model contains 1,076 syllables with 19 initials, 21 vowels
+and 23 finals including the empty final. The network can therefore emit
+9,177 distinct triples. The old decoder silently discarded complete
+triples absent from the explicit table.
+
+At import Zig verifies that the mapping from components to classes is
+consistent, ordered, contiguous after compaction and exclusive to Hangul.
+It then uses the Unicode composition formula to fill missing combinations.
+It adds no network classes. On the original 24 lines this reduced character
+edits from 9 to 6 and word edits from 9 to 7, with 19 exact lines. One
+formerly dropped triple decoded to an incorrect syllable.
+
+The remaining 440 records in file order were separate from diagnosis.
+The first 96 improved from 81 to 87 exact, the last 344 from 274 to 299.
+Over all 440, 33 improved on both edit counts, three changed with equal
+edit counts and none regressed. All scores include every reference symbol
+and space. This tests unseen combinations within the same synthetic
+fixture. Real Korean scans and other fonts still need evaluation.
+
+| Reader | Character edits / 6,946 | CER | Word edits / 1,713 | WER | Exact / 440 |
+|---|---:|---:|---:|---:|---:|
+| Zig before composition | 120 | 1.73% | 103 | 6.01% | 355 |
+| Zig with composition | 86 | 1.24% | 70 | 4.09% | 386 |
+| Tesseract 5.5.4 RAW_LINE | 148 | 2.13% | 128 | 7.47% | 338 |
+| Tesseract 5.5.4 SINGLE_LINE | 125 | 1.80% | 117 | 6.83% | 342 |
+
+Use the same training fixture linked above and the same pinned
+`kor.traineddata`. The evaluator reads PNG bytes and transcriptions
+directly from little-endian records. Only the PNG reaches the reader.
+
+```sh
+zig build -j1 -Doptimize=small
+for engine in zig tesseract tesseract-raw; do
+  OMP_THREAD_LIMIT=1 python3 bench/lstmf.py kor.Arial_Unicode_MS.exp0.lstmf \
+    --start 24 --model kor.traineddata --engine "$engine"
+done
+```
+
+The Zig evaluator took 13.19 s before and 13.34 s after on a busy host.
+Using [Memory.zig](Memory.zig) around `hub.loadFromFile`, the Korean
+model retained 4,559,737 bytes before composition, 6,428,511 with the
+expanded vocabulary, and 5,448,855 after reserving trie storage and
+reusing normalization scratch. The allocation changes reduced peak
+requested bytes from 11,314,224 to 10,195,708 and allocations from
+19,760 to 1,269. All 464 JSON results were unchanged by that optimization.
+All 16,504 entries across the Bengali, Chinese, Fraktur, Hindi, Japanese,
+Korean, Tamil and Thai models round-tripped from IDs to NFC and back.

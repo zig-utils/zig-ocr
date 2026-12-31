@@ -327,3 +327,30 @@ Of 462 changed experimental frame winners, the resulting strings
 differed from the native greedy output on 14 lines, with 41 character
 edits between the two sets of predictions. Exact native replay on
 this model does not justify replacing the current preprocessing.
+
+### Korean recoder diagnosis
+
+Use the first 24 [Korean fixture records](fidelity.md#korean-line-images)
+and the same pinned Korean fast model for both engines. Run the capture
+above with `-l kor --psm 13`, then the two probes with `--layers 10
+--pool 4 --start 2 --blank 143`. Each trace had one pass.
+
+| Starting point | Different top classes / 4,279 frames |
+|---|---:|
+| Original image | 90 |
+| Native normalized input | 77 |
+| Native max-pool tensor | 38 |
+
+Mean RMS between normalized inputs was 0.04848. On native pool replay,
+the following four recurrent layers had mean RMS errors of 0.00309,
+0.00318, 0.00427 and 0.00639. The classifier probability RMS was 0.00224.
+
+On zero-based line 9, immediately before the apostrophe, class 143
+(space after the import permutation) reached probability 0.408 in Zig
+and 0.366 in native output at frame 172. Both lost to blank. Only the
+native reader returned a space. On line 11 every image-probe winner
+matched across the engines. Frames 66 and 67 gave adjacent competing
+final consonants, classes 127 and 140. The final line readings differed.
+Inspect how the production line reader prepares and ranks alternate
+views, and how each decoder integrates rival alignment paths. A wider
+beam alone did not recover either line.
