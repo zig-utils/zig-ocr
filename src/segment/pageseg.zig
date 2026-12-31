@@ -784,6 +784,45 @@ fn sameRow(bin: Image.GrayImage, left: u32, gap_left: u32, gap_right: u32, right
     return a.top < b.bottom and b.top < a.bottom;
 }
 
+// A word space can line up across wrapped text. Test the gutter
+// against other spaces within each row that actually spans the cut.
+// Ignore ragged margins and rows confined to a single column.
+fn alignedWordSpace(region: ProjectionRegion, bottom: u32, split: u32, min_height: u32, max_speck: u32) bool {
+    const min_ink = @max(2, (region.x1 - region.x0) / 110);
+    var start = region.y0;
+    var shared = false;
+    for (region.y0..bottom + 1) |y| {
+        if (y < bottom) {
+            const row = region.bin.row(@intCast(y))[region.x0..region.x1];
+            if (std.mem.countScalar(u8, row, 0) >= min_ink) continue;
+        }
+        defer start = @intCast(y + 1);
+        if (y - start < min_height) continue;
+        var prev: ?usize = null;
+        var gap: usize = 0;
+        var widest: usize = 0;
+        for (region.x0..region.x1) |x| {
+            var ink: u32 = 0;
+            for (start..y) |dy| {
+                if (region.bin.row(@intCast(dy))[x] == 0) ink += 1;
+                if (ink > max_speck) break;
+            } else continue;
+            if (prev) |last| {
+                const width = x - last - 1;
+                if (last < split and split <= x) gap = width;
+                widest = @max(widest, width);
+            }
+            prev = x;
+        }
+        if (gap == 0) continue;
+        // A gap a full line high already separates ink groups under
+        // the same scale convention as padDetectedLines.
+        if (gap >= widest or gap >= y - start) return false;
+        shared = true;
+    }
+    return shared;
+}
+
 fn xyCutRecursive(
     allocator: std.mem.Allocator,
     bin: *Image.GrayImage,
@@ -1159,7 +1198,9 @@ fn xyCutRecursive(
             if (best_mid) |split_x| {
                 const ax0 = x0 + rx_lo;
                 const ax1 = x0 + rx_hi;
-                if (sameRow(bin.*, ax0, split_x, split_x, ax1, ay0, ay1, opts.min_line_height))
+                const region = ProjectionRegion{ .bin = bin.*, .x0 = ax0, .x1 = ax1, .y0 = ay0 };
+                if (sameRow(bin.*, ax0, split_x, split_x, ax1, ay0, ay1, opts.min_line_height) or
+                    alignedWordSpace(region, ay1, split_x, opts.min_line_height, max_speck))
                     return extractHorizontalProjectionLines(allocator, bin.*, x0, x1, y0, y1, opts, out);
                 if (opts.direction == .horizontal_rl) {
                     try xyCutRecursive(allocator, bin, split_x, ax1, ay0, ay1, 2, opts, out);
@@ -2119,4 +2160,31 @@ test "isolated dashed rules tolerate clipped ends and retain punctuation" {
     const unfiltered = try segment(a, mask, .{ .mode = .block, .suppress_rules = false });
     defer unfiltered.deinit(a);
     try std.testing.expectEqual(3, unfiltered.lines.len);
+}
+
+test "a repeated word space is narrower than other gaps in the same rows" {
+    const a = std.testing.allocator;
+    var mask = try Image.GrayImage.initFill(a, 520, 150, 255);
+    defer mask.deinit(a);
+    for ([_]usize{ 50, 20 }) |height| {
+        @memset(mask.pixels, 255);
+        for ([_]usize{ 10, 80 }, [_]usize{ 150, 330 }) |top, space| {
+            for (top..top + height) |y| {
+                const row = mask.rowMut(@intCast(y));
+                @memset(row[12..508], 0);
+                @memset(row[space..][0..48], 255);
+                @memset(row[242..278], 255);
+            }
+        }
+        var lines: std.ArrayList(types.TextLine) = .empty;
+        defer lines.deinit(a);
+        try xyCutRecursive(a, &mask, 0, mask.width, 0, mask.height, 0, .{ .suppress_rules = false }, &lines);
+        if (height == 50) {
+            try std.testing.expectEqual(2, lines.items.len);
+            try std.testing.expectEqual(496, lines.items[0].bbox.w);
+        } else {
+            try std.testing.expectEqual(4, lines.items.len);
+            try std.testing.expect(lines.items[1].bbox.x < lines.items[2].bbox.x);
+        }
+    }
 }
