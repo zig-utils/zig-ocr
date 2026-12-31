@@ -207,21 +207,42 @@ test "deskew detects and corrects tilted horizontal lines" {
 // baseline several pixels. Estimate the total rise directly in pixels.
 // Project outside the image as well, so a clipped line cannot improve
 // its score by piling pixels up on an edge.
-const Sample = struct { x: i32, y: i32 };
+const sample_target = 12_000;
 
-// Score the same centered, rounded column offsets used for rendering.
-fn columnShift(x: i32, width: i32, rise: i32) i32 {
-    return @divFloor((2 * x + 1 - width) * rise + width, 2 * width);
+// Pixel centers project to floor(((2*x + 1 - width)*rise + width)/(2*width)).
+// Use wide intermediates even when the bitmap itself fits in 32 bits.
+fn columnShift(x: u32, width: i64, rise: i32) i32 {
+    return @intCast(@divFloor((2 * @as(i64, x) + 1 - width) * rise + width, 2 * width));
 }
 
-fn lineEnergy(points: []const Sample, bins: []u32, width: i32, height: i32, rise: i32) u64 {
+// Solve for the first column that rounds to the next offset. A negative
+// slope mirrors the columns, including the rounding direction at ties.
+fn fillShifts(shifts: []i16, rise: i32) void {
+    if (rise == 0) return @memset(shifts, 0);
+    const w: i64 = @intCast(shifts.len);
+    const r: i64 = @abs(rise);
+    const bias = (1 - w) * r + w;
+    var shift = @divFloor(bias, 2 * w);
+    var start: usize = 0;
+    while (start < shifts.len) : (shift += 1) {
+        const next = @divFloor((shift + 1) * 2 * w - bias + 2 * r - 1, 2 * r);
+        const end: usize = @intCast(@min(next, w));
+        const run = if (rise > 0) shifts[start..end] else shifts[shifts.len - end .. shifts.len - start];
+        @memset(run, @intCast(shift));
+        start = end;
+    }
+}
+
+fn lineEnergy(points: anytype, bins: []u16, width: i32, height: i32, rise: i32, shifts: []i16) u64 {
     @memset(bins, 0);
-    var score: u64 = 0;
+    if (shifts.len != 0) fillShifts(shifts, rise);
     for (points) |point| {
-        const y: usize = @intCast(height + point.y - columnShift(point.x, width, rise));
-        score += 2 * bins[y] + 1;
+        const shift = if (shifts.len != 0) shifts[point.x] else columnShift(point.x, width, rise);
+        const y: usize = @intCast(height + @as(i32, @intCast(point.y)) - shift);
         bins[y] += 1;
     }
+    var score: u64 = 0;
+    for (bins) |count| score += @as(u64, count) * count;
     return score;
 }
 
@@ -245,28 +266,52 @@ pub fn straightenLine(a: std.mem.Allocator, src: Image.GrayImage) !?StraightLine
 
     // Limit the projection cost on dense lines. Use the same subset of
     // foreground pixels for every slope, including the original baseline.
-    const step = @max(1, count / 12_000);
-    const samples = try a.alloc(Sample, (count + step - 1) / step);
+    const step = @max(1, count / sample_target);
+    const sample_count = (count + step - 1) / step;
+    // Fewer than twice sample_target points survive subsampling.
+    // When the table is useful, width <= sample_count and height
+    // <= width/5, so smaller coordinates more than pay for the table.
+    comptime std.debug.assert(2 * sample_target <= std.math.maxInt(u16));
+    if (src.width <= sample_count) return alignSamples(a, src, ink, count, step, sample_count, true);
+    return alignSamples(a, src, ink, count, step, sample_count, false);
+}
+
+fn alignSamples(a: std.mem.Allocator, src: Image.GrayImage, ink: u8, count: usize, step: usize, sample_count: usize, comptime cached: bool) !?StraightLine {
+    const Coord = if (cached) u16 else u32;
+    const Sample = struct { x: Coord, y: Coord };
+    const samples = try a.alloc(Sample, sample_count);
     defer a.free(samples);
     var index: usize = 0;
-    for (src.pixels, 0..) |px, i| {
-        if (px != ink) continue;
-        if (index % step == 0) {
-            samples[index / step] = .{ .x = @intCast(i % src.width), .y = @intCast(i / src.width) };
+    var skip: usize = 0;
+    for (0..src.height) |y| {
+        for (src.row(@intCast(y)), 0..) |px, x| {
+            if (px != ink) continue;
+            if (skip != 0) {
+                skip -= 1;
+                continue;
+            }
+            samples[index] = .{ .x = @intCast(x), .y = @intCast(y) };
+            index += 1;
+            skip = step - 1;
         }
-        index += 1;
     }
-    const bins = try a.alloc(u32, 3 * src.height);
+    std.debug.assert(index == samples.len);
+    const bins = try a.alloc(u16, 3 * src.height);
     defer a.free(bins);
     const w: i32 = @intCast(src.width);
     const h: i32 = @intCast(src.height);
     const limit: i32 = @intCast(@min(src.height / 3, src.width / 24));
-    const original = lineEnergy(samples, bins, w, h, 0);
+    // A cached rise is bounded by width/24. Very wide strips use
+    // direct evaluation instead of a mostly unused offset table.
+    const shifts = try a.alloc(i16, if (cached) src.width else 0);
+    defer a.free(shifts);
+    const original = lineEnergy(samples, bins, w, h, 0, shifts);
     var best = original;
     var rise: i32 = 0;
     var candidate = -limit;
     while (candidate <= limit) : (candidate += 1) {
-        const energy = lineEnergy(samples, bins, w, h, candidate);
+        if (candidate == 0) continue;
+        const energy = lineEnergy(samples, bins, w, h, candidate, shifts);
         if (energy > best) {
             best = energy;
             rise = candidate;
@@ -275,18 +320,19 @@ pub fn straightenLine(a: std.mem.Allocator, src: Image.GrayImage) !?StraightLine
     // Ignore sub-stroke displacements and broad, ambiguous maxima.
     if (@abs(rise) * 8 < src.height or 40 * (best - original) < original) return null;
 
-    const dst = try Image.GrayImage.initFill(a, src.width, src.height, 255 - ink);
+    var dst = try Image.GrayImage.initFill(a, src.width, src.height, 255 - ink);
+    if (shifts.len != 0) fillShifts(shifts, rise);
     var clipped: usize = 0;
-    for (src.pixels, 0..) |px, i| {
-        if (px != ink) continue;
-        const x: i32 = @intCast(i % src.width);
-        const y: i32 = @intCast(i / src.width);
-        const shift = columnShift(x, w, rise);
-        const dest = y - shift;
-        if (dest < 0 or dest >= h) {
-            clipped += 1;
-        } else {
-            dst.pixels[@as(usize, @intCast(dest)) * src.width + @as(usize, @intCast(x))] = ink;
+    for (0..src.height) |y| {
+        for (src.row(@intCast(y)), 0..) |px, x| {
+            if (px != ink) continue;
+            const shift = if (cached) shifts[x] else columnShift(@intCast(x), w, rise);
+            const dest = @as(i32, @intCast(y)) - shift;
+            if (dest < 0 or dest >= h) {
+                clipped += 1;
+            } else {
+                dst.rowMut(@intCast(dest))[x] = ink;
+            }
         }
     }
     // Do not cut into a tight crop merely to improve the projection.
@@ -422,5 +468,41 @@ test "deskewing a scanned page does not introduce ink edges in a film border" {
         try std.testing.expect(std.mem.allEqual(u8, turned.row(0), 25));
         try std.testing.expect(std.mem.allEqual(u8, turned.row(479), 25));
         try std.testing.expectEqual(225, turned.at(160, 240));
+    }
+}
+
+test "cached shear offsets match pixel-center rounding including half-pixel ties" {
+    var offsets: [513]i16 = undefined;
+    for ([_]usize{ 49, 50, 51, 239, 240, 511, 512, 513 }) |width| {
+        const limit: i32 = @intCast(width / 24);
+        var rise = -limit;
+        while (rise <= limit) : (rise += 1) {
+            fillShifts(offsets[0..width], rise);
+            for (offsets[0..width], 0..) |shift, x| {
+                try std.testing.expectEqual(columnShift(@intCast(x), @intCast(width), rise), shift);
+            }
+        }
+    }
+    fillShifts(offsets[0..50], 2);
+    try std.testing.expectEqual(0, offsets[12]); // -0.5
+    try std.testing.expectEqual(1, offsets[37]); // +0.5
+    // The rounded numerator can exceed signed 32-bit range.
+    try std.testing.expectEqual(4096, columnShift(262143, 262144, 8192));
+    try std.testing.expectEqual(4096, columnShift(0, 262144, -8192));
+}
+
+test "wide binary strips use the same sampled alignment without a column table" {
+    const a = std.testing.allocator;
+    var img = try Image.GrayImage.initFill(a, 24001, 24, 255);
+    defer img.deinit(a);
+    for (0..img.width) |x| {
+        const shift = columnShift(@intCast(x), img.width, -6);
+        for (10..14) |y| img.rowMut(@intCast(@as(i32, @intCast(y)) + shift))[x] = 0;
+    }
+    const result = (try straightenLine(a, img)).?;
+    defer result.image.deinit(a);
+    try std.testing.expectEqual(-6, result.rise);
+    for (0..img.height) |y| {
+        try std.testing.expect(std.mem.allEqual(u8, result.image.row(@intCast(y)), if (y >= 10 and y < 14) 0 else 255));
     }
 }
