@@ -711,7 +711,7 @@ const Beam = struct {
     best_blank: f32 = -std.math.inf(f32),
     best_label: f32 = -std.math.inf(f32),
     trace: Trace = .{},
-    // Unique extensions can borrow the parent IDs until they survive pruning.
+    // Unique extensions borrow parent IDs and codec states until pruning.
     pending_id: ?u32 = null,
     p_blank: f32,
     p_non_blank: f32,
@@ -889,10 +889,13 @@ fn decodePrefixBeam(
             for (storage[0..count]) |cand| {
                 const source = if (cand.c == last_id) beam.p_blank else p_total;
                 if (source == -std.math.inf(f32)) continue;
-                const states = if (book) |b| try b.advance(sa, beam.states, cand.c) else beam.states;
                 const match = index.child(beams.items, bi, cand.c);
                 // Only the lexicon needs a new prefix before pruning. A
                 // matching prefix already owns the complete class sequence.
+                const states = if (match) |i| beams.items[i].states else if (book != null and opts.lexicon != null)
+                    try book.?.advance(sa, beam.states, cand.c)
+                else
+                    beam.states;
                 const ext = if (match) |i| beams.items[i].ids else if (opts.lexicon != null)
                     try appendId(sa, beam.ids, cand.c)
                 else
@@ -942,7 +945,12 @@ fn decodePrefixBeam(
         for (selected, 0..) |item, rank| {
             const candidate = next_beams.items[item.index];
             var b = candidate;
-            if (book != null) b.states = try keep.dupe(u32, candidate.states);
+            if (book) |codebook| {
+                b.states = if (candidate.pending_id) |id|
+                    try codebook.advance(keep, candidate.states, id)
+                else
+                    try keep.dupe(u32, candidate.states);
+            }
             b.ids = if (candidate.pending_id) |id|
                 try appendId(keep, candidate.ids, id)
             else
