@@ -1176,6 +1176,28 @@ fn xyCutRecursive(
     try extractHorizontalProjectionLines(allocator, bin.*, x0, x1, y0, y1, opts, out);
 }
 
+const ProjectionRegion = struct {
+    bin: Image.GrayImage,
+    x0: u32,
+    x1: u32,
+    y0: u32,
+
+    // Count columns containing a continuous stroke across the valley.
+    // Stop when a row with the minimum ink is fully accounted for.
+    fn bridged(region: ProjectionRegion, start: usize, end: usize, min: u32) bool {
+        var count: u32 = 0;
+        for (region.x0..region.x1) |x| {
+            for (start..end) |dy| {
+                if (region.bin.row(@intCast(region.y0 + dy))[x] != 0) break;
+            } else {
+                count += 1;
+                if (count == min) return true;
+            }
+        }
+        return false;
+    }
+};
+
 // Overlapping ascenders and descenders can join an entire paragraph into
 // one band. Find repeated line spacing from the dense bodies of the lines
 // before measuring band heights. The mask itself retains all of the ink.
@@ -1188,15 +1210,15 @@ const LineBody = struct {
         return (self.start + self.end) / 2;
     }
 
-    fn valley(a: LineBody, b: LineBody, rows: []const u32) ?usize {
+    fn valley(a: LineBody, b: LineBody, rows: []const u32, region: ProjectionRegion) ?usize {
         if (a.end >= b.start) return null;
         const gap = rows[a.end..b.start];
-        const min, const max = std.mem.minMax(u32, gap);
-        // Uniform, nonempty support between crossbars is consistent
-        // with a vertical stem, not a separate line of print.
-        if (min != 0 and min == max) return null;
+        const min = std.mem.min(u32, gap);
         // Require the same contrast as a double-line split, on both sides.
         if (min * 100 > @min(a.peak, b.peak) * 28) return null;
+        // Thickening along a stem changes row counts without interrupting
+        // the stroke. Overlapping ascenders and descenders change columns.
+        if (min != 0 and region.bridged(a.end, b.start, min)) return null;
         // Break ties towards the middle so neither box absorbs the gap.
         const mid = gap.len / 2;
         for (0..mid + 1) |d| {
@@ -1206,15 +1228,15 @@ const LineBody = struct {
         unreachable;
     }
 
-    fn separate(a: LineBody, b: LineBody, c: LineBody, rows: []u32) void {
-        const left = a.valley(b, rows) orelse return;
-        const right = b.valley(c, rows) orelse return;
+    fn separate(a: LineBody, b: LineBody, c: LineBody, rows: []u32, region: ProjectionRegion) void {
+        const left = a.valley(b, rows, region) orelse return;
+        const right = b.valley(c, rows, region) orelse return;
         rows[left] = 0;
         rows[right] = 0;
     }
 };
 
-fn separateLineBodies(rows: []u32, min_ink: u32, min_height: u32) void {
+fn separateLineBodies(rows: []u32, min_ink: u32, min_height: u32, region: ProjectionRegion) void {
     if (rows.len == 0) return;
     var sum: u64 = 0;
     for (rows) |row| sum += row;
@@ -1238,7 +1260,7 @@ fn separateLineBodies(rows: []u32, min_ink: u32, min_height: u32) void {
             // middle body. An isolated tall heading supplies no pitch.
             const predicted = (a.center() + body.center()) / 2;
             if (predicted >= b.start and predicted < b.end) {
-                a.separate(b, body, rows);
+                a.separate(b, body, rows, region);
             } else {
                 // A short line can be entirely below the paragraph mean.
                 // Test the intermediate position only when one measured
@@ -1253,7 +1275,7 @@ fn separateLineBodies(rows: []u32, min_ink: u32, min_height: u32) void {
                 {
                     const core = rows[start_mid..end_mid];
                     if (core.len != 0 and std.mem.min(u32, core) >= min_ink) {
-                        b.separate(.{ .start = start_mid, .end = end_mid, .peak = std.mem.max(u32, core) }, body, rows);
+                        b.separate(.{ .start = start_mid, .end = end_mid, .peak = std.mem.max(u32, core) }, body, rows, region);
                     }
                 }
             }
@@ -1286,7 +1308,7 @@ fn extractHorizontalProjectionLines(
     }
 
     const min_ink: u32 = @max(2, (x1 - x0) / 110);
-    separateLineBodies(row_ink, min_ink, opts.min_line_height);
+    separateLineBodies(row_ink, min_ink, opts.min_line_height, .{ .bin = bin, .x0 = x0, .x1 = x1, .y0 = y0 });
     var in_line = false;
     var ly0: u32 = 0;
     for (0..h) |dy| {
@@ -2011,5 +2033,29 @@ test "aligned stems inside dense words do not erase or divide two lines" {
     for (lines.items) |line| {
         try std.testing.expectEqual(400, line.bbox.w);
         try std.testing.expectEqual(0, mask.at(210, line.bbox.y));
+    }
+}
+
+test "projection distinguishes a widening stem from equal-count offset ascenders" {
+    const a = std.testing.allocator;
+    var mask = try Image.GrayImage.initFill(a, 160, 100, 255);
+    defer mask.deinit(a);
+    for ([_]usize{ 12, 42, 72 }) |top| {
+        for (top..top + 12) |y| @memset(mask.rowMut(@intCast(y))[48..112], 0);
+    }
+    for ([_]bool{ true, false }) |joined| {
+        for ([_]usize{ 24, 54 }) |top| {
+            for (top..top + 18) |y| {
+                const row = mask.rowMut(@intCast(y));
+                @memset(row, 255);
+                const x: usize = if (joined or y < top + 9) 48 else 104;
+                const width: usize = if (joined and y < top + 9) 10 else 8;
+                @memset(row[x..][0..width], 0);
+            }
+        }
+        var lines: std.ArrayList(types.TextLine) = .empty;
+        defer lines.deinit(a);
+        try extractHorizontalProjectionLines(a, mask, 40, 120, 8, 92, .{}, &lines);
+        try std.testing.expectEqual(@as(usize, if (joined) 1 else 3), lines.items.len);
     }
 }
