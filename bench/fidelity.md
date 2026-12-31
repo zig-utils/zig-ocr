@@ -765,3 +765,49 @@ a two-line note. At y=1030–1119 the mask has a 22-pixel gutter
 at x=1388–1409. Above it a fleck divides the gutter. The main
 text and note have different baselines. Test independent strips
 through this area and preserve the handwritten mark to the right.
+
+### Short notes beside sloping pairs
+
+Compare `77108a8` and the short-note pass on Pinder 0045.
+This is now a development page. A pair of tilted lines fills one
+band beside two lines of small type with a different baseline.
+With the margin included the outer strip has no consistent valley.
+The full-width region spans y=1031–1122 before padding.
+
+When a justified edge resumes after a short protrusion, look for
+a single tall band. Require a clear gutter, a sloping pair on the
+inside and two independent bodies on the outside. Check that the
+valleys differ at the gutter. Reject transfers of supported ink
+from previous lines. Keep the body pair together before the note.
+The handwritten mark stays inside the note crops and contributes
+spurious punctuation.
+
+On the original page matches rose from 36 to 37 of 41 at 0.5 IoU
+and from 29 to 31 at 0.75. The other 96 development layouts, 19
+deskewed views and 1,786 KORIE fields stayed identical. Resize the
+same grayscale page with Lanczos at 50, 67, 75, 90, 100, 110, 125,
+133 and 150 percent. Transform boxes back before matching. All nine
+views gained matches. Totals went from 299 to 316 at 0.5 and
+220 to 241 at 0.75. A first version missed the largest scale when
+a narrow mark widened the next line as well. The final version
+leaves that following line intact.
+
+With the same automatic page protocol the original went from
+24.29% to 20.95% CER and 75.45% to 73.66% WER. Elapsed time
+rose from 5.03 to 8.09 s under load, user CPU from 3.54 to
+3.58 s and instructions retired from 34.70 to 38.02 billion.
+Peak RSS fell from 43.02 to 39.91 MiB. Two runs of PNG decode
+and segmentation alone on Pinder, Boeschenstain, Heyden and
+Luther took 8.86–8.87 billion instructions before and 8.86–8.88
+billion after.
+
+| Scale | Character edits | Word edits | Native character / word edits |
+|---|---:|---:|---:|
+| 50% | 964 → 891 | 303 → 300 | 361 / 247 |
+| 100% | 589 → 508 | 295 → 288 | 342 / 219 |
+| 150% | 649 → 572 | 291 → 285 | 415 / 213 |
+
+All full transcripts had errors. The half-size gap of 530 characters
+is the largest. Check alignment and line coverage there before
+attributing it to resolution loss. At original scale measure the
+effect of the existing optional deskew on this revision.
