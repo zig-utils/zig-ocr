@@ -69,3 +69,60 @@ baseline. Investigate the runtime difference before claiming any speedup.
    543 to 544 on offset 0, with 223 word errors and 56 exact crops in both.
 3. Profile crop dimensions, inference work and peak allocation per receipt.
    Keep the other offsets for future independent checks.
+
+## Distinguishing rules and letter strokes
+
+The baseline here is the row check above (00c25dc), compared with d463828. Use offsets 0, 5, 8
+and 3 in the same commands. Offset 5 is now a development partition.
+Offset 8 was held out for divider validation, then used to diagnose a
+line split. Offset 3 was reserved until both changes were implemented.
+
+A projection peak from aligned letters could erase an entire vertical
+strip. The revised detector checks for whitespace on both sides of the
+stroke in the rows voting for it. Sizing the margins by the detected bar
+width preserved a narrow real divider on Arnold where a fixed margin
+failed. A second failure appeared when the corrected column boundary
+exposed a digit with three horizontal bars. A row-count minimum could
+be entirely made up of strokes connecting two bars. Count the continuous
+columns through the valley to distinguish these strokes from vertically
+overlapping lines.
+
+The paired [OCR-D geometry check](ocrd.md) used Arnold and the 11
+annotated TIFFs from Basilius through Dannhauer. All 446 line boxes and
+their order matched, including 139 of Arnold's 159 annotated lines at
+IoU 0.50. In aggregate the same 377/508 and 237/508 lines matched at
+0.50 and 0.75 respectively.
+
+| Offset | Engine | CER | WER | Exact crops | Seconds | Peak MiB |
+|---|---|---:|---:|---:|---:|---:|
+| 0 | Baseline | 37.06% | 93.00% | 41/168 | 7.53 | 51.8 |
+| 0 | Revised | 29.49% | 80.33% | 44/168 | 12.00 | 44.1 |
+| 5 | Baseline | 41.79% | 95.73% | 44/203 | 6.78 | 28.6 |
+| 5 | Revised | 36.56% | 86.93% | 44/203 | 14.88 | 26.5 |
+| 8 | Baseline | 33.43% | 73.65% | 41/169 | 6.52 | 40.7 |
+| 8 | Revised | 31.85% | 71.26% | 41/169 | 14.76 | 37.4 |
+| 8 | Native | 55.93% | 110.78% | 19/169 | 2.00 | 63.0 |
+| 3 | Baseline | 31.83% | 83.14% | 44/195 | 12.51 | 26.8 |
+| 3 | Revised | 30.84% | 79.71% | 45/195 | 14.64 | 29.8 |
+| 3 | Native | 55.41% | 114.29% | 24/195 | 4.98 | 59.6 |
+
+Across 735 crops, edits fell from 2700 to 2412 over 7459 characters
+and from 1175 to 1084 over 1359 words. Exact crops increased from
+170 to 174. The aggregate includes development data. The fresh offset 3
+had four receipts with fewer errors, one with 16 additional errors and
+59 unchanged. Native emitted three Leptonica box warnings on this offset.
+All fields were scored. Offset 0 had eight improvements and no losses,
+offset 5 had five improvements and two losses (+1, +6), and offset 8
+had two improvements and no losses. The divider change alone had added
+15 errors on one receipt in offset 8. The stem check turned that into
+a three-edit improvement over baseline.
+
+The table reports single runs under varying load. Repeating offset 0
+in reverse order with the same PNG batch and macOS `/usr/bin/time -l`
+gave identical scores. The revised CLI retired 59.01 billion instructions
+versus 63.21 billion, using 4.44 versus 5.01 CPU seconds and 47.2 versus
+48.6 MiB peak RSS. Wall time was 10.92 versus 12.48 seconds.
+
+Next investigate dashed separators on receipts (offset 3), then whitespace
+cuts inside wrapped addresses (both regressions in offset 5). Continue to
+reserve offsets 1, 2, 4, 6, 7 and 9 for independent evaluation.
