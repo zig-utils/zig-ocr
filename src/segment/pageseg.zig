@@ -66,7 +66,7 @@ pub const AlignedPage = struct {
 pub fn prepareDeskew(a: std.mem.Allocator, img: Image.GrayImage, enabled: bool) !AlignedPage {
     if (enabled and img.width >= 120 and img.height >= 120) {
         const angle = try deskew.estimateSkewDegrees(a, img, 5);
-        if (@abs(angle) > 0.35) return .{ .image = try deskew.rotateDegrees(a, img, -angle, 255), .degrees = angle };
+        if (@abs(angle) > 0.35) return .{ .image = try deskew.rotatePage(a, img, -angle), .degrees = angle };
     }
     return .{ .image = img };
 }

@@ -124,6 +124,16 @@ inline fn sample(img: Image.GrayImage, x: i32, y: i32, fill: u8) f32 {
 
 /// Rotate grayscale image around its center by `angle_deg` (filling exposed corners with `bg_fill`).
 pub fn rotateDegrees(allocator: std.mem.Allocator, img: Image.GrayImage, angle_deg: f32, bg_fill: u8) !Image.GrayImage {
+    return rotate(allocator, img, angle_deg, bg_fill, false);
+}
+
+/// Extend the source boundary on scanned pages. A white triangle on
+/// black film creates a high-contrast line where there was no ink.
+pub fn rotatePage(allocator: std.mem.Allocator, img: Image.GrayImage, angle_deg: f32) !Image.GrayImage {
+    return rotate(allocator, img, angle_deg, 255, true);
+}
+
+fn rotate(allocator: std.mem.Allocator, img: Image.GrayImage, angle_deg: f32, bg_fill: u8, comptime extend: bool) !Image.GrayImage {
     if (@abs(angle_deg) < 0.05) return img.clone(allocator);
 
     var out = try Image.GrayImage.initFill(allocator, img.width, img.height, bg_fill);
@@ -146,6 +156,10 @@ pub fn rotateDegrees(allocator: std.mem.Allocator, img: Image.GrayImage, angle_d
             defer {
                 sx += c;
                 sy += s;
+            }
+            if (extend and (sx < 0 or sy < 0 or sx > w - 1 or sy > h - 1)) {
+                drow[dx] = img.at(@intFromFloat(@round(std.math.clamp(sx, 0, w - 1))), @intFromFloat(@round(std.math.clamp(sy, 0, h - 1))));
+                continue;
             }
             if (sx <= -1 or sy <= -1 or sx >= w or sy >= h) continue;
             const x0: i32 = @intFromFloat(@floor(sx));
@@ -394,5 +408,19 @@ test "a tied projection keeps an upright mark even off the angular grid" {
     for (18..22) |y| @memset(img.rowMut(@intCast(y))[28..36], 0);
     for ([_]f32{ 5, 0.37 }) |limit| {
         try std.testing.expectEqual(@as(f32, 0), try estimateSkewDegrees(a, img, limit));
+    }
+}
+
+test "deskewing a scanned page does not introduce ink edges in a film border" {
+    const a = std.testing.allocator;
+    var im = try Image.GrayImage.initFill(a, 320, 480, 25);
+    defer im.deinit(a);
+    for (30..450) |y| @memset(im.rowMut(@intCast(y))[30..290], 225);
+    for ([_]f32{ -2.5, 2.5 }) |angle| {
+        const turned = try rotatePage(a, im, angle);
+        defer turned.deinit(a);
+        try std.testing.expect(std.mem.allEqual(u8, turned.row(0), 25));
+        try std.testing.expect(std.mem.allEqual(u8, turned.row(479), 25));
+        try std.testing.expectEqual(225, turned.at(160, 240));
     }
 }
