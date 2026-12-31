@@ -2279,12 +2279,15 @@ const LineBody = struct {
     }
 };
 
-fn separateLineBodies(rows: []u32, min_ink: u32, min_height: u32, region: ProjectionRegion) void {
-    if (rows.len == 0) return;
+// Report a single unconfirmed pair only for strip projections. It
+// needs independent confirmation in both other strips before use.
+fn separateLineBodies(rows: []u32, min_ink: u32, min_height: u32, region: ProjectionRegion) LocalGap {
+    if (rows.len == 0) return .{};
     var sum: u64 = 0;
     for (rows) |row| sum += row;
     const mean = sum / rows.len;
-    if (mean < min_ink) return;
+    if (mean < min_ink) return .{};
+    var multiple = false;
     var first: ?LineBody = null;
     var prev: ?LineBody = null;
     var y: usize = 0;
@@ -2298,6 +2301,7 @@ fn separateLineBodies(rows: []u32, min_ink: u32, min_height: u32, region: Projec
         if (y - start < min_height) continue;
         const body = LineBody{ .start = start, .end = y, .peak = std.mem.max(u32, rows[start..y]) };
         if (first) |a| {
+            multiple = true;
             const b = prev.?;
             // Interpolating the two outer centers must land inside the
             // middle body. An isolated tall heading supplies no pitch.
@@ -2332,6 +2336,48 @@ fn separateLineBodies(rows: []u32, min_ink: u32, min_height: u32, region: Projec
         first = prev;
         prev = body;
     }
+    if (!multiple and first != null and region.gaps != null) {
+        const a = first.?;
+        const b = prev.?;
+        if (a.valley(b, rows, region)) |cut| {
+            const pair = LocalGap.between(a, b);
+            // Tilted rules can share a pitch and a slope. Within
+            // each strip, reject a continuous stroke spanning most
+            // of either row, as in the rule core test.
+            const width = region.x1 - region.x0;
+            for ([_]LineBody{ a, b }) |body| {
+                if (4 * body.peak < 3 * width) continue;
+                for (body.start..body.end) |dy| {
+                    if (4 * rows[dy] < 3 * width) continue;
+                    const pixels = region.bin.row(@intCast(region.y0 + dy))[region.x0..region.x1];
+                    var runs = std.mem.tokenizeScalar(u8, pixels, 255);
+                    while (runs.next()) |stroke| {
+                        if (4 * stroke.len >= 3 * width) return .{};
+                    }
+                }
+            }
+            region.gaps.?[cut] = pair;
+            return pair;
+        }
+    }
+    return .{};
+}
+
+// With only one valley, confirm that both body centers track it
+// independently. The two rows should occupy one pitch each.
+fn pairPitch(parts: [3]LocalGap, h: usize, descending: bool) ?u32 {
+    const mid = parts[1];
+    const low = parts[if (descending) 0 else 2];
+    const high = parts[if (descending) 2 else 0];
+    if (low.bottom == 0 or high.bottom == 0) return null;
+    if (!(low.top < mid.top and mid.top < high.top and low.bottom < mid.bottom and mid.bottom < high.bottom)) return null;
+    const pitch = mid.bottom - mid.top;
+    if (h * 2 < 3 * pitch or h * 2 > 5 * pitch) return null;
+    for (parts) |part| {
+        const d = part.bottom - part.top;
+        if (4 * d < 3 * pitch or 4 * d > 5 * pitch) return null;
+    }
+    return pitch;
 }
 
 // A short closing line may occur in only one strip. Follow the last
@@ -2413,6 +2459,7 @@ fn separateSlopingLines(a: std.mem.Allocator, bin: Image.GrayImage, opts: Segmen
         const h: usize = box.h;
         const third = box.w / 3;
         if (h < minimum or third < @max(1, opts.min_line_width)) continue;
+        var pairs: [3]LocalGap = @splat(.{});
         const storage = gaps[0 .. 3 * h];
         const local = projection[0..h];
         // Start in the middle. Most boxes contain one line and need
@@ -2425,7 +2472,7 @@ fn separateSlopingLines(a: std.mem.Allocator, bin: Image.GrayImage, opts: Segmen
                 const row = bin.row(box.y + @as(u32, @intCast(dy)));
                 v.* = @intCast(std.mem.countScalar(u8, row[x..][0..third], 0));
             }
-            separateLineBodies(local, @max(2, third / 110), opts.min_line_height, .{ .bin = bin, .x0 = x, .x1 = x + third, .y0 = box.y, .gaps = part });
+            pairs[i] = separateLineBodies(local, @max(2, third / 110), opts.min_line_height, .{ .bin = bin, .x0 = x, .x1 = x + third, .y0 = box.y, .gaps = part });
             if (LocalGap.first(part) == null) break;
         } else {
             // Two gaps establish a pitch. Both must progress across
@@ -2452,13 +2499,17 @@ fn separateSlopingLines(a: std.mem.Allocator, bin: Image.GrayImage, opts: Segmen
                 local[count] = @intCast(dy);
                 count += 1;
             }
-            if (count < 2) continue;
+            if (count == 0) continue;
+            const pair = count == 1;
+            const pitch = if (pair)
+                pairPitch(pairs, h, descending) orelse continue
+            else
+                local[count - 1] - local[count - 2];
             // The centers of the outer strips are two thirds of a
             // paragraph width apart. Fit one slope to all accepted gaps.
             const slope = displacement / @as(f32, @floatFromInt(2 * third * count));
-            const pitch = local[count - 1] - local[count - 2];
             const next = local[count - 1] +| pitch;
-            const closing = if (next < h) closingLine(bin, box, last_left, last_right, pitch, opts, local[count..]) else null;
+            const closing = if (!pair and next < h) closingLine(bin, box, last_left, last_right, pitch, opts, local[count..]) else null;
             if (closing != null) {
                 local[count] = next;
                 count += 1;
@@ -2477,8 +2528,11 @@ fn separateSlopingLines(a: std.mem.Allocator, bin: Image.GrayImage, opts: Segmen
             for (run, 0..) |*line, i| {
                 if (closing != null and i == count) break;
                 const b = line.bbox;
-                const top = @as(f32, @floatFromInt(b.y)) + if (i == 0) @abs(rise) else 0;
-                const bottom = @as(f32, @floatFromInt(b.y + b.h)) - if (i == count) @abs(rise) else 0;
+                // A pair can start and end at earlier horizontal
+                // cuts. Recover the full pitch on either side.
+                const center: f32 = @floatFromInt(box.y + local[0]);
+                const top = if (pair and i == 0) center - @as(f32, @floatFromInt(pitch)) else @as(f32, @floatFromInt(b.y)) + if (i == 0) @abs(rise) else 0;
+                const bottom = if (pair and i == count) center + @as(f32, @floatFromInt(pitch)) else @as(f32, @floatFromInt(b.y + b.h)) - if (i == count) @abs(rise) else 0;
                 if (bottom - top < @as(f32, @floatFromInt(opts.min_line_height))) continue;
                 line.boundary = try a.dupe(Point, &.{ .{ .x = left_x, .y = top - rise }, .{ .x = right_x, .y = top + rise }, .{ .x = right_x, .y = bottom + rise }, .{ .x = left_x, .y = bottom - rise } });
             }
@@ -2679,7 +2733,7 @@ fn extractHorizontalProjectionLines(
     const min_ink: u32 = @max(2, (x1 - x0) / 110);
     const region = ProjectionRegion{ .bin = bin, .x0 = x0, .x1 = x1, .y0 = y0 };
     if (result.drawings) |d| try findDrawings(allocator, region, row_ink, min_ink, opts.min_line_height, d);
-    separateLineBodies(row_ink, min_ink, opts.min_line_height, region);
+    _ = separateLineBodies(row_ink, min_ink, opts.min_line_height, region);
     const initial = out.items.len;
     var dy: u32 = 0;
     while (dy < h) {
@@ -2751,14 +2805,15 @@ fn initialSpan(columns: []const u32, height: u32, pitch: u32) ?struct { start: u
 // uninterrupted ink in both projections on the leading side of a
 // vertical gutter, then confirm independent rows on the other side.
 fn findInitial(a: std.mem.Allocator, bin: Image.GrayImage, group: []const types.TextLine, columns: []u32, left: u32, right: u32) !?Initial {
-    // Do not replace fitted polygons.
-    for (group) |line| if (line.boundary != null) return null;
     const first = group[0].bbox;
     const mid = left + (right - left) / 2;
     @memset(columns[left..mid], 0);
     var y = first.y;
     var result: ?Initial = null;
     for (group, 1..) |line, n| {
+        // A fitted polygon ends the eligible prefix. Preserve any
+        // initial already confirmed above it.
+        if (line.boundary != null) break;
         const stop = line.bbox.y + line.bbox.h;
         const h = stop - first.y;
         if (h / 2 >= mid - left) break;
@@ -4142,7 +4197,7 @@ test "confirmed paragraph endings supply pitch for the following pair" {
             rows[y] = 4;
         }
     }
-    separateLineBodies(&rows, 2, 6, .{ .bin = page, .x0 = 0, .x1 = page.width, .y0 = 0 });
+    _ = separateLineBodies(&rows, 2, 6, .{ .bin = page, .x0 = 0, .x1 = page.width, .y0 = 0 });
     try std.testing.expectEqual(0, std.mem.min(u32, rows[164..190]));
     try std.testing.expectEqual(0, std.mem.min(u32, rows[222..248]));
 }
@@ -4853,36 +4908,60 @@ test "vector divider votes match scalar projections at both edges" {
 
 test "local projections separate sloping rows only with consistent drift" {
     const a = std.testing.allocator;
-    for ([_]enum { rising, falling, chevron }{ .rising, .falling, .chevron }) |shape| {
-        var page = try Image.GrayImage.initFill(a, 940, 240, 245);
-        defer page.deinit(a);
-        for (0..900) |x| {
-            if (x % 30 >= 20) continue;
-            const offset = switch (shape) {
-                .rising => (899 - x) / 40,
-                .falling => x / 40,
-                .chevron => @min(x, 899 - x) / 20,
-            };
-            // A 22 px sweep fills the 12 px gaps in the full projection.
-            for (0..5) |i| {
-                const top = 20 + offset + i * 36;
-                for (top..top + 24) |y| page.set(@intCast(x + 20), @intCast(y), 15);
+    for ([_]usize{ 2, 5 }) |count| {
+        for ([_]enum { rising, falling, chevron }{ .rising, .falling, .chevron }) |shape| {
+            var page = try Image.GrayImage.initFill(a, 940, 240, 245);
+            defer page.deinit(a);
+            for (0..900) |x| {
+                if (x % 30 >= 20) continue;
+                const offset = switch (shape) {
+                    .rising => (899 - x) / 40,
+                    .falling => x / 40,
+                    .chevron => @min(x, 899 - x) / 20,
+                };
+                // A 22 px sweep fills the 12 px gaps in the full projection.
+                for (0..count) |i| {
+                    const top = 20 + offset + i * 36;
+                    for (top..top + 24) |y| page.set(@intCast(x + 20), @intCast(y), 15);
+                }
+            }
+            const seg = try segment(a, page, .{ .mode = .column });
+            defer seg.deinit(a);
+            if (shape == .chevron) {
+                // A repeated ornament has opposite drift at its two ends.
+                try std.testing.expectEqual(1, seg.lines.len);
+                continue;
+            }
+            try std.testing.expectEqual(count, seg.lines.len);
+            for (seg.lines, 0..) |line, i| {
+                const points = line.boundary.?;
+                try std.testing.expect((points[0].y < points[1].y) == (shape == .falling));
+                const center = 43 + i * 36;
+                try std.testing.expect(line.bbox.w >= 890);
+                try std.testing.expect(line.bbox.y <= center and line.bbox.y + line.bbox.h > center);
             }
         }
-        const seg = try segment(a, page, .{ .mode = .column });
-        defer seg.deinit(a);
-        if (shape == .chevron) {
-            // A repeated ornament has opposite drift at its two ends.
-            try std.testing.expectEqual(1, seg.lines.len);
-            continue;
-        }
-        try std.testing.expectEqual(5, seg.lines.len);
-        for (seg.lines, 0..) |line, i| {
-            const center = 43 + i * 36;
-            try std.testing.expect(line.bbox.w >= 890);
-            try std.testing.expect(line.bbox.y <= center and line.bbox.y + line.bbox.h > center);
+    }
+}
+
+test "parallel rules cannot establish a two-line paragraph" {
+    const a = std.testing.allocator;
+    var mask = try Image.GrayImage.initFill(a, 900, 48, 255);
+    defer mask.deinit(a);
+    for (0..900) |x| {
+        for ([_]usize{ 0, 24 }) |offset| {
+            const top = offset + x / 75;
+            for (top..top + 12) |y| mask.set(@intCast(x), @intCast(y), 0);
         }
     }
+    var lines: std.ArrayList(types.TextLine) = .empty;
+    defer {
+        for (lines.items) |line| line.deinit(a);
+        lines.deinit(a);
+    }
+    try lines.append(a, .{ .id = 0, .bbox = .{ .x = 0, .y = 0, .w = mask.width, .h = mask.height } });
+    try separateSlopingLines(a, mask, .{}, &lines);
+    try std.testing.expectEqual(1, lines.items.len);
 }
 
 test "a short closing line stays separate from the low end of the preceding row" {
@@ -5887,7 +5966,7 @@ test "a connected initial spans paired rows without entering their padding" {
     const a = std.testing.allocator;
     var bin = try Image.GrayImage.initFill(a, 420, 176, 255);
     defer bin.deinit(a);
-    const Kind = enum { initial, dust, tail, label, next_row, grid, touching, separate, blank };
+    const Kind = enum { initial, later_polygon, dust, tail, label, next_row, grid, touching, separate, blank };
     for (std.enums.values(Kind)) |kind| {
         @memset(bin.pixels, 255);
         for (0..144) |y| {
@@ -5926,7 +6005,14 @@ test "a connected initial spans paired rows without entering their padding" {
         var gutters: std.ArrayList(InitialGutter) = .empty;
         defer gutters.deinit(a);
         for (0..3) |i| try lines.append(a, .{ .id = 0, .bbox = .{ .x = 0, .y = @intCast(16 + 48 * i), .w = 398, .h = 48 } });
+        var points = [_]Point{ .{ .x = 0, .y = 160 }, .{ .x = 398, .y = 161 }, .{ .x = 398, .y = 176 }, .{ .x = 0, .y = 175 } };
+        if (kind == .later_polygon) try lines.append(a, .{ .id = 0, .bbox = .{ .x = 0, .y = 160, .w = 398, .h = 16 }, .boundary = &points });
         try separateInitials(a, bin, .{}, &lines, &gutters);
+        if (kind == .later_polygon) {
+            try std.testing.expectEqual(8, lines.items.len);
+            try std.testing.expectEqualSlices(Point, &points, lines.items[7].boundary.?);
+            continue;
+        }
         if (kind != .initial and kind != .dust and kind != .tail) {
             try std.testing.expectEqual(3, lines.items.len);
             try std.testing.expectEqual(0, gutters.items.len);
