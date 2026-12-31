@@ -664,3 +664,48 @@ crops. Inspection shows parts of neighboring lines in the vertical
 padding and a frame line far to the left. The second crop still includes
 a wide blank interval after the last word, and the third mixes a
 catchword with the preceding line. Keep these cases for development.
+
+### Isolated curved rules
+
+Compare `2b47dfd` with `6eb83d8` using the same model and reader.
+A fixed margin gutter can include text even where a drifting thin
+stroke is separated from that text by a clear gap. Testing each row
+locally changed three of the 31 development pages. Another 28 retained
+identical boxes. The first variant also mistook two Korean receipt
+fields' aligned strokes for a rule. Requiring the minimum rule length
+restored that crop from four errors to one. No KORIE development
+crops changed in the final comparison.
+
+| Page | Matches at 0.50 | Matches at 0.75 | Character edits | Word errors |
+|---|---:|---:|---:|---:|
+| Luz | 29 → 30 | 7 → 12 | 416 → 412 | 165 → 167 |
+| Meyfart | 22 → 22 | 0 → 2 | 501 → 473 | 147 → 143 |
+| Loeber | 30 → 32 | 2 → 13 | 417 → 313 | 224 → 187 |
+
+On these three pages, CER fell from 29.33% to 26.34% over 4,548
+characters and WER from 72.63% to 67.34% over 738 words. Neither run
+read a page exactly. Time was 5.96 and 4.88 s with peak RSS of 39.9
+and 40.8 MiB. Luz still has stray leading characters from faint marks
+across a wide left margin. Its two extra word errors offset part of
+the improvement on the other pages.
+
+### Independent TIFF volumes 43–48
+
+The middle TIFF for `nn_lied_1515` lacks a same-stem XML file. Both Zig
+builds produced identical boxes and scores on the other five scans.
+There were 129 detections for 128 annotated lines, 118 matches at 0.50
+and 57 at 0.75. The five file pairs passed upstream blob checks.
+
+| TIFF stem | Zig edits | Native edits | Zig word errors | Native word errors |
+|---|---:|---:|---:|---:|
+| nn_lied_1520_0006 | 297 | 207 | 162 | 128 |
+| nn_mirabilia_1500_0019 | 174 | 137 | 127 | 109 |
+| nn_vertrag_1525_0007 | 344 | 219 | 190 | 153 |
+| oesterreicher_sachsen_1548_0011 | 132 | 131 | 84 | 84 |
+| osiander_predigt_1553_0008 | 159 | 141 | 122 | 118 |
+
+Over 5,378 characters, CER was 20.57% in Zig and 15.53% in native
+Tesseract. WER was 68.64% and 59.32% over 998 words. No pages were
+exact. The two Zig runs took 9.45 and 7.01 s with peaks of 38.3 and
+39.1 MiB. Native took 8.15 s with a 156.4 MiB peak in the host process.
+Use these pages as development examples after this initial comparison.
