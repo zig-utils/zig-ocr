@@ -5,7 +5,7 @@ const BBox = @import("../segment/types.zig").BBox;
 
 // A white canvas resampled into 8-bit grayscale may vary by one
 // quantization step. Use the same cutoff for all four projections.
-const canvas_white = std.math.maxInt(u8) - 1;
+pub const canvas_white = std.math.maxInt(u8) - 1;
 
 // A film strip can be surrounded by a white PDF canvas. Counting the
 // canvas in dark-bar projections turns an entire frame into one text line.
