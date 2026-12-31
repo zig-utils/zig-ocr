@@ -2099,3 +2099,43 @@ time was 4.71 and 3.88 s, user time 4.30 and 3.50 s, peak RSS 65.4
 and 63.4 MiB and retired instructions 62.50 and 59.15 billion.
 All 75 earlier layouts, 19 deskewed layouts and 1,786 field layouts
 matched. Bernd still includes a narrow strip of the adjacent page.
+
+### Raised folds between similarly lit pages
+
+Bernd 0066 has no sustained brightness step between pages. Instead,
+the shadow changes polarity as it leaves the paper. Check both ends
+against the dark surround and require an isolated stroke inside.
+Measuring all evidence before the flood lost four matches on Euler
+and Huebner. Measuring it all after the flood lost the crease in a
+synthetic control. Measure the crease first and verify the clear
+gutter after border removal. Mirrored controls include an ordinary
+divider, displaced ends, a crossing and missing interior shadow.
+
+Against 4c447ed, Bernd 0066 improved from 28 to 30 matches at IoU
+0.50 and two to six at 0.75. Character edits fell from 199 to 67
+(native 67) and word edits from 110 to 46 (native 41). The other
+three pages were identical. Across the four, Zig had 620/3,541
+character edits and 253/573 word edits, still behind native. No
+page was exact. Elapsed times were 3.88 and 4.33 s, user CPU 3.50
+and 3.87 s, peak RSS 63.4 and 65.0 MiB and retired instructions
+59.15 and 53.72 billion. The earlier 75 layouts, 19 deskewed
+layouts and 1,786 fields held.
+
+Check the remaining Bernd page (0007) and the next three eligible
+unseen final TIFFs in the same snapshot. Verify all XML and image
+blobs against the Git tree. Both Zig versions returned identical text
+and match counts. Both engines scored zero exact pages.
+
+| Page | Characters | Zig edits | Native edits | Words | Zig edits | Native edits |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Bernd 0007 | 499 | 126 | 142 | 65 | 41 | 35 |
+| Blumenbach 0049 | 854 | 405 | 134 | 136 | 119 | 74 |
+| Bohse 0036 | 1,484 | 332 | 403 | 227 | 174 | 170 |
+| Brenz 0158 | 348 | 102 | 127 | 61 | 46 | 53 |
+| Total | 3,185 | 965 | 806 | 489 | 380 | 332 |
+
+Zig elapsed times were 7.57 and 7.00 s, user CPU 6.06 and 6.01 s,
+peak RSS 42.7 and 40.8 MiB and retired instructions 76.54 and 76.48
+billion. Native took 4.00 s in the Python harness. The aggregate
+character gap comes from Blumenbach. Treat all four as development
+inputs for subsequent work.
