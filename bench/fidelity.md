@@ -4,13 +4,13 @@ This work uses independent scans and tensor comparisons. Keep the
 [636-scan evaluation](scans.md) separate. Use the same image files, model,
 settings and references on both sides of each comparison.
 
-## Priorities after separating marginal notes
+## Priorities after recovering shaded paper
 
-1. **Line inputs on early print.** [Vespucci 0019](ocrd.md#independent-tiff-volumes-6166)
-   has 613 edits against 406 native despite matching 25 of 29 lines at
-   IoU 0.50. Inspect the merged opening and compare detected rectangles
-   with PAGE polygons on the same lines. On Wecker 0017, 32 of 37
-   matched but Zig made 54 extra word errors. Compare normalized inputs.
+1. **Horizontal crop support.** On [Vespucci and Wecker](ocrd.md#crop-diagnostics-on-vespucci-and-wecker)
+   replacing the horizontal bounds alone removed 136 character errors.
+   Separate specks across word spaces without losing detached punctuation
+   or field labels. On [Pistoris](ocrd.md#shaded-paper), 595 remaining
+   edits include two false detections on the top edge of the shadow.
    [Reinkingk 0151](ocrd.md#marginal-notes-on-reinkingk) improved from
    1,044 to 896 edits versus 588 native. Check where its body lines merge.
    On [Praetorius 0132](ocrd.md#interrupted-rules-and-short-lines)
@@ -20,7 +20,8 @@ settings and references on both sides of each comparison.
    only 13 of 46 lines matched at 0.50. Trace the transition from full
    width to columns. On Luther 1526, all 19 lines matched at 0.50 but
    there were 39 detections. Measure insertions from the illustrations.
-   Reserve TIFF positions 67 onward for further independent comparisons.
+   The middle TIFF sample is exhausted. Use a separate collection for
+   future independent volumes and label same-volume comparisons separately.
 3. **Recognition after cropping.** On annotated TIFF polygons Arnold alone
    contributed 771/1431 character edits and 584/1033 word edits. Compare
    the native and Zig inputs on matched crops before changing the decoder.

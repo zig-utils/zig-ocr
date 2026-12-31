@@ -853,3 +853,65 @@ WER versus 21.53% and 63.98% native. No exact pages. Zig took 16.03
 and 11.39 s with 44.6 and 44.1 MiB peaks. Native took 8.02 s with a
 160.2 MiB host process peak. These single runs under variable load are
 unsuitable for speed comparisons. These pages now enter development.
+
+### Crop diagnostics on Vespucci and Wecker
+
+For each detection with IoU at least 0.50, compare line recognition on
+the same images as above, using Zig batch raw output and Tesseract RAW_LINE.
+The best matching annotation was distinct for each retained detection.
+Substituting only the horizontal or vertical extent of a PAGE rectangle
+is a diagnostic. No coordinates from PAGE enter the production reader.
+
+| Scan | Lines | Zig box edits | Native box edits | Zig with PAGE x | Zig with PAGE y | Zig polygon edits | Native polygon edits |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Vespucci 0019 | 25 | 542 | 477 | 454 | 478 | 391 | 353 |
+| Wecker 0017 | 32 | 314 | 284 | 266 | 298 | 246 | 216 |
+
+On 1,311 and 1,956 reference characters respectively, horizontal extent
+alone accounted for 88 and 48 fewer edits. Cutting halfway through the
+vertical overlap with neighbors yielded 510 and 308. For both scans the
+full PAGE rectangles and polygons gave the same aggregate Zig scores.
+
+### Shaded paper
+
+On Pistoris 0010 a dark region inside a bright sheet was treated as a
+film divider. Checking for paper crossing the shadow on both sides
+increased the matches at 0.50 from 24 to 33 of 33 and at 0.75 from
+zero to eight. The remaining 52 development pages kept their boxes.
+Recovering shaded paper alone increased character errors from 870 to 898.
+The original line contrast stretch turned the darker paper into ink.
+
+Estimate paper locally in half-height strips and interpolate the white
+point before cleaning lines with sustained illumination differences. On
+Pistoris the combined change reduced character edits to 595 (44.78% to
+30.62% CER) and word errors from 285 to 280 (83.33% to 81.87% WER).
+Native scored 652 and 241. Two extra detections along the top of the
+shadow remain.
+
+Across the five affected development scans, edits fell from 3,125 to
+2,744 (33.56% to 29.47% CER) and word edits from 1,157 to 1,152
+(76.57% to 76.24% WER). No exact pages or regressions. Of 381 fewer
+character errors, 104 came from shorter erroneous readings of unannotated
+scanner labels on Glauber and both Praetorius pages. Calvi improved by
+two edits. Single runs on a shared host took 11.12 and 14.50 s with
+63.4 and 64.3 MiB peaks. The wider Pistoris crops increase inference work.
+The 1,095 KORIE development fields kept identical geometry and none
+triggered the new illumination correction.
+
+### Independent TIFF volumes 67–68
+
+Both remaining middle TIFFs had matching PAGE files. Verify the files
+against pinned upstream Git blobs and keep the reader settings unchanged.
+Both Zig builds produced the same boxes and page scores, with 45 matches
+at 0.50 and 27 at 0.75 for 56 annotations.
+
+| TIFF stem | Zig edits | Native edits | Zig word errors | Native word errors |
+|---|---:|---:|---:|---:|
+| weigel_gnothi02_1618_0016 | 349 | 259 | 180 | 147 |
+| witzstat_buchszbaum_1540_0021 | 195 | 218 | 123 | 114 |
+
+Over 2,265 characters and 379 words, Zig scored 24.02% CER and 79.95%
+WER versus 21.06% and 68.87% native. Neither engine produced an exact
+page. Zig took 2.88 and 3.24 s with 49.1 and 50.6 MiB peaks. Native
+took 3.35 s with a 147.6 MiB host process peak. This completes the
+middle TIFF sample. These two scans now enter development.
