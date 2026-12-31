@@ -16,6 +16,23 @@ fn benchSgemm64() void {
     sink += mat_c[0];
 }
 
+// Recurrent projection of one time step, and independent input projections
+// across a batch of sequences. Exercise the signed dot kernels separately.
+var gate_input: [64 * 64]f32 = undefined;
+var gate_weights: [1536 * 384]i8 = undefined;
+var gate_scales: [1536]f32 = undefined;
+var gate_output: [64 * 256]f32 = undefined;
+
+fn recurrentProjection() void {
+    ocr.tensor.gemm.matmulInt8NT(1, 1536, 384, gate_input[0..384], &gate_weights, &gate_scales, null, gate_output[0..1536]);
+    std.mem.doNotOptimizeAway(&gate_output);
+}
+
+fn batchedProjection() void {
+    ocr.tensor.gemm.matmulInt8NT(64, 256, 64, &gate_input, gate_weights[0 .. 256 * 64], gate_scales[0..256], null, &gate_output);
+    std.mem.doNotOptimizeAway(&gate_output);
+}
+
 fn benchSauvola() void {
     const out = ocr.preprocess.binarize.sauvola(bench_alloc, bench_img, .{}) catch unreachable;
     sink += @floatFromInt(out.pixels[0]);
@@ -192,6 +209,10 @@ pub fn main(init: std.process.Init) !void {
     quantized = &q;
     try measure(init.io, out_path);
 
+    rng.bytes(std.mem.sliceAsBytes(&gate_weights));
+    for (&gate_input) |*v| v.* = rng.float(f32) - 0.5;
+    for (&gate_scales) |*v| v.* = rng.float(f32) / 127;
+
     var suite = bench.BenchmarkSuite.init(init.gpa, init.io);
     defer suite.deinit();
     try suite.add("sgemm 64x64x64", benchSgemm64);
@@ -202,6 +223,8 @@ pub fn main(init: std.process.Init) !void {
     try suite.add("FP32 page with TTA", fp32);
     try suite.add("INT8 page with TTA", int8);
     try suite.add("three-model page with TTA", ensemble);
+    try suite.add("INT8 recurrent gates 1x1536x384", recurrentProjection);
+    try suite.add("INT8 batched gates 64x256x64", batchedProjection);
     suite.setBaseline(out_path);
     try suite.run();
     std.mem.doNotOptimizeAway(sink);

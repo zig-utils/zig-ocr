@@ -534,6 +534,18 @@ inline fn sdot4(acc: @Vector(4, i32), a: @Vector(16, i8), b: @Vector(16, i8)) @V
     return res;
 }
 
+// Fold four independent SDOT accumulators into four adjacent outputs
+// without extracting scalar lanes between reductions.
+const DotLanes = @Vector(4, i32);
+
+inline fn pairAdd(a: DotLanes, b: DotLanes) DotLanes {
+    return @shuffle(i32, a, b, [4]i32{ 0, 2, -1, -3 }) + @shuffle(i32, a, b, [4]i32{ 1, 3, -2, -4 });
+}
+
+inline fn sumDots(a: DotLanes, b: DotLanes, c: DotLanes, d: DotLanes) DotLanes {
+    return pairAdd(pairAdd(a, b), pairAdd(c, d));
+}
+
 // Multiply consecutive weight rows by one signed byte vector. Keep the
 // accumulators in registers and reuse each input load across all rows.
 inline fn dotRows(comptime n: usize, x: []const i8, w: []const i8) [n]i32 {
@@ -555,7 +567,12 @@ inline fn dotRows(comptime n: usize, x: []const i8, w: []const i8) [n]i32 {
         }
     }
     var sums: [n]i32 = undefined;
-    inline for (0..n) |i| sums[i] = @reduce(.Add, acc[i]);
+    if (has_arm_dotprod and n == 8) {
+        sums[0..4].* = sumDots(acc[0], acc[1], acc[2], acc[3]);
+        sums[4..8].* = sumDots(acc[4], acc[5], acc[6], acc[7]);
+    } else {
+        inline for (0..n) |i| sums[i] = @reduce(.Add, acc[i]);
+    }
     while (p < x.len) : (p += 1) {
         inline for (0..n) |i| sums[i] += @as(i32, x[p]) * w[i * x.len + p];
     }
@@ -703,54 +720,23 @@ pub fn matmulInt8NT(
                         a32 = sdot4(a32, x3v, w2v);
                         a33 = sdot4(a33, x3v, w3v);
                     }
-                    var s00: i32 = @reduce(.Add, a00);
-                    var s01: i32 = @reduce(.Add, a01);
-                    var s02: i32 = @reduce(.Add, a02);
-                    var s03: i32 = @reduce(.Add, a03);
-                    var s10: i32 = @reduce(.Add, a10);
-                    var s11: i32 = @reduce(.Add, a11);
-                    var s12: i32 = @reduce(.Add, a12);
-                    var s13: i32 = @reduce(.Add, a13);
-                    var s20: i32 = @reduce(.Add, a20);
-                    var s21: i32 = @reduce(.Add, a21);
-                    var s22: i32 = @reduce(.Add, a22);
-                    var s23: i32 = @reduce(.Add, a23);
-                    var s30: i32 = @reduce(.Add, a30);
-                    var s31: i32 = @reduce(.Add, a31);
-                    var s32: i32 = @reduce(.Add, a32);
-                    var s33: i32 = @reduce(.Add, a33);
+                    var sums0 = sumDots(a00, a01, a02, a03);
+                    var sums1 = sumDots(a10, a11, a12, a13);
+                    var sums2 = sumDots(a20, a21, a22, a23);
+                    var sums3 = sumDots(a30, a31, a32, a33);
                     while (p < k) : (p += 1) {
-                        const vx0: i32 = xq0[p];
-                        const vx1: i32 = xq1[p];
-                        const vx2: i32 = xq2[p];
-                        const vx3: i32 = xq3[p];
-                        const vw0: i32 = w0[p];
-                        const vw1: i32 = w1[p];
-                        const vw2: i32 = w2[p];
-                        const vw3: i32 = w3[p];
-                        s00 += vx0 * vw0;
-                        s01 += vx0 * vw1;
-                        s02 += vx0 * vw2;
-                        s03 += vx0 * vw3;
-                        s10 += vx1 * vw0;
-                        s11 += vx1 * vw1;
-                        s12 += vx1 * vw2;
-                        s13 += vx1 * vw3;
-                        s20 += vx2 * vw0;
-                        s21 += vx2 * vw1;
-                        s22 += vx2 * vw2;
-                        s23 += vx2 * vw3;
-                        s30 += vx3 * vw0;
-                        s31 += vx3 * vw1;
-                        s32 += vx3 * vw2;
-                        s33 += vx3 * vw3;
+                        const col = V4i32{ w0[p], w1[p], w2[p], w3[p] };
+                        sums0 += @as(V4i32, @splat(xq0[p])) * col;
+                        sums1 += @as(V4i32, @splat(xq1[p])) * col;
+                        sums2 += @as(V4i32, @splat(xq2[p])) * col;
+                        sums3 += @as(V4i32, @splat(xq3[p])) * col;
                     }
                     const sc: @Vector(4, f32) = scales[j..][0..4].*;
                     const bv: @Vector(4, f32) = if (bias) |b| b[j..][0..4].* else @splat(0.0);
-                    y0[j..][0..4].* = @as(@Vector(4, f32), @floatFromInt(@Vector(4, i32){ s00, s01, s02, s03 })) * (sc * @as(@Vector(4, f32), @splat(xs0))) + bv;
-                    y1[j..][0..4].* = @as(@Vector(4, f32), @floatFromInt(@Vector(4, i32){ s10, s11, s12, s13 })) * (sc * @as(@Vector(4, f32), @splat(xs1))) + bv;
-                    y2[j..][0..4].* = @as(@Vector(4, f32), @floatFromInt(@Vector(4, i32){ s20, s21, s22, s23 })) * (sc * @as(@Vector(4, f32), @splat(xs2))) + bv;
-                    y3[j..][0..4].* = @as(@Vector(4, f32), @floatFromInt(@Vector(4, i32){ s30, s31, s32, s33 })) * (sc * @as(@Vector(4, f32), @splat(xs3))) + bv;
+                    y0[j..][0..4].* = @as(@Vector(4, f32), @floatFromInt(sums0)) * (sc * @as(@Vector(4, f32), @splat(xs0))) + bv;
+                    y1[j..][0..4].* = @as(@Vector(4, f32), @floatFromInt(sums1)) * (sc * @as(@Vector(4, f32), @splat(xs1))) + bv;
+                    y2[j..][0..4].* = @as(@Vector(4, f32), @floatFromInt(sums2)) * (sc * @as(@Vector(4, f32), @splat(xs2))) + bv;
+                    y3[j..][0..4].* = @as(@Vector(4, f32), @floatFromInt(sums3)) * (sc * @as(@Vector(4, f32), @splat(xs3))) + bv;
                 }
                 while (j < n) : (j += 1) {
                     const wr = w_int8[j * k .. (j + 1) * k];
@@ -1387,6 +1373,45 @@ test "signed byte matrix-vector products match integer sums through row and colu
                 for (x[0..k], w[j * k ..][0..k]) |a1, a2| sum += @as(i32, a1) * a2;
                 const expected = @as(f32, @floatFromInt(sum)) * (0.25 * scales[j]) + (if (bias) |bb| bb[j] else 0);
                 try std.testing.expectEqual(expected, v);
+            }
+        }
+    }
+}
+
+test "INT8 gate tiles and trailing rows match scalar signed dot products exactly" {
+    const m = 9;
+    const n = 11;
+    var x: [m * 2048]f32 = undefined;
+    var w: [n * 2048]i8 = undefined;
+    var scales: [n]f32 = undefined;
+    var bias: [n]f32 = undefined;
+    var y: [m * n]f32 = undefined;
+    var rng = std.Random.DefaultPrng.init(322);
+    rng.random().bytes(std.mem.sliceAsBytes(&w));
+    for (&scales, &bias, 0..) |*s, *b, col| {
+        s.* = @as(f32, @floatFromInt(col + 1)) / 64;
+        b.* = @as(f32, @floatFromInt(col)) - 4;
+    }
+    for ([_]usize{ 16, 17, 31, 64, 96, 99, 384, 2048 }) |k| {
+        // Exact integer inputs with a known, different quantization scale
+        // for each row. Include an entirely blank row in the second tile.
+        for (0..m) |i| {
+            const scale: f32 = @floatFromInt(i + 1);
+            const row = x[i * k ..][0..k];
+            for (row) |*v| v.* = @as(f32, @floatFromInt(rng.random().intRangeAtMost(i8, -127, 127))) * scale;
+            row[0] = -127 * scale;
+            if (i == 6) @memset(row, 0);
+        }
+        for ([_]?[]const f32{ null, &bias }) |b| {
+            matmulInt8NT(m, n, k, x[0 .. m * k], w[0 .. n * k], &scales, b, &y);
+            for (0..m) |i| {
+                const scale: f32 = @floatFromInt(i + 1);
+                for (0..n) |j| {
+                    var total: i32 = 0;
+                    for (x[i * k ..][0..k], w[j * k ..][0..k]) |a, v| total += @as(i32, @intFromFloat(a / scale)) * v;
+                    const expected = @as(f32, @floatFromInt(total)) * (scale * scales[j]) + (if (b) |bv| bv[j] else 0);
+                    try std.testing.expectEqual(expected, y[i * n + j]);
+                }
             }
         }
     }
