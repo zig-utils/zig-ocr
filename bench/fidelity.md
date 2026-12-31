@@ -4,13 +4,15 @@ This work uses independent scans and tensor comparisons. Keep the
 [636-scan evaluation](scans.md) separate. Use the same image files, model,
 settings and references on both sides of each comparison.
 
-## Priorities after the interrupted rule and line spacing changes
+## Priorities after separating marginal notes
 
-1. **Separate marginal notes.** On [Reinkingk 0151](ocrd.md#independent-tiff-volumes-5560)
-   Zig made 1,044 character errors against 588 native. Only 29 of 61
-   annotations matched at 0.50. The reader appends smaller side notes
-   to body lines and includes the scanner target. Compare the local
-   line spacing in the two regions and check PAGE reading order.
+1. **Line inputs on early print.** [Vespucci 0019](ocrd.md#independent-tiff-volumes-6166)
+   has 613 edits against 406 native despite matching 25 of 29 lines at
+   IoU 0.50. Inspect the merged opening and compare detected rectangles
+   with PAGE polygons on the same lines. On Wecker 0017, 32 of 37
+   matched but Zig made 54 extra word errors. Compare normalized inputs.
+   [Reinkingk 0151](ocrd.md#marginal-notes-on-reinkingk) improved from
+   1,044 to 896 edits versus 588 native. Check where its body lines merge.
    On [Praetorius 0132](ocrd.md#interrupted-rules-and-short-lines)
    edits fell from 723 to 439 versus 319 native. On 33 matched lines
    the detected rectangles cost Zig 85 more edits than the polygons.
@@ -18,7 +20,7 @@ settings and references on both sides of each comparison.
    only 13 of 46 lines matched at 0.50. Trace the transition from full
    width to columns. On Luther 1526, all 19 lines matched at 0.50 but
    there were 39 detections. Measure insertions from the illustrations.
-   Reserve TIFF positions 61 onward for further independent comparisons.
+   Reserve TIFF positions 67 onward for further independent comparisons.
 3. **Recognition after cropping.** On annotated TIFF polygons Arnold alone
    contributed 771/1431 character edits and 584/1033 word edits. Compare
    the native and Zig inputs on matched crops before changing the decoder.

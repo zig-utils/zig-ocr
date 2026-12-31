@@ -807,3 +807,49 @@ Over 7,397 characters and 1,210 words, Zig scored 34.09% CER and 80.41%
 WER versus 27.43% and 70.17% native. No exact pages. Zig took 11.51
 and 15.20 s with 61.7 and 54.1 MiB peaks. Native took 10.72 s with a
 210.0 MiB host process peak. These scans now enter development.
+
+### Marginal notes on Reinkingk
+
+The two 1653 development pages have margin notes after the body in PAGE
+order. Deskew gave identical scores. Narrow annotations fail the balanced
+column cut. After finding a sustained extension beyond an aligned edge,
+check the gutter and project the extension independently. Accept a denser
+line grid and insert the notes after the affected body lines.
+
+| Page | Matches at 0.50 | Matches at 0.75 | Character edits | Word edits |
+|---|---:|---:|---:|---:|
+| 0017 | 24 → 54 | 4 → 28 | 785 → 478 | 250 → 234 |
+| 0151 | 29 → 50 | 16 → 27 | 1,044 → 896 | 355 → 351 |
+
+Over 4,459 characters and 725 words, CER fell from 41.02% to 30.81%
+and WER from 83.45% to 80.69%. Native scored 29.04% and 68.83%.
+No exact pages. Zig took 8.28 and 8.79 s with 54.4 and 58.6 MiB peaks.
+Native took 4.50 s with a 175.0 MiB host process peak. The other 45
+development pages and 1,095 KORIE fields kept identical geometry.
+The detector handles one
+sustained run per page. It needs a preceding aligned edge and cannot
+recover notes extending from the first line. Scanner targets and merged
+body lines remain in the output.
+
+### Independent TIFF volumes 61–66
+
+All six middle TIFFs had matching PAGE annotations. Verify the same
+upstream Git blobs and use the same reader settings as for volumes
+55–60. Before and after the marginal note change, 155 boxes matched 118
+of 160 annotations at 0.50 and 73 at 0.75. Both Zig versions produced
+the same geometry and page scores throughout.
+
+| TIFF stem | Zig edits | Native edits | Zig word errors | Native word errors |
+|---|---:|---:|---:|---:|
+| schiller_raeuber_1781_0024 | 205 | 193 | 100 | 98 |
+| silesius_seelenlust01_1657_0021 | 366 | 262 | 67 | 75 |
+| trota_mordtbrenner_1540_0013 | 114 | 94 | 50 | 49 |
+| valentinus_occulta_1603_0031 | 198 | 203 | 107 | 105 |
+| vespucci_insule_1506_0019 | 613 | 406 | 250 | 221 |
+| wecker_kochbuch_1598_0017 | 373 | 271 | 261 | 207 |
+
+Over 6,637 characters and 1,180 words, Zig scored 28.16% CER and 70.76%
+WER versus 21.53% and 63.98% native. No exact pages. Zig took 16.03
+and 11.39 s with 44.6 and 44.1 MiB peaks. Native took 8.02 s with a
+160.2 MiB host process peak. These single runs under variable load are
+unsuitable for speed comparisons. These pages now enter development.
