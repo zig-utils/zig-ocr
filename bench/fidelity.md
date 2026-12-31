@@ -4,12 +4,14 @@ This work uses independent scans and tensor comparisons. Keep the
 [636-scan evaluation](scans.md) separate. Use the same image files, model,
 settings and references on both sides of each comparison.
 
-## Priorities after recovering short closing lines
+## Priorities after local alignment
 
-1. **Skew and merged paragraphs.** [Boeschenstain 0002](ocrd.md#short-closing-lines-on-tilted-pages)
-   fell from 2,779 to 1,422 edits versus 808 with deskew. Only 19 of
-   45 boxes match at 0.75. Measure neighboring line contamination and
-   recognition on the same rows after local alignment.
+1. **Skew and merged paragraphs.** [Arnold 0010](ocrd.md#rotation-stress-test-on-five-volumes)
+   at ±1.5° gained 2,211 errors with deskew despite correct angles.
+   Trace the inset film border and the bleed-through rows. Alberti +1.5°
+   collapsed to one box. [Boeschenstain 0002](ocrd.md#local-alignment-at-recognition-time)
+   fell from 2,779 to 1,316 edits versus 808 with deskew. Local alignment
+   improved matches at 0.75 from 19 to 27 of 45.
    [Hohberg 0601](ocrd.md#divider-stability-under-rotation)
    retains both columns through the rotation sweep, but only 18 boxes
    match at IoU 0.75 at 0.6°. The projection experiment

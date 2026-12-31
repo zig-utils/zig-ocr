@@ -1083,3 +1083,53 @@ was exact. Wall times were 4.85 and 7.37 s with 63.7 and 61.8 MiB peaks
 on a shared host. The narrower experimental crop saved one further edit
 but clipped a detached period in a synthetic test. Keep the word space
 for punctuation. The opt-in deskew result remains 808 edits.
+
+## Local alignment at recognition time
+
+Compare `6627990` and `e51a8cf`. The splitter previously kept the gap
+heights but discarded the slope once it found rows. The reader now
+samples between parallel edges fitted to those gaps. It retains one
+source column per output column and interpolates only vertically.
+Word boxes follow the same edges over each word's horizontal span.
+
+Boeschenstain 0002 retained 36 boxes and 31 matches at 0.50. Matches
+at 0.75 rose from 19 to 27. Character edits fell from 1,422 to 1,316
+(44.15% to 40.86% CER) and word errors from 509 to 500 (85.12% to
+83.61% WER). Neither page was exact. The two runs took 7.37 and 3.54 s
+and peaked at 61.8 and 78.6 MiB on a shared host. These timings do not
+establish a speedup. One and four workers gave identical lines and text,
+including 344 word boxes contained in their parent lines. No other
+layout changed in the 55 default, 11 deskewed or six first TIFF checks.
+No sloping boundaries were generated for 1,441 KORIE receipt fields on
+offsets 0, 5, 8, 3, 1, 2, 4 and 6.
+
+### Rotation stress test on five volumes
+
+Use the five pages in the [first TIFF comparison](#first-tiff-comparison).
+For each image from `bench.ocrd.load_page`, call `bench.unlv.tilt` with
+−1.5 and +1.5 degrees separately and pass each result to
+`bench.ocrd_pages.recognize`. Score the unchanged page transcription for
+each rotation. This is a stress test with two views per source, not ten
+independent pages. There are 11,438 reference characters and 1,732 words.
+The default comparison keeps global deskew off.
+
+| Reader | Edits / CER | Word errors / WER | Exact | Seconds | Peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Previous | 6,941 / 60.68% | 1,650 / 95.27% | 0 | 15.87 | 171.1 |
+| Local alignment | 6,676 / 58.37% | 1,620 / 93.53% | 0 | 15.30 | 171.1 |
+| Native Tesseract | 2,363 / 20.66% | 1,034 / 59.70% | 0 | 11.93 | 220.2 |
+
+Peaks cover Zig CLI children and the Python native host respectively.
+Three readings improved. Aepinus +1.5° saved 58 character edits, Arnold
+−1.5° saved four and Aventinus −1.5° saved 203. The other seven tied.
+Alberti +1.5° returned one box for 28 lines. Aepinus +1.5° found seven
+boxes for 18 lines. These merges precede the new sampling step.
+
+Opt-in global deskew on the same ten views produced 8,030 character
+edits (70.20% CER) and 2,018 word errors (116.51% WER), no exact pages,
+36.98 s and 102.0 MiB. Six character counts improved, one tied and three
+regressed. Both Arnold estimates recovered the injected angle exactly.
+The two views nevertheless went from 14 and 15 detections to 41 and 46,
+adding 1,054 and 1,157 character errors. Boxes span the dark film border
+inside the synthetic white padding and cross rows of show-through.
+Separate this border failure from angle estimation.
