@@ -171,27 +171,66 @@ fn segmentAligned(allocator: std.mem.Allocator, img: Image.GrayImage, opts: Segm
     };
 }
 
-/// A broken or wandering binding shadow has no single dense column.
-/// Require isolated ink on at least three quarters of the scan rows
-/// within two local threshold windows of the edge. An adjacent quiet
-/// window separates this strip from continuous page content.
+fn verticalRuleLength(height: u32) u32 {
+    return @max(80, height / 3);
+}
+
+const EdgeInk = union(enum) {
+    blank,
+    crowded,
+    broad,
+    thin: usize,
+
+    fn measure(pixels: []const u8, gap: []const u8) EdgeInk {
+        if (std.mem.indexOfScalar(u8, gap, 0) != null) return .crowded;
+        const first = std.mem.indexOfScalar(u8, pixels, 0) orelse return .blank;
+        if (std.mem.lastIndexOfScalar(u8, pixels, 0).? - first >= max_h_thickness) return .broad;
+        return .{ .thin = first };
+    }
+};
+
+/// A wandering shadow may have no single dense column. A broad shadow
+/// must be isolated across three quarters of the page. For a broken
+/// hairline require the support of a vertical rule and consistent position
+/// on three quarters of the ink-bearing rows in the edge and its gutter.
 fn maskBindingShadow(bin: *Image.GrayImage, window: u32, left: bool) void {
     const band = 2 * window;
     if (band > bin.width / 4) return;
     const edge = if (left) 0 else bin.width - band;
     const gap = if (left) band else edge - window;
-    var missed: u32 = 0;
+    var active: u32 = 0;
+    var isolated: u32 = 0;
+    var aligned: u32 = 0;
+    var bridged: u32 = 0;
+    var previous: ?struct { x: usize, y: usize } = null;
     for (0..bin.height) |y| {
         const row = bin.row(@intCast(y));
-        if (std.mem.indexOfScalar(u8, row[edge..][0..band], 0) == null or
-            std.mem.indexOfScalar(u8, row[gap..][0..window], 0) != null)
-        {
-            missed += 1;
-            if (missed > bin.height / 4) return;
+        const ink = EdgeInk.measure(row[edge..][0..band], row[gap..][0..window]);
+        if (ink == .blank) continue;
+        active += 1;
+        if (ink == .crowded) continue;
+        isolated += 1;
+        if (ink == .thin) {
+            const x = ink.thin;
+            if (previous) |prev| {
+                if (@max(x, prev.x) - @min(x, prev.x) <= max_h_thickness) {
+                    aligned += 1;
+                    // Local thresholding can break a faint stroke over the
+                    // window scale. Only bridge nearby, aligned samples.
+                    if (y - prev.y <= window) bridged += @intCast(y - prev.y - 1);
+                }
+            } else aligned += 1;
+            previous = .{ .x = x, .y = y };
         }
     }
+    const dense = isolated * 4 >= bin.height * 3;
+    // Never let interpolated gaps contribute more than the observed
+    // ink. A few isolated specks can span the full height of a page.
+    const support = aligned + @min(bridged, aligned);
+    if (!dense and (support < verticalRuleLength(bin.height) or aligned * 4 < active * 3)) return;
     for (0..bin.height) |y| {
         const row = bin.rowMut(@intCast(y));
+        if (!dense and EdgeInk.measure(row[edge..][0..band], row[gap..][0..window]) != .thin) continue;
         // Never cut through ink crossing the boundary.
         const boundary = if (left) band else edge;
         if (row[boundary - 1] != 0 or row[boundary] != 0) @memset(row[edge..][0..band], 255);
@@ -436,7 +475,7 @@ fn suppressFormRules(allocator: std.mem.Allocator, bin: *Image.GrayImage) !void 
     // (`|`, `||`, `|||`, ~950-1150px tall on 3780px 1-up/2-up frames) stay 100% intact for
     // the exact 15-slope Hough detector & eraser in `xyCutRecursive()` so partial erasure
     // never drops them into a gap between straight-rule removal and tilted-divider detection.
-    const min_v_run: u32 = @max(80, h / 3);
+    const min_v_run = verticalRuleLength(h);
     const max_v_thickness: u32 = 12;
 
     // The Sauvola mask has only 0 and 255. Mark rule ink in place so
@@ -2201,4 +2240,41 @@ test "a repeated word space is narrower than other gaps in the same rows" {
             try std.testing.expect(lines.items[1].bbox.x < lines.items[2].bbox.x);
         }
     }
+}
+
+test "broken binding hairlines preserve larger marks and rows touching text" {
+    const a = std.testing.allocator;
+    var mask = try Image.GrayImage.initFill(a, 400, 300, 255);
+    defer mask.deinit(a);
+    for (0..300) |y| {
+        if (y % 5 >= 2) continue;
+        const row = mask.rowMut(@intCast(y));
+        const x = 12 + y / 18;
+        @memset(row[x..][0..2], 0);
+        // Same occupancy but alternating distant positions.
+        row[if (y % 5 == 0) 351 else 390] = 0;
+    }
+    @memset(mask.rowMut(100)[20..40], 0);
+    @memset(mask.rowMut(110)[65..160], 0);
+    maskBindingShadow(&mask, 31, true);
+    maskBindingShadow(&mask, 31, false);
+    try std.testing.expectEqual(255, mask.at(17, 90));
+    try std.testing.expectEqual(0, mask.at(20, 100));
+    try std.testing.expectEqual(0, mask.at(18, 110));
+    try std.testing.expectEqual(0, mask.at(351, 90));
+    try std.testing.expectEqual(0, mask.at(390, 91));
+}
+
+test "thin edge shadow bridges dropouts but sparse dots survive" {
+    const a = std.testing.allocator;
+    var mask = try Image.GrayImage.initFill(a, 400, 360, 255);
+    defer mask.deinit(a);
+    for (0..360) |y| {
+        if (y < 180 and y % 2 == 0) mask.set(12, @intCast(y), 0);
+        if (y % 12 == 0) mask.set(380, @intCast(y), 0);
+    }
+    maskBindingShadow(&mask, 31, true);
+    maskBindingShadow(&mask, 31, false);
+    try std.testing.expectEqual(255, mask.at(12, 24));
+    try std.testing.expectEqual(0, mask.at(380, 24));
 }
