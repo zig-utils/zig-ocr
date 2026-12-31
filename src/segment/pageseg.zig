@@ -2173,6 +2173,7 @@ const LocalGap = struct {
 
 const ProjectionRegion = struct {
     gaps: ?[]LocalGap = null,
+    clipped_ends: bool = false,
     bin: Image.GrayImage,
     x0: u32,
     x1: u32,
@@ -2308,7 +2309,16 @@ fn separateLineBodies(rows: []u32, min_ink: u32, min_height: u32, region: Projec
                 while (y < rows.len and rows[y] > mean) y += 1;
             }
         }
-        if (y - start < min_height) continue;
+        if (y - start < min_height) {
+            // A horizontal cut can leave only part of the outermost
+            // body in a side strip. Require ink up to the cut and at
+            // least half the usual support. Interior runs still need
+            // their full height.
+            if (!region.clipped_ends or 2 * (y - start) < min_height) continue;
+            const at_top = y <= min_height and std.mem.min(u32, rows[0..y]) >= min_ink;
+            const at_end = rows.len - start <= min_height and std.mem.min(u32, rows[start..]) >= min_ink;
+            if (!at_top and !at_end) continue;
+        }
         const body = LineBody{ .start = start, .end = y, .peak = std.mem.max(u32, rows[start..y]) };
         if (first) |a| {
             multiple = true;
@@ -2450,13 +2460,22 @@ fn closingLine(bin: Image.GrayImage, box: types.BBox, left: usize, right: usize,
     return .{ .x = box.x + lo, .w = hi - lo, .y = box.y + y, .h = box.h - y };
 }
 
-fn projectStrip(bin: Image.GrayImage, x: u32, y: u32, width: u32, opts: SegmentOptions, local: []u32, part: []LocalGap) LocalGap {
+fn projectStrip(bin: Image.GrayImage, x: u32, y: u32, width: u32, opts: SegmentOptions, local: []u32, part: []LocalGap, clipped_ends: bool) LocalGap {
     @memset(part, .{});
     for (local, 0..) |*v, dy| {
         const row = bin.row(y + @as(u32, @intCast(dy)));
         v.* = @intCast(std.mem.countScalar(u8, row[x..][0..width], 0));
     }
-    return separateLineBodies(local, @max(2, width / 110), opts.min_line_height, .{ .bin = bin, .x0 = x, .x1 = x + width, .y0 = y, .gaps = part });
+    var region = ProjectionRegion{ .bin = bin, .x0 = x, .x1 = x + width, .y0 = y, .gaps = part };
+    const threshold = @max(2, width / 110);
+    const pair = separateLineBodies(local, threshold, opts.min_line_height, region);
+    // Preserve a confirmed paragraph, including short closing lines.
+    // Only an isolated pair lacks a pitch. Its projection is still
+    // intact because the single tentative gap did not cut any rows.
+    if (!clipped_ends or pair.bottom == 0) return pair;
+    @memset(part, .{});
+    region.clipped_ends = true;
+    return separateLineBodies(local, threshold, opts.min_line_height, region);
 }
 
 fn projectStrips(bin: Image.GrayImage, box: types.BBox, opts: SegmentOptions, local: []u32, storage: []LocalGap, pairs: *[3]LocalGap) bool {
@@ -2467,7 +2486,9 @@ fn projectStrips(bin: Image.GrayImage, box: types.BBox, opts: SegmentOptions, lo
     for ([_]u32{ 1, 0, 2 }) |i| {
         const x = box.x + i * third;
         const part = storage[i * h ..][0..h];
-        pairs[i] = projectStrip(bin, x, box.y, third, opts, local, part);
+        // Only the center strip can establish a paragraph pitch.
+        const paragraph = i != 1 and pairs[1].bottom == 0;
+        pairs[i] = projectStrip(bin, x, box.y, third, opts, local, part, paragraph);
         if (LocalGap.first(part) == null) return false;
     }
     return true;
@@ -3681,7 +3702,7 @@ fn splitNotedPair(a: std.mem.Allocator, bin: Image.GrayImage, opts: SegmentOptio
     defer a.free(gaps);
     const lo = @min(x, outer);
     const w = @max(x, outer) - lo;
-    const pair = projectStrip(bin, lo, top, w, opts, rows, gaps);
+    const pair = projectStrip(bin, lo, top, w, opts, rows, gaps, false);
     // Both note bodies belong alongside the merged lines. The
     // preceding padded crop may already contain the top of a note,
     // but a previous row of text must retain its own ending.
@@ -5204,6 +5225,62 @@ test "sloping pair estimates its pitch across printed columns despite an empty o
             try std.testing.expectEqual(1200, line.bbox.w);
             try std.testing.expectEqual(mirror, points[0].y > points[1].y);
             try std.testing.expectApproxEqAbs(@as(f32, 40), points[3].y - points[0].y, 1);
+        }
+    }
+}
+
+test "a clipped mark cannot extend an established paragraph into a closing line" {
+    const a = std.testing.allocator;
+    var mask = try Image.GrayImage.initFill(a, 120, 80, 255);
+    defer mask.deinit(a);
+    for ([_]usize{ 3, 27, 51, 75 }) |start| {
+        for (start..@min(80, start + 14)) |y| {
+            for (0..120) |x| if (x % 12 < 8) {
+                mask.set(@intCast(x), @intCast(y), 0);
+            };
+        }
+    }
+    var local: [80]u32 = undefined;
+    var gaps: [80]LocalGap = undefined;
+    _ = projectStrip(mask, 0, 0, 120, .{}, &local, &gaps, true);
+    try std.testing.expect(LocalGap.first(gaps[17..27]) != null);
+    try std.testing.expect(LocalGap.first(gaps[41..51]) != null);
+    try std.testing.expect(LocalGap.first(gaps[65..]) == null);
+}
+
+test "only a confirmed sloping paragraph can recover a clipped outer body" {
+    const a = std.testing.allocator;
+    var mask = try Image.GrayImage.initFill(a, 900, 120, 255);
+    defer mask.deinit(a);
+    const Kind = enum { clipped, detached, middle, too_short };
+    for ([_]bool{ false, true }) |flip| {
+        for (std.enums.values(Kind)) |kind| {
+            @memset(mask.pixels, 255);
+            for (0..900) |x| {
+                if (x % 30 >= 20) continue;
+                for (0..3) |i| {
+                    const top = i * 24 + x / 300 * 7;
+                    for (top..top + 14) |dy| {
+                        if (x >= 600) {
+                            if (kind == .middle and i == 1 and dy >= top + 5) continue;
+                            if (kind == .detached and dy >= 66) continue;
+                            if (kind == .too_short and dy >= 62 and dy < 65) continue;
+                        }
+                        mask.set(@intCast(x), @intCast(if (flip) 86 - dy else 20 + dy), 0);
+                    }
+                }
+            }
+            var lines: std.ArrayList(types.TextLine) = .empty;
+            defer {
+                for (lines.items) |line| line.deinit(a);
+                lines.deinit(a);
+            }
+            try lines.append(a, .{ .id = 0, .bbox = .{ .x = 0, .y = 20, .w = 900, .h = 67 } });
+            try separateSlopingLines(a, mask, .{}, &lines);
+            if (kind == .clipped) {
+                try std.testing.expectEqual(3, lines.items.len);
+                for (lines.items) |l| try std.testing.expect(l.boundary != null);
+            } else try std.testing.expectEqual(1, lines.items.len);
         }
     }
 }
