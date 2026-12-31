@@ -616,6 +616,63 @@ fn maskDarkPageBorders(allocator: std.mem.Allocator, gray: Image.GrayImage, bin:
             @memset(bin.rowMut(@intCast(ry))[rx0..rx1], 255);
         }
     }
+    if (embedded and queue.items.len != 0) {
+        try maskFilmInserts(allocator, bin, bx0, by0, cw, ch, visited, &queue);
+    }
+}
+
+// The exterior flood cannot enter a light calibration strip surrounded
+// by dark film. Trace the complement by horizontal runs, with diagonal
+// connectivity so even a corner opening keeps it attached to the paper.
+// Reuse the flood storage for pairs of row offsets [start, end).
+fn maskFilmInserts(a: std.mem.Allocator, bin: *Image.GrayImage, x0: u32, y0: u32, w: u32, h: u32, seen: []bool, runs: *std.ArrayList(usize)) !void {
+    const cell = border_cell;
+    for (seen, 0..) |done, seed| {
+        if (done) continue;
+        runs.clearRetainingCapacity();
+        try enqueueSpan(a, seen, w, seed, runs);
+        var left: usize = w;
+        var right: usize = 0;
+        var top: usize = h;
+        var bottom: usize = 0;
+        var head: usize = 0;
+        while (head < runs.items.len) : (head += 2) {
+            const y = runs.items[head] / w;
+            const l = runs.items[head] - y * w;
+            const r = runs.items[head + 1] - y * w;
+            left = @min(left, l);
+            right = @max(right, r);
+            top = @min(top, y);
+            bottom = @max(bottom, y + 1);
+            for ([_]usize{ y -% 1, y + 1 }) |ny| {
+                if (ny >= h) continue;
+                for (ny * w + (l -| 1)..ny * w + @min(w, r + 1)) |i| {
+                    if (!seen[i]) try enqueueSpan(a, seen, w, i, runs);
+                }
+            }
+        }
+        if (left == 0 or top == 0 or right == w or bottom == h) continue;
+        // Compare to the full exposure like the original paper-span
+        // projections. The flood grid has already lost some margins.
+        if ((right - left) * cell > bin.width * 35 / 100 or (bottom - top) * cell > bin.height * 35 / 100) continue;
+        var i: usize = 0;
+        while (i < runs.items.len) : (i += 2) {
+            const y = runs.items[i] / w;
+            const start = x0 + cell * (runs.items[i] - y * w);
+            const end = x0 + cell * (runs.items[i + 1] - y * w);
+            for (0..cell) |j| @memset(bin.rowMut(y0 + @as(u32, @intCast(y * cell + j)))[start..end], 255);
+        }
+    }
+}
+
+fn enqueueSpan(a: std.mem.Allocator, seen: []bool, w: u32, i: usize, runs: *std.ArrayList(usize)) !void {
+    const base = i - i % w;
+    var l = i;
+    var r = i + 1;
+    while (l > base and !seen[l - 1]) l -= 1;
+    while (r < base + w and !seen[r]) r += 1;
+    @memset(seen[l..r], true);
+    try runs.appendSlice(a, &.{ l, r });
 }
 
 const max_h_thickness: u32 = 6;
@@ -3405,6 +3462,30 @@ test "layout shear maps pixel centers in either direction and clears vacated row
             try std.testing.expectEqual(expected, mask.at(@intCast(x), @intCast(y)));
         };
     }
+}
+
+test "film inserts must be small and fully enclosed even at corners" {
+    const a = std.testing.allocator;
+    var bin = try Image.GrayImage.initFill(a, 80, 80, 0);
+    defer bin.deinit(a);
+    var runs: std.ArrayList(usize) = .empty;
+    defer runs.deinit(a);
+    var seen: [400]bool = @splat(true);
+    // A bright counter in the film and a second one connected to
+    // the edge of the photograph by just a diagonal chain.
+    for (2..6) |y| {
+        @memset(seen[y * 20 + 2 ..][0..4], false);
+        @memset(seen[y * 20 + 12 ..][0..4], false);
+    }
+    seen[20 + 11] = false;
+    seen[10] = false;
+    // A full width page inside the film has no path to the outside.
+    for (9..18) |y| @memset(seen[y * 20 + 1 ..][0..18], false);
+    try maskFilmInserts(a, &bin, 0, 0, 20, 20, &seen, &runs);
+    for (0..80) |y| for (0..80) |x| {
+        const counter = x >= 8 and x < 24 and y >= 8 and y < 24;
+        try std.testing.expectEqual(@as(u8, if (counter) 255 else 0), bin.at(@intCast(x), @intCast(y)));
+    };
 }
 
 test "a text flank entering the search window is not a parallel divider" {
