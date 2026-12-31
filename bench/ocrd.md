@@ -1494,3 +1494,56 @@ Across the four pages, CER went from 25.33% to 24.43%, WER from
 68.85% to 67.21%, with zero exact pages and no regressions. The two
 runs took 15.40 and 12.31 seconds with peaks of 75.6 and 76.2 MiB.
 These single timings on a busy host cannot establish a speedup.
+
+## Fragmented horizontal rules
+
+Compare to `131ba85`. A slightly curved horizontal rule can span many
+rows. Removing long straight runs erases some portions and leaves
+short fragments elsewhere. On Dannhauer 0113 the upper heading rule
+lost 94 occupied columns at that step. Two spurious lines produced
+157 and 103 characters. Both printed rules are visible in the scan.
+
+For a fragmented band require the full height to fit within two
+rule thicknesses, at least three quarters of its columns occupied,
+and a connected stroke spanning at least 20 times the band height.
+Reject tall adjoining strokes and gaps wider than twice the height.
+That last check deliberately leaves some false positives, including a
+rule on Hohberg 0011 separated from marginal ink by a 237-pixel gap.
+
+The 55 originals, four additional pages, six first TIFFs, 11 deskew
+controls and 30 rotated views produced nine changed readings. Each
+removed box was visually checked against the source image. The scores
+below include repeated views and describe the changed subset only.
+
+| Changed reading | Character edits | Word edits |
+| --- | ---: | ---: |
+| Bernd 0021 | 201 → 132 | 59 → 58 |
+| Dannhauer 0113 | 634 → 378 | 227 → 219 |
+| Dannhauer 0121 | 539 → 398 | 282 → 274 |
+| Hohberg 0011 | 713 → 653 | 353 → 353 |
+| Hohberg 0601 with deskew | 1,307 → 1,251 | 571 → 570 |
+| Kant 0020 −1° | 393 → 307 | 105 → 104 |
+| Ballenstedt 00003 | 435 → 439 | 134 → 130 |
+| Ballenstedt −1.5° with deskew | 423 → 430 | 129 → 128 |
+| Ballenstedt +1.5° with deskew | 447 → 455 | 120 → 119 |
+
+All surviving lines matched byte for byte, in order. On Ballenstedt,
+the first detection was a double horizontal rule above the title.
+The new output starts with the exact title in all three views. The
+PAGE transcription puts footer lines ahead of the main body. In the
+original scan, minimum edit alignment paired 12 characters of the
+spurious first line with reference characters. Removing that line
+increased the measured character errors by four. Retain all three
+regressions in the score and leave PAGE order unchanged.
+
+| Reader | CER | WER | Exact pages | Seconds | Peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Before | 24.74% | 61.30% | 0/9 | 29.11 | 76.3 |
+| After | 21.58% | 60.53% | 0/9 | 28.32 | 76.3 |
+| Native Tesseract | 24.33% | 57.43% | 0/9 | 21.91 | 236.7 |
+
+The net change is 649 fewer character edits and 25 fewer word errors
+over 20,585 characters and 3,230 words. Native had fewer character
+errors on seven of the nine readings. The aggregate reverses mainly
+because of Hohberg 0601. Both Zig runs used the same single-worker
+driver. Peak memory is the process high-water mark across the run.

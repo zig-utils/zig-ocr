@@ -23,10 +23,10 @@ settings and references on both sides of each comparison.
    342 page errors across Dannhauer 0121 and Meyfart 0022.
    [Separating the crease](ocrd.md#separate-border-and-binding-crease)
    saved 82 on Hohberg 0011, leaving a 242-edit gap to native.
-   Check its title, drop capital and the two false horizontal lines.
-   On Dannhauer 0113 the rules around the heading survive as false lines. The top rule loses 94
-   occupied columns during straight-rule removal. Check stroke
-   continuity before partial removal. Check the merged lines
+   [Fragmented rules](ocrd.md#fragmented-horizontal-rules) saved 649
+   edits across nine readings. On Hohberg 0011, check the remaining
+   false line above the title and the drop capital. The page now trails
+   native by 182 edits. On Dannhauer 0113 the gap is 47. Check the merged lines
    beside the drop capital on Arnold 0010.
    Removing a calibration strip exposed a median-height dependency
    and cost two line matches despite lower CER. Profile the additional
