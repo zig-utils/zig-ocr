@@ -2298,6 +2298,16 @@ fn separateLineBodies(rows: []u32, min_ink: u32, min_height: u32, region: Projec
         }
         const start = y;
         while (y < rows.len and rows[y] > mean) y += 1;
+        // A brief dip below the strip mean can divide one body
+        // into two and destroy the pitch of the whole paragraph.
+        // Follow continuous strokes across it before counting bodies.
+        if (region.gaps != null) {
+            const threshold: u32 = @intCast(mean + 1);
+            while (region.continuation(rows, @intCast(start), @intCast(y), threshold, min_height)) |next| {
+                y = next;
+                while (y < rows.len and rows[y] > mean) y += 1;
+            }
+        }
         if (y - start < min_height) continue;
         const body = LineBody{ .start = start, .end = y, .peak = std.mem.max(u32, rows[start..y]) };
         if (first) |a| {
@@ -2528,11 +2538,24 @@ fn separateSlopingLines(a: std.mem.Allocator, bin: Image.GrayImage, opts: Segmen
             for (run, 0..) |*line, i| {
                 if (closing != null and i == count) break;
                 const b = line.bbox;
-                // A pair can start and end at earlier horizontal
-                // cuts. Recover the full pitch on either side.
-                const center: f32 = @floatFromInt(box.y + local[0]);
-                const top = if (pair and i == 0) center - @as(f32, @floatFromInt(pitch)) else @as(f32, @floatFromInt(b.y)) + if (i == 0) @abs(rise) else 0;
-                const bottom = if (pair and i == count) center + @as(f32, @floatFromInt(pitch)) else @as(f32, @floatFromInt(b.y + b.h)) - if (i == count) @abs(rise) else 0;
+                // Previous horizontal cuts can clip the outer corners.
+                // Restore a pitch only if the fitted edge would enter
+                // the central half of the measured line body.
+                var top: f32 = @floatFromInt(b.y);
+                var bottom: f32 = @floatFromInt(b.y + b.h);
+                if (i == 0) {
+                    top += @abs(rise);
+                    const first_pitch = if (pair) pitch else local[1] - local[0];
+                    const center = box.y + storage[h + local[0]].top;
+                    if (pair or top + @as(f32, @floatFromInt(first_pitch / 4)) > @as(f32, @floatFromInt(center)))
+                        top = bottom - @as(f32, @floatFromInt(first_pitch));
+                }
+                if (i == count) {
+                    bottom -= @abs(rise);
+                    const center = box.y + storage[h + local[count - 1]].bottom;
+                    if (pair or bottom < @as(f32, @floatFromInt(center + pitch / 4)))
+                        bottom = top + @as(f32, @floatFromInt(pitch));
+                }
                 if (bottom - top < @as(f32, @floatFromInt(opts.min_line_height))) continue;
                 line.boundary = try a.dupe(Point, &.{ .{ .x = left_x, .y = top - rise }, .{ .x = right_x, .y = top + rise }, .{ .x = right_x, .y = bottom + rise }, .{ .x = left_x, .y = bottom - rise } });
             }
@@ -4940,6 +4963,45 @@ test "local projections separate sloping rows only with consistent drift" {
                 try std.testing.expect(line.bbox.w >= 890);
                 try std.testing.expect(line.bbox.y <= center and line.bbox.y + line.bbox.h > center);
             }
+        }
+    }
+}
+
+test "sloping rows survive a narrow waist and clipped outer corners" {
+    const a = std.testing.allocator;
+    var mask = try Image.GrayImage.initFill(a, 900, 160, 255);
+    defer mask.deinit(a);
+    for ([_]bool{ false, true }) |broken| {
+        @memset(mask.pixels, 255);
+        for (0..900) |x| {
+            if (x % 30 >= 20) continue;
+            for (0..3) |i| {
+                const top = 10 + x / 30 + 40 * i;
+                for (top..top + 24) |y| {
+                    if (x < 300 and y == 66 and (broken or x % 30 >= 9)) continue;
+                    mask.set(@intCast(x), @intCast(y), 0);
+                }
+            }
+        }
+        var lines: std.ArrayList(types.TextLine) = .empty;
+        defer {
+            for (lines.items) |line| line.deinit(a);
+            lines.deinit(a);
+        }
+        // Earlier horizontal cuts excluded the top left and bottom
+        // right. The middle strip still contains all three bodies.
+        try lines.append(a, .{ .id = 0, .bbox = .{ .x = 0, .y = 20, .w = 900, .h = 114 } });
+        try separateSlopingLines(a, mask, .{}, &lines);
+        if (broken) {
+            try std.testing.expectEqual(1, lines.items.len);
+            continue;
+        }
+        try std.testing.expectEqual(3, lines.items.len);
+        for (lines.items, 0..) |line, i| {
+            const points = line.boundary.?;
+            const y: f32 = @floatFromInt(10 + i * 40);
+            try std.testing.expect(points[0].y <= y and points[3].y >= y + 24);
+            try std.testing.expect(points[1].y <= y + 30 and points[2].y >= y + 54);
         }
     }
 }
