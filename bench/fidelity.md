@@ -361,3 +361,38 @@ each page and shape. The outputs reproduced the earlier and revised
 readings. Elapsed time was 19.94 and 19.55 s, user CPU 9.47 and 9.55 s,
 peak RSS 40.4 and 35.9 MiB and retired instructions 140.52 and 140.28
 billion. There is little evidence of a reader speed change here.
+
+### Live prefix probability across the class cutoff
+
+At beam width two, give blank and a target relative weights of 47 and
+53 on frame one. On frame two give them 4 and 6, with seven other
+labels at 13 each. The strongest two-letter path weighs 689. The target
+alone weighs 812, including 282 from blank followed by the target.
+Dropping that last contribution when selecting the seven top labels
+changed the winner. Preserve transitions into existing children before
+ranking. The unit test moves the target through all eight positions.
+
+Replay the direct, single-scale deu_latf logits for the 113 matched
+historical lines in each crop style at widths 2, 5 and 12. Against
+9ba3390, 12 of 678 readings changed. All 678 now matched text and spans
+from 9ba3390 with the class shortlist expanded to the whole alphabet
+at the same beam widths. This checks class pruning within a finite beam.
+
+| Width | Crop | Character errors / 6,787 | Word errors / 1,194 | Exact / 113 |
+| ---: | --- | ---: | ---: | ---: |
+| 2 | Polygon | 954 → 953 | 790 | 5 |
+| 2 | Rectangle | 1,456 | 894 | 4 |
+| 5 | Polygon | 955 | 788 | 5 |
+| 5 | Rectangle | 1,459 → 1,460 | 890 → 891 | 4 |
+| 12 | Polygon | 955 | 787 | 5 |
+| 12 | Rectangle | 1,457 → 1,458 | 891 | 4 |
+
+At width five the rectangles lost two characters on Reinkingk and
+saved one on Boeschenstain. At width twelve Reinkingk lost one.
+Running the full line reader on the 12 changed crop and width pairs
+gave two changed readings, both on the same Reinkingk line. All error
+counts held (481/852 characters, 139/151 words, zero exact). This
+targeted check does not establish an accuracy gain. Two alternating
+decoder replay runs per build averaged 8.06 and 8.15 billion retired
+instructions, 1.04 and 1.00 s user time, with peak RSS 22.6 and
+21.5 MiB. Elapsed time ranged from 1.13 to 2.66 s.
