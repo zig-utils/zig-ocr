@@ -596,9 +596,36 @@ fn crossesBand(gray: Image.GrayImage, comptime rows: bool, lo: u32, hi: u32, sta
     return false;
 }
 
+const min_frame_bar = 3 * border_cell;
+
+// A narrow gap can still be open film when it has a completely
+// dark core like the margins on both sides of the exposure. Require
+// the same minimum depth used for a frame bar on small scans.
+fn framedGap(counts: []const u32, start: usize, end: usize, min_bright: u32) bool {
+    const depth = min_frame_bar;
+    if (start < depth or end + depth > counts.len or end - start < depth) return false;
+    if (std.mem.max(u32, counts[0..depth]) != 0 or std.mem.max(u32, counts[counts.len - depth ..]) != 0) return false;
+    // Keep two substantial leaves separated by a narrow gutter.
+    const leaf = counts.len * 35 / 100;
+    if (@min(start, counts.len - end) > leaf) return false;
+    var dark: usize = 0;
+    for (counts[start..end]) |n| {
+        dark = if (n == 0) dark + 1 else 0;
+        if (dark < depth) continue;
+        // A full-width rule may cross a page on a black background.
+        // Only a narrower island can be an insert. Require at least
+        // one paper projection threshold of difference in breadth.
+        const before = std.mem.max(u32, counts[0..start]);
+        const after = std.mem.max(u32, counts[end..]);
+        const difference = if (start < counts.len - end) after -| before else before -| after;
+        return difference >= min_bright;
+    }
+    return false;
+}
+
 fn paperSpan(gray: Image.GrayImage, comptime rows: bool, lo: u32, hi: u32, counts: []const u32, threshold: u8, embedded: bool) PaperSpan {
     const min_bright = (hi - lo) * 22 / 100;
-    const min_bar = @max(12, counts.len / 45);
+    const min_bar = @max(min_frame_bar, counts.len / 45);
     var best: PaperSpan = .{};
     var i: u32 = 0;
     while (i < counts.len and counts[i] < min_bright) i += 1;
@@ -608,7 +635,7 @@ fn paperSpan(gray: Image.GrayImage, comptime rows: bool, lo: u32, hi: u32, count
         const end = i;
         while (i < counts.len and counts[i] < min_bright) i += 1;
         if (i < counts.len) {
-            if (i - end < min_bar) continue;
+            if (i - end < min_bar and !framedGap(counts, end, i, min_bright)) continue;
             const mid = lo + (hi - lo) / 2;
             // Rotation leaves white wedges outside the exposure. A paper
             // bridge must be inside the film on every scanline of the gap.
@@ -4230,6 +4257,40 @@ test "page borders preserve enclosed shadows but reject one-sided frame crossing
             try std.testing.expectEqual(@as(u8, if (enclosed) 0 else 255), mask.row(60)[60]);
             try std.testing.expectEqual(@as(u8, if (enclosed) 0 else 255), mask.row(105)[105]);
             try std.testing.expectEqual(0, mask.row(180)[180]);
+        }
+    }
+}
+
+test "an enclosed calibration card needs a fully dark gap and a narrower projection" {
+    const a = std.testing.allocator;
+    inline for (.{ true, false }) |rows| {
+        const Kind = enum { card, rule, shadow, open, spread };
+        for (std.enums.values(Kind)) |kind| {
+            for ([_]bool{ false, true }) |reverse| {
+                var gray = try Image.GrayImage.initFill(a, if (rows) 240 else 900, if (rows) 900 else 240, 32);
+                defer gray.deinit(a);
+                var counts: [900]u32 = @splat(0);
+                const stop: usize = if (kind == .spread) 430 else 700;
+                // A 16-pixel separator is below the 20-pixel bar
+                // threshold. Both pieces are surrounded by dark film.
+                for (0..900) |i| {
+                    const pos = if (reverse) 899 - i else i;
+                    if (i >= 870 or (i < 30 and kind != .open)) continue;
+                    const width: u32 = if (i < stop or kind == .rule and i >= stop + 16)
+                        210
+                    else if (i >= stop + 16)
+                        120
+                    else if (kind == .shadow)
+                        8
+                    else
+                        0;
+                    counts[pos] = width;
+                    for (15..15 + width) |j| gray.set(@intCast(if (rows) j else pos), @intCast(if (rows) pos else j), 225);
+                }
+                const span = paperSpan(gray, rows, 0, 240, &counts, 145, false);
+                const expected: u32 = if (kind == .card) 670 else if (kind == .open) 870 else 840;
+                try std.testing.expectEqual(expected, span.end - span.start);
+            }
         }
     }
 }
