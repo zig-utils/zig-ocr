@@ -2111,6 +2111,10 @@ const InkSpan = struct {
 // long strokes separated by narrow gaps. Edge dashes may be clipped, so
 // measure the pitch and thickness on complete interior strokes only.
 fn dashedRule(columns: []const InkSpan, height: usize) bool {
+    return dashPattern(columns, height, false) or dashPattern(columns, height, true);
+}
+
+fn dashPattern(columns: []const InkSpan, height: usize, comptime bridge: bool) bool {
     var x: usize = 0;
     var previous: usize = 0;
     var count: usize = 0;
@@ -2119,12 +2123,28 @@ fn dashedRule(columns: []const InkSpan, height: usize) bool {
     while (x < columns.len) {
         const start = x;
         var thickness: usize = 0;
-        while (x < columns.len and columns[x].bottom != 0) : (x += 1) {
+        var ink: usize = 0;
+        var solid: usize = 0;
+        var elongated = false;
+        while (x < columns.len) : (x += 1) {
+            if (columns[x].bottom == 0) {
+                // Thresholding can split a worn dash. Bridge one missing
+                // column only where both ends still overlap vertically.
+                // The gap itself contributes no evidence of elongation.
+                if (!bridge or x == start or x + 1 == columns.len or columns[x + 1].bottom == 0 or
+                    !touches(columns[x - 1], columns[x + 1])) break;
+                solid = 0;
+                continue;
+            }
             thickness = @max(thickness, columns[x].height());
+            ink += 1;
+            solid += 1;
+            elongated = elongated or solid > height;
         }
         if (x == columns.len) break;
         if (start != 0) {
-            if (x - start < 2 * height or thickness * 2 < height) return false;
+            // Bridged groups of dots must still contain an elongated stroke.
+            if (!elongated or ink < 2 * height or thickness * 2 < height) return false;
             if (count > 0) {
                 const pitch = start - previous;
                 shortest = @min(shortest, pitch);
@@ -3890,4 +3910,28 @@ test "long horizontal stroke fragments exclude labels, strokes of text and leade
     // Subdivide the only long run without changing the overall slope.
     for ([_]usize{ 100, 220, 330, 440 }) |x| spans[x] = .{};
     try std.testing.expect(!fragmentedRule(&spans, 17));
+}
+
+test "dashed rules tolerate narrow dropouts without joining punctuation" {
+    var spans: [200]InkSpan = @splat(.{});
+    for (0..8) |i| {
+        const dash = spans[i * 25 ..][0..20];
+        @memset(dash, .{ .top = 3, .bottom = 10 });
+        dash[7] = .{};
+    }
+    try std.testing.expect(!dashPattern(&spans, 7, false));
+    try std.testing.expect(dashedRule(&spans, 7));
+    // A raised mark after a gap does not continue the preceding dash.
+    spans[56] = .{ .top = 7, .bottom = 10 };
+    spans[58] = .{ .top = 3, .bottom = 5 };
+    try std.testing.expect(!dashedRule(&spans, 7));
+    // Closely spaced dots can have a large total width without any
+    // solid run that is longer than the marks are tall.
+    for (0..8) |i| {
+        const group = spans[i * 25 ..][0..20];
+        @memset(group, .{ .top = 3, .bottom = 10 });
+        group[6] = .{};
+        group[13] = .{};
+    }
+    try std.testing.expect(!dashedRule(&spans, 7));
 }
