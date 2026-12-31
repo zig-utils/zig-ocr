@@ -946,6 +946,11 @@ fn dividerBounds(votes: []const u8, peak: usize, min_votes: u8) struct { start: 
         var high: u16 = 0;
         while (i < hi and votes[i] >= shoulder) : (i += 1) high = @max(high, votes[i]);
         if (high < min_votes) continue;
+        // An adjacent bar needs a valley on both sides. A flank cut
+        // off by the search window can be the start of a text column.
+        if (peak < left or peak >= i) {
+            if (left == lo or i == hi) continue;
+        }
         start = @min(start, left);
         end = @max(end, i - 1);
     }
@@ -3400,4 +3405,15 @@ test "layout shear maps pixel centers in either direction and clears vacated row
             try std.testing.expectEqual(expected, mask.at(@intCast(x), @intCast(y)));
         };
     }
+}
+
+test "a text flank entering the search window is not a parallel divider" {
+    var votes: [61]u8 = @splat(0);
+    @memset(votes[29..32], 140);
+    @memset(votes[8..14], 100);
+    @memset(votes[48..56], 99);
+    @memset(votes[36..40], 120);
+    const bars = dividerBounds(&votes, 30, 90);
+    try std.testing.expectEqual(29, bars.start);
+    try std.testing.expectEqual(39, bars.end);
 }
