@@ -1383,15 +1383,47 @@ const InkSpan = struct {
     }
 };
 
-// A tilted rule can miss the row-wise run detector. Require a continuous
-// thin stroke across the entire candidate. A space, a disconnected dot or
-// a tall stroke (e.g. text touching an underline) protects the line.
+// A dashed rule can survive continuous run removal. Look for repeated
+// long strokes separated by narrow gaps. Edge dashes may be clipped, so
+// measure the pitch and thickness on complete interior strokes only.
+fn dashedRule(columns: []const InkSpan, height: usize) bool {
+    var x: usize = 0;
+    var previous: usize = 0;
+    var count: usize = 0;
+    var shortest: usize = columns.len;
+    var longest: usize = 0;
+    while (x < columns.len) {
+        const start = x;
+        var thickness: usize = 0;
+        while (x < columns.len and columns[x].bottom != 0) : (x += 1) {
+            thickness = @max(thickness, columns[x].height());
+        }
+        if (x == columns.len) break;
+        if (start != 0) {
+            if (x - start < 2 * height or thickness * 2 < height) return false;
+            if (count > 0) {
+                const pitch = start - previous;
+                shortest = @min(shortest, pitch);
+                longest = @max(longest, pitch);
+            }
+            previous = start;
+            count += 1;
+        }
+        const gap = x;
+        while (x < columns.len and columns[x].bottom == 0) x += 1;
+        if (x - gap > height) return false;
+    }
+    return count >= 3 and longest - shortest <= height;
+}
+
+// A tilted solid rule can miss the row-wise run detector. Check stroke
+// continuity and thickness so text touching an underline survives.
 fn isRuleBand(columns: []const InkSpan, page_width: u32, height: u32) bool {
     if (columns.len < @max(80, page_width / 4) or height > columns.len / 20) return false;
     const max_thickness = @max(6, columns.len / 80);
     var previous = columns[0];
     for (columns) |span| {
-        if (span.height() == 0 or span.height() > max_thickness) return false;
+        if (span.height() == 0 or span.height() > max_thickness) return dashedRule(columns, height);
         if (span.top > previous.bottom or previous.top > span.bottom) return false;
         previous = span;
     }
@@ -2058,4 +2090,33 @@ test "projection distinguishes a widening stem from equal-count offset ascenders
         try extractHorizontalProjectionLines(a, mask, 40, 120, 8, 92, .{}, &lines);
         try std.testing.expectEqual(@as(usize, if (joined) 1 else 3), lines.items.len);
     }
+}
+
+test "isolated dashed rules tolerate clipped ends and retain punctuation" {
+    const a = std.testing.allocator;
+    var mask = try Image.GrayImage.initFill(a, 240, 80, 255);
+    defer mask.deinit(a);
+    for (0..mask.width) |x| {
+        // Twelve-pixel offset clips the first and last dashes.
+        if ((x + 12) % 30 >= 26) continue;
+        const top = 8 + x / 120;
+        for (top..top + 8) |y| mask.set(@intCast(x), @intCast(y), 0);
+    }
+    // A dotted leader has regular spacing but no elongated strokes.
+    for (30..38) |y| {
+        for (0..20) |i| @memset(mask.rowMut(@intCast(y))[i * 12 ..][0..8], 0);
+    }
+    // A mixture of long dashes and a short mark is not a rule.
+    for (54..62) |y| {
+        const row = mask.rowMut(@intCast(y));
+        for (0..8) |i| @memset(row[i * 30 ..][0..26], 0);
+        @memset(row[98..116], 255);
+    }
+    const filtered = try segment(a, mask, .{ .mode = .block });
+    defer filtered.deinit(a);
+    try std.testing.expectEqual(2, filtered.lines.len);
+    try std.testing.expect(filtered.lines[0].bbox.y > 20);
+    const unfiltered = try segment(a, mask, .{ .mode = .block, .suppress_rules = false });
+    defer unfiltered.deinit(a);
+    try std.testing.expectEqual(3, unfiltered.lines.len);
 }
