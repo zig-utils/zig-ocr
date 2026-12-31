@@ -2139,3 +2139,33 @@ peak RSS 42.7 and 40.8 MiB and retired instructions 76.54 and 76.48
 billion. Native took 4.00 s in the Python harness. The aggregate
 character gap comes from Blumenbach. Treat all four as development
 inputs for subsequent work.
+
+### Interline show-through
+
+On Blumenbach 0049, the 22 matched lines gave 103 Zig character
+errors and 105 native raw errors on annotated polygons. Detected
+rectangles gave 154 and 151. Whole pages gave 405 and 134. Five
+extra boxes between lines contained scattered points of reversed
+print. A global ink cutoff also removed real scanner footers and
+was rejected. Compare with both overlapping neighbors and protect
+continuous stems even in pale print.
+
+Against be1a559, 2 of 75 original and rotated layouts changed, plus
+1 of 8 recent development scans. No match counts changed at 0.5 or
+0.75 IoU. All 19 deskewed layouts and 1,786 KORIE fields were
+unchanged. Below are **all changed pages**, single thread, auto,
+beam 1, same deu_latf best model. Both versions gave zero exact pages.
+
+| Page | Boxes | Characters | Edits | Words | Word edits |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Arnold 0010 | 11 → 10 | 391 | 268 → 270 | 57 | 49 → 49 |
+| Aventinus 0006 | 35 → 34 | 1,719 | 580 → 545 | 248 | 212 → 208 |
+| Blumenbach 0049 | 30 → 25 | 854 | 405 → 216 | 136 | 119 → 95 |
+
+CER fell from 42.27% to 34.78% and WER from 86.17% to 79.82%.
+The Arnold regression reflects deletion of one spurious transcription
+of mirrored print. All other output on that page stayed identical.
+Elapsed time was 9.12 → 7.27 s, user CPU 8.04 → 6.10 s, retired
+instructions 101.50 → 75.13 billion and peak RSS 64.2 → 59.7 MiB.
+These single runs include cached baseline measurements on Blumenbach.
+The timing gain reflects fewer lines sent to recognition.

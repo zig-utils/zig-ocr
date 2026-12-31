@@ -7,6 +7,11 @@ settings and references on both sides of each comparison.
 ## Priorities after border and rule recovery
 
 1. **Show-through, column layout and merged paragraphs.**
+   [Local ink comparisons](ocrd.md#interline-show-through) saved 222
+   character edits on three originals. Investigate the remaining 82-edit
+   deficit on Blumenbach 0049 and separate illustrations from type on
+   Basilius 0023 (239 Zig errors against 127 native). Check Benner 0016
+   (280 against 127) for merged bands and neighboring ink.
    [Tilted film recovery](ocrd.md#tilted-film-and-enclosed-calibration-strips)
    saved 3,233 default and 1,755 deskewed edits on ten views. The
    remaining 3,443 and 3,409 still exceed native's 2,363 on that run.
