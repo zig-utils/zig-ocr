@@ -598,3 +598,65 @@ from 988 to 540 and word edits from 304 to 265. Neither of the
 other scores moved. Prioritize projection through sloped baselines
 on Syntagma, then repeated ornament bands on Silesius. Keep the
 deskew flag unchanged and retain Heyden as a merge control.
+
+### Sloping pairs
+
+A residual band with two lines has only one gap. Estimate the
+pitch from the distance between the two body centers in each of
+three strips. Require consistent drift of both centers and the
+valley. Check for long rule strokes before fitting parallel edges.
+A fitted pair below an initial must leave that initial eligible
+for separation. The tilted double rule on Ballenstedt at −1.5°
+cost ten additional character edits in the first experiment.
+The stroke check restored its original layout.
+
+Compare with `65a2485` using the preceding auto page protocol.
+Four of 94 development layouts changed. The 19 deskewed views
+and 1,786 KORIE fields were identical. No new holdout claim.
+
+| Page | Matches at 0.5 IoU | Character edits | Word edits |
+|---|---:|---:|---:|
+| Praetorius Syntagma 0017 | 28 → 31 | 988 → 756 | 304 → 285 |
+| Arnold 0114 | 139 → 141 | 2,215 → 2,328 | 728 → 758 |
+| Boeschenstain 0002 | 31 → 32 | 1,258 → 1,131 | 493 → 485 |
+| Luther 0003 | 30 → 31 | 727 → 824 | 274 → 277 |
+
+On 13,222 characters and 2,332 words CER fell from 39.24% to
+38.11% and WER rose from 77.14% to 77.40%. Native Tesseract
+scored 39.54% and 76.07%. No exact pages. Matches at 0.75
+rose from 189 to 199 of 274 annotated lines.
+
+Keep both page regressions in the score. In each case the only
+changed output is the recovered passage. On Arnold the four
+citation lines at y≈1118 follow text at y≈3300 in XML order.
+On Luther the two lines at y≈1888 precede text at y≈1499.
+Compare each replaced passage separately to the corresponding
+source regions as a diagnostic. Arnold (zero-based PAGE lines
+98–101) went from 185 to 50 character edits and 43 to 32 word
+edits. Luther (13–14) went from 102 to 21 and 17 to 13.
+The new readings recover printed text. The discrepancy between
+physical order and the page transcript remains unresolved.
+
+On these four pages, elapsed time increased from 25.73 to 38.10 s
+under variable host load. User CPU rose from 17.79 to 19.73 s,
+retired instructions from 181.13 to 190.21 billion and peak RSS
+fell from 54.69 to 51.22 MiB. The extra recognition work matters.
+
+For a separate synthetic test, use 42 px Georgia, Times New Roman,
+Arial and Courier New at −2° to +2° in half-degree steps. Render
+“Before the last train leaves the station,” with and without
+“check the ticket and the time of arrival.” 48 pixels below.
+Use bicubic rotation and the English weights above. The 36 single
+lines remained exact. Two-line detections increased from 24 to
+36 of 36. On 2,988 characters and 540 words, edits fell from 824
+to one and 176 to one, respectively. Exact pairs rose from 23 to
+35. Native had three character edits, zero word edits and 33 exact
+pairs. Zig still read a period as a comma at −0.5° in Times New
+Roman. Pair CPU went from 2.37 to 2.74 s and peak RSS from 34.22
+to 35.16 MiB.
+
+Next inspect the remaining Syntagma band at y=1747. In its left
+strip one dense body breaks into two runs separated by one row.
+Check stroke continuity before joining any fragments. Keep the
+double rule and single-line controls and measure the cost of the
+extra line reads separately from segmentation.
