@@ -96,9 +96,10 @@ fn removeRightColumnRuleOpt(allocator: std.mem.Allocator, img: Image.GrayImage, 
     if (start_x + 10 >= w) return null;
 
     const thresh: u8 = @intFromFloat(std.math.clamp(@min(185.0, bg - 26.0), 0.0, 255.0));
-    // A genuine vertical column rule runs across >= 78% of strip height (never triggered by
-    // two stacked words like `Ernst` above `Kontorist` which only cover ~50%!).
-    const min_dark: u32 = (h * 78) / 100;
+    // A tall letter or numeral can align with a stroke on the next
+    // row. Require ink near both margins as well as 78% coverage.
+    const min_dark: u32 = @max(1, (h * 78) / 100);
+    const edge = @max(1, h / 16);
 
     // Cache-friendly row-major column counts across [start_x .. w).
     const span = w - start_x;
@@ -112,16 +113,29 @@ fn removeRightColumnRuleOpt(allocator: std.mem.Allocator, img: Image.GrayImage, 
         }
     }
 
-    for (dark_counts, 0..) |dark, off| {
-        if (dark >= min_dark) {
-            const x: u32 = start_x + @as(u32, @intCast(off));
-            const cut_x: u32 = if (x >= 8) x - 8 else 0;
-            const min_keep: u32 = @intFromFloat(@as(f64, @floatFromInt(w)) * 0.35);
-            if (cut_x >= min_keep) {
-                return try img.crop(allocator, 0, 0, cut_x, h);
-            }
-            break;
+    // Treat adjacent dense columns as one stroke. A slightly
+    // slanted rule can reach each margin in a different column.
+    // Cut before its leading edge, never through its darker center.
+    var off: u32 = 0;
+    while (off < span) {
+        if (dark_counts[off] < min_dark) {
+            off += 1;
+            continue;
         }
+        const left = start_x + off;
+        while (off < span and dark_counts[off] >= min_dark) off += 1;
+        const right = start_x + off;
+        var top = false;
+        var bottom = false;
+        for (0..edge) |y| {
+            for (img.row(@intCast(y))[left..right]) |px| top = top or px < thresh;
+            for (img.row(@intCast(h - 1 - y))[left..right]) |px| bottom = bottom or px < thresh;
+            if (top and bottom) break;
+        }
+        if (!top or !bottom) continue;
+        const cut_x = left -| 8;
+        if (cut_x >= (w * 35) / 100) return try img.crop(allocator, 0, 0, cut_x, h);
+        break;
     }
     return null;
 }
@@ -1865,4 +1879,50 @@ test "segmented line margins share the pixel budget across axes" {
     try std.testing.expectError(error.ImageTooLarge, Image.validateDimensions(w + 2 * x, h + 2 * (y + 1)));
     try std.testing.expectEqual(0, boundedMargin(8000, 8000, 8));
     try std.testing.expectEqual(8, boundedMargin(120, 400, 8));
+}
+
+test "right divider: preserve a final stem above a separate stroke at both scales" {
+    const a = std.testing.allocator;
+    for ([_]u32{ 1, 2 }) |scale| {
+        var img = try Image.GrayImage.initFill(a, 340 * scale, 100 * scale, 245);
+        defer img.deinit(a);
+        for (0..img.height) |y| {
+            const row = img.rowMut(@intCast(y));
+            const r = y / scale;
+            if (r >= 15 and r < 75) {
+                @memset(row[55 * scale .. 86 * scale], 25);
+                @memset(row[258 * scale .. 266 * scale], 25);
+            }
+            if (r >= 79) @memset(row[263 * scale .. 268 * scale], 35);
+        }
+        const kept = try removeRightColumnRuleOpt(a, img, 245);
+        defer if (kept) |crop| crop.deinit(a);
+        try std.testing.expect(kept == null);
+
+        // A genuine divider beyond the stem still needs to be found,
+        // including when a strip of its ink has faded.
+        for (0..img.height) |y| {
+            if (y / scale >= 40 and y / scale < 55) continue;
+            @memset(img.rowMut(@intCast(y))[302 * scale .. 305 * scale], 45);
+        }
+        const clipped = (try removeRightColumnRuleOpt(a, img, 245)).?;
+        defer clipped.deinit(a);
+        try std.testing.expectEqual(302 * scale - 8, clipped.width);
+    }
+}
+
+test "right divider: cut at the outer edge of a slanted rule after a tall letter" {
+    const a = std.testing.allocator;
+    var img = try Image.GrayImage.initFill(a, 600, 200, 245);
+    defer img.deinit(a);
+    for (0..200) |y| {
+        const row = img.rowMut(@intCast(y));
+        if (y < 180) @memset(row[340..344], 25);
+        if (y < 165) @memset(row[490..493], 40);
+        if (y >= 35) @memset(row[493..496], 40);
+    }
+    const clipped = (try removeRightColumnRuleOpt(a, img, 245)).?;
+    defer clipped.deinit(a);
+    try std.testing.expectEqual(482, clipped.width);
+    try std.testing.expectEqual(25, clipped.at(342, 120));
 }
