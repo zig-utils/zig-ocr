@@ -663,10 +663,16 @@ fn splitMergedDoubleLines(
     // sliced in half!
     const split_thresh = (med_h * 215) / 100;
 
+    // Once a shallow valley has confirmed overlapping lines in a tall
+    // stack, keep that evidence for both children. A deep gap alone can
+    // separate unrelated blocks (e.g. a heading and a paragraph).
+    var stack_end: usize = 0;
     var i: usize = 0;
     while (i < lines.items.len) {
         const l = lines.items[i];
-        if (l.bbox.h < split_thresh or l.bbox.h < 24) {
+        const inherited = i < stack_end;
+        const threshold = if (inherited) med_h + med_h / 2 else split_thresh;
+        if (l.bbox.h < threshold or l.bbox.h < 24) {
             i += 1;
             continue;
         }
@@ -698,12 +704,14 @@ fn splitMergedDoubleLines(
                 min_dy = @intCast(dy);
             }
         }
-        // Require a genuine inter-line valley (<= 28% of peak ink, or <= 55% for >= 3.3x tall
-        // stacked multi-line blocks) so vertical stems of bold stamped digits are NEVER
-        // guillotined in half, while stacked double-lines split cleanly!
-        const is_stacked = l.bbox.h >= (med_h * 330) / 100;
-        const should_split = peak > 4 and (min_ink * 100 <= peak * 28 or (is_stacked and min_ink * 100 <= peak * 55));
-        if (should_split) {
+        const deep = min_ink * 100 <= peak * 28;
+        const stacked = h >= (med_h * 330) / 100;
+        // For smaller descendants require both sides to span at least
+        // three quarters of a typical line, allowing a quarter pitch of
+        // variation in the valley position.
+        const fits = @min(min_dy, h - min_dy) * 4 >= med_h * 3;
+        const overlap = min_ink * 100 <= peak * 55;
+        if (peak > 4 and ((h >= split_thresh and deep) or (overlap and (stacked or (inherited and fits))))) {
             const split_y = y0 + min_dy;
             const top_h = split_y - y0;
             const bot_h = y1 - split_y;
@@ -714,8 +722,14 @@ fn splitMergedDoubleLines(
                     .bbox = .{ .x = x0, .y = split_y, .w = l.bbox.w, .h = bot_h },
                     .direction = l.direction,
                 });
-                // Re-inspect `i` in case top half itself still contains >= 2 lines (incl. i == 0!).
-                if (top_h >= split_thresh) continue;
+                // Insertions keep all descendants contiguous. Revisit the
+                // top child under the same conditions as the bottom one.
+                if (inherited) {
+                    stack_end += 1;
+                } else if (!deep) {
+                    stack_end = i + 2;
+                }
+                continue;
             }
         }
         i += 1;
@@ -2277,4 +2291,34 @@ test "thin edge shadow bridges dropouts but sparse dots survive" {
     maskBindingShadow(&mask, 31, false);
     try std.testing.expectEqual(255, mask.at(12, 24));
     try std.testing.expectEqual(0, mask.at(380, 24));
+}
+
+test "overlapping stack retains valley evidence for both children only within the stack" {
+    const a = std.testing.allocator;
+    var mask = try Image.GrayImage.initFill(a, 100, 180, 0);
+    defer mask.deinit(a);
+    for ([_]u32{ 20, 60, 100 }) |y| @memset(mask.rowMut(y)[45..], 255);
+    for ([_]u8{ 35, 0 }) |ink| {
+        // A shallow central valley identifies four overlapping lines.
+        // An empty row instead separates two independent tall headings.
+        @memset(mask.rowMut(40), 255);
+        @memset(mask.rowMut(40)[0..ink], 0);
+        var lines: std.ArrayList(types.TextLine) = .empty;
+        defer lines.deinit(a);
+        for ([_]u32{ 0, 80, 120, 140, 160 }, [_]u32{ 80, 40, 20, 20, 20 }) |y, h| {
+            try lines.append(a, .{
+                .id = 0,
+                .bbox = .{ .x = 0, .y = y, .w = 100, .h = h },
+                .direction = .horizontal_lr,
+            });
+        }
+        try splitMergedDoubleLines(a, mask, .{}, &lines);
+        const count: usize = if (ink == 0) 2 else 4;
+        try std.testing.expectEqual(count + 4, lines.items.len);
+        for (lines.items[0..count], 0..) |line, i| {
+            try std.testing.expectEqual(80 / count, line.bbox.h);
+            try std.testing.expectEqual(i * (80 / count), line.bbox.y);
+        }
+        try std.testing.expectEqual(40, lines.items[count].bbox.h);
+    }
 }
