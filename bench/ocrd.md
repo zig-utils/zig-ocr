@@ -555,3 +555,46 @@ on Hohberg 0601. It contributes 1,707 of 3,101 character errors. Check
 the blank margins and line inputs before changing recognition. For a
 fresh comparison, continue at TIFF volume position 31 and keep default
 page scores separate from experiments with deskew.
+
+### Scanner padding
+
+At `1790113`, 56 Hohberg 0601 boxes starting in the text columns
+extended past x=2450, across a wide gutter into a curved shadow. The
+shadow was about 167 px inside the scan, beyond the 98 px edge band.
+At `3c20ad2`, the mask uses the distribution of outermost ink positions
+to find padded edges. Requiring dense support inside the scan retained
+the partial stroke on Hohberg 0009. Moving already occupied edge bands
+had added one word error on Boeschenstain. Extending sparse stroke
+removal had added 69 character errors on Hohberg 0009. Both changes
+were rejected.
+
+Of 21 development TIFFs, only Hohberg 0601 changed layout. Its matches
+rose from 100 to 107 at 0.50 and from 44 to 88 at 0.75. CER fell from
+30.45% to 23.68% and WER from 70.54% to 62.76%. Rechecking the five
+pages above plus Boeschenstain took 39.58 s with a 59.9 MiB peak and
+no exact pages. The five alone had 2,721 edits (24.28%) and 1,138 word
+errors (64.81%). No KORIE development boxes changed.
+
+### Independent TIFF volumes 31–36
+
+Use the same middle TIFF selection and model. Laube's `0007_B` has no
+matching XML. The files below passed upstream blob checks. Default Zig
+results were identical before and after the scanner padding change.
+
+| Page | Zig edits | Native edits | Zig word errors | Native word errors |
+|---|---:|---:|---:|---:|
+| karlstadt_sermon_1523_0020 | 286 | 308 | 249 | 224 |
+| kistler_kraeuter_1500_0021 | 619 | 404 | 223 | 197 |
+| lessing_menschengeschlecht_1780_0084 | 66 | 44 | 41 | 27 |
+| loeber_heuschrecken_1693_0009 | 432 | 263 | 226 | 174 |
+| lohenstein_agrippina_1665_0019 | 501 | 269 | 162 | 115 |
+
+Over 6,514 characters and 1,098 words, Zig scored 29.23% CER and
+82.06% WER versus Tesseract's 19.77% and 67.12%. No exact pages.
+Zig took 26.46 s before and 27.21 s after with peaks of 41.9 and
+38.3 MiB. Native took 19.60 s with a 106.9 MiB peak in the host process.
+There were 142 detections for 143 reference lines, 112 matches at 0.50
+but only 13 at 0.75. On Kistler, the median right edge of matched lines
+extends 374 pixels beyond the annotation. Investigate distant fragments
+and compare page scores before and after tightening line boxes. Keep
+these scans for development after this initial evaluation.
