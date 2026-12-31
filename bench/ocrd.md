@@ -1597,3 +1597,53 @@ Keeping it changed the prefix from `/e Haſſer` to `Hie Haſſer` against
 `die Haſſer`. The extra page character error includes a punctuation
 change farther along the same merged line. The reader still interleaves
 the marginal note with the main column.
+
+## Paper edges and short labels
+
+The right border of Hohberg 0011 had already lost 187 scanner columns
+when the crease detector treated it as an interior margin. The crease
+had 861 supporting rows and covered 1,521 of 3,797 rows including
+short gaps. Keep the measured paper bounds and use the straight rule
+length near a trimmed edge, with inferred gaps capped at observed ink.
+
+This change alone made Hohberg 0009 worse (389 to 424 character errors).
+It exposed a curved rule with a 48-pixel break. Across large breaks
+require a complete elongated stroke in each field to protect nearby
+labels. Arnimb also went from 56 to 57 errors. The horizontal projection
+split a short page number where only the stems remained. Follow stems
+through shallow dips with continuous ink, excluding dividers spanning
+both bodies. Without that exclusion a deskewed crop on Hohberg 0601
+gained an error where a divider reached the bottom of the region.
+
+Compare ordered line geometry on 75 historical inputs. Six originals
+and one rotation changed. All 1,786 KORIE field layouts stayed identical.
+Read the six changed originals with deu_latf, auto segmentation, one
+worker and greedy decoding. These are selected development pages.
+
+| Page | Character errors before / after | Word errors before / after |
+| --- | ---: | ---: |
+| Arnimb 0029 | 56 / 53 | 41 / 39 |
+| Calvi 0013 | 322 / 319 | 123 / 122 |
+| Heyden 0013 | 178 / 175 | 87 / 86 |
+| Hohberg 0009 | 389 / 346 | 206 / 200 |
+| Hohberg 0011 | 653 / 548 | 353 / 338 |
+| Petrarca 0012 | 224 / 195 | 126 / 120 |
+
+Across 8,854 characters and 1,374 words, CER fell from 20.58% to
+18.48% and WER from 68.12% to 65.87%. Native Tesseract scored 14.05%
+and 54.59%. No page was exact. Of 181 reference lines, matches rose
+from 135 to 143 at IoU 0.50 and 70 to 76 at 0.75. Detections fell
+from 180 to 176. Single runs took 11.18, 11.66 and 9.80 s respectively.
+Zig child high-water marks were 73.9 and 70.9 MiB across the runs.
+The native host peaked at 213.0 MiB. These are cumulative process
+measurements and timing varied with concurrent work.
+
+On Aventinus 0006 at −1.5°, errors fell from 558 to 548 characters
+and 212 to 211 words. Separately check 31 deskewed or tilted views.
+Read all nine where geometry changed at any point in development.
+Character errors fell from 3,985 to 3,945 and word errors stayed at
+1,726. None was exact. Four views improved on characters, five tied.
+Hohberg 0009 at −1° gained two word errors despite seven fewer character
+errors. The changes are confined to the ornament and title, including
+an extra isolated vertical bar. Keep this case for testing separation
+of decorations from headings.

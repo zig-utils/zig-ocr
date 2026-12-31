@@ -24,9 +24,12 @@ settings and references on both sides of each comparison.
    [Separating the crease](ocrd.md#separate-border-and-binding-crease)
    saved 82 on Hohberg 0011, leaving a 242-edit gap to native.
    [Fragmented rules](ocrd.md#fragmented-horizontal-rules) saved 649
-   edits across nine readings. On Hohberg 0011, check the remaining
-   false line above the title and the drop capital. The page now trails
-   native by 182 edits. On Dannhauer 0113 the gap is 47. Check the merged lines
+   edits across nine readings.
+   [Paper edges and short labels](ocrd.md#paper-edges-and-short-labels)
+   saved 186 edits on six originals. Hohberg 0011 now trails native by
+   77 edits. Separate the ornament from the heading on Hohberg 0009
+   (107 edits behind native) and check the two extra word errors at −1°.
+   On Dannhauer 0113 the gap is 47. Check the merged lines
    beside the drop capital on Arnold 0010.
    Removing a calibration strip exposed a median-height dependency
    and cost two line matches despite lower CER. Profile the additional
