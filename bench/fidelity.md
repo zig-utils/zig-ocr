@@ -325,3 +325,39 @@ from 3.77 to 4.06 MiB across the optimized runs versus 3.94 MiB before.
 For the 217 crops reaching the search, maximum requested scratch space
 for points, histogram and shifts fell from 192,812 to 99,290 bytes.
 The measurements exclude recognition. Tesseract does not use this path.
+
+## Beam alignment after prefix merging
+
+Prefix ranking sums the probabilities of paths with the same collapsed
+IDs. For geometry, retain the best path ending in blank and the best
+ending in a label separately. A repeat must come from the label state.
+A new occurrence of the same label must come from the blank state.
+Trace the best ending backwards after ranking. This uses eight bytes
+per frame per beam slot and removes repeated copies of span arrays.
+A pruned path cannot be recovered. The confidence reported for a span
+is still a peak frame posterior averaged over its component IDs.
+
+The three-frame exhaustive test exposed a path with relative weight
+1.491825 where the highest weight for that text was 1.822119. The tests
+compare summed mass, maximum alignment weight and peak probabilities,
+plus the outer bounds of multi-ID alignments across 48 four-frame inputs.
+
+Repeat the multi-ID probe above with Zig 0.17.1 small builds against
+147ece6. All 108 texts, entropy values and rounded confidences matched.
+Greedy results matched byte for byte. Across 3,959 beam spans, 24 had
+different positions and 17 had different scores. Twelve readings changed
+at least one span. Three alternating runs per build gave median retired
+instructions of 2.60 and 2.51 billion, user time 0.37 and 0.33 s and
+maximum RSS 19.4 and 22.3 MiB. Elapsed times varied from 0.38 to 1.71 s.
+
+On the [113 matched historical lines](ocrd.md#matched-line-diagnostics-on-three-word-error-regressions-against-native)
+with beam five, two raw readings changed, both on Reinkingk. Polygon CER
+remained 18.46% and WER 73.70% with six exact lines. Rectangle errors
+fell from 1,618 to 1,616 characters (23.84% to 23.81%), with WER 78.14%
+and two exact lines unchanged. No other page changed. Both changed
+readings were included in a separate alternating check of 46 crops,
+using positions 0 and 18 plus every seventh position starting at 1 in
+each page and shape. The outputs reproduced the earlier and revised
+readings. Elapsed time was 19.94 and 19.55 s, user CPU 9.47 and 9.55 s,
+peak RSS 40.4 and 35.9 MiB and retired instructions 140.52 and 140.28
+billion. There is little evidence of a reader speed change here.
