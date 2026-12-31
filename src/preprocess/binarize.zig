@@ -22,7 +22,14 @@ pub const NlbinOptions = struct {
 pub fn otsuThreshold(img: Image.GrayImage) u8 {
     var hist: [256]u64 = @splat(0);
     for (img.pixels) |px| hist[px] += 1;
-    const total: f64 = @floatFromInt(img.pixels.len);
+    return otsuHistogram(&hist);
+}
+
+/// Also usable for non-contiguous regions without a cropped pixel buffer.
+pub fn otsuHistogram(hist: *const [256]u64) u8 {
+    var count: u64 = 0;
+    for (hist) |n| count += n;
+    const total: f64 = @floatFromInt(count);
     if (total == 0) return 128;
 
     var sum_all: f64 = 0;
