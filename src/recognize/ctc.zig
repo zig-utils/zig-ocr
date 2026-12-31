@@ -809,8 +809,9 @@ fn decodePrefixBeam(
     });
 
     const book = if (codec.book != null and codec.book.?.multi) codec.book else null;
-    const top_buf = try allocator.alloc(TopEntry, top_k - 1);
-    defer allocator.free(top_buf);
+    const storage = try allocator.alloc(TopEntry, top_k - 1 + beam_w - 1);
+    defer allocator.free(storage);
+    const top_buf = storage[0 .. top_k - 1];
     const row = try allocator.alloc(f32, num_classes);
     defer allocator.free(row);
     var exp_stack: [256]f32 = undefined;
@@ -866,7 +867,26 @@ fn decodePrefixBeam(
             // Rank *legal* extensions per prefix. An invalid class must not
             // displace the only possible continuation from the shortlist.
             const candidates = if (book != null) topClasses(row, top_buf, null, book, beam.states, remaining, last_id, beam.p_blank > -std.math.inf(f32)) else common;
-            for (candidates) |cand| {
+            // Prune new prefixes only. Even a low-ranked extension can
+            // change the winner by contributing to a live child's mass.
+            // Each parent has at most beam_w - 1 other live prefixes.
+            var count = candidates.len;
+            if (top_k < num_classes and count == top_buf.len) {
+                var cursor = index.first[bi];
+                while (cursor) |i| : (cursor = index.next[i]) {
+                    const child = beams.items[i];
+                    const id = child.ids[child.ids.len - 1];
+                    if (row[id] == -std.math.inf(f32)) continue;
+                    if (book) |b| if (!b.canFinish(child.states, remaining, false)) continue;
+                    for (candidates) |entry| {
+                        if (entry.c == id) break;
+                    } else {
+                        storage[count] = .{ .c = id, .lp = row[id] };
+                        count += 1;
+                    }
+                }
+            }
+            for (storage[0..count]) |cand| {
                 const source = if (cand.c == last_id) beam.p_blank else p_total;
                 if (source == -std.math.inf(f32)) continue;
                 const states = if (book) |b| try b.advance(sa, beam.states, cand.c) else beam.states;
@@ -1218,6 +1238,30 @@ test "prefix beam keeps the winning class at every position when reserving blank
         const result = try decode(a, &logits, logits.len, 1, codec, .{ .beam_width = 2 });
         defer result.deinit(a);
         try std.testing.expectEqualStrings(&.{letter}, result.text);
+    }
+}
+
+test "beam merges low-ranked extensions into live prefixes before pruning" {
+    const a = std.testing.allocator;
+    const alphabet = "abcdefgh";
+    const codec = try Codec.initFromCorpus(a, &.{alphabet}, .nfc);
+    defer codec.deinit(a);
+    // First frame has only blank and the target. In the second frame
+    // seven competitors outrank the target. Each two-letter path has
+    // weight 53*13, but the target gets 53*(4+6) + 47*6 across paths.
+    for (alphabet, 1..) |letter, target| {
+        var logits: [18]f32 = undefined;
+        logits[0] = @log(@as(f32, 47));
+        logits[1] = @log(@as(f32, 4));
+        for (1..9) |c| {
+            logits[2 * c] = if (c == target) @log(@as(f32, 53)) else -std.math.inf(f32);
+            logits[2 * c + 1] = @log(@as(f32, if (c == target) 6 else 13));
+        }
+        const dec = try decode(a, &logits, 9, 2, codec, .{ .beam_width = 2 });
+        defer dec.deinit(a);
+        try std.testing.expectEqualStrings(&.{letter}, dec.text);
+        try std.testing.expectEqual(0, dec.spans[0].start_t);
+        try std.testing.expectEqual(1, dec.spans[0].end_t);
     }
 }
 
