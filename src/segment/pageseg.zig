@@ -2450,6 +2450,25 @@ fn closingLine(bin: Image.GrayImage, box: types.BBox, left: usize, right: usize,
     return .{ .x = box.x + lo, .w = hi - lo, .y = box.y + y, .h = box.h - y };
 }
 
+fn projectStrips(bin: Image.GrayImage, box: types.BBox, opts: SegmentOptions, local: []u32, storage: []LocalGap, pairs: *[3]LocalGap) bool {
+    const h = local.len;
+    const third = box.w / 3;
+    // Start in the middle. Most boxes contain one line and need
+    // neither side projection.
+    for ([_]u32{ 1, 0, 2 }) |i| {
+        const x = box.x + i * third;
+        const part = storage[i * h ..][0..h];
+        @memset(part, .{});
+        for (local, 0..) |*v, dy| {
+            const row = bin.row(box.y + @as(u32, @intCast(dy)));
+            v.* = @intCast(std.mem.countScalar(u8, row[x..][0..third], 0));
+        }
+        pairs[i] = separateLineBodies(local, @max(2, third / 110), opts.min_line_height, .{ .bin = bin, .x0 = x, .x1 = x + third, .y0 = box.y, .gaps = part });
+        if (LocalGap.first(part) == null) return false;
+    }
+    return true;
+}
+
 // A sloping paragraph can have no horizontal valley at all. Search
 // residual bands after conventional splits so local evidence cannot
 // move an existing boundary or change the median used to split stacks.
@@ -2467,24 +2486,28 @@ fn separateSlopingLines(a: std.mem.Allocator, bin: Image.GrayImage, opts: Segmen
         index -= 1;
         const box = lines.items[index].bbox;
         const h: usize = box.h;
-        const third = box.w / 3;
-        if (h < minimum or third < @max(1, opts.min_line_width)) continue;
+        if (h < minimum or box.w / 3 < @max(1, opts.min_line_width)) continue;
         var pairs: [3]LocalGap = @splat(.{});
         const storage = gaps[0 .. 3 * h];
         const local = projection[0..h];
-        // Start in the middle. Most boxes contain one line and need
-        // neither side projection.
-        for ([_]u32{ 1, 0, 2 }) |i| {
-            const x = box.x + i * third;
-            const part = storage[i * h ..][0..h];
-            @memset(part, .{});
-            for (local, 0..) |*v, dy| {
-                const row = bin.row(box.y + @as(u32, @intCast(dy)));
-                v.* = @intCast(std.mem.countScalar(u8, row[x..][0..third], 0));
-            }
-            pairs[i] = separateLineBodies(local, @max(2, third / 110), opts.min_line_height, .{ .bin = bin, .x0 = x, .x1 = x + third, .y0 = box.y, .gaps = part });
-            if (LocalGap.first(part) == null) break;
-        } else {
+        var span = box;
+        if (!projectStrips(bin, span, opts, local, storage, &pairs)) {
+            // The middle strip can show two lines while an outer
+            // strip mostly covers the margin. Repartition the supported
+            // span at the measured pitch. Keep the full ink search box.
+            if (pairs[1].bottom == 0) continue;
+            const pitch = pairs[1].bottom - pairs[1].top;
+            const left = box.x + box.w / 3;
+            const right = box.x + box.w - box.w / 3;
+            var end = box.x + box.w;
+            while (span.x < left and !supportedColumn(bin, span.x, box.y, box.y + box.h, pitch / 4)) span.x += 1;
+            while (end > right and !supportedColumn(bin, end - 1, box.y, box.y + box.h, pitch / 4)) end -= 1;
+            span.w = end - span.x;
+            if (box.w - span.w < pitch or span.w / 3 < @max(1, opts.min_line_width)) continue;
+            if (!projectStrips(bin, span, opts, local, storage, &pairs) or pairs[1].bottom == 0) continue;
+        }
+        const third = span.w / 3;
+        {
             // Two gaps establish a pitch. Both must progress across
             // the page in the same direction, unlike a thickening stem.
             var count: usize = 0;
@@ -2532,8 +2555,8 @@ fn separateSlopingLines(a: std.mem.Allocator, bin: Image.GrayImage, opts: Segmen
             }
             if (closing) |tail| children[children.len - 1].bbox = tail;
             const run = lines.items[index..][0 .. count + 1];
-            const left_x: f32 = @floatFromInt(box.x);
-            const right_x: f32 = @floatFromInt(box.x + box.w);
+            const left_x: f32 = @floatFromInt(span.x);
+            const right_x: f32 = @floatFromInt(span.x + span.w);
             const rise = slope * (right_x - left_x) * 0.5;
             for (run, 0..) |*line, i| {
                 if (closing != null and i == count) break;
@@ -4963,6 +4986,39 @@ test "local projections separate sloping rows only with consistent drift" {
                 try std.testing.expect(line.bbox.w >= 890);
                 try std.testing.expect(line.bbox.y <= center and line.bbox.y + line.bbox.h > center);
             }
+        }
+    }
+}
+
+test "sloping pair estimates its pitch across printed columns despite an empty outer strip" {
+    const a = std.testing.allocator;
+    var mask = try Image.GrayImage.initFill(a, 1200, 100, 255);
+    defer mask.deinit(a);
+    for ([_]bool{ false, true }) |mirror| {
+        @memset(mask.pixels, 255);
+        for (0..780) |x| {
+            if (x % 30 >= 20) continue;
+            const col: u32 = @intCast(if (mirror) 1199 - x else x);
+            for ([_]usize{ 8, 48 }) |offset| {
+                const top = offset + x / 30;
+                for (top..top + 24) |y| mask.set(col, @intCast(y), 0);
+            }
+        }
+        // Dust at the opposite edge does not establish text width.
+        mask.set(if (mirror) 0 else 1199, 48, 0);
+        var lines: std.ArrayList(types.TextLine) = .empty;
+        defer {
+            for (lines.items) |line| line.deinit(a);
+            lines.deinit(a);
+        }
+        try lines.append(a, .{ .id = 0, .bbox = .{ .x = 0, .y = 0, .w = 1200, .h = 100 } });
+        try separateSlopingLines(a, mask, .{}, &lines);
+        try std.testing.expectEqual(2, lines.items.len);
+        for (lines.items) |line| {
+            const points = line.boundary.?;
+            try std.testing.expectEqual(1200, line.bbox.w);
+            try std.testing.expectEqual(mirror, points[0].y > points[1].y);
+            try std.testing.expectApproxEqAbs(@as(f32, 40), points[3].y - points[0].y, 1);
         }
     }
 }
