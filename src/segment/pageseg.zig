@@ -250,6 +250,7 @@ fn segmentAligned(allocator: std.mem.Allocator, img: Image.GrayImage, opts: Segm
     // so split halves never clip tall stamped digits (`6703343`) or German umlauts.
     if (opts.mode != .sparse) {
         try separateSlopingLines(allocator, bin, opts, &lines);
+        if (slope == 0 and opts.mode != .multi) try suppressInterlineNoise(allocator, seg_src, bin, &lines);
         // Recorded runs are in the original, unsheared coordinate system.
         const kept = try padDetectedLines(allocator, bin, opts, lines.items, if (slope == 0) erased.items else &.{});
         lines.shrinkRetainingCapacity(kept);
@@ -2740,6 +2741,99 @@ fn paddedMarginY(height: u32, minimum: u32) u32 {
     return @max(minimum, @min(max_line_padding_y, height / 6));
 }
 
+// Check short, wide bands against the ink level of the surrounding
+// type. Show-through may cross the local threshold at many isolated
+// points without producing a line in the stronger foreground.
+fn suppressInterlineNoise(a: std.mem.Allocator, src: Image.GrayImage, bin: Image.GrayImage, lines: *std.ArrayList(types.TextLine)) !void {
+    if (lines.items.len < 3) return;
+    const heights = try a.alloc(u32, lines.items.len);
+    defer a.free(heights);
+    for (lines.items, heights) |line, *height| height.* = line.bbox.h;
+    std.mem.sort(u32, heights, {}, std.sort.asc(u32));
+    const typical = heights[heights.len / 2];
+    if (heights[0] * 2 > typical) return;
+    var kept: usize = 0;
+    // Leave a gap between candidate and body sizes. A small heading
+    // between paragraphs should neither be discarded nor set the ink level.
+    const body_height = typical * 2 / 3;
+    var prev: ?types.BBox = null;
+    var next: usize = 0;
+    for (lines.items, 0..) |line, i| {
+        const b = line.bbox;
+        if (b.h >= body_height) {
+            prev = b;
+        } else if (b.h <= typical / 2 and prev != null and b.w >= 4 * typical) {
+            if (next <= i) {
+                next = i + 1;
+                while (next < lines.items.len and lines.items[next].bbox.h < body_height) next += 1;
+            }
+            if (next < lines.items.len and weakInterline(src, bin, b, prev.?, lines.items[next].bbox)) {
+                line.deinit(a);
+                continue;
+            }
+        }
+        lines.items[kept] = line;
+        kept += 1;
+    }
+    lines.shrinkRetainingCapacity(kept);
+}
+
+fn weakInterline(src: Image.GrayImage, bin: Image.GrayImage, b: types.BBox, above: types.BBox, below: types.BBox) bool {
+    if (above.y + above.h > b.y or b.y + b.h > below.y) return false;
+    if (below.y - (above.y + above.h) > 2 * (above.h + below.h)) return false;
+    // Compare against the lighter and sparser of the two samples.
+    var threshold: u64 = 0;
+    var density: f64 = 1;
+    for ([_]types.BBox{ above, below }) |body| {
+        const left = @max(body.x, b.x);
+        const right = @min(body.x + body.w, b.x + b.w);
+        if (right -| left < b.w / 2 or body.h < b.h * 2) return false;
+        var sum: u64 = 0;
+        var total: u64 = 0;
+        for (body.y..body.y + body.h) |y| {
+            const row = src.row(@intCast(y));
+            for (bin.row(@intCast(y))[left..right], left..) |value, x| {
+                if (value == 0) {
+                    sum += row[x];
+                    total += 1;
+                }
+            }
+        }
+        if (total == 0) return false;
+        threshold = @max(threshold, sum / total);
+        density = @min(density, @as(f64, @floatFromInt(total)) / @as(f64, @floatFromInt(@as(u64, right - left) * body.h)));
+    }
+    var run: u32 = 0;
+    var longest: u32 = 0;
+    var ink: u64 = 0;
+    var strong: u64 = 0;
+    for (b.y..b.y + b.h) |y| {
+        const row = src.row(@intCast(y));
+        var count: u32 = 0;
+        for (bin.row(@intCast(y))[b.x..][0..b.w], b.x..) |value, x| {
+            if (value == 0) {
+                ink += 1;
+                count += @intFromBool(row[x] <= threshold);
+            }
+        }
+        strong += count;
+        run = if (count >= @max(2, b.w / 110)) run + 1 else 0;
+        longest = @max(longest, run);
+    }
+    if (strong * 4 >= ink or longest * 2 >= b.h) return false;
+    const area = @as(u64, b.w) * b.h;
+    if (@as(f64, @floatFromInt(ink)) * 2 >= density * @as(f64, @floatFromInt(area))) return false;
+
+    // A full-height stem survives even when every pixel of a small,
+    // faded annotation is lighter than the surrounding print.
+    for (b.x..b.x + b.w) |x| {
+        for (b.y..b.y + b.h) |y| {
+            if (bin.row(@intCast(y))[x] != 0) break;
+        } else return false;
+    }
+    return true;
+}
+
 fn padDetectedLines(allocator: std.mem.Allocator, bin: Image.GrayImage, opts: SegmentOptions, lines: []types.TextLine, erased: []const RuleRun) !usize {
     if (lines.len == 0) return 0;
     const spans = try allocator.alloc(InkSpan, bin.width);
@@ -5048,5 +5142,39 @@ test "a fold needs aligned bright ends outside the paper and a clear interior gu
             try std.testing.expectEqual(if (kind == .fold) @as(u8, 255) else 0, bin.at(if (left) 15 else 784, 300));
             try std.testing.expectEqual(0, bin.at(400, 300));
         }
+    }
+}
+
+test "interline noise needs local ink evidence and preserves small type and footers" {
+    const a = std.testing.allocator;
+    var src = try Image.GrayImage.initFill(a, 240, 144, 210);
+    defer src.deinit(a);
+    var bin = try Image.GrayImage.initFill(a, 240, 144, 255);
+    defer bin.deinit(a);
+    const Kind = enum { scattered, dark, faded_stem, pale_body, dense, other_column };
+    for (std.enums.values(Kind)) |kind| {
+        @memset(bin.pixels, 255);
+        var lines: std.ArrayList(types.TextLine) = .empty;
+        defer lines.deinit(a);
+        for ([_]u32{ 0, 24, 50, 66, 96, 124 }, 0..) |y, id| {
+            const short = id == 2 or id == 5;
+            const h: u32 = if (short) 10 else 20;
+            const w: u32 = if (kind == .other_column and id == 3) 80 else 240;
+            try lines.append(a, .{ .id = @intCast(id), .bbox = .{ .x = 0, .y = y, .w = w, .h = h } });
+            for (y..y + h) |row| {
+                const gray = src.rowMut(@intCast(row));
+                const mask = bin.rowMut(@intCast(row));
+                for (0..w) |x| {
+                    const marked = if (short and kind != .dense) (x + 7 * row) % 24 == 0 else x % 4 == 0;
+                    if (!marked and !(kind == .faded_stem and x == 31)) continue;
+                    mask[x] = 0;
+                    gray[x] = if ((short and kind != .dark) or kind == .pale_body) 130 else 60;
+                }
+            }
+        }
+        try suppressInterlineNoise(a, src, bin, &lines);
+        const expected: []const u32 = if (kind == .scattered) &.{ 0, 1, 3, 4, 5 } else &.{ 0, 1, 2, 3, 4, 5 };
+        try std.testing.expectEqual(expected.len, lines.items.len);
+        for (lines.items, expected) |line, id| try std.testing.expectEqual(id, line.id);
     }
 }
