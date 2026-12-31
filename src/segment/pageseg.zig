@@ -218,6 +218,53 @@ fn bindingInset(bin: Image.GrayImage, width: u32, left: bool, counts: []u32) u32
     return inset;
 }
 
+// Measure from the outer edge. Leave the stroke intact whenever ink in
+// its inward gutter could be part of the same glyph.
+fn isolatedEndpoint(row: []const u8, window: u32, left: bool) ?usize {
+    const limit = row.len / 4;
+    const x = if (left)
+        std.mem.indexOfScalar(u8, row[0..limit], 0) orelse return null
+    else
+        limit - 1 - (std.mem.lastIndexOfScalar(u8, row[row.len - limit ..], 0) orelse return null);
+    const gap = if (left) x + max_h_thickness else row.len - x - max_h_thickness - window;
+    if (std.mem.indexOfScalar(u8, row[gap..][0..window], 0) != null) return null;
+    return x;
+}
+
+// A curved rule may move outside the edge band or have text inside
+// its fixed gutter. Locate the most strongly supported corridor using
+// one vote per row. Require a majority of actual rows, without filling
+// dropouts or combining strokes in different parts of the margin.
+fn maskCurvedRule(bin: *Image.GrayImage, window: u32, left: bool, counts: []u32) void {
+    const limit = bin.width / 4;
+    @memset(counts[0..limit], 0);
+    for (0..bin.height) |y| {
+        const x = isolatedEndpoint(bin.row(@intCast(y)), window, left) orelse continue;
+        counts[x] += 1;
+    }
+    var best: u32 = 0;
+    var start: usize = 0;
+    var votes: u32 = 0;
+    for (counts[0..limit], 0..) |n, i| {
+        votes += n;
+        if (i >= window) votes -= counts[i - window];
+        if (votes > best) {
+            best = votes;
+            start = i + 1 -| window;
+        }
+    }
+    // On short crops two aligned letter stems can occupy a majority
+    // of rows without reaching the minimum vertical rule length.
+    if (best <= bin.height / 2 or best < verticalRuleLength(bin.height)) return;
+    for (0..bin.height) |y| {
+        const row = bin.rowMut(@intCast(y));
+        const x = isolatedEndpoint(row, window, left) orelse continue;
+        if (x < start or x >= start + window) continue;
+        const at = if (left) x else row.len - x - max_h_thickness;
+        @memset(row[at..][0..max_h_thickness], 255);
+    }
+}
+
 /// A wandering shadow may have no single dense column. A broad shadow
 /// must be isolated across three quarters of the page. For a broken
 /// hairline require the support of a vertical rule and consistent position
@@ -260,7 +307,7 @@ fn maskBindingShadow(bin: *Image.GrayImage, window: u32, left: bool, counts: []u
     const support = aligned + @min(bridged, aligned);
     // Inside a padded scan a short, thin vertical stroke could also
     // be a marginal annotation. Only expand for page-height shadows.
-    if (!dense and (inset != 0 or support < verticalRuleLength(bin.height) or aligned * 4 < active * 3)) return;
+    if (!dense and (inset != 0 or support < verticalRuleLength(bin.height) or aligned * 4 < active * 3)) return maskCurvedRule(bin, window, left, counts);
     for (0..bin.height) |y| {
         const row = bin.rowMut(@intCast(y));
         if (!dense and EdgeInk.measure(row[edge..][0..band], row[gap..][0..window]) != .thin) continue;
@@ -2533,4 +2580,59 @@ test "padded margins retain a partial stroke and do not displace an existing edg
     try std.testing.expectEqual(255, mask.at(40, 30));
     try std.testing.expectEqual(0, mask.at(100, 30));
     try std.testing.expectEqual(0, mask.at(770, 30));
+}
+
+test "a curved edge rule has a local gutter even when text enters the fixed gutter" {
+    const a = std.testing.allocator;
+    var mask = try Image.GrayImage.initFill(a, 800, 300, 255);
+    defer mask.deinit(a);
+    for (0..300) |y| {
+        const row = mask.rowMut(@intCast(y));
+        const x = 15 + @min(y, 300 - y) / 10;
+        // Text enters the fixed 62..93 gutter on most rows.
+        if (y % 20 < 16) @memset(row[70..730], 0);
+        if (y % 4 == 0) continue;
+        @memset(row[x..][0..3], 0);
+        @memset(row[800 - x - 3 ..][0..3], 0);
+    }
+    // Horizontal strokes cross each rule. A detached mark also sits
+    // inside the old edge band but outside the rule's path.
+    @memset(mask.rowMut(101)[25..775], 0);
+    mask.set(56, 120, 0);
+    mask.set(743, 120, 0);
+    var counts: [800]u32 = undefined;
+    maskBindingShadow(&mask, 31, true, &counts);
+    maskBindingShadow(&mask, 31, false, &counts);
+    for (0..300) |y| {
+        const row = mask.row(@intCast(y));
+        const x = 15 + @min(y, 300 - y) / 10;
+        const color: u8 = if (y == 101) 0 else 255;
+        try std.testing.expectEqual(color, row[x]);
+        try std.testing.expectEqual(color, row[799 - x]);
+        if (y % 20 < 16) try std.testing.expectEqual(0, row[70]);
+    }
+    try std.testing.expectEqual(0, mask.at(56, 120));
+    try std.testing.expectEqual(0, mask.at(743, 120));
+}
+
+test "two short rows ending in isolated stems do not form a curved rule" {
+    const a = std.testing.allocator;
+    var mask = try Image.GrayImage.initFill(a, 720, 112, 255);
+    defer mask.deinit(a);
+    for ([_]usize{ 8, 64 }, [_]usize{ 15, 34 }) |top, x| {
+        for (top..top + 34) |y| {
+            const row = mask.rowMut(@intCast(y));
+            @memset(row[x..][0..3], 0);
+            @memset(row[80..640], 0);
+            @memset(row[720 - x - 3 ..][0..3], 0);
+        }
+    }
+    var counts: [720]u32 = undefined;
+    maskBindingShadow(&mask, 31, true, &counts);
+    maskBindingShadow(&mask, 31, false, &counts);
+    for ([_]usize{ 8, 64 }, [_]usize{ 15, 34 }) |top, x| {
+        const row = mask.row(@intCast(top));
+        try std.testing.expectEqual(0, row[x]);
+        try std.testing.expectEqual(0, row[719 - x]);
+    }
 }
