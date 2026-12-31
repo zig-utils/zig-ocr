@@ -222,3 +222,30 @@ all 174 predictions. No fields were excluded.
 Wall times were 15.51 and 12.91 s for Zig, 3.10 s native. Peaks were
 28.8 and 26.5 MiB for the CLI and 61.8 MiB for the native host. Host load
 varied. Offsets 7 and 9 remain unused.
+
+## Held-out fields after exposure and rule changes
+
+Offset 7 stayed unused until the changes through `94db936` were frozen.
+Run the commands above with `--offset 7`. The archive and model hashes
+matched. Keep all 171 fields across 64 receipts, with 1,560 characters
+and 272 words. Auto mode is the original comparison. Run the additional
+line modes separately on the same fields to measure segmentation and
+reader sensitivity. Do not select a mode per field.
+
+| Reader | CER | WER | Exact fields | Seconds | Peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Zig auto before | 33.72% | 90.07% | 50 | 4.49 | 35.9 |
+| Zig auto after | 33.72% | 90.07% | 50 | 4.22 | 35.4 |
+| Native auto | 59.23% | 120.96% | 31 | 2.05 | 61.4 |
+| Zig line | 31.09% | 71.69% | 66 | 10.46 | 22.9 |
+| Native single line | 46.47% | 89.34% | 35 | 1.73 | 60.0 |
+| Native raw line | 40.51% | 83.82% | 41 | 1.99 | 62.1 |
+
+All 64 auto receipt scores matched `ccb660d`. Leptonica emitted six
+pairs of clipping and foreground warnings in auto mode. The two native
+line modes emitted none. Every mode returned a result for every crop.
+Native memory includes the Python process. Times are single runs on
+a shared host. Zig line recovered 16 additional exact fields overall
+and took longer than auto. Investigate which differences come from
+segmentation versus the line reader before changing defaults.
+Offset 9 remains unused.

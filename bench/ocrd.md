@@ -1547,3 +1547,25 @@ over 20,585 characters and 3,230 words. Native had fewer character
 errors on seven of the nine readings. The aggregate reverses mainly
 because of Hohberg 0601. Both Zig runs used the same single-worker
 driver. Peak memory is the process high-water mark across the run.
+
+## Combined replay on the four additional pages
+
+Repeat the [additional page controls](#additional-page-controls) from
+`ccb660d` through `94db936`. Keep the original input order, model,
+one worker and default mode. The scans were used for development after
+the initial run. There are 9,110 characters and 1,525 words.
+
+| Page | Character edits | Word edits | Native character / word edits |
+| --- | ---: | ---: | ---: |
+| Aepinus 0021 | 162 → 162 | 114 → 114 | 192 / 120 |
+| Dannhauer 0121 | 754 → 398 | 326 → 274 | 408 / 254 |
+| Luther 0003 | 812 → 812 | 276 → 276 | 858 / 268 |
+| Hohberg 0011 | 795 → 653 | 378 → 353 | 471 / 279 |
+
+Two transcriptions improved and two were identical. No page was exact.
+Zig CER fell from 27.69% to 22.23% and WER from 71.74% to 66.69%.
+Native Tesseract scored 21.17% and 60.39%. The two Zig runs took 14.20
+and 10.87 seconds with process peaks of 72.5 and 71.1 MiB. Both used
+the full CLI. The final CLI reproduced the smaller driver's four
+transcriptions byte for byte. Native took 10.54 seconds with a 217.2
+MiB host peak. Host load varied.
