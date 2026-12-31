@@ -143,6 +143,23 @@ describe('deterministic recognition', () => {
     expect(first.words[0]?.text).toBe('a')
   })
 
+  it('reads the exact input view in a single-image batch, including empty and shared buffers', () => {
+    using model = OcrModel.load(file)
+    const original = readFileSync(image)
+    const expected = model.recognizeBatchBytes([original, original], { threads: 1 })[0]!
+    expect(expected.ok).toBe(true)
+    for (const buffer of [new ArrayBuffer(original.length + 16), new SharedArrayBuffer(original.length + 16)]) {
+      const padded = new Uint8Array(buffer).fill(0xa5)
+      const view = padded.subarray(9, 9 + original.length)
+      view.set(original)
+      const snapshot = padded.slice()
+      const [item] = model.recognizeBatchBytes([view], { threads: 1 })
+      expect({ ...item, ms: 0 }).toEqual({ ...expected, ms: 0 })
+      expect(padded).toEqual(snapshot)
+    }
+    expect(model.recognizeBatchBytes([new Uint8Array()])[0]?.ok).toBe(false)
+  })
+
   it('reports rejected strips consistently', () => {
     const model = OcrModel.load(file)
     const pixels = new TextEncoder().encode('P5\n1 1\n255\nx')

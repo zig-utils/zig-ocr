@@ -634,11 +634,18 @@ export function recognizeBatchBytesWithModels(
   if (models.length === 0) throw new OcrError(Status.invalidArgument, 'at least one model required')
   if (images.length === 0) return []
 
+  const optsBuf = encodeOptions(options)
   const handles = new BigUint64Array(models.map(m => m.handle))
   let totalBytes = 0
   for (const img of images) totalBytes += img.byteLength
 
-  const blobs = new Uint8Array(Math.max(1, totalBytes))
+  // The synchronous native call joins all workers before returning. Borrow a
+  // single fixed, private view (including its byte offset) for that lifetime.
+  // Snapshot shared or resizable inputs and keep a valid pointer for empty data.
+  const first = images[0]!
+  const borrow = images.length === 1 && totalBytes > 0
+    && first.buffer instanceof ArrayBuffer && !first.buffer.resizable
+  const blobs = borrow ? first : new Uint8Array(Math.max(1, totalBytes))
   const offsets = new BigUint64Array(images.length)
   const lengths = new BigUint64Array(images.length)
   let cursor = 0
@@ -646,11 +653,10 @@ export function recognizeBatchBytesWithModels(
     const img = images[i]!
     offsets[i] = BigInt(cursor)
     lengths[i] = BigInt(img.byteLength)
-    blobs.set(img, cursor)
+    if (!borrow) blobs.set(img, cursor)
     cursor += img.byteLength
   }
 
-  const optsBuf = encodeOptions(options)
   const outPtr = new BigUint64Array(1)
   const outLen = new BigUint64Array(1)
 
