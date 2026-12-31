@@ -5,6 +5,10 @@ const Image = @import("../image/Image.zig");
 /// Estimate page skew angle in degrees within `[-max_angle, +max_angle]` using
 /// coarse-to-fine horizontal projection variance maximization.
 pub fn estimateSkewDegrees(allocator: std.mem.Allocator, img: Image.GrayImage, max_angle: f32) !f32 {
+    if (!std.math.isFinite(max_angle) or max_angle < 0) return error.InvalidAngle;
+    if (max_angle == 0) return 0;
+    // Horizontal projection is periodic over a half turn.
+    const limit = @min(max_angle, 90);
     // Downsample large pages for rapid angle estimation (~512px wide).
     var work = if (img.width > 512)
         try img.resizeBilinear(allocator, 512, @max(32, @as(u32, @intFromFloat(@round(@as(f64, @floatFromInt(img.height)) * (512.0 / @as(f64, @floatFromInt(img.width))))))))
@@ -54,38 +58,44 @@ pub fn estimateSkewDegrees(allocator: std.mem.Allocator, img: Image.GrayImage, m
     }
     if (xs.items.len < 32) return 0.0;
 
-    const proj = try allocator.alloc(u32, @intCast(h));
+    // A slanted line near a corner can project outside the image.
+    // Keep its votes so every candidate scores the same samples.
+    const reach = cx * x_scale * @sin(std.math.degreesToRadians(limit));
+    const pad: i32 = 1 + @as(i32, @intFromFloat(@ceil(reach)));
+    const proj = try allocator.alloc(u32, @intCast(h + 2 * pad));
     defer allocator.free(proj);
 
     // Coarse pass (1.0 degree steps)
     var best_angle: f32 = 0.0;
     var best_score: f64 = @floatFromInt(upright);
-    var a: f32 = -max_angle;
-    while (a <= max_angle + 0.001) : (a += 1.0) {
-        if (a == 0) continue;
-        const sc = scoreAngle(xs.items, ys.items, cy, h, a, proj);
+    var a: f32 = -limit;
+    while (a <= limit + 0.001) : (a += 1.0) {
+        const angle = @min(limit, a);
+        if (angle == 0) continue;
+        const sc = scoreAngle(xs.items, ys.items, cy, pad, angle, proj);
         if (sc > best_score) {
             best_score = sc;
-            best_angle = a;
+            best_angle = angle;
         }
     }
 
     // Fine pass (0.1 degree steps around best_angle)
-    const fine_lo = @max(-max_angle, best_angle - 1.0);
-    const fine_hi = @min(max_angle, best_angle + 1.0);
+    const fine_lo = @max(-limit, best_angle - 1.0);
+    const fine_hi = @min(limit, best_angle + 1.0);
     a = fine_lo;
     while (a <= fine_hi + 0.001) : (a += 0.1) {
-        if (a == 0) continue;
-        const sc = scoreAngle(xs.items, ys.items, cy, h, a, proj);
+        const angle = @min(limit, a);
+        if (angle == 0) continue;
+        const sc = scoreAngle(xs.items, ys.items, cy, pad, angle, proj);
         if (sc > best_score) {
             best_score = sc;
-            best_angle = a;
+            best_angle = angle;
         }
     }
     return best_angle;
 }
 
-fn scoreAngle(xs: []const f32, ys: []const f32, cy: f32, h: i32, angle_deg: f32, proj: []u32) f64 {
+fn scoreAngle(xs: []const f32, ys: []const f32, cy: f32, pad: i32, angle_deg: f32, proj: []u32) f64 {
     @memset(proj, 0);
     const rad = angle_deg * (std.math.pi / 180.0);
     const s = @sin(rad);
@@ -102,12 +112,12 @@ fn scoreAngle(xs: []const f32, ys: []const f32, cy: f32, h: i32, angle_deg: f32,
         const rarr: [8]f32 = rv;
         inline for (0..8) |k| {
             const ry: i32 = @intFromFloat(@floor(rarr[k]));
-            if (ry >= 0 and ry < h) proj[@intCast(ry)] += 1;
+            proj[@intCast(ry + pad)] += 1;
         }
     }
     while (i < xs.len) : (i += 1) {
-        const ry: i32 = @intFromFloat(@round(-xs[i] * s + ys[i] * c + cy));
-        if (ry >= 0 and ry < h) proj[@intCast(ry)] += 1;
+        const ry: i32 = @intFromFloat(@floor(-xs[i] * s + ys[i] * c + (cy + 0.5)));
+        proj[@intCast(ry + pad)] += 1;
     }
     var sum_sq: u64 = 0;
     for (proj) |cnt| {
@@ -505,4 +515,42 @@ test "wide binary strips use the same sampled alignment without a column table" 
     for (0..img.height) |y| {
         try std.testing.expect(std.mem.allEqual(u8, result.image.row(@intCast(y)), if (y >= 10 and y < 14) 0 else 255));
     }
+}
+
+test "skew keeps the projection of a line near a corner" {
+    const a = std.testing.allocator;
+    var img = try Image.GrayImage.initFill(a, 512, 128, 255);
+    defer img.deinit(a);
+    for ([_]bool{ false, true }) |reverse| {
+        for ([_]u32{ 0, 48, 114 }) |top| {
+            @memset(img.pixels, 255);
+            for (0..160) |x| {
+                const y = top + @as(u32, @intCast((159 - x) / 16));
+                for (y..y + 4) |row| img.set(@intCast(if (reverse) 511 - x else x), @intCast(row), 0);
+            }
+            const expected = std.math.radiansToDegrees(std.math.atan(@as(f32, if (reverse) 1 else -1) / 16));
+            try std.testing.expectApproxEqAbs(expected, try estimateSkewDegrees(a, img, 5), 0.3);
+        }
+    }
+}
+
+test "projection ties outside the canvas use the same bin in vector and tail lanes" {
+    const xs: [9]f32 = @splat(4.5);
+    const ys: [9]f32 = @splat(0);
+    var bins: [20]u32 = undefined;
+    // With a center of 4, a 90 degree rotation projects every point
+    // to -0.5. All nine votes round towards the same row.
+    try std.testing.expectEqual(81, scoreAngle(&xs, &ys, 4, 6, 90, &bins));
+    try std.testing.expectEqual(9, bins[6]);
+}
+
+test "a skew search rejects invalid limits and bounds the angular grid" {
+    const a = std.testing.allocator;
+    var img = try Image.GrayImage.initFill(a, 80, 40, 255);
+    defer img.deinit(a);
+    @memset(img.rowMut(20), 0);
+    for ([_]f32{ -1, std.math.inf(f32), std.math.nan(f32) }) |invalid| {
+        try std.testing.expectError(error.InvalidAngle, estimateSkewDegrees(a, img, invalid));
+    }
+    try std.testing.expectEqual(0, try estimateSkewDegrees(a, img, std.math.floatMax(f32)));
 }
