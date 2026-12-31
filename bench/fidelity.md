@@ -6,19 +6,17 @@ settings and references on both sides of each comparison.
 
 ## Priorities after the input decoder changes
 
-1. **Separate margin artifacts from text.** The [26-page comparison](ocrd.md#vertical-ink-support-in-distant-groups)
-   reduced character errors by 291 by measuring occupied rows. On the
-   [next five scans](ocrd.md#independent-tiff-volumes-3742), Luz still
-   contributed 416 edits versus 139 native. Measure the left margin
-   independently of each line, including broken vertical strokes well
-   inside the scan. Check faint text, aligned punctuation and marginalia
-   before suppressing any components.
-2. **Separate adjacent lines and illustrations.** On Meyfart 27 detections
-   covered 37 reference lines and none reached IoU 0.75. Check vertical
-   padding against the unpadded projection and preserve accents and
-   catchwords. On Luther 1526, all 19 lines matched at 0.50 but there
-   were 39 detections. Trace insertions from the two large illustrations.
-   Reserve TIFF positions 43 onward for further independent comparisons.
+1. **Line input fidelity.** On [Praetorius 0132](ocrd.md#independent-tiff-volumes-4954)
+   Zig made 723 character errors versus 319 native despite 29 of 39
+   line matches at IoU 0.75. Check reading order and compare normalized
+   inputs, vertical padding and recognition on matched lines. On Luz the
+   [margin fixes](ocrd.md#faint-margin-rules-with-gaps) reduced edits
+   from 416 to 358, still well above the native 139.
+2. **Separate adjacent lines and illustrations.** On Praetorius 0020,
+   only 13 of 46 lines matched at 0.50. Trace the transition from full
+   width to columns. On Luther 1526, all 19 lines matched at 0.50 but
+   there were 39 detections. Measure insertions from the illustrations.
+   Reserve TIFF positions 55 onward for further independent comparisons.
 3. **Recognition after cropping.** On annotated TIFF polygons Arnold alone
    contributed 771/1431 character edits and 584/1033 word edits. Compare
    the native and Zig inputs on matched crops before changing the decoder.

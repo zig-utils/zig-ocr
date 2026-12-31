@@ -709,3 +709,53 @@ Tesseract. WER was 68.64% and 59.32% over 998 words. No pages were
 exact. The two Zig runs took 9.45 and 7.01 s with peaks of 38.3 and
 39.1 MiB. Native took 8.15 s with a 156.4 MiB peak in the host process.
 Use these pages as development examples after this initial comparison.
+
+### Faint margin rules with gaps
+
+Compare `6eb83d8` and `9c265a1` using the same full-page reader. The
+intervening film ordering change had identical boxes across all 42
+pages with and without the new margin logic. A continuous frame can
+fade in and out after local thresholding. Count the span between
+observations up to one thresholding window per gap. Sparse candidates
+must cover three quarters of the page and contain a connected stroke
+longer than a dot. This protects aligned list markers.
+
+Of 36 development pages, these five changed. Each improved on both
+text metrics. Luz now has 23 matches at 0.75, up from 12. Its word
+errors fell below the 165 recorded before curved rule detection.
+
+| Page | Character edits | Word errors |
+|---|---:|---:|
+| Vertrag | 344 → 326 | 190 → 187 |
+| Luz | 412 → 358 | 167 → 149 |
+| Lohenstein | 499 → 478 | 163 → 151 |
+| Hohberg 0009 | 508 → 486 | 226 → 210 |
+| Calvi | 338 → 324 | 131 → 123 |
+
+For these pages, CER fell from 30.53% to 28.66% over 6,881 characters
+and WER from 80.09% to 74.89% over 1,095 words. Neither build read a
+page exactly. Wall times were 14.20 and 14.37 s with peaks of 76.3
+and 74.2 MiB. No KORIE development boxes changed in the isolated
+margin check.
+
+### Independent TIFF volumes 49–54
+
+All six middle TIFFs had PAGE files. Verify against upstream Git blobs
+and use the same reader, model and settings as above. Zig retained 195
+boxes for 221 annotations and matched 141 at 0.50 and 56 at 0.75. Both
+Zig builds had identical page scores.
+
+| TIFF stem | Zig edits | Native edits | Zig word errors | Native word errors |
+|---|---:|---:|---:|---:|
+| petrarca_psalmi_1506_0012 | 252 | 223 | 131 | 113 |
+| pinder_epiphanie_1506_0041 | 594 | 355 | 259 | 212 |
+| pistoris_regiment_1506_0010 | 870 | 652 | 285 | 241 |
+| praetorius_syntagma02_1619_0020 | 853 | 793 | 196 | 193 |
+| praetorius_syntagma02_1619_0132 | 723 | 319 | 305 | 250 |
+| praetorius_verrichtung_1668_0108 | 390 | 608 | 168 | 158 |
+
+Over 10,672 characters and 1,702 words, Zig had 34.50% CER and 78.97%
+WER versus 27.64% and 68.57% native. No exact pages. Zig took 18.08
+and 19.23 s with 53.6 and 60.1 MiB peaks. Native took 11.76 s with a
+286.1 MiB peak in the host process. These scans enter development
+after this comparison.
