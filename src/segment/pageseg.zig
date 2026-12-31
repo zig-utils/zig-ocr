@@ -648,8 +648,11 @@ fn framePeak(gray: Image.GrayImage, left: bool, y: u32, window: u32) ?u32 {
         }
     }
     if (at < 2 * window or at + 2 * window >= limit) return null;
-    const x = if (left) at else gray.width - 1 - at;
-    for ([_]u32{ x - window, x + window }) |flank| {
+    // Move the entire winning cell in depth coordinates. Reflecting
+    // only its starting pixel shifts the opposite sample by cell - 1.
+    const start = at - (border_cell - 1) / 2;
+    for ([_]u32{ start - window, start + window }) |depth| {
+        const flank = if (left) depth else gray.width - depth - border_cell;
         var background: u32 = 0;
         for (y..y + border_cell) |cy| {
             for (gray.row(@intCast(cy))[flank..][0..border_cell]) |v| background += v;
@@ -5368,4 +5371,28 @@ test "auto layout omits a wide engraving and preserves its flanking captions" {
     const explicit = try segment(a, page, .{ .mode = .block });
     defer explicit.deinit(a);
     try std.testing.expect(explicit.lines.len > auto.lines.len);
+}
+
+test "frame peak compares the same cells on mirrored book edges" {
+    const a = std.testing.allocator;
+    var img = try Image.GrayImage.initFill(a, 960, border_cell, 20);
+    defer img.deinit(a);
+    const at = 94;
+    const window = 31;
+    for ([_]usize{ at - window, at + window }) |flank| {
+        for (0..8) |shift| {
+            @memset(img.pixels, 20);
+            const start = flank + shift - 3;
+            for (0..border_cell) |y| {
+                const row = img.rowMut(@intCast(y));
+                @memset(row[at..][0..border_cell], 96);
+                @memset(row[start..][0..3], 94);
+            }
+            const overlap = @min(start + 3, flank + border_cell) -| @max(start, flank);
+            const expected: ?u32 = if (overlap == 3) null else at + 1;
+            try std.testing.expectEqual(expected, framePeak(img, true, 0, window));
+            for (0..border_cell) |y| std.mem.reverse(u8, img.rowMut(@intCast(y)));
+            try std.testing.expectEqual(expected, framePeak(img, false, 0, window));
+        }
+    }
 }
