@@ -2925,18 +2925,25 @@ fn weakInterline(src: Image.GrayImage, bin: Image.GrayImage, b: types.BBox, abov
         if (right -| left < b.w / 2 or body.h < b.h * 2) return false;
         var sum: u64 = 0;
         var total: u64 = 0;
+        var background: u64 = 0;
         for (body.y..body.y + body.h) |y| {
             const row = src.row(@intCast(y));
             for (bin.row(@intCast(y))[left..right], left..) |value, x| {
                 if (value == 0) {
                     sum += row[x];
                     total += 1;
-                }
+                } else background += row[x];
             }
         }
-        if (total == 0) return false;
-        threshold = @max(threshold, sum / total);
-        density = @min(density, @as(f64, @floatFromInt(total)) / @as(f64, @floatFromInt(@as(u64, right - left) * body.h)));
+        const pixels = @as(u64, right - left) * body.h;
+        if (total == 0 or total == pixels) return false;
+        const foreground = sum / total;
+        const paper = background / (pixels - total);
+        if (paper <= foreground) return false;
+        // Small changes in print strength relative to local paper
+        // contrast are insufficient evidence of show-through.
+        threshold = @max(threshold, foreground + @max(1, (paper - foreground) / 8));
+        density = @min(density, @as(f64, @floatFromInt(total)) / @as(f64, @floatFromInt(pixels)));
     }
     var run: u32 = 0;
     var longest: u32 = 0;
@@ -2959,14 +2966,22 @@ fn weakInterline(src: Image.GrayImage, bin: Image.GrayImage, b: types.BBox, abov
     const area = @as(u64, b.w) * b.h;
     if (@as(f64, @floatFromInt(ink)) * 2 >= density * @as(f64, @floatFromInt(area))) return false;
 
-    // A full-height stem survives even when every pixel of a small,
-    // faded annotation is lighter than the surrounding print.
+    // Compare the column projections of the two halves. Even faded
+    // round glyphs have matching ink at the same x without a full stem.
+    // Count only pairs on opposite sides of the middle row.
+    var pairs: u64 = 0;
+    const half = b.h / 2;
     for (b.x..b.x + b.w) |x| {
-        for (b.y..b.y + b.h) |y| {
-            if (bin.row(@intCast(y))[x] != 0) break;
-        } else return false;
+        var upper: u32 = 0;
+        var lower: u32 = 0;
+        for (0..half) |dy| {
+            upper += @intFromBool(bin.row(@intCast(b.y + dy))[x] == 0);
+            lower += @intFromBool(bin.row(@intCast(b.y + b.h - 1 - dy))[x] == 0);
+        }
+        if (upper + lower == half * 2 and (b.h % 2 == 0 or bin.row(b.y + half)[x] == 0)) return false;
+        pairs += @min(upper, lower);
     }
-    return true;
+    return pairs * 4 < ink;
 }
 
 fn padDetectedLines(allocator: std.mem.Allocator, bin: Image.GrayImage, opts: SegmentOptions, lines: []types.TextLine, erased: []const RuleRun) !usize {
@@ -5286,9 +5301,10 @@ test "interline noise needs local ink evidence and preserves small type and foot
     defer src.deinit(a);
     var bin = try Image.GrayImage.initFill(a, 240, 144, 255);
     defer bin.deinit(a);
-    const Kind = enum { scattered, dark, faded_stem, pale_body, dense, other_column };
+    const Kind = enum { scattered, dark, near_ink, faded_round, faded_stem, pale_body, dense, other_column };
     for (std.enums.values(Kind)) |kind| {
         @memset(bin.pixels, 255);
+        @memset(src.pixels, 210);
         var lines: std.ArrayList(types.TextLine) = .empty;
         defer lines.deinit(a);
         for ([_]u32{ 0, 24, 50, 66, 96, 124 }, 0..) |y, id| {
@@ -5300,10 +5316,15 @@ test "interline noise needs local ink evidence and preserves small type and foot
                 const gray = src.rowMut(@intCast(row));
                 const mask = bin.rowMut(@intCast(row));
                 for (0..w) |x| {
-                    const marked = if (short and kind != .dense) (x + 7 * row) % 24 == 0 else x % 4 == 0;
+                    // A repeated outline with rounded corners, no column
+                    // spanning its full height, and wide interglyph gaps.
+                    const marked = if (!short or kind == .dense) x % 4 == 0 else if (kind == .faded_round) switch (row - y) {
+                        0, 9 => x % 32 >= 1 and x % 32 <= 6,
+                        else => x % 32 == 0 or x % 32 == 7,
+                    } else (x + 7 * row) % 24 == 0;
                     if (!marked and !(kind == .faded_stem and x == 31)) continue;
                     mask[x] = 0;
-                    gray[x] = if ((short and kind != .dark) or kind == .pale_body) 130 else 60;
+                    gray[x] = if (short and kind == .near_ink) 61 else if ((short and kind != .dark) or kind == .pale_body) 130 else 60;
                 }
             }
         }
