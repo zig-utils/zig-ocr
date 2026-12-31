@@ -584,3 +584,17 @@ the 560 character gap on Syntagma with identical crops, then
 inspect the Silesius header. Check spacing separately. RapidFuzz
 alignments on the three pages count 225 deleted ASCII spaces
 versus 94 in native output. Missing lines can also delete spaces.
+
+**Follow-up on fixed crops.** Greedily pair boxes in descending
+IoU order at 0.5, then compare individual lines without page retries.
+For the 28 paired Syntagma lines the annotated polygons gave
+287 Zig and 254 native raw-line character edits. Detected boxes
+gave 425 and 414. On 19 Verrichtung lines the same comparison
+was 101 and 100 versus 189 and 167. On 12 Silesius lines it was
+86 and 117 versus 115 and 80. These exclude unpaired lines.
+
+On Syntagma the existing optional deskew reduced whole-page edits
+from 988 to 540 and word edits from 304 to 265. Neither of the
+other scores moved. Prioritize projection through sloped baselines
+on Syntagma, then repeated ornament bands on Silesius. Keep the
+deskew flag unchanged and retain Heyden as a merge control.
