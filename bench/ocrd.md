@@ -1004,3 +1004,64 @@ The nine layout runs took 9.14 and 8.91 s wall time, 5.89 and 5.88 s
 CPU, and peaked at 37.6 MiB each. Host load varied. All 55 original
 auto layouts and the 11 rotated by the production estimator retained
 identical boxes in reading order. No default accuracy gain is claimed.
+
+## Sloping paragraphs
+
+A 1° slope across Boeschenstain 0002 spreads the ink across neighboring
+rows. In the paragraph starting near y = 1,430 the full projection
+retained about 40% of peak ink at a gap where the central third retained
+only 7%. The local pass checks for repeated gaps in each third of an
+unresolved band and requires consistent drift across the width. Running
+it before median-height splitting cost 62 edits on Arnold, 11 on Bohse
+and 75 on Estor. Running it afterwards preserves those boundaries.
+
+Compare the auto reader at `3a78b57` with the local projection pass using
+`bench/ocrd_pages.py` without deskew on `boeschenstain_gedicht_1520_0002`.
+The page has 45 lines, 3,221 characters and 598 words.
+
+| Measurement | Previous | Local projections |
+| --- | ---: | ---: |
+| Detections | 17 | 32 |
+| Matches at 0.50 / 0.75 | 7 / 4 | 27 / 15 |
+| Character edits / CER | 2,779 / 86.28% | 1,591 / 49.39% |
+| Word edits / WER | 578 / 96.66% | 521 / 87.12% |
+| Exact pages | 0 | 0 |
+| Wall seconds / peak MiB | 2.83 / 72.8 | 4.85 / 63.7 |
+
+The reader now processes 15 extra lines. The timings include recognition
+on a contended machine. Native Tesseract made 810 character and 430 word
+errors. Zig with opt-in deskew still does better on this page at 808
+character edits. Several short paragraph endings remain joined to the
+preceding line because they occupy only the left third.
+
+The other 54 default layouts, all 11 deskewed layouts and 1,267 KORIE
+fields across offsets 0, 5, 8, 3, 1, 2 and 4 retained identical geometry.
+Only changed default pages were reread for this development comparison.
+
+### First TIFF comparison
+
+After freezing both segmentation changes, use the lexicographically
+first TIFF in each of the same six volumes as the independent geometry
+check. Arnimb has just one TIFF, so its 0029 is a repeat. It had 56
+character and 41 word errors in both Zig builds versus 48 and 28 native.
+The five additional pages below are a same-volume check. Use the pinned
+Fraktur model and `bench/ocrd_pages.py` in auto mode without deskew.
+The builds compared the source at `c5c330a` and both layout changes
+before rebasing onto the independent card-strip work.
+
+| Page | Zig character edits before / after | Native | Zig matches at 0.50 / reference |
+| --- | ---: | ---: | ---: |
+| Aepinus 0006 | 269 / 269 | 98 | 16 / 18 |
+| Alberti 0007 | 227 / 227 | 103 | 19 / 28 |
+| Arnold 0010 | 268 / 268 | 125 | 5 / 13 |
+| Aventinus 0006 | 580 / 580 | 386 | 25 / 26 |
+| Ballenstedt 00003 | 435 / 435 | 387 | 27 / 31 |
+
+Zig text was identical on every page. Across 5,719 characters and
+866 words Zig made 1,779 character and 608 word errors (31.11% CER,
+70.21% WER), versus 1,099 and 496 native (19.22%, 57.27%). No exact
+pages. Sequential runs took 15.07 s before, 16.50 s after and 7.36 s
+native. Peaks were 59.0 MiB for each Zig CLI and 245.5 MiB for Python
+hosting Tesseract. The process boundaries differ. These single runs
+on a shared host cannot isolate the incremental cost. Aepinus and
+Aventinus had 28 and 35 detections for 18 and 26 lines respectively.

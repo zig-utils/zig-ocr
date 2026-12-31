@@ -4,11 +4,12 @@ This work uses independent scans and tensor comparisons. Keep the
 [636-scan evaluation](scans.md) separate. Use the same image files, model,
 settings and references on both sides of each comparison.
 
-## Priorities after tilted divider recovery
+## Priorities after local line projections
 
-1. **Skew and merged paragraphs.** Boeschenstain 0002 falls from 2,779
-   edits to 808 with deskew. Test local line projections where tilt fills the
-   valleys between rows. [Hohberg 0601](ocrd.md#divider-stability-under-rotation)
+1. **Skew and merged paragraphs.** [Boeschenstain 0002](ocrd.md#sloping-paragraphs)
+   fell from 2,779 to 1,591 edits versus 808 with deskew. Trace the
+   remaining short paragraph endings against the preceding line pitch.
+   [Hohberg 0601](ocrd.md#divider-stability-under-rotation)
    retains both columns through the rotation sweep, but only 18 boxes
    match at IoU 0.75 at 0.6°. The projection experiment
    also merged two pairs on Heyden. Keep deskew opt-in. On [Pistoris](ocrd.md#shaded-paper)
@@ -20,7 +21,10 @@ settings and references on both sides of each comparison.
    On [Praetorius 0132](ocrd.md#interrupted-rules-and-short-lines)
    edits fell from 723 to 439 versus 319 native. On 33 matched lines
    the detected rectangles cost Zig 85 more edits than the polygons.
-2. **Separate adjacent lines and illustrations.** On Praetorius 0020,
+2. **Separate adjacent lines and illustrations.** Check the extra boxes on
+   [Aepinus 0006 and Aventinus 0006](ocrd.md#first-tiff-comparison).
+   Together Zig trails native by 365 character edits despite matching
+   41 of 44 lines at 0.50. On Praetorius 0020,
    only 13 of 46 lines matched at 0.50. Trace the transition from full
    width to columns. On Luther 1526, all 19 lines matched at 0.50 but
    there were 39 detections. Measure insertions from the illustrations.
