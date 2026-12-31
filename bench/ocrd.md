@@ -1569,3 +1569,31 @@ and 10.87 seconds with process peaks of 72.5 and 71.1 MiB. Both used
 the full CLI. The final CLI reproduced the smaller driver's four
 transcriptions byte for byte. Native took 10.54 seconds with a 217.2
 MiB host peak. Host load varied.
+
+## Page divider controls
+
+Check the [enclosed stem change](korie.md#enclosed-stems-and-page-dividers)
+by hashing cleaned rectangular crops on the 75 historical controls.
+Six of 2,169 changed. This check excludes 260 nonrectangular crops.
+Score all four affected original pages with the German Fraktur model,
+auto segmentation, one worker and greedy decoding. Check the original
+PNG pixels against the source scan before reading.
+
+| Page | Character errors before / after | Word errors before / after |
+| --- | ---: | ---: |
+| Meyfart 0022 | 336 / 337 | 113 / 112 |
+| Reinkingk 0151 | 901 / 899 | 352 / 351 |
+| Schiller 0024 | 195 / 192 | 94 / 94 |
+| Weigel 0016 | 343 / 342 | 172 / 171 |
+
+Across 6,429 characters and 1,054 words, CER moved from 27.61% to
+27.53% and WER from 69.35% to 69.07%. Native scored 21.29% and
+59.68%. None was exact. Elapsed times were 10.49, 9.86 and 7.97 s.
+Observed child peaks for Zig were 56.0 and 55.1 MiB, with a 149.6 MiB
+native host peak. Some differences on Reinkingk, Schiller and Weigel
+involve calibration marks, so the small net change is weak evidence.
+On Meyfart the first letter of a marginal note was being erased.
+Keeping it changed the prefix from `/e Haſſer` to `Hie Haſſer` against
+`die Haſſer`. The extra page character error includes a punctuation
+change farther along the same merged line. The reader still interleaves
+the marginal note with the main column.

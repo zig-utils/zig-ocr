@@ -70,7 +70,10 @@ settings and references on both sides of each comparison.
    [Matched Korean crops](korie.md#isolating-the-single-line-gap)
    locate 57 of 58 extra character errors on full-image fields in
    page preprocessing. Bypassing cleanup regressed 11 of 59 receipts.
-   Separate the effects of contrast, edge erasure and padding.
+   [Preserving enclosed stems](korie.md#enclosed-stems-and-page-dividers)
+   saved 118 edits on three partitions. Trace changes in horizontal
+   scaling on the 13 regressing receipts and separate marginal notes
+   on [Meyfart](ocrd.md#page-divider-controls).
 4. **Compact inference.** [Native-input replay](tess_layers.md) gives
    exact recurrent outputs on English and Fraktur in an experimental
    implementation. On the Fraktur page, 462/4904 frame winners still

@@ -362,3 +362,46 @@ this group, 34 improved and 11 regressed by 15 characters combined.
 On smaller rectangles two of 12 improved and four regressed. Groups
 can share receipts. Do not ship this bypass. Isolate contrast scaling,
 edge erasure and padding separately before changing the cleanup path.
+
+## Enclosed stems and page dividers
+
+Replay the 145 detected rectangles above through line mode after
+segmented line cleanup. This reproduced 144 auto readings and all
+131 full-image readings. Of the latter, omitting vertical divider
+erasure alone reduced character errors from 191 to 143. Omitting
+dot removal gave 191, omitting clipped-edge cleanup gave 190, and
+restoring the original tones inside the cleaned crop gave 186.
+Omitting padding increased errors to 213. Illumination leveling had
+no effect on the 145 crops.
+
+A column dark over 76% of the height can belong to a printed digit.
+Examine the lateral extent of the stroke before clearing any pixels.
+A blank column separates neighboring strokes. Keep a stem when there
+is paper above and below and the outermost column is not itself a
+dense bar. Requiring ink at both ends of every column instead lost
+11 characters on Dannhauer 0121 and 12 on Arnold 0114. Their real
+borders drift across columns or end inside the crop.
+
+Compare optimized single-worker auto readings at `42c8a8a` and
+`2714b90` using offsets 0, 5 and 7, all development data. The
+intervening card-strip change affects a separate preprocessing mode.
+The 192 receipts include 542 fields, 5,395 characters and 947 words.
+
+| Reader | Character errors / CER | Word errors / WER | Exact fields | Seconds | Peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Before | 1,529 / 28.34% | 725 / 76.56% | 138 | 30.64 | 49.0 |
+| After | 1,411 / 26.15% | 685 / 72.33% | 173 | 46.68 | 50.7 |
+| Native auto, earlier runs | 2,987 / 55.37% | 1,073 / 113.31% | 85 | 6.73 | 62.3 |
+
+Character errors fell on 73 receipts, rose by 15 total on 13 and
+held steady on 106. Replaying the regressions and inspecting their
+edges showed mostly printed numeral strokes, including the sides
+of zeros. Keeping those pixels can still change the recognition of
+nearby digits. Check the input scaling and frame alignments next.
+
+Load varied during the runs. Repeat offset 7 directly under
+`/usr/bin/time -l` in both orders. The old reader took 8.95 and
+3.05 seconds versus 12.95 and 2.39 seconds. CPU times were 3.36
+and 2.85 versus 2.94 and 2.35 seconds. Instructions fell from
+44.82–44.89 to 41.14–41.23 billion. These runs do not establish
+a consistent wall-time improvement.
