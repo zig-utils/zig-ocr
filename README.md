@@ -40,6 +40,8 @@ zig build lib -Doptimize=fast
 ./zig-out/bin/ocr train -t training.lst -e evaluation.lst -o models/nsdap --base base.mlmodel --resize union --freeze-backbone 250 --epochs 20 --ema 0.999 --augment
 ```
 
+The Linux arm64 Bun package includes a baseline library and a build with the Arm dot product extension. The binding checks the kernel's hardware capability flags in `/proc/self/auxv` before trying `libzig-ocr-dotprod.so`. If the flags are unavailable or the optional library fails to load, it uses the baseline library. Explicit library paths and local builds retain precedence. The standalone CLI stays portable.
+
 ## Testing & Verification
 
 ```sh

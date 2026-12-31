@@ -4,6 +4,7 @@ import { describe, expect, it } from 'bun:test'
 import {
   cleanFormName,
   supportsX86V3,
+  supportsArmDotProduct,
   loadFirstAvailable,
   InkImage,
   OcrError,
@@ -196,6 +197,28 @@ describe('deterministic recognition', () => {
     }
     finally { model.close() }
   })
+})
+
+it('requires kernel support for Linux arm64 dot products and handles missing libraries', () => {
+  const caps = (1 << 20) | 3
+  const aux = (...words: number[]) => {
+    const bytes = new Uint8Array(1 + 8 * words.length)
+    const view = new DataView(bytes.buffer)
+    words.forEach((word, i) => view.setBigUint64(1 + 8 * i, BigInt(word), true))
+    return bytes.subarray(1)
+  }
+  expect(supportsArmDotProduct(aux(33, 0, 16, caps, 0, 0))).toBe(true)
+  expect(supportsArmDotProduct(aux(16, 3, 0, 0))).toBe(false)
+  expect(supportsArmDotProduct(aux(16, 1 << 20, 0, 0))).toBe(false)
+  expect(supportsArmDotProduct(aux(26, caps, 0, 0))).toBe(false)
+  expect(supportsArmDotProduct(aux(16, caps, 16, 3, 0, 0))).toBe(false)
+  expect(supportsArmDotProduct(aux(16, caps, 0))).toBe(false)
+  expect(supportsArmDotProduct(aux(16, caps))).toBe(false)
+  expect(supportsArmDotProduct(aux(0, 0, 16, caps))).toBe(false)
+  expect(loadFirstAvailable(['dotprod', 'base'], path => {
+    if (path === 'dotprod') throw new Error('missing optional library')
+    return path
+  })).toBe('base')
 })
 
 it('requires the complete Linux v3 flag set and retries baseline on load failure', () => {

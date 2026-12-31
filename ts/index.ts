@@ -38,6 +38,32 @@ export function supportsX86V3(info: string): boolean {
   })
 }
 
+/** Linux arm64 AT_HWCAP covers all usable CPUs. Require FP, ASIMD and
+ * ASIMDDP in a complete little-endian ELF64 auxiliary vector. */
+export function supportsArmDotProduct(auxv: Uint8Array): boolean {
+  if (auxv.byteLength % 16) return false
+  const view = new DataView(auxv.buffer, auxv.byteOffset, auxv.byteLength)
+  const required = (1n << 20n) | 3n
+  let found = false
+  for (let offset = 0; offset < view.byteLength; offset += 16) {
+    const tag = view.getBigUint64(offset, true)
+    if (tag === 0n) return found
+    if (tag !== 16n) continue
+    if (found || (view.getBigUint64(offset + 8, true) & required) !== required) return false
+    found = true
+  }
+  return false
+}
+
+function hostSupportsArmDotProduct(): boolean {
+  try {
+    return supportsArmDotProduct(readFileSync('/proc/self/auxv'))
+  }
+  catch {
+    return false
+  }
+}
+
 let cachedLinuxV3: boolean | null = null
 function hostSupportsV3(): boolean {
   if (cachedLinuxV3 !== null) return cachedLinuxV3
@@ -62,6 +88,9 @@ export function candidatePaths(root = join(import.meta.dir, '..')): string[] {
   if (envLib) paths.push(envLib)
   paths.push(join(root, 'zig-out', 'lib', LIB_FILE), join(root, 'zig-out', 'bin', LIB_FILE))
   if (slug) {
+    if (slug === 'linux-arm64' && hostSupportsArmDotProduct()) {
+      paths.push(join(root, 'prebuilt', slug, `lib${NAME}-dotprod.${suffix}`))
+    }
     if (slug === 'linux-x64' && hostSupportsV3()) {
       paths.push(join(root, 'prebuilt', slug, `lib${NAME}-avx2.${suffix}`))
     }
