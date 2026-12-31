@@ -34,9 +34,14 @@ pub fn estimateSkewDegrees(allocator: std.mem.Allocator, img: Image.GrayImage, m
     var ys: std.ArrayList(f32) = .empty;
     defer ys.deinit(allocator);
     const step: u32 = if (work.pixels.len > 200_000) 4 else 1;
+    // Evaluate zero directly while collecting samples. A fractional
+    // search limit need not put zero on either grid, and tied projections
+    // provide no evidence for resampling the original image.
+    var upright: u64 = 0;
     var y: u32 = 0;
     while (y < work.height) : (y += 1) {
         const srow = work.row(y);
+        const start = xs.items.len;
         var x: u32 = 0;
         while (x < work.width) : (x += step) {
             if (srow[x] < thresh) {
@@ -44,6 +49,8 @@ pub fn estimateSkewDegrees(allocator: std.mem.Allocator, img: Image.GrayImage, m
                 try ys.append(allocator, @as(f32, @floatFromInt(y)) - cy);
             }
         }
+        const count: u64 = xs.items.len - start;
+        upright += count * count;
     }
     if (xs.items.len < 32) return 0.0;
 
@@ -52,9 +59,10 @@ pub fn estimateSkewDegrees(allocator: std.mem.Allocator, img: Image.GrayImage, m
 
     // Coarse pass (1.0 degree steps)
     var best_angle: f32 = 0.0;
-    var best_score: f64 = -1.0;
+    var best_score: f64 = @floatFromInt(upright);
     var a: f32 = -max_angle;
     while (a <= max_angle + 0.001) : (a += 1.0) {
+        if (a == 0) continue;
         const sc = scoreAngle(xs.items, ys.items, cy, h, a, proj);
         if (sc > best_score) {
             best_score = sc;
@@ -67,6 +75,7 @@ pub fn estimateSkewDegrees(allocator: std.mem.Allocator, img: Image.GrayImage, m
     const fine_hi = @min(max_angle, best_angle + 1.0);
     a = fine_lo;
     while (a <= fine_hi + 0.001) : (a += 0.1) {
+        if (a == 0) continue;
         const sc = scoreAngle(xs.items, ys.items, cy, h, a, proj);
         if (sc > best_score) {
             best_score = sc;
@@ -374,5 +383,16 @@ test "wide previews measure tilt in the source pixel grid" {
             const expected = std.math.radiansToDegrees(std.math.atan(slope));
             try std.testing.expectApproxEqAbs(expected, try estimateSkewDegrees(a, img, 5), 0.1);
         }
+    }
+}
+
+test "a tied projection keeps an upright mark even off the angular grid" {
+    const a = std.testing.allocator;
+    var img = try Image.GrayImage.initFill(a, 64, 40, 255);
+    defer img.deinit(a);
+    // All 32 samples stay on the original rows throughout the search.
+    for (18..22) |y| @memset(img.rowMut(@intCast(y))[28..36], 0);
+    for ([_]f32{ 5, 0.37 }) |limit| {
+        try std.testing.expectEqual(@as(f32, 0), try estimateSkewDegrees(a, img, limit));
     }
 }
