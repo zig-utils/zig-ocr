@@ -13,9 +13,10 @@ settings and references on both sides of each comparison.
    0023 (154 Zig errors against 127 native).
    [Connected illustrations](ocrd.md#connected-illustrations-in-automatic-layout)
    saved 254 edits across five originals. [Fragmented engravings](ocrd.md#fragmented-engravings)
-   saved 245 edits across five more pages. Prioritize the remaining
-   197-edit deficit on Glauber 0032 and 170 on Estor 0007, where the
-   initial still interferes with the first paragraph. Investigate
+   saved 245 edits across five more pages. [Separating initials](#margins-around-initials) reduced the
+   Glauber 0032 deficit to 27 edits. Prioritize the 170 on Estor 0007
+   and 199 on Silesius 0010. Both show interference from ornament
+   bands and fragmented initials. Investigate
    nn_besuch 00001 (162 vs 101) for handwriting and ornament crops.
    [Tilted rules](ocrd.md#tilted-rules-with-pressure-changes) saved
    125 edits on Luz and Kant.
@@ -690,3 +691,61 @@ from 35.66 to 37.99 billion. Peak RSS fell from 51.22 to 42.30 MiB.
 The other 93 development layouts, 19 deskewed views and 1,786
 KORIE field layouts were unchanged. Inspect the remaining pair
 at y=1561. Its last strip extends well past the end of the type.
+
+### Measuring sloping pairs across the printed width
+
+When only the middle strip confirms a pair, a margin of at least
+one pitch can leave too little type in the outer projection.
+Use columns with a quarter pitch of ink to repartition the band.
+Require both centers and the gap to drift consistently in all three
+strips again. Retain the full horizontal extent for ink tightening.
+
+On Praetorius Syntagma 0017 the final strip originally began at
+x=1331. The shorter second line ended around x=1510. Its body
+appeared as two peaks separated by nine rows below the local mean.
+The new fit recovered both lines. Matches at 0.5 / 0.75 IoU rose
+from 34 / 29 to 35 / 30. With the preceding setup, character edits
+fell from 571 to 447 (24.10% → 18.87%) and word edits from 272 to
+261 (76.40% → 73.31%). Native still leads by 19 characters and
+26 words. Elapsed time fell from 8.43 to 6.44 s under variable load.
+User CPU rose from 3.84 to 4.10 s, instructions from 37.99 to
+39.50 billion and peak RSS from 42.30 to 46.14 MiB.
+
+Other development layouts were unchanged, including the deskew and
+KORIE controls. Time PNG decode and segmentation only on Syntagma,
+Boeschenstain, Heyden and Luther together. Two runs before both
+changes took 8.65–8.68 billion retired instructions, 0.88–0.90 s
+user CPU and 47.0 MiB peak RSS. After both changes they took
+8.66 billion instructions, 0.91–0.92 s user CPU and 46.0–47.1 MiB.
+The higher page reading cost includes recognizing extra rows.
+
+### Independent overlap check
+
+Freeze both changes before selecting new scans. Among the 59
+metadata-only XML files left from the illustration and drop-cap
+screens, score consecutive lines within a TextRegion that span
+at least half the page width. Keep pairs where both top and bottom
+advance. Divide vertical overlap by the shorter height. Of the 37
+pages with at least 12 such pairs take the top three by median.
+Verify XML and TIFF against the same OCR-D revision as above.
+These are unseen scans from the same collection. High overlap is
+a proxy for difficult crops. Measured skew varies.
+
+| Scan | Estimated skew | Character edits before → after | Word edits before → after | Native edits |
+|---|---:|---:|---:|---:|
+| Pinder Epiphanie 0045 | 1.3° | 661 → 589 | 304 → 295 | 342 / 219 |
+| Huebner Handbuch 0021 | 0.3° | 239 → 239 | 90 → 90 | 184 / 92 |
+| Benner Herrnhuterey IV 0014 | 0.0° | 227 → 227 | 102 → 102 | 272 / 106 |
+
+From `e967f30` across 4,789 characters and 750 words, CER fell
+from 23.53% to 22.03% and WER from 66.13% to 64.93%. Native
+scored 16.66% and 55.60%. No exact pages. Elapsed time went from
+11.34 to 10.85 s, user CPU from 8.18 to 7.63 s, instructions
+from 80.11 to 74.06 billion and peak RSS from 49.08 to 43.30 MiB.
+
+Pinder gained two tight matches (27 → 29 at 0.75) while 36 of
+41 lines matched at 0.5 in both builds. Its geometry already
+matched the final result at `bb742d5`. The margin adjustment
+contributed no further change here. Prioritize the remaining
+247-character deficit on Pinder. Compare line inputs on the
+36 paired crops and inspect the five unmatched lines.
