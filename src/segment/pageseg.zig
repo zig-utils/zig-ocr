@@ -2449,6 +2449,7 @@ fn separateSlopingLines(a: std.mem.Allocator, bin: Image.GrayImage, opts: Segmen
 // Test whether one connected drawing spans the valleys. Flood only
 // components crossing the middle row, storing one bit per candidate
 // pixel and keeping only pending horizontal spans on the stack.
+const DrawingEvidence = enum { none, fragment, dominant };
 const DrawingFlood = struct {
     const Run = struct { y: u32, left: u32, right: u32 };
     bin: Image.GrayImage,
@@ -2481,7 +2482,7 @@ const DrawingFlood = struct {
         }
     }
 
-    fn dominant(self: *DrawingFlood, a: std.mem.Allocator, total: u64) !bool {
+    fn component(self: *DrawingFlood, a: std.mem.Allocator, total: u64) !DrawingEvidence {
         var left = self.width;
         var right: u32 = 0;
         var top = self.height;
@@ -2510,19 +2511,83 @@ const DrawingFlood = struct {
         }
         const width = right - left;
         const height = bottom - top;
-        return height * 8 >= 7 * self.height and width * 3 >= @max(self.height, self.width) and area * 3 >= total * 2 and turns > 2 * (width + height);
+        if (turns <= 2 * (width + height)) return .none;
+        if (height * 8 >= 7 * self.height and width * 3 >= @max(self.height, self.width) and area * 3 >= total * 2) return .dominant;
+        if (height * 3 >= self.height and width * 3 >= self.height) return .fragment;
+        return .none;
     }
 };
 
-fn isDrawing(a: std.mem.Allocator, bin: Image.GrayImage, x0: u32, y0: u32, w: u32, h: u32, total: u64) !bool {
+fn drawingEvidence(a: std.mem.Allocator, bin: Image.GrayImage, x0: u32, y0: u32, w: u32, h: u32, total: u64) !DrawingEvidence {
+    var result: DrawingEvidence = .none;
     var flood = DrawingFlood{ .bin = bin, .x0 = x0, .y0 = y0, .width = w, .height = h, .seen = try std.bit_set.Dynamic.initEmpty(a, @as(usize, w) * h) };
     defer flood.seen.deinit(a);
     defer flood.stack.deinit(a);
     for (0..w) |x| {
         try flood.scan(a, h / 2, @intCast(x), @intCast(x + 1));
-        if (flood.stack.items.len != 0 and try flood.dominant(a, total)) return true;
+        if (flood.stack.items.len == 0) continue;
+        switch (try flood.component(a, total)) {
+            .dominant => return .dominant,
+            .fragment => result = .fragment,
+            .none => {},
+        }
     }
-    return false;
+    return result;
+}
+
+// Broken hatching can leave many disconnected islands. Only try
+// closing these gaps when a detailed stroke already spans a third
+// of the band. Pool to one cell per mean horizontal ink run, then require
+// the same dominant complex component as on the original mask.
+fn isIllustration(a: std.mem.Allocator, bin: Image.GrayImage, x0: u32, y0: u32, w: u32, h: u32, total: u64) !bool {
+    switch (try drawingEvidence(a, bin, x0, y0, w, h, total)) {
+        .dominant => return true,
+        .none => return false,
+        .fragment => {},
+    }
+    // A drop capital or marginal figure may bridge every gap on
+    // one side. Protect a projection valley on either side. Compare
+    // with mean interior ink since a single horizontal stroke can
+    // supply a full-width peak even inside a drawing.
+    var runs: u64 = 0;
+    for ([_]u32{ 0, w / 2 }, [_]u32{ w / 2, w }) |left, right| {
+        var sum: u64 = 0;
+        var valley: u32 = w;
+        for (0..h) |dy| {
+            var was_ink = false;
+            var count: u32 = 0;
+            for (bin.row(y0 + @as(u32, @intCast(dy)))[x0 + left .. x0 + right]) |px| {
+                const ink = px == 0;
+                count += @intFromBool(ink);
+                runs += @intFromBool(ink and !was_ink);
+                was_ink = ink;
+            }
+            if (dy >= h / 4 and dy < h - h / 4) {
+                sum += count;
+                valley = @min(valley, count);
+            }
+        }
+        if (@as(u64, valley) * 3 * (h - 2 * (h / 4)) <= sum) return false;
+    }
+    const cell: u32 = @intCast((total + runs / 2) / runs);
+    if (cell < 2) return false;
+    var pooled = try Image.GrayImage.initFill(a, (w + cell - 1) / cell, (h + cell - 1) / cell, 255);
+    defer pooled.deinit(a);
+    var active: u64 = 0;
+    for (0..pooled.height) |dy| {
+        const y: u32 = @as(u32, @intCast(dy)) * cell;
+        for (pooled.rowMut(@intCast(dy)), 0..) |*px, dx| {
+            const x: u32 = @as(u32, @intCast(dx)) * cell;
+            for (y..@min(y + cell, h)) |row| {
+                if (std.mem.findScalar(u8, bin.row(y0 + @as(u32, @intCast(row)))[x0 + x .. x0 + @min(x + cell, w)], 0) != null) {
+                    px.* = 0;
+                    active += 1;
+                    break;
+                }
+            }
+        }
+    }
+    return try drawingEvidence(a, pooled, 0, 0, pooled.width, pooled.height, active) == .dominant;
 }
 
 fn findDrawings(a: std.mem.Allocator, region: ProjectionRegion, rows: []const u32, min_ink: u32, min_height: u32, drawings: *std.ArrayList(types.BBox)) !void {
@@ -2544,7 +2609,7 @@ fn findDrawings(a: std.mem.Allocator, region: ProjectionRegion, rows: []const u3
         }
         const h = i - start;
         if (h < minimum) continue;
-        if (try isDrawing(a, region.bin, region.x0, @intCast(region.y0 + start), width, @intCast(h), total)) {
+        if (try isIllustration(a, region.bin, region.x0, @intCast(region.y0 + start), width, @intCast(h), total)) {
             try drawings.append(a, .{ .x = region.x0, .w = width, .y = @intCast(region.y0 + start), .h = @intCast(h) });
         }
     }
@@ -2651,7 +2716,7 @@ fn findInitial(a: std.mem.Allocator, bin: Image.GrayImage, group: []const types.
             if (ink == 0) break;
             total += ink;
         } else {
-            if (!try isDrawing(a, bin, begin, first.y, w, h, total)) continue;
+            if (try drawingEvidence(a, bin, begin, first.y, w, h, total) != .dominant) continue;
             var gap_end = x;
             while (gap_end < mid and !columns[gap_end]) gap_end += 1;
             result = .{ .box = .{ .x = begin, .w = w, .y = first.y, .h = h }, .count = n, .cut = x + (gap_end - x) / 2 };
@@ -5716,6 +5781,39 @@ test "a connected initial spans paired rows without entering their padding" {
             const box = line.bbox;
             try std.testing.expect(box.x >= cap.x + cap.w and box.x <= 158);
             try std.testing.expect(box.y <= 20 + i * 24 and box.y + box.h >= 36 + i * 24);
+        }
+    }
+}
+
+test "fragmented hatching must leave neither half with interline valleys" {
+    const a = std.testing.allocator;
+    const Layout = enum { engraving, left_text, right_text, separated };
+    for ([_]u32{ 1, 2 }) |scale| {
+        const w = 384 * scale;
+        const h = 144 * scale;
+        var bin = try Image.GrayImage.init(a, w + 20, h + 16);
+        defer bin.deinit(a);
+        for (std.enums.values(Layout)) |layout| {
+            @memset(bin.pixels, 255);
+            var ink: u64 = 0;
+            for (0..h) |dy| {
+                const y = dy / scale;
+                const row = bin.rowMut(@intCast(dy + 8));
+                for (0..w) |dx| {
+                    const x = dx / scale;
+                    // Four panels separated by a vertical crack. The
+                    // decoration continues through both lines of type.
+                    const text = (layout == .left_text and x < 192) or (layout == .right_text and x >= 192);
+                    const gap: usize = if (layout == .separated) 18 else 1;
+                    const mark = if (text) y % 48 < 36 and x % 12 < 6 else x % 96 >= gap and ((x + y) % 24 < 3 or (x + 144 - y) % 24 < 3);
+                    if (mark) {
+                        row[dx + 10] = 0;
+                        ink += 1;
+                    }
+                }
+            }
+            try std.testing.expect(try drawingEvidence(a, bin, 10, 8, w, h, ink) != .dominant);
+            try std.testing.expectEqual(layout == .engraving, try isIllustration(a, bin, 10, 8, w, h, ink));
         }
     }
 }
